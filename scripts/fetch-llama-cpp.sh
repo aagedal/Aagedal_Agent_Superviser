@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Downloads and SHA-256 verifies the pinned llama.cpp release from `app/sidecars.json`
-# into `app/binaries/llama.cpp/` along with all `@rpath/*.dylib` dependencies and `LICENSE`.
-# Reuses existing files if `app/binaries/.llama.cpp.sha256` already matches the pinned digest.
+# Downloads and SHA-256 verifies the pinned llama.cpp release from `app-gpui/sidecars.json`
+# into `app-gpui/binaries/llama.cpp/` along with all `@rpath/*.dylib` dependencies and `LICENSE`.
+# Reuses existing files if `app-gpui/binaries/.llama.cpp.sha256` already matches the pinned digest.
 #
 # Usage:
 #   ./scripts/fetch-llama-cpp.sh
@@ -47,24 +47,24 @@ import sys
 import tempfile
 
 root, target = sys.argv[1], sys.argv[2]
-sidecars_path = os.path.join(root, "app", "sidecars.json")
+sidecars_path = os.path.join(root, "app-gpui", "sidecars.json")
 with open(sidecars_path, "r", encoding="utf-8") as f:
     pins = json.load(f)
 
 pin = pins.get("llama-server")
 if not isinstance(pin, dict):
-    sys.exit("app/sidecars.json is missing 'llama-server'")
+    sys.exit("app-gpui/sidecars.json is missing 'llama-server'")
 
 build = pin.get(target)
 if not isinstance(build, dict):
-    sys.exit(f"app/sidecars.json has no llama-server entry for {target}")
+    sys.exit(f"app-gpui/sidecars.json has no llama-server entry for {target}")
 
 url = build["url"]
 expected_sha = build["sha256"]
 member = build["member"]
 folder = pin.get("folder", "llama.cpp")
 
-binaries_dir = os.path.join(root, "app", "binaries")
+binaries_dir = os.path.join(root, "app-gpui", "binaries")
 dest = os.path.join(binaries_dir, folder)
 marker = os.path.join(binaries_dir, f".{folder}.sha256")
 os.makedirs(binaries_dir, exist_ok=True)

@@ -41,21 +41,18 @@ jobs:
       - name: Check tag, versions, and signing secrets
         run: |
           python3 - "$RELEASE_TAG" <<'EOF'
-          import json, plistlib, sys, tomllib
+          import plistlib, sys, tomllib
 
           tag = sys.argv[1]
           expected = tag.removeprefix("v")
           cargo = tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"]
           plist = plistlib.load(open("app-gpui/Info.plist", "rb"))["CFBundleShortVersionString"]
-          tauri = json.load(open("app/tauri.conf.json"))["version"]
 
           errors = []
           if cargo != expected:
               errors.append(f"Cargo.toml workspace version ({cargo}) != tag ({tag})")
           if plist != expected:
               errors.append(f"app-gpui/Info.plist CFBundleShortVersionString ({plist}) != tag ({tag})")
-          if tauri != expected:
-              errors.append(f"app/tauri.conf.json version ({tauri}) != tag ({tag})")
           if errors:
               for err in errors:
                   print(f"::error::{err}")
@@ -100,8 +97,8 @@ jobs:
 
       - name: Run workspace lints and tests
         run: |
-          cargo clippy -p superviser-core -p superviser-guard -p superviser-scan -p superviser-backend -p agent-superviser-gpui --all-targets -- -D warnings
-          cargo test -p superviser-core -p superviser-guard -p superviser-scan -p superviser-backend -p agent-superviser-gpui
+          cargo clippy --workspace --all-targets -- -D warnings
+          cargo test --workspace
 
       - name: Build, sign, notarize, and package DMG
         env:

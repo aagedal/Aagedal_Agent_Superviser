@@ -79,14 +79,13 @@ if [ -n "$PASSWORD_FILE" ]; then
 fi
 
 VERSION="$(python3 - "$ROOT" <<'PY'
-import json, os, plistlib, sys, tomllib
+import os, plistlib, sys, tomllib
 
 root = sys.argv[1]
 cargo = tomllib.load(open(os.path.join(root, "Cargo.toml"), "rb"))["workspace"]["package"]["version"]
 plist = plistlib.load(open(os.path.join(root, "app-gpui", "Info.plist"), "rb"))["CFBundleShortVersionString"]
-tauri = json.load(open(os.path.join(root, "app", "tauri.conf.json")))["version"]
-if not (cargo == plist == tauri):
-    sys.exit(f"Version mismatch: Cargo.toml={cargo}, app-gpui/Info.plist={plist}, app/tauri.conf.json={tauri}")
+if cargo != plist:
+    sys.exit(f"Version mismatch: Cargo.toml={cargo}, app-gpui/Info.plist={plist}")
 print(cargo)
 PY
 )"

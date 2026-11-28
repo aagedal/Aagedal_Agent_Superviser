@@ -12,21 +12,23 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::chart::PieChart;
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
+use gpui_kit::component::plot::shape::{Arc as PlotArc, ArcData};
 use gpui_kit::component::popover::Popover;
 use gpui_kit::component::scroll::ScrollableElement;
-use gpui_kit::component::select::{SearchableVec, Select, SelectEvent, SelectItem, SelectState};
 use gpui_kit::component::tag::Tag;
 use gpui_kit::component::text::TextView;
 use gpui_kit::component::theme::{ActiveTheme, ThemeMode};
-use gpui_kit::component::{Disableable, IndexPath, Selectable, Sizable, h_flex, v_flex};
+use gpui_kit::component::tooltip::Tooltip;
+use gpui_kit::component::{Disableable, Icon, Selectable, Sizable, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    Anchor, App, AppContext, ClipboardEntry, ClipboardItem, Context, Div, Entity, ExternalPaths,
-    FocusHandle, Focusable, Hsla, Image, ImageFormat, InteractiveElement, IntoElement,
-    KeyDownEvent, ObjectFit, ParentElement, PathPromptOptions, Pixels, Render, ScrollHandle,
-    SharedString, Stateful, StatefulInteractiveElement, Styled, StyledImage, Subscription, Window,
-    div, img, point, px,
+    Anchor, App, AppContext, Bounds, ClipboardEntry, ClipboardItem, Context, Div, Entity,
+    ExternalPaths, FocusHandle, Focusable, Hsla, Image, ImageFormat, InteractiveElement,
+    IntoElement, KeyDownEvent, ObjectFit, ParentElement, PathPromptOptions, Pixels, Render,
+    ScrollHandle, SharedString, Stateful, StatefulInteractiveElement, Styled, StyledImage,
+    Subscription, Window, canvas, div, hsla, img, point, px, rgb,
 };
 use serde_json::Value;
 use superviser_backend::attachments::{self, ImageAttachment, MAX_IMAGES_PER_MESSAGE};
@@ -58,21 +60,179 @@ enum ChatEngine {
     Builtin,
 }
 
-#[derive(Clone, Debug, PartialEq)]
-struct PickerOption {
-    id: String,
-    label: SharedString,
+#[derive(Clone)]
+struct ContextSlice {
+    label: &'static str,
+    detail: &'static str,
+    tokens: u64,
+    color: Hsla,
 }
 
-impl SelectItem for PickerOption {
-    type Value = String;
+#[derive(Clone)]
+struct ContextBreakdown {
+    used: u64,
+    size: u64,
+    input_tokens: u64,
+    output_tokens: u64,
+    thinking_tokens: u64,
+}
 
-    fn title(&self) -> SharedString {
-        self.label.clone()
+struct ContextRingTrigger {
+    pct: f64,
+    ring_color: Hsla,
+    track_color: Hsla,
+    text_color: Hsla,
+    hover_bg: Hsla,
+    tooltip: SharedString,
+    selected: bool,
+}
+
+impl Selectable for ContextRingTrigger {
+    fn selected(mut self, selected: bool) -> Self {
+        self.selected = selected;
+        self
     }
 
-    fn value(&self) -> &Self::Value {
-        &self.id
+    fn is_selected(&self) -> bool {
+        self.selected
+    }
+}
+
+impl IntoElement for ContextRingTrigger {
+    type Element = Stateful<Div>;
+
+    fn into_element(self) -> Self::Element {
+        let ratio = (self.pct / 100.0).clamp(0.0, 1.0) as f32;
+        let ring_color = self.ring_color;
+        let track_color = self.track_color;
+        let hover_bg = self.hover_bg;
+        let pct_label = format!("{}%", self.pct.round().clamp(0.0, 100.0) as u64);
+        let tip = self.tooltip;
+
+        div()
+            .id("header-context-ring")
+            .relative()
+            .size(px(30.0))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded_full()
+            .cursor_pointer()
+            .when(self.selected, move |d| d.bg(hover_bg))
+            .hover(move |d| d.bg(hover_bg))
+            .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+            .child(
+                canvas(
+                    move |bounds: Bounds<Pixels>, _window: &mut Window, _cx: &mut App| bounds,
+                    move |_bounds, bounds, window: &mut Window, _cx: &mut App| {
+                        let size_px = bounds.size.width.min(bounds.size.height).as_f32();
+                        let outer = (size_px / 2.0 - 1.0).max(4.0);
+                        let inner = (outer - 2.4).max(2.0);
+                        let arc = PlotArc::new().inner_radius(inner).outer_radius(outer);
+                        arc.paint(
+                            &ArcData::new(&(), 0, 100.0, 0.0, std::f32::consts::TAU),
+                            track_color,
+                            &bounds,
+                            window,
+                        );
+                        if ratio > 0.0 {
+                            let sweep = ratio.max(0.025) * std::f32::consts::TAU;
+                            arc.paint(
+                                &ArcData::new(&(), 1, ratio * 100.0, 0.0, sweep),
+                                ring_color,
+                                &bounds,
+                                window,
+                            );
+                        }
+                    },
+                )
+                .absolute()
+                .size_full(),
+            )
+            .child(
+                div()
+                    .text_size(px(8.5))
+                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                    .text_color(self.text_color)
+                    .child(pct_label),
+            )
+    }
+}
+
+struct ModelThinkingTrigger {
+    label: SharedString,
+    thinking_suffix: Option<SharedString>,
+    dot_color: Hsla,
+    text_color: Hsla,
+    muted_color: Hsla,
+    bg_color: Hsla,
+    border_color: Hsla,
+    hover_bg: Hsla,
+    tooltip: SharedString,
+    selected: bool,
+}
+
+impl Selectable for ModelThinkingTrigger {
+    fn selected(mut self, selected: bool) -> Self {
+        self.selected = selected;
+        self
+    }
+
+    fn is_selected(&self) -> bool {
+        self.selected
+    }
+}
+
+impl IntoElement for ModelThinkingTrigger {
+    type Element = Stateful<Div>;
+
+    fn into_element(self) -> Self::Element {
+        let hover_bg = self.hover_bg;
+        let tip = self.tooltip;
+        div()
+            .id("header-model-thinking-trigger")
+            .h(px(28.0))
+            .px_2p5()
+            .flex()
+            .items_center()
+            .gap_1p5()
+            .rounded(px(6.0))
+            .cursor_pointer()
+            .bg(if self.selected { hover_bg } else { self.bg_color })
+            .border_1()
+            .border_color(self.border_color)
+            .hover(move |d| d.bg(hover_bg))
+            .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+            .child(
+                div()
+                    .size(px(7.0))
+                    .flex_shrink_0()
+                    .rounded_full()
+                    .bg(self.dot_color),
+            )
+            .child(
+                div()
+                    .max_w(px(164.0))
+                    .text_xs()
+                    .font_weight(gpui_kit::FontWeight::MEDIUM)
+                    .text_color(self.text_color)
+                    .truncate()
+                    .child(self.label),
+            )
+            .when_some(self.thinking_suffix, |row, suffix| {
+                row.child(
+                    div()
+                        .flex_shrink_0()
+                        .text_xs()
+                        .text_color(self.muted_color)
+                        .child(suffix),
+                )
+            })
+            .child(
+                Icon::new(IconName::ChevronDown)
+                    .size(px(12.0))
+                    .text_color(self.muted_color),
+            )
     }
 }
 
@@ -85,6 +245,7 @@ struct SessionMeta {
     title: String,
     updated_at: Option<u64>,
     model_name: Option<String>,
+    parent_id: Option<String>,
 }
 
 #[derive(Clone)]
@@ -165,6 +326,8 @@ enum ChatBlock {
         key: Option<String>,
         text: String,
         images: Vec<AttachedImage>,
+        msg_index: Option<usize>,
+        steered: bool,
     },
     Thinking {
         id: usize,
@@ -178,8 +341,15 @@ enum ChatBlock {
         raw_text: String,
         text: String,
         guard_notes: Vec<String>,
+        msg_index: Option<usize>,
     },
     ToolCall(Box<ToolCallBlock>),
+    Compaction {
+        id: usize,
+        before_index: usize,
+        summary: String,
+        open: bool,
+    },
     StatusNote {
         text: String,
         is_error: bool,
@@ -216,6 +386,8 @@ struct SkillEditor {
 
 enum SlashMenuItem {
     Skill(Skill),
+    Compact,
+    Fork,
     NewSkill,
     ListSkills,
 }
@@ -325,10 +497,8 @@ pub struct ChatWindow {
     new_chat_search: Entity<InputState>,
     _new_chat_sub: Subscription,
     new_chat_selected: usize,
-    model_select: Entity<SelectState<SearchableVec<PickerOption>>>,
-    model_sub: Subscription,
-    reasoning_select: Entity<SelectState<SearchableVec<PickerOption>>>,
-    reasoning_sub: Subscription,
+    show_model_popover: bool,
+    show_context_popover: bool,
     selected_model: Option<String>,
     sessions: Vec<SessionMeta>,
     archived: HashSet<(String, String)>,
@@ -336,7 +506,11 @@ pub struct ChatWindow {
     sidebar_search: Entity<InputState>,
     _sidebar_search_sub: Subscription,
     active_session: Option<String>,
+    active_parent_id: Option<String>,
     blocks: Vec<ChatBlock>,
+    builtin_msg_count: usize,
+    compacting: bool,
+    copied_block: Option<usize>,
     usage: Option<(u64, u64)>, // (used, size)
     starting_note: Option<String>,
     sessions_error: Option<String>,
@@ -354,7 +528,7 @@ pub struct ChatWindow {
     working_phase: WorkingPhase,
     working_since_by_session: HashMap<String, Instant>,
     working_phase_by_session: HashMap<String, WorkingPhase>,
-    approval_pending_sessions: HashSet<String>,
+    pending_approvals_by_session: HashMap<String, Vec<(String, PendingApproval)>>,
     done_sessions: HashSet<String>,
     creating_session: bool,
     buffered_events: Vec<AppEvent>,
@@ -440,10 +614,6 @@ impl ChatWindow {
         );
 
         let selected_model = Self::default_model(&backend);
-        let (model_select, model_sub) =
-            Self::make_model_select(&backend, selected_model.as_deref(), window, cx);
-        let (reasoning_select, reasoning_sub) =
-            Self::make_reasoning_select(&backend, selected_model.as_deref(), window, cx);
 
         let sidebar_search = cx.new(|cx| {
             InputState::new(window, cx).placeholder("Search chats…")
@@ -467,7 +637,7 @@ impl ChatWindow {
 
         let composer = cx.new(|cx| {
             TextareaState::new(window, cx)
-                .placeholder("Ask the agent… Drop/paste images or type / for skills")
+                .placeholder("Ask the agent… Drop/paste images or type / for commands & skills")
                 .rows(2)
                 .auto_grow(2, 6)
         });
@@ -545,10 +715,8 @@ impl ChatWindow {
             new_chat_search,
             _new_chat_sub: new_chat_sub,
             new_chat_selected: 0,
-            model_select,
-            model_sub,
-            reasoning_select,
-            reasoning_sub,
+            show_model_popover: false,
+            show_context_popover: false,
             selected_model,
             sessions: Vec::new(),
             archived: HashSet::new(),
@@ -556,7 +724,11 @@ impl ChatWindow {
             sidebar_search,
             _sidebar_search_sub: sidebar_search_sub,
             active_session: None,
+            active_parent_id: None,
             blocks: Vec::new(),
+            builtin_msg_count: 0,
+            compacting: false,
+            copied_block: None,
             usage: None,
             starting_note: None,
             sessions_error: None,
@@ -574,7 +746,7 @@ impl ChatWindow {
             working_phase: WorkingPhase::ReadingPrompt,
             working_since_by_session: HashMap::new(),
             working_phase_by_session: HashMap::new(),
-            approval_pending_sessions: HashSet::new(),
+            pending_approvals_by_session: HashMap::new(),
             done_sessions: HashSet::new(),
             creating_session: false,
             buffered_events: Vec::new(),
@@ -768,6 +940,14 @@ impl ChatWindow {
             .cloned()
             .map(SlashMenuItem::Skill)
             .collect();
+        if self.engine == ChatEngine::Builtin && self.active_session.is_some() {
+            if q.is_empty() || "compact".contains(&q) || "summarize".contains(&q) {
+                items.push(SlashMenuItem::Compact);
+            }
+            if q.is_empty() || "fork".contains(&q) || "branch".contains(&q) {
+                items.push(SlashMenuItem::Fork);
+            }
+        }
         if q.is_empty() || "new-skill".contains(&q) || "create-skill".contains(&q) {
             items.push(SlashMenuItem::NewSkill);
         }
@@ -795,6 +975,12 @@ impl ChatWindow {
                 self.active_skill = Some(skill);
                 self.focus_composer(window, cx);
                 cx.notify();
+            }
+            SlashMenuItem::Compact => {
+                self.compact_current_chat(window, cx);
+            }
+            SlashMenuItem::Fork => {
+                self.fork_at(usize::MAX, window, cx);
             }
             SlashMenuItem::NewSkill => {
                 self.open_skill_editor(None, "", "", window, cx);
@@ -1116,6 +1302,11 @@ impl ChatWindow {
             self.close_new_chat_modal(window, cx);
         } else if self.show_projects_popout {
             self.close_projects_popout(window, cx);
+        } else if self.show_model_popover || self.show_context_popover {
+            self.show_model_popover = false;
+            self.show_context_popover = false;
+            self.focus_composer(window, cx);
+            cx.notify();
         } else if self.show_shortcuts_help {
             self.show_shortcuts_help = false;
             self.focus_composer(window, cx);
@@ -1313,115 +1504,24 @@ impl ChatWindow {
         self.focus_composer(window, cx);
     }
 
-    fn make_model_select(
-        backend: &Backend,
-        selected_id: Option<&str>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> (
-        Entity<SelectState<SearchableVec<PickerOption>>>,
-        Subscription,
-    ) {
-        let loaded = backend.app.models();
-        let installed: Vec<PickerOption> = backend
-            .app
-            .installed()
-            .into_iter()
-            .filter(|m| backend.app.fit(&m.model).is_some())
-            .map(|m| {
-                let marker = match loaded.iter().find(|l| l.id == m.id).map(|l| &l.state) {
-                    Some(LoadState::Running { .. }) => " ●",
-                    Some(LoadState::Loading { .. }) => " …",
-                    _ => "",
-                };
-                PickerOption {
-                    id: m.id,
-                    label: format!("{}{}", m.model.name, marker).into(),
-                }
-            })
-            .collect();
-        let options = if installed.is_empty() {
-            vec![PickerOption {
-                id: String::new(),
-                label: "No models yet".into(),
-            }]
-        } else {
-            installed
-        };
-        let idx = selected_id
-            .and_then(|id| options.iter().position(|o| o.id == id))
-            .map(IndexPath::new);
-        let select = cx.new(|cx| SelectState::new(SearchableVec::new(options), idx, window, cx));
-        let sub = cx.subscribe_in(
-            &select,
-            window,
-            |this, _, event: &SelectEvent<SearchableVec<PickerOption>>, window, cx| {
-                if let SelectEvent::Confirm(Some(model_id)) = event
-                    && !model_id.is_empty()
-                {
-                    this.selected_model = Some(model_id.clone());
-                    if let (Some(pid), Some(sid)) = (&this.selected_project, &this.active_session) {
-                        let _ = this.backend.app.set_chat_model(pid, sid, Some(model_id.clone()));
-                    }
-                    this.rebuild_reasoning_select(window, cx);
-                    cx.notify();
-                }
-            },
-        );
-        (select, sub)
+    fn select_model(&mut self, model_id: String, cx: &mut Context<Self>) {
+        if model_id.is_empty() {
+            return;
+        }
+        self.selected_model = Some(model_id.clone());
+        if let (Some(pid), Some(sid)) = (&self.selected_project, &self.active_session) {
+            let _ = self.backend.app.set_chat_model(pid, sid, Some(model_id));
+        }
+        cx.notify();
     }
 
-    fn make_reasoning_select(
-        backend: &Backend,
-        selected_model: Option<&str>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> (
-        Entity<SelectState<SearchableVec<PickerOption>>>,
-        Subscription,
-    ) {
-        let options: Vec<PickerOption> = ReasoningLevel::ALL
-            .iter()
-            .map(|level| PickerOption {
-                id: reasoning_key(*level).to_string(),
-                label: level.short_label().into(),
-            })
-            .collect();
-        let current = selected_model
-            .map(|id| backend.app.model_reasoning(id))
-            .unwrap_or_default();
-        let idx = ReasoningLevel::ALL
-            .iter()
-            .position(|&l| l == current)
-            .map(IndexPath::new);
-        let select = cx.new(|cx| SelectState::new(SearchableVec::new(options), idx, window, cx));
-        let sub = cx.subscribe_in(
-            &select,
-            window,
-            |this, _, event: &SelectEvent<SearchableVec<PickerOption>>, _window, cx| {
-                if let SelectEvent::Confirm(Some(key)) = event
-                    && let Some(model_id) = this.selected_model.clone()
-                {
-                    let level = parse_reasoning_key(key);
-                    if let Err(e) = this.backend.app.set_model_reasoning(&model_id, level) {
-                        tracing::warn!("saving reasoning level for {model_id}: {e:#}");
-                    }
-                    cx.notify();
-                }
-            },
-        );
-        (select, sub)
-    }
-
-    fn rebuild_reasoning_select(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let (select, sub) = Self::make_reasoning_select(
-            &self.backend,
-            self.selected_model.as_deref(),
-            window,
-            cx,
-        );
-        self.reasoning_select = select;
-        self.reasoning_sub = sub;
+    fn set_reasoning_level(&mut self, level: ReasoningLevel, cx: &mut Context<Self>) {
+        if let Some(model_id) = self.selected_model.clone() {
+            if let Err(e) = self.backend.app.set_model_reasoning(&model_id, level) {
+                tracing::warn!("saving reasoning level for {model_id}: {e:#}");
+            }
+            cx.notify();
+        }
     }
 
     fn default_model(backend: &Backend) -> Option<String> {
@@ -1448,7 +1548,7 @@ impl ChatWindow {
         fit_ids.into_iter().next()
     }
 
-    fn rebuild_model_select(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn sync_selected_model(&mut self) {
         let valid_models: Vec<String> = self
             .backend
             .app
@@ -1464,11 +1564,691 @@ impl ChatWindow {
         {
             self.selected_model = Self::default_model(&self.backend);
         }
-        let (select, sub) =
-            Self::make_model_select(&self.backend, self.selected_model.as_deref(), window, cx);
-        self.model_select = select;
-        self.model_sub = sub;
-        self.rebuild_reasoning_select(window, cx);
+    }
+
+    fn selected_context_window(&self) -> Option<u64> {
+        if let Some((_, size)) = self.usage.filter(|(_, size)| *size > 0) {
+            return Some(size);
+        }
+        self.selected_model.as_deref().and_then(|mid| {
+            self.backend.app.loaded(mid).map(|(_, ctx)| ctx).or_else(|| {
+                self.backend
+                    .app
+                    .find_installed(mid)
+                    .and_then(|m| self.backend.app.fit(&m.model).map(|f| f.context))
+            })
+        })
+    }
+
+    fn context_breakdown(&self) -> Option<ContextBreakdown> {
+        let size = self.selected_context_window()?;
+        if size == 0 {
+            return None;
+        }
+        let mut input_tokens = 0u64;
+        let mut output_tokens = 0u64;
+        let mut thinking_tokens = 0u64;
+
+        // Only count blocks from the latest compaction checkpoint onward so the breakdown
+        // reflects what is currently inside the model's context window.
+        let start = self
+            .blocks
+            .iter()
+            .rposition(|b| matches!(b, ChatBlock::Compaction { .. }))
+            .unwrap_or(0);
+
+        for block in &self.blocks[start..] {
+            match block {
+                ChatBlock::Compaction { summary, .. } => {
+                    input_tokens += est_str_tokens(summary);
+                }
+                ChatBlock::User { text, images, .. } => {
+                    input_tokens += est_str_tokens(text) + (images.len() as u64) * 1_024;
+                }
+                ChatBlock::Thinking { text, .. } => {
+                    thinking_tokens += est_str_tokens(text);
+                }
+                ChatBlock::Assistant { raw_text, .. } => {
+                    output_tokens += est_str_tokens(raw_text);
+                }
+                ChatBlock::ToolCall(tc) => {
+                    let args_str = tc.raw["rawInput"].to_string();
+                    if args_str != "null" && args_str != "{}" {
+                        output_tokens += est_str_tokens(&args_str);
+                    }
+                    if let Some(out) = &tc.output {
+                        input_tokens += est_str_tokens(out);
+                    }
+                }
+                ChatBlock::StatusNote { .. } => {}
+            }
+        }
+
+        let used = match self.usage {
+            Some((reported_used, _)) => {
+                // Account for system prompt, tool schemas, and server tokenization overhead
+                // under Input so the breakdown aligns with the real reported context fill.
+                let active_est = input_tokens.saturating_add(output_tokens);
+                if reported_used > active_est {
+                    input_tokens += reported_used - active_est;
+                }
+                reported_used
+            }
+            None => input_tokens.saturating_add(output_tokens),
+        };
+
+        Some(ContextBreakdown {
+            used,
+            size,
+            input_tokens,
+            output_tokens,
+            thinking_tokens,
+        })
+    }
+
+    fn render_context_popover(
+        &self,
+        bd: &ContextBreakdown,
+        selected_is_running: bool,
+        p: crate::theme::Palette,
+        is_dark: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let ratio = (bd.used as f64 / bd.size as f64).clamp(0.0, 1.0);
+        let pct = ratio * 100.0;
+        let ring_color = context_ring_color(ratio, is_dark);
+        let remaining = bd.size.saturating_sub(bd.used);
+        let tooltip: SharedString = format!(
+            "Context: {} / {} tokens ({:.0}%) — click for breakdown",
+            format_tokens(bd.used),
+            format_tokens(bd.size),
+            pct
+        )
+        .into();
+
+        let input_color: Hsla = rgb(if is_dark { 0x60a5fa } else { 0x2563eb }).into();
+        let output_color: Hsla = rgb(if is_dark { 0x4ade80 } else { 0x16a34a }).into();
+        let thinking_color: Hsla = rgb(if is_dark { 0xc084fc } else { 0x9333ea }).into();
+
+        let all_slices = [
+            ContextSlice {
+                label: "Input",
+                detail: "prompts, files & tool outputs",
+                tokens: bd.input_tokens,
+                color: input_color,
+            },
+            ContextSlice {
+                label: "Output",
+                detail: "replies & tool calls",
+                tokens: bd.output_tokens,
+                color: output_color,
+            },
+            ContextSlice {
+                label: "Thinking",
+                detail: "model reasoning steps",
+                tokens: bd.thinking_tokens,
+                color: thinking_color,
+            },
+        ];
+        let chart_slices: Vec<ContextSlice> = all_slices
+            .iter()
+            .filter(|s| s.tokens > 0)
+            .cloned()
+            .collect();
+        let slice_total: u64 = all_slices.iter().map(|s| s.tokens).sum();
+
+        let used_fmt = format_tokens(bd.used);
+        let size_fmt = format_tokens(bd.size);
+        let left_fmt = format_tokens(remaining);
+        let can_compact = self.engine == ChatEngine::Builtin
+            && self.active_session.is_some()
+            && selected_is_running
+            && !self.busy
+            && !self.compacting
+            && !self.blocks.is_empty();
+        let compacting = self.compacting;
+        let view = cx.entity().downgrade();
+        let view_for_open = view.clone();
+
+        Popover::new("header-context-popover")
+            .anchor(Anchor::TopRight)
+            .arrow(true)
+            .open(self.show_context_popover)
+            .on_open_change(move |open, _window, cx| {
+                let open = *open;
+                if let Some(view) = view_for_open.upgrade() {
+                    view.update(cx, |this, cx| {
+                        this.show_context_popover = open;
+                        if open {
+                            this.show_model_popover = false;
+                        }
+                        cx.notify();
+                    });
+                }
+            })
+            .trigger(ContextRingTrigger {
+                pct,
+                ring_color,
+                track_color: ring_color.opacity(0.22),
+                text_color: p.text,
+                hover_bg: p.chip,
+                tooltip,
+                selected: self.show_context_popover,
+            })
+            .content(move |state, _window, cx| {
+                let pop_state = cx.entity().downgrade();
+                let view_for_compact = view.clone();
+                let _ = state;
+                v_flex()
+                    .w(px(340.0))
+                    .gap_3()
+                    .child(
+                        v_flex()
+                            .gap_1p5()
+                            .child(
+                                h_flex()
+                                    .justify_between()
+                                    .items_center()
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                            .child("Context Window"),
+                                    )
+                                    .child(
+                                        div()
+                                            .px_1p5()
+                                            .py(px(1.0))
+                                            .rounded(px(4.0))
+                                            .bg(ring_color.opacity(0.18))
+                                            .text_xs()
+                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                            .text_color(ring_color)
+                                            .child(format!("{pct:.0}% used")),
+                                    ),
+                            )
+                            .child(
+                                h_flex()
+                                    .justify_between()
+                                    .items_baseline()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                            .text_color(p.text)
+                                            .child(format!("{used_fmt} / {size_fmt} tokens")),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(p.muted)
+                                            .child(format!("{left_fmt} remaining")),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .w_full()
+                                    .h(px(6.0))
+                                    .rounded_full()
+                                    .bg(p.chip)
+                                    .overflow_hidden()
+                                    .child(
+                                        div()
+                                            .h_full()
+                                            .w(gpui_kit::relative(ratio as f32))
+                                            .bg(ring_color),
+                                    ),
+                            ),
+                    )
+                    .child(if chart_slices.is_empty() {
+                        div()
+                            .px_2()
+                            .py_2()
+                            .rounded(px(6.0))
+                            .bg(p.chip)
+                            .text_xs()
+                            .text_color(p.muted)
+                            .child("Send a message to see how input, output, and thinking tokens split up.")
+                            .into_any_element()
+                    } else {
+                        h_flex()
+                            .items_center()
+                            .gap_3()
+                            .child(
+                                div().size(px(108.0)).flex_shrink_0().child(
+                                    PieChart::new(chart_slices.clone())
+                                        .id("context-breakdown-pie")
+                                        .inner_radius_ratio(0.52)
+                                        .outer_radius(46.0)
+                                        .pad_angle(0.03)
+                                        .appear(false)
+                                        .value(|s: &ContextSlice| s.tokens as f32)
+                                        .color(|s: &ContextSlice| s.color)
+                                        .tooltip_name(|s: &ContextSlice| s.label.into())
+                                        .tooltip_value(|s: &ContextSlice, _, share| {
+                                            format!("{} ({share:.0}%)", format_tokens(s.tokens))
+                                                .into()
+                                        }),
+                                ),
+                            )
+                            .child(v_flex().flex_1().min_w_0().gap_2().children(
+                                all_slices.iter().map(|s| {
+                                    let share = if slice_total > 0 {
+                                        (s.tokens as f64 / slice_total as f64) * 100.0
+                                    } else {
+                                        0.0
+                                    };
+                                    v_flex()
+                                        .gap(px(1.0))
+                                        .child(
+                                            h_flex()
+                                                .items_center()
+                                                .justify_between()
+                                                .gap_2()
+                                                .child(
+                                                    h_flex()
+                                                        .items_center()
+                                                        .gap_1p5()
+                                                        .child(
+                                                            div()
+                                                                .size(px(8.0))
+                                                                .rounded_full()
+                                                                .bg(s.color),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .text_xs()
+                                                                .font_weight(
+                                                                    gpui_kit::FontWeight::MEDIUM,
+                                                                )
+                                                                .text_color(p.text)
+                                                                .child(s.label),
+                                                        ),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(p.muted)
+                                                        .child(format!(
+                                                            "{} ({share:.0}%)",
+                                                            format_tokens(s.tokens)
+                                                        )),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .pl(px(14.0))
+                                                .text_size(px(10.0))
+                                                .text_color(p.muted.opacity(0.85))
+                                                .child(s.detail),
+                                        )
+                                }),
+                            ))
+                            .into_any_element()
+                    })
+                    .when(can_compact, |col| {
+                        let view_c = view_for_compact.clone();
+                        let pop_c = pop_state.clone();
+                        col.child(
+                            h_flex()
+                                .justify_between()
+                                .items_center()
+                                .gap_2()
+                                .pt_1()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(p.muted)
+                                        .child("Free space by summarizing older turns:"),
+                                )
+                                .child(
+                                    Button::new("ctx-pop-compact")
+                                        .small()
+                                        .disabled(compacting)
+                                        .label(if compacting { "Compacting…" } else { "Compact" })
+                                        .on_click(move |_, window, cx| {
+                                            if let Some(pop) = pop_c.upgrade() {
+                                                pop.update(cx, |s, cx| s.dismiss(window, cx));
+                                            }
+                                            if let Some(v) = view_c.upgrade() {
+                                                v.update(cx, |this, cx| {
+                                                    this.show_context_popover = false;
+                                                    this.compact_current_chat(window, cx);
+                                                });
+                                            }
+                                        }),
+                                ),
+                        )
+                    })
+                    .child(
+                        v_flex()
+                            .pt_2()
+                            .gap_1p5()
+                            .border_t_1()
+                            .border_color(p.line)
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                    .text_color(p.text)
+                                    .child("What are tokens & the context window?"),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(p.muted)
+                                    .child("A token is a small piece of text — roughly ¾ of a word, or a few characters of code. Images and tool outputs also count as tokens."),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(p.muted)
+                                    .child("The context window is the model's working memory for this chat. Everything it reads (input) and writes (output & thinking) shares this budget; older turns are compacted when it gets full."),
+                            ),
+                    )
+            })
+    }
+
+    fn render_model_thinking_popover(
+        &self,
+        loaded: &[superviser_backend::LoadedModel],
+        p: crate::theme::Palette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        struct ModelRow {
+            id: String,
+            name: String,
+            meta: String,
+            running: bool,
+            loading: bool,
+            selected: bool,
+        }
+
+        let selected_id = self.selected_model.clone();
+        let rows: Vec<ModelRow> = self
+            .backend
+            .app
+            .installed()
+            .into_iter()
+            .filter_map(|m| {
+                let fit = self.backend.app.fit(&m.model)?;
+                let state = loaded.iter().find(|l| l.id == m.id).map(|l| &l.state);
+                let running = matches!(state, Some(LoadState::Running { .. }));
+                let loading = matches!(state, Some(LoadState::Loading { .. }));
+                let ctx_k = match state {
+                    Some(LoadState::Running { context }) => context / 1024,
+                    _ => fit.context / 1024,
+                };
+                let meta = format!("{} · {}k", m.model.quant.label, ctx_k);
+                let selected = selected_id.as_deref() == Some(m.id.as_str());
+                Some(ModelRow {
+                    id: m.id,
+                    name: m.model.name,
+                    meta,
+                    running,
+                    loading,
+                    selected,
+                })
+            })
+            .collect();
+
+        let active_row = rows.iter().find(|r| r.selected);
+        let trigger_label: SharedString = active_row
+            .map(|r| r.name.clone())
+            .unwrap_or_else(|| "No models yet".into())
+            .into();
+        let dot_color = match active_row {
+            Some(r) if r.running => p.good,
+            Some(r) if r.loading => p.accent,
+            _ => p.muted.opacity(0.45),
+        };
+        let current_reasoning = selected_id
+            .as_deref()
+            .map(|id| self.backend.app.model_reasoning(id))
+            .unwrap_or_default();
+        let thinking_suffix: Option<SharedString> = match current_reasoning {
+            ReasoningLevel::Default => None,
+            ReasoningLevel::Off => Some("· Off".into()),
+            ReasoningLevel::Low => Some("· Low".into()),
+            ReasoningLevel::Medium => Some("· Med".into()),
+            ReasoningLevel::High => Some("· High".into()),
+        };
+        let active_name_for_pop = active_row.map(|r| r.name.clone());
+        let has_selected = selected_id.is_some();
+
+        let view = cx.entity().downgrade();
+        let view_for_open = view.clone();
+
+        Popover::new("header-model-thinking-popover")
+            .anchor(Anchor::TopRight)
+            .arrow(true)
+            .open(self.show_model_popover)
+            .on_open_change(move |open, _window, cx| {
+                let open = *open;
+                if let Some(view) = view_for_open.upgrade() {
+                    view.update(cx, |this, cx| {
+                        this.show_model_popover = open;
+                        if open {
+                            this.show_context_popover = false;
+                        }
+                        cx.notify();
+                    });
+                }
+            })
+            .trigger(ModelThinkingTrigger {
+                label: trigger_label,
+                thinking_suffix,
+                dot_color,
+                text_color: p.text,
+                muted_color: p.muted,
+                bg_color: p.bg,
+                border_color: p.line,
+                hover_bg: p.chip,
+                tooltip: "Model & thinking settings (⌘⇧M)".into(),
+                selected: self.show_model_popover,
+            })
+            .content(move |_state, _window, cx| {
+                let pop_state = cx.entity().downgrade();
+                let view_models = view.clone();
+                let view_think = view.clone();
+                v_flex()
+                    .w(px(308.0))
+                    .gap_2p5()
+                    // Section 1: Model selection
+                    .child(
+                        v_flex()
+                            .gap_1p5()
+                            .child(
+                                h_flex()
+                                    .justify_between()
+                                    .items_center()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                            .text_color(p.muted)
+                                            .child("MODEL"),
+                                    )
+                                    .child({
+                                        let pop_s = pop_state.clone();
+                                        let view_s = view_models.clone();
+                                        Button::new("pop-manage-models")
+                                            .ghost()
+                                            .xsmall()
+                                            .label("Manage…")
+                                            .on_click(move |_, window, cx| {
+                                                if let Some(pop) = pop_s.upgrade() {
+                                                    pop.update(cx, |s, cx| s.dismiss(window, cx));
+                                                }
+                                                if let Some(v) = view_s.upgrade() {
+                                                    v.update(cx, |this, _| {
+                                                        this.show_model_popover = false;
+                                                    });
+                                                }
+                                                open_settings(Some(0), cx);
+                                            })
+                                    }),
+                            )
+                            .child(if rows.is_empty() {
+                                div()
+                                    .px_2()
+                                    .py_2()
+                                    .rounded(px(6.0))
+                                    .bg(p.chip)
+                                    .text_xs()
+                                    .text_color(p.muted)
+                                    .child("No compatible models installed yet.")
+                                    .into_any_element()
+                            } else {
+                                v_flex()
+                                    .id("pop-model-list")
+                                    .max_h(px(210.0))
+                                    .overflow_y_scroll()
+                                    .gap_0p5()
+                                    .children(rows.iter().enumerate().map(|(i, row)| {
+                                        let row_id = row.id.clone();
+                                        let row_dot = if row.running {
+                                            p.good
+                                        } else if row.loading {
+                                            p.accent
+                                        } else {
+                                            p.muted.opacity(0.4)
+                                        };
+                                        let view_pick = view_models.clone();
+                                        h_flex()
+                                            .id(("pop-model-row", i))
+                                            .cursor_pointer()
+                                            .px_2()
+                                            .py_1p5()
+                                            .gap_2()
+                                            .items_center()
+                                            .rounded(px(6.0))
+                                            .when(row.selected, |d| d.bg(p.chip))
+                                            .hover(|d| d.bg(p.chip))
+                                            .on_click(move |_, _window, cx| {
+                                                if let Some(v) = view_pick.upgrade() {
+                                                    v.update(cx, |this, cx| {
+                                                        this.select_model(row_id.clone(), cx);
+                                                    });
+                                                }
+                                            })
+                                            .child(
+                                                div()
+                                                    .size(px(7.0))
+                                                    .flex_shrink_0()
+                                                    .rounded_full()
+                                                    .bg(row_dot),
+                                            )
+                                            .child(
+                                                v_flex()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .font_weight(if row.selected {
+                                                                gpui_kit::FontWeight::SEMIBOLD
+                                                            } else {
+                                                                gpui_kit::FontWeight::MEDIUM
+                                                            })
+                                                            .text_color(p.text)
+                                                            .truncate()
+                                                            .child(row.name.clone()),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(10.0))
+                                                            .text_color(p.muted)
+                                                            .child(if row.running {
+                                                                format!("{} · loaded", row.meta)
+                                                            } else if row.loading {
+                                                                format!("{} · loading…", row.meta)
+                                                            } else {
+                                                                row.meta.clone()
+                                                            }),
+                                                    ),
+                                            )
+                                            .when(row.selected, |d| {
+                                                d.child(
+                                                    Icon::new(IconName::Check)
+                                                        .size(px(13.0))
+                                                        .text_color(p.accent),
+                                                )
+                                            })
+                                    }))
+                                    .into_any_element()
+                            }),
+                    )
+                    // Section 2: Thinking / Reasoning level
+                    .when(has_selected, |col| {
+                        let heading_sub = active_name_for_pop.clone();
+                        col.child(
+                            v_flex()
+                                .pt_2()
+                                .gap_1p5()
+                                .border_t_1()
+                                .border_color(p.line)
+                                .child(
+                                    h_flex()
+                                        .justify_between()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                .text_color(p.muted)
+                                                .child("THINKING"),
+                                        )
+                                        .when_some(heading_sub, |row, name| {
+                                            row.child(
+                                                div()
+                                                    .text_size(px(10.0))
+                                                    .text_color(p.muted)
+                                                    .truncate()
+                                                    .child(name),
+                                            )
+                                        }),
+                                )
+                                .child(
+                                    h_flex()
+                                        .w_full()
+                                        .gap_1()
+                                        .children(ReasoningLevel::ALL.iter().enumerate().map(
+                                            |(i, &level)| {
+                                                let active = level == current_reasoning;
+                                                let lbl = match level {
+                                                    ReasoningLevel::Default => "Auto",
+                                                    ReasoningLevel::Off => "Off",
+                                                    ReasoningLevel::Low => "Low",
+                                                    ReasoningLevel::Medium => "Med",
+                                                    ReasoningLevel::High => "High",
+                                                };
+                                                let view_r = view_think.clone();
+                                                Button::new(("pop-think-level", i))
+                                                    .flex_1()
+                                                    .xsmall()
+                                                    .when(active, |b| b.primary())
+                                                    .label(lbl)
+                                                    .on_click(move |_, _window, cx| {
+                                                        if let Some(v) = view_r.upgrade() {
+                                                            v.update(cx, |this, cx| {
+                                                                this.set_reasoning_level(level, cx);
+                                                            });
+                                                        }
+                                                    })
+                                            },
+                                        )),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(10.0))
+                                        .text_color(p.muted)
+                                        .child("Saved per model. Controls how deeply the model reasons before replying."),
+                                ),
+                        )
+                    })
+            })
     }
 
     fn rebuild_project_select(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1655,6 +2435,7 @@ impl ChatWindow {
                                         title,
                                         updated_at,
                                         model_name,
+                                        parent_id: None,
                                     });
                                 }
                             }
@@ -1682,6 +2463,7 @@ impl ChatWindow {
                                 title: c.title,
                                 updated_at: (c.updated > 0).then_some(c.updated),
                                 model_name,
+                                parent_id: c.parent_id,
                             });
                         }
                     }
@@ -1709,16 +2491,22 @@ impl ChatWindow {
                     .then_with(|| b.updated_at.unwrap_or(0).cmp(&a.updated_at.unwrap_or(0)))
             });
 
+            let pending_map: HashMap<String, Vec<superviser_backend::agent::PendingToolApproval>> =
+                match engine {
+                    ChatEngine::OpenCode => HashMap::new(),
+                    ChatEngine::Builtin => app.chats.all_pending_approvals(),
+                };
+
             let err = if sessions.is_empty() {
                 first_error
             } else {
                 None
             };
-            let _ = tx.send((sessions, archived, busy_map, err));
+            let _ = tx.send((sessions, archived, busy_map, pending_map, err));
         });
 
         cx.spawn(async move |this, cx| {
-            let Ok((sessions, archived, busy_map, err)) = rx.await else {
+            let Ok((sessions, archived, busy_map, pending_map, err)) = rx.await else {
                 return;
             };
             let _ = this.update(cx, |this, cx| {
@@ -1732,6 +2520,21 @@ impl ChatWindow {
                 for (sid, since) in busy_map {
                     this.working_since_by_session.entry(sid).or_insert(since);
                 }
+                if this.engine == ChatEngine::Builtin {
+                    this.pending_approvals_by_session.clear();
+                    for (sid, items) in pending_map {
+                        for item in items {
+                            this.record_pending_approval(
+                                &sid,
+                                item.call.clone(),
+                                builtin_pending_approval(item.call),
+                            );
+                        }
+                    }
+                    if let Some(active_sid) = this.active_session.clone() {
+                        this.reapply_pending_approvals(&active_sid);
+                    }
+                }
                 cx.notify();
             });
         })
@@ -1743,7 +2546,11 @@ impl ChatWindow {
         let mine = self.chat_gen;
         self.send_gen += 1;
         self.active_session = session_id.clone();
+        self.active_parent_id = None;
         self.blocks.clear();
+        self.builtin_msg_count = 0;
+        self.compacting = false;
+        self.copied_block = None;
         self.usage = None;
         self.busy = false;
         self.working_since = None;
@@ -1785,7 +2592,6 @@ impl ChatWindow {
                 .any(|m| m.id == own && self.backend.app.fit(&m.model).is_some())
         {
             self.selected_model = Some(own);
-            self.rebuild_model_select(window, cx);
         }
 
         let (Some(pid), Some(sid)) = (self.selected_project.clone(), session_id) else {
@@ -1800,7 +2606,12 @@ impl ChatWindow {
         let sid_for_ui = sid.clone();
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.backend.tokio.spawn(async move {
-            let res: Result<(Option<Instant>, Option<Vec<Value>>), String> = match engine {
+            type LoadResult = (
+                Option<Instant>,
+                Option<Chat>,
+                Vec<superviser_backend::agent::PendingToolApproval>,
+            );
+            let res: Result<LoadResult, String> = match engine {
                 ChatEngine::OpenCode => async {
                     let proj = app
                         .project(&pid)
@@ -1815,11 +2626,15 @@ impl ChatWindow {
                             .await
                             .map_err(|e| format!("{e:#}"))?;
                     }
-                    Ok((eng.busy_since(&sid), None))
+                    Ok((eng.busy_since(&sid), None, Vec::new()))
                 }
                 .await,
                 ChatEngine::Builtin => match Chat::load_in(&app.paths.data, &pid, &sid) {
-                    Ok(chat) => Ok((app.chats.busy_since(&chat.id), Some(chat.messages))),
+                    Ok(chat) => {
+                        let busy_since = app.chats.busy_since(&chat.id);
+                        let approvals = app.chats.pending_approvals(&chat.id);
+                        Ok((busy_since, Some(chat), approvals))
+                    }
                     Err(e) => Err(format!("{e:#}")),
                 },
             };
@@ -1836,7 +2651,7 @@ impl ChatWindow {
                     return;
                 }
                 match result {
-                    Ok((busy_since, maybe_messages)) => {
+                    Ok((busy_since, maybe_chat, backend_approvals)) => {
                         if let Some(since) = busy_since {
                             let remembered = this
                                 .working_since_by_session
@@ -1852,17 +2667,27 @@ impl ChatWindow {
                                 .get(&sid_for_ui)
                                 .copied()
                                 .unwrap_or(WorkingPhase::ReadingPrompt);
+                            if this.engine == ChatEngine::Builtin {
+                                this.clear_session_approvals(&sid_for_ui);
+                                for item in backend_approvals {
+                                    this.record_pending_approval(
+                                        &sid_for_ui,
+                                        item.call.clone(),
+                                        builtin_pending_approval(item.call),
+                                    );
+                                }
+                            }
                         } else {
                             this.working_since_by_session.remove(&sid_for_ui);
                             this.working_phase_by_session.remove(&sid_for_ui);
+                            this.clear_session_approvals(&sid_for_ui);
                             this.busy = false;
                             this.working_since = None;
                         }
-                        if let Some(messages) = maybe_messages {
-                            for (i, msg) in messages.iter().enumerate() {
-                                this.apply_builtin_message(msg, Some(format!("m{i}")), true);
-                            }
+                        if let Some(chat) = maybe_chat {
+                            this.replay_builtin_chat(&chat);
                         }
+                        this.reapply_pending_approvals(&sid_for_ui);
                         this.jump_to_bottom();
                     }
                     Err(err) => {
@@ -1876,6 +2701,67 @@ impl ChatWindow {
             });
         })
         .detach();
+    }
+
+    fn replay_builtin_chat(&mut self, chat: &Chat) {
+        self.blocks.clear();
+        self.active_parent_id = chat.parent_id.clone();
+        self.builtin_msg_count = chat.messages.len();
+        let comp = chat.compaction.as_ref();
+        let mut comp_inserted = false;
+        for (i, msg) in chat.messages.iter().enumerate() {
+            if let Some(c) = comp
+                && !comp_inserted
+                && i == c.before_index
+            {
+                let id = self.next_id();
+                self.blocks.push(ChatBlock::Compaction {
+                    id,
+                    before_index: c.before_index,
+                    summary: c.summary.clone(),
+                    open: false,
+                });
+                comp_inserted = true;
+            }
+            self.apply_builtin_message(msg, Some(format!("m{i}")), true, Some(i));
+        }
+        if let Some(c) = comp
+            && !comp_inserted
+        {
+            let id = self.next_id();
+            self.blocks.push(ChatBlock::Compaction {
+                id,
+                before_index: c.before_index,
+                summary: c.summary.clone(),
+                open: false,
+            });
+        }
+        self.refresh_estimated_usage(chat);
+    }
+
+    fn refresh_estimated_usage(&mut self, chat: &Chat) {
+        let context_window = self
+            .selected_model
+            .as_deref()
+            .and_then(|mid| {
+                self.backend.app.loaded(mid).map(|(_, ctx)| ctx).or_else(|| {
+                    self.backend
+                        .app
+                        .find_installed(mid)
+                        .and_then(|m| self.backend.app.fit(&m.model).map(|f| f.context))
+                })
+            })
+            .unwrap_or(0);
+        if context_window == 0 || chat.messages.is_empty() {
+            return;
+        }
+        let active = entropy::context::active_messages(chat);
+        let used = entropy::context::estimate_request_tokens(
+            &serde_json::json!({ "role": "system", "content": "" }),
+            &active,
+            &[],
+        );
+        self.usage = Some((used, context_window));
     }
 
     fn archive_chat(
@@ -2098,13 +2984,27 @@ impl ChatWindow {
         let raw = self.composer.read(cx).value().to_string();
         let text = raw.trim().to_string();
 
-        // Handle local slash commands even while busy (opening skills panel / creator).
+        // Handle local slash commands even while busy (opening skills panel / creator, compact, fork).
         if let Some(after_slash) = text.strip_prefix('/') {
             let (cmd_raw, rest) = match after_slash.split_once(char::is_whitespace) {
                 Some((c, r)) => (c.trim(), r.trim()),
                 None => (after_slash.trim(), ""),
             };
             let cmd = cmd_raw.to_ascii_lowercase();
+            if matches!(cmd.as_str(), "compact" | "summarize") {
+                self.composer
+                    .update(cx, |state, cx| state.set_value("", window, cx));
+                self.show_slash_menu = false;
+                self.compact_current_chat(window, cx);
+                return;
+            }
+            if matches!(cmd.as_str(), "fork" | "branch") {
+                self.composer
+                    .update(cx, |state, cx| state.set_value("", window, cx));
+                self.show_slash_menu = false;
+                self.fork_at(usize::MAX, window, cx);
+                return;
+            }
             if matches!(cmd.as_str(), "new-skill" | "create-skill" | "skill-create") {
                 self.composer
                     .update(cx, |state, cx| state.set_value("", window, cx));
@@ -2128,7 +3028,14 @@ impl ChatWindow {
             }
         }
 
-        if self.busy {
+        if self.compacting {
+            return;
+        }
+        let is_steer = self.busy
+            && self.engine == ChatEngine::Builtin
+            && self.active_session.is_some()
+            && !self.creating_session;
+        if self.busy && !is_steer {
             return;
         }
 
@@ -2155,7 +3062,7 @@ impl ChatWindow {
             let Some(skill) = matched else {
                 self.blocks.push(ChatBlock::StatusNote {
                     text: format!(
-                        "Unknown command `/{cmd_raw}`. Type `/skills` to browse skills or `/new-skill` to create one."
+                        "Unknown command `/{cmd_raw}`. Try `/compact`, `/fork`, `/skills`, or `/new-skill`."
                     ),
                     is_error: false,
                 });
@@ -2189,6 +3096,17 @@ impl ChatWindow {
         else {
             return;
         };
+
+        if is_steer {
+            self.active_skill = None;
+            self.show_slash_menu = false;
+            self.attach_notice = None;
+            let images = std::mem::take(&mut self.pending_images);
+            self.composer
+                .update(cx, |state, cx| state.set_value("", window, cx));
+            self.dispatch_steer(display_text, prompt_text, images, model_id, window, cx);
+            return;
+        }
 
         // Check if model needs room before clearing composer / sending.
         let loaded = self.backend.app.models();
@@ -2275,6 +3193,8 @@ impl ChatWindow {
             key: None,
             text: display_text.clone(),
             images: images.clone(),
+            msg_index: None,
+            steered: false,
         });
         let raw_images: Vec<ImageAttachment> = images.iter().map(|i| i.attachment.clone()).collect();
         let started_at = Instant::now();
@@ -2283,7 +3203,7 @@ impl ChatWindow {
         self.working_phase = WorkingPhase::StartingAgent;
         if let Some(sid) = &start_session {
             self.done_sessions.remove(sid);
-            self.approval_pending_sessions.remove(sid);
+            self.clear_session_approvals(sid);
             self.working_since_by_session.insert(sid.clone(), started_at);
             self.working_phase_by_session
                 .insert(sid.clone(), WorkingPhase::StartingAgent);
@@ -2470,6 +3390,238 @@ impl ChatWindow {
         .detach();
     }
 
+    fn dispatch_steer(
+        &mut self,
+        display_text: String,
+        prompt_text: String,
+        images: Vec<AttachedImage>,
+        model_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (Some(pid), Some(sid)) = (self.selected_project.clone(), self.active_session.clone())
+        else {
+            return;
+        };
+        let my_chat = self.chat_gen;
+        let user_block_idx = self.blocks.len();
+        self.blocks.push(ChatBlock::User {
+            key: None,
+            text: display_text.clone(),
+            images: images.clone(),
+            msg_index: None,
+            steered: true,
+        });
+        let raw_images: Vec<ImageAttachment> = images.iter().map(|i| i.attachment.clone()).collect();
+        self.jump_to_bottom();
+        cx.notify();
+
+        let app = self.backend.app.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.backend.tokio.spawn(async move {
+            let res = superviser_backend::agent::send(
+                app,
+                &pid,
+                Some(&sid),
+                &prompt_text,
+                &raw_images,
+                &model_id,
+            )
+            .map_err(|e| format!("{e:#}"));
+            let _ = tx.send(res);
+        });
+
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(result) = rx.await else {
+                return;
+            };
+            let _ = this.update_in(cx, |this, window, cx| {
+                if this.chat_gen != my_chat {
+                    return;
+                }
+                if let Err(err) = result {
+                    if user_block_idx < this.blocks.len() {
+                        this.blocks.remove(user_block_idx);
+                    }
+                    if this.composer.read(cx).value().trim().is_empty() && !display_text.is_empty()
+                    {
+                        this.composer.update(cx, |s, cx| {
+                            s.set_value(display_text.clone(), window, cx);
+                        });
+                    }
+                    if this.pending_images.is_empty() && !images.is_empty() {
+                        this.pending_images = images;
+                    }
+                    this.blocks.push(ChatBlock::StatusNote {
+                        text: err,
+                        is_error: true,
+                    });
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn compact_current_chat(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.engine != ChatEngine::Builtin {
+            self.blocks.push(ChatBlock::StatusNote {
+                text: "Context compaction is available in the built-in Entropy harness.".into(),
+                is_error: false,
+            });
+            cx.notify();
+            return;
+        }
+        if self.busy {
+            self.blocks.push(ChatBlock::StatusNote {
+                text: "Wait for the current turn to finish before compacting.".into(),
+                is_error: false,
+            });
+            cx.notify();
+            return;
+        }
+        if self.compacting {
+            return;
+        }
+        let (Some(pid), Some(sid)) = (self.selected_project.clone(), self.active_session.clone())
+        else {
+            self.blocks.push(ChatBlock::StatusNote {
+                text: "Start a chat first before compacting.".into(),
+                is_error: false,
+            });
+            cx.notify();
+            return;
+        };
+        let Some(model_id) = self.selected_model.clone() else {
+            self.blocks.push(ChatBlock::StatusNote {
+                text: "Select and load a model first to compact this chat.".into(),
+                is_error: true,
+            });
+            cx.notify();
+            return;
+        };
+        if self.backend.app.loaded(&model_id).is_none() {
+            self.blocks.push(ChatBlock::StatusNote {
+                text: "Load the chat's model first to compact this chat.".into(),
+                is_error: true,
+            });
+            cx.notify();
+            return;
+        }
+
+        self.compacting = true;
+        let my_chat = self.chat_gen;
+        let app = self.backend.app.clone();
+        let pid_task = pid.clone();
+        let sid_task = sid.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.backend.tokio.spawn(async move {
+            let res = match superviser_backend::agent::compact(&app, &pid_task, &sid_task, &model_id)
+                .await
+            {
+                Ok(Some(_)) => match Chat::load_in(&app.paths.data, &pid_task, &sid_task) {
+                    Ok(chat) => Ok(Some(chat)),
+                    Err(e) => Err(format!("{e:#}")),
+                },
+                Ok(None) => Ok(None),
+                Err(e) => Err(format!("{e:#}")),
+            };
+            let _ = tx.send(res);
+        });
+
+        cx.notify();
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(result) = rx.await else {
+                return;
+            };
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.compacting = false;
+                if this.chat_gen != my_chat {
+                    cx.notify();
+                    return;
+                }
+                match result {
+                    Ok(Some(chat)) => {
+                        this.replay_builtin_chat(&chat);
+                        this.blocks.push(ChatBlock::StatusNote {
+                            text: "Compacted earlier turns into a summary checkpoint.".into(),
+                            is_error: false,
+                        });
+                        this.jump_to_bottom();
+                        this.focus_composer(window, cx);
+                    }
+                    Ok(None) => {
+                        this.blocks.push(ChatBlock::StatusNote {
+                            text: "This chat is too short to compact yet.".into(),
+                            is_error: false,
+                        });
+                        this.scroll_if_following();
+                    }
+                    Err(err) => {
+                        this.blocks.push(ChatBlock::StatusNote {
+                            text: err,
+                            is_error: true,
+                        });
+                        this.scroll_if_following();
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn fork_at(&mut self, keep_messages: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if self.engine != ChatEngine::Builtin {
+            self.blocks.push(ChatBlock::StatusNote {
+                text: "Chat branching is available in the built-in Entropy harness.".into(),
+                is_error: false,
+            });
+            cx.notify();
+            return;
+        }
+        if self.busy || self.compacting {
+            self.blocks.push(ChatBlock::StatusNote {
+                text: "Wait for the current turn to finish before branching.".into(),
+                is_error: false,
+            });
+            cx.notify();
+            return;
+        }
+        let (Some(pid), Some(sid)) = (self.selected_project.clone(), self.active_session.clone())
+        else {
+            self.blocks.push(ChatBlock::StatusNote {
+                text: "Start a chat first before branching.".into(),
+                is_error: false,
+            });
+            cx.notify();
+            return;
+        };
+
+        let inherited_model = self
+            .backend
+            .app
+            .chat_model(&pid, &sid)
+            .or_else(|| self.selected_model.clone());
+        match superviser_backend::agent::fork(&self.backend.app, &pid, &sid, keep_messages) {
+            Ok(forked) => {
+                if let Some(mid) = inherited_model {
+                    let _ = self.backend.app.set_chat_model(&pid, &forked.id, Some(mid));
+                }
+                let new_id = forked.id.clone();
+                self.refresh_sessions(cx);
+                self.show_chat(Some(new_id), window, cx);
+            }
+            Err(e) => {
+                self.blocks.push(ChatBlock::StatusNote {
+                    text: format!("Couldn't branch chat: {e:#}"),
+                    is_error: true,
+                });
+                cx.notify();
+            }
+        }
+    }
+
     fn stop_current(&mut self, cx: &mut Context<Self>) {
         self.send_gen += 1;
         if let (Some(pid), Some(sid)) = (self.selected_project.clone(), self.active_session.clone()) {
@@ -2505,6 +3657,54 @@ impl ChatWindow {
         }
     }
 
+    fn record_pending_approval(
+        &mut self,
+        session_id: &str,
+        call_id: String,
+        approval: PendingApproval,
+    ) {
+        let list = self
+            .pending_approvals_by_session
+            .entry(session_id.to_string())
+            .or_default();
+        if let Some((_, existing)) = list.iter_mut().find(|(cid, _)| cid == &call_id) {
+            *existing = approval;
+        } else {
+            list.push((call_id, approval));
+        }
+    }
+
+    fn clear_pending_approval(&mut self, session_id: &str, call_id: &str) {
+        if let Some(list) = self.pending_approvals_by_session.get_mut(session_id) {
+            list.retain(|(cid, _)| cid != call_id);
+            if list.is_empty() {
+                self.pending_approvals_by_session.remove(session_id);
+            }
+        }
+    }
+
+    fn clear_session_approvals(&mut self, session_id: &str) {
+        self.pending_approvals_by_session.remove(session_id);
+    }
+
+    fn reapply_pending_approvals(&mut self, session_id: &str) {
+        let Some(pending_list) = self.pending_approvals_by_session.get(session_id).cloned() else {
+            return;
+        };
+        for (call_id, pending) in pending_list {
+            for block in &mut self.blocks {
+                if let ChatBlock::ToolCall(tc) = block
+                    && tc.call_id == call_id
+                    && !matches!(tc.status.as_str(), "failed" | "declined")
+                {
+                    tc.open = true;
+                    tc.status = "waiting for you".into();
+                    tc.approval = Some(pending.clone());
+                }
+            }
+        }
+    }
+
     fn answer_permission(
         &mut self,
         block_id: usize,
@@ -2513,10 +3713,12 @@ impl ChatWindow {
         cx: &mut Context<Self>,
     ) {
         let allow = option.kind.starts_with("allow");
+        let mut answered_call_id: Option<String> = None;
         for block in &mut self.blocks {
             if let ChatBlock::ToolCall(tc) = block
                 && tc.id == block_id
             {
+                answered_call_id = Some(tc.call_id.clone());
                 tc.approval = None;
                 tc.status = if allow {
                     "running…".into()
@@ -2525,14 +3727,11 @@ impl ChatWindow {
                 };
             }
         }
-        let still_waiting = self
-            .blocks
-            .iter()
-            .any(|b| matches!(b, ChatBlock::ToolCall(tc) if tc.approval.is_some()));
-        if !still_waiting
-            && let Some(sid) = self.active_session.as_deref()
-        {
-            self.approval_pending_sessions.remove(sid);
+        if let Some(sid) = self.active_session.clone() {
+            if let Some(cid) = answered_call_id {
+                self.clear_pending_approval(&sid, &cid);
+            }
+            self.clear_pending_approval(&sid, &request_id);
         }
         cx.notify();
 
@@ -2572,14 +3771,10 @@ impl ChatWindow {
 
         match event {
             AppEvent::Status(_) | AppEvent::Discovery | AppEvent::Judge => {
-                self.rebuild_model_select(window, cx);
+                self.sync_selected_model();
                 cx.notify();
             }
-            AppEvent::LoadProgress { .. } => {
-                cx.notify();
-            }
-            AppEvent::Reasoning => {
-                self.rebuild_reasoning_select(window, cx);
+            AppEvent::LoadProgress { .. } | AppEvent::Reasoning => {
                 cx.notify();
             }
             AppEvent::Projects => {
@@ -2591,7 +3786,7 @@ impl ChatWindow {
             AppEvent::Chat(ev) => self.handle_chat_event(ev, cx),
             AppEvent::Subagent(rec) => self.handle_subagent_event(rec, cx),
             AppEvent::Download(dl) if dl.finished => {
-                self.rebuild_model_select(window, cx);
+                self.sync_selected_model();
                 cx.notify();
             }
             AppEvent::GuardCall(_) | AppEvent::Download(_) => {}
@@ -2633,7 +3828,13 @@ impl ChatWindow {
                 tool_call,
                 options,
             } => {
-                self.approval_pending_sessions.insert(session.clone());
+                let call_id = tool_call["toolCallId"].as_str().unwrap_or("").to_string();
+                let parsed_opts = parse_permission_options(&options);
+                let pending = PendingApproval {
+                    request_id: request.clone(),
+                    options: parsed_opts,
+                };
+                self.record_pending_approval(&session, call_id.clone(), pending);
                 if self.selected_project.as_deref() != Some(project.as_str())
                     || self.active_session.as_deref() != Some(session.as_str())
                 {
@@ -2641,20 +3842,7 @@ impl ChatWindow {
                     return;
                 }
                 self.upsert_tool_call(&tool_call);
-                let call_id = tool_call["toolCallId"].as_str().unwrap_or("").to_string();
-                let parsed_opts = parse_permission_options(&options);
-                for block in &mut self.blocks {
-                    if let ChatBlock::ToolCall(tc) = block
-                        && tc.call_id == call_id
-                    {
-                        tc.open = true;
-                        tc.status = "waiting for you".into();
-                        tc.approval = Some(PendingApproval {
-                            request_id: request.clone(),
-                            options: parsed_opts.clone(),
-                        });
-                    }
-                }
+                self.reapply_pending_approvals(&session);
                 self.scroll_if_following();
                 cx.notify();
             }
@@ -2688,7 +3876,7 @@ impl ChatWindow {
                 } else {
                     self.working_since_by_session.remove(&session);
                     self.working_phase_by_session.remove(&session);
-                    self.approval_pending_sessions.remove(&session);
+                    self.clear_session_approvals(&session);
                     if error.is_none() && stop_reason.as_deref() != Some("cancelled") {
                         self.done_sessions.insert(session.clone());
                     }
@@ -2717,6 +3905,9 @@ impl ChatWindow {
                         self.working_phase = WorkingPhase::RunningTool;
                     }
                 } else if message["role"].as_str() == Some("tool") {
+                    if let Some(cid) = message["tool_call_id"].as_str() {
+                        self.clear_pending_approval(&chat, cid);
+                    }
                     self.working_phase_by_session
                         .insert(chat.clone(), WorkingPhase::ReadingPrompt);
                     if self.active_session.as_deref() == Some(chat.as_str()) {
@@ -2724,9 +3915,12 @@ impl ChatWindow {
                     }
                 }
                 if self.active_session.as_deref() != Some(chat.as_str()) {
+                    cx.notify();
                     return;
                 }
-                self.apply_builtin_message(&message, None, false);
+                let msg_idx = self.builtin_msg_count;
+                self.builtin_msg_count += 1;
+                self.apply_builtin_message(&message, None, false, Some(msg_idx));
                 self.scroll_if_following();
                 cx.notify();
             }
@@ -2760,35 +3954,25 @@ impl ChatWindow {
                 self.scroll_if_following();
                 cx.notify();
             }
+            ChatEvent::ToolOutput { chat, call, chunk } => {
+                if self.active_session.as_deref() != Some(chat.as_str()) || chunk.is_empty() {
+                    return;
+                }
+                self.append_tool_output(&call, &chunk);
+                self.scroll_if_following();
+                cx.notify();
+            }
             ChatEvent::Approval { chat, call, .. } => {
-                self.approval_pending_sessions.insert(chat.clone());
+                self.record_pending_approval(
+                    &chat,
+                    call.clone(),
+                    builtin_pending_approval(call),
+                );
                 if self.active_session.as_deref() != Some(chat.as_str()) {
                     cx.notify();
                     return;
                 }
-                for block in &mut self.blocks {
-                    if let ChatBlock::ToolCall(tc) = block
-                        && tc.call_id == call
-                    {
-                        tc.open = true;
-                        tc.status = "waiting for you".into();
-                        tc.approval = Some(PendingApproval {
-                            request_id: call.clone(),
-                            options: vec![
-                                PermissionOption {
-                                    option_id: "allow".into(),
-                                    kind: "allow_once".into(),
-                                    label: "Allow".into(),
-                                },
-                                PermissionOption {
-                                    option_id: "deny".into(),
-                                    kind: "reject_once".into(),
-                                    label: "Deny".into(),
-                                },
-                            ],
-                        });
-                    }
-                }
+                self.reapply_pending_approvals(&chat);
                 self.scroll_if_following();
                 cx.notify();
             }
@@ -2830,7 +4014,7 @@ impl ChatWindow {
                 } else {
                     self.working_since_by_session.remove(&chat);
                     self.working_phase_by_session.remove(&chat);
-                    self.approval_pending_sessions.remove(&chat);
+                    self.clear_session_approvals(&chat);
                     if error.is_none() {
                         self.done_sessions.insert(chat.clone());
                     }
@@ -2953,6 +4137,8 @@ impl ChatWindow {
                     key: msg_id,
                     text,
                     images,
+                    msg_index: None,
+                    steered: false,
                 });
             }
             "agent_message_chunk" => {
@@ -2979,7 +4165,13 @@ impl ChatWindow {
         }
     }
 
-    fn apply_builtin_message(&mut self, message: &Value, replay_id: Option<String>, replay: bool) {
+    fn apply_builtin_message(
+        &mut self,
+        message: &Value,
+        replay_id: Option<String>,
+        replay: bool,
+        msg_index: Option<usize>,
+    ) {
         let role = message["role"].as_str().unwrap_or("");
         match role {
             "user" => {
@@ -3029,7 +4221,17 @@ impl ChatWindow {
                         key: replay_id,
                         text,
                         images,
+                        msg_index,
+                        steered: false,
                     });
+                } else if let Some(idx) = msg_index
+                    && let Some(ChatBlock::User { msg_index: slot, .. }) = self
+                        .blocks
+                        .iter_mut()
+                        .rev()
+                        .find(|b| matches!(b, ChatBlock::User { msg_index: None, .. }))
+                {
+                    *slot = Some(idx);
                 }
             }
             "assistant" => {
@@ -3045,6 +4247,15 @@ impl ChatWindow {
                 if !content.is_empty() {
                     let key = replay_id.as_deref().unwrap_or("live-text");
                     self.upsert_assistant(key, content, true);
+                    if let Some(idx) = msg_index
+                        && let Some(ChatBlock::Assistant { msg_index: slot, .. }) = self
+                            .blocks
+                            .iter_mut()
+                            .rev()
+                            .find(|b| matches!(b, ChatBlock::Assistant { key: k, .. } if k == key))
+                    {
+                        *slot = Some(idx);
+                    }
                 }
                 if !replay {
                     self.seal_live_blocks();
@@ -3123,6 +4334,7 @@ impl ChatWindow {
             raw_text: chunk.to_string(),
             text: clean,
             guard_notes: notes,
+            msg_index: None,
         });
     }
 
@@ -3226,6 +4438,17 @@ impl ChatWindow {
             let raw_status = raw["status"].as_str().unwrap_or("");
             if raw_status == "completed" || raw_status == "failed" {
                 *approval = None;
+            } else if approval.is_none()
+                && let Some(sid) = self.active_session.as_deref()
+                && let Some(pending) = self
+                    .pending_approvals_by_session
+                    .get(sid)
+                    .and_then(|list| list.iter().find(|(cid, _)| cid == call_id))
+                    .map(|(_, p)| p.clone())
+            {
+                *open = true;
+                *status = "waiting for you".into();
+                *approval = Some(pending);
             }
             if approval.is_none() {
                 *status = match raw_status {
@@ -3273,11 +4496,37 @@ impl ChatWindow {
         }
     }
 
+    fn append_tool_output(&mut self, call_id: &str, chunk: &str) {
+        const MAX_LIVE_BYTES: usize = 24 * 1024;
+        for block in self.blocks.iter_mut().rev() {
+            if let ChatBlock::ToolCall(tc) = block
+                && tc.call_id == call_id
+            {
+                let was_empty = tc.output.as_ref().is_none_or(|s| s.is_empty());
+                let buf = tc.output.get_or_insert_with(String::new);
+                buf.push_str(chunk);
+                if buf.len() > MAX_LIVE_BYTES {
+                    let mut cut = buf.len() - MAX_LIVE_BYTES;
+                    while cut < buf.len() && !buf.is_char_boundary(cut) {
+                        cut += 1;
+                    }
+                    let tail = buf[cut..].to_string();
+                    *buf = format!("… (earlier output truncated while running) …\n{tail}");
+                }
+                if was_empty && tc.kind == "execute" {
+                    tc.open = true;
+                }
+                break;
+            }
+        }
+    }
+
     fn toggle_block_open(&mut self, block_id: usize, cx: &mut Context<Self>) {
         for block in &mut self.blocks {
             match block {
                 ChatBlock::Thinking { id, open, .. } if *id == block_id => *open = !*open,
                 ChatBlock::ToolCall(tc) if tc.id == block_id => tc.open = !tc.open,
+                ChatBlock::Compaction { id, open, .. } if *id == block_id => *open = !*open,
                 _ => {}
             }
         }
@@ -3652,6 +4901,64 @@ impl ChatWindow {
                             )
                             .into_any_element()
                     }
+                    SlashMenuItem::Compact => h_flex()
+                        .id(("slash-item", i))
+                        .cursor_pointer()
+                        .px_2()
+                        .py(px(5.0))
+                        .gap_2()
+                        .items_center()
+                        .rounded(px(6.0))
+                        .border_1()
+                        .border_color(if is_selected { p.accent } else { p.panel })
+                        .when(is_selected, move |d| d.bg(p.chip))
+                        .hover(move |d| d.bg(p.chip))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.activate_slash_item(SlashMenuItem::Compact, window, cx);
+                        }))
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                .text_color(p.text)
+                                .child("/compact"),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(p.muted)
+                                .child("Summarize earlier turns to free up context window"),
+                        )
+                        .into_any_element(),
+                    SlashMenuItem::Fork => h_flex()
+                        .id(("slash-item", i))
+                        .cursor_pointer()
+                        .px_2()
+                        .py(px(5.0))
+                        .gap_2()
+                        .items_center()
+                        .rounded(px(6.0))
+                        .border_1()
+                        .border_color(if is_selected { p.accent } else { p.panel })
+                        .when(is_selected, move |d| d.bg(p.chip))
+                        .hover(move |d| d.bg(p.chip))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.activate_slash_item(SlashMenuItem::Fork, window, cx);
+                        }))
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                .text_color(p.text)
+                                .child("/fork"),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(p.muted)
+                                .child("Branch this chat into a new copy from here"),
+                        )
+                        .into_any_element(),
                     SlashMenuItem::NewSkill => h_flex()
                         .id(("slash-item", i))
                         .cursor_pointer()
@@ -4423,7 +5730,12 @@ impl ChatWindow {
         let p = palette(is_dark);
 
         match block {
-            ChatBlock::User { text, images, .. } => h_flex().w_full().flex_shrink_0().justify_end().child(
+            ChatBlock::User {
+                text,
+                images,
+                steered,
+                ..
+            } => h_flex().w_full().flex_shrink_0().justify_end().child(
                 v_flex()
                     .max_w(px(560.0))
                     .px_3()
@@ -4433,6 +5745,15 @@ impl ChatWindow {
                     .bg(p.accent)
                     .text_color(p.accent_text)
                     .text_sm()
+                    .when(*steered, |bubble| {
+                        bubble.child(
+                            div()
+                                .text_size(px(10.0))
+                                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                .text_color(p.accent_text.opacity(0.8))
+                                .child("↳ Steered mid-turn"),
+                        )
+                    })
                     .when(!images.is_empty(), |bubble| {
                         bubble.child(
                             h_flex()
@@ -4521,32 +5842,84 @@ impl ChatWindow {
             }
             ChatBlock::Assistant {
                 id,
+                key,
                 text,
                 guard_notes,
+                msg_index,
                 ..
-            } => v_flex()
-                .w_full()
-                .flex_shrink_0()
-                .gap_2()
-                .when(!text.trim().is_empty(), |col| {
-                    col.child(
+            } => {
+                let block_id = *id;
+                let has_text = !text.trim().is_empty();
+                let is_live = key == "live-text" || key == "current";
+                let show_actions = has_text && !is_live;
+                let copied = self.copied_block == Some(block_id);
+                let copy_text = text.clone();
+                let fork_keep = (self.engine == ChatEngine::Builtin
+                    && self.active_session.is_some()
+                    && !self.busy
+                    && !self.compacting)
+                    .then(|| msg_index.map(|i| i + 1))
+                    .flatten();
+                v_flex()
+                    .w_full()
+                    .flex_shrink_0()
+                    .gap_2()
+                    .when(has_text, |col| {
+                        col.child(
+                            div()
+                                .w_full()
+                                .text_sm()
+                                .child(
+                                    TextView::markdown(("md-msg", block_id), text.clone())
+                                        .selectable(true),
+                                ),
+                        )
+                    })
+                    .children(guard_notes.iter().map(|note| {
                         div()
                             .w_full()
-                            .text_sm()
-                            .child(TextView::markdown(("md-msg", *id), text.clone()).selectable(true)),
-                    )
-                })
-                .children(guard_notes.iter().map(|note| {
-                    div()
-                        .w_full()
-                        .px_3()
-                        .py_2()
-                        .rounded(px(6.0))
-                        .bg(p.warn.opacity(0.14))
-                        .text_color(p.warn)
-                        .text_xs()
-                        .child(format_guard_note(note))
-                })),
+                            .px_3()
+                            .py_2()
+                            .rounded(px(6.0))
+                            .bg(p.warn.opacity(0.14))
+                            .text_color(p.warn)
+                            .text_xs()
+                            .child(format_guard_note(note))
+                    }))
+                    .when(show_actions, |col| {
+                        col.child(
+                            h_flex()
+                                .gap_1()
+                                .items_center()
+                                .child(
+                                    Button::new(("copy-msg", block_id))
+                                        .ghost()
+                                        .xsmall()
+                                        .label(if copied { "Copied" } else { "Copy" })
+                                        .tooltip("Copy reply markdown")
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            cx.write_to_clipboard(ClipboardItem::new_string(
+                                                copy_text.clone(),
+                                            ));
+                                            this.copied_block = Some(block_id);
+                                            cx.notify();
+                                        })),
+                                )
+                                .when_some(fork_keep, |row, keep| {
+                                    row.child(
+                                        Button::new(("fork-msg", block_id))
+                                            .ghost()
+                                            .xsmall()
+                                            .label("Branch")
+                                            .tooltip("Fork a new chat starting from this reply")
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.fork_at(keep, window, cx);
+                                            })),
+                                    )
+                                }),
+                        )
+                    })
+            }
             ChatBlock::ToolCall(tc) => {
                 if let Some(sub) = self.subagents.iter().find(|s| s.id == tc.call_id).cloned() {
                     return self.render_inline_subagent_card(tc.id, &sub, p, cx);
@@ -4820,6 +6193,67 @@ impl ChatWindow {
                         )
                     })
             }
+            ChatBlock::Compaction {
+                id,
+                before_index,
+                summary,
+                open,
+            } => {
+                let block_id = *id;
+                let arrow = if *open { "▾" } else { "▸" };
+                let label = if *before_index == 1 {
+                    "1 earlier message compacted".to_string()
+                } else {
+                    format!("{before_index} earlier messages compacted")
+                };
+                v_flex()
+                    .w_full()
+                    .flex_shrink_0()
+                    .rounded(px(8.0))
+                    .border_1()
+                    .border_color(p.line)
+                    .bg(p.panel)
+                    .child(
+                        h_flex()
+                            .id(("compaction-head", block_id))
+                            .cursor_pointer()
+                            .px_3()
+                            .py_1p5()
+                            .gap_2()
+                            .items_center()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.toggle_block_open(block_id, cx);
+                            }))
+                            .child(div().text_xs().text_color(p.muted).child(arrow))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                    .text_color(p.muted)
+                                    .child(label),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .text_xs()
+                                    .text_color(p.muted.opacity(0.75))
+                                    .child("Click to view summary"),
+                            ),
+                    )
+                    .when(*open, |card| {
+                        card.child(
+                            div()
+                                .px_3()
+                                .pb_2()
+                                .pt_1()
+                                .border_t_1()
+                                .border_color(p.line)
+                                .text_xs()
+                                .text_color(p.muted)
+                                .child(summary.clone()),
+                        )
+                    })
+            }
             ChatBlock::StatusNote { text, is_error } => div()
                 .w_full()
                 .flex_shrink_0()
@@ -4869,7 +6303,10 @@ impl ChatWindow {
                     .clone()
             });
         let is_focused = focus_handle.is_focused(window);
-        let awaiting_approval = self.approval_pending_sessions.contains(&s.id);
+        let awaiting_approval = self
+            .pending_approvals_by_session
+            .get(&s.id)
+            .is_some_and(|list| !list.is_empty());
         let working_elapsed = self
             .working_since_by_session
             .get(&s.id)
@@ -4878,14 +6315,13 @@ impl ChatWindow {
         let rel_time = s.updated_at.map(format_relative_time);
         let monogram = project_monogram(&s.project_name);
         let (badge_bg, badge_fg) = project_badge_colors(&s.project_id, is_dark);
-        let env_label = match s.isolation {
-            Isolation::MacosSandbox => "macOS sandbox",
-            Isolation::LinuxVm => "Linux VM",
-        };
-        let footer_meta = match &s.model_name {
-            Some(model) => format!("{env_label} · {model}"),
-            None => env_label.to_string(),
-        };
+        let mut footer_meta = s.model_name.clone().unwrap_or_default();
+        if s.parent_id.is_some() {
+            if !footer_meta.is_empty() {
+                footer_meta.push_str(" · ");
+            }
+            footer_meta.push_str("branch");
+        }
 
         v_flex()
             .id(("session-row", idx))
@@ -5054,7 +6490,7 @@ impl ChatWindow {
                     })
                     .child(s.title.clone()),
             )
-            // Row 3: Environment / model metadata + Archive / Delete actions
+            // Row 3: Isolation icon + model metadata + Archive / Delete actions
             .child(
                 h_flex()
                     .w_full()
@@ -5062,13 +6498,23 @@ impl ChatWindow {
                     .justify_between()
                     .gap_1()
                     .child(
-                        div()
+                        h_flex()
                             .flex_1()
                             .min_w_0()
-                            .text_xs()
-                            .text_color(p.muted)
-                            .truncate()
-                            .child(footer_meta),
+                            .items_center()
+                            .gap_1p5()
+                            .child(render_isolation_icon(("session-iso", idx), s.isolation, p))
+                            .when(!footer_meta.is_empty(), |row| {
+                                row.child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .text_xs()
+                                        .text_color(p.muted)
+                                        .truncate()
+                                        .child(footer_meta),
+                                )
+                            }),
                     )
                     .child(
                         h_flex()
@@ -6989,8 +8435,9 @@ impl ChatWindow {
             ("⌘L / ⌘K", "Focus composer"),
             ("⌘[ / ⌘]  or  ⌘⌥↑ / ⌘⌥↓", "Previous / next chat"),
             ("↑ / ↓  (in chat list)", "Move between chats (Enter opens)"),
-            ("↑ / ↓ / Tab / Enter", "Navigate & pick / slash commands"),
-            ("⌘⇧P / ⌘⇧M / ⌘⇧R", "Projects filter popout / model / reasoning picker"),
+            ("↑ / ↓ / Tab / Enter", "Navigate & pick / commands (/compact, /fork, skills)"),
+            ("Enter  (while busy)", "Steer the running agent mid-turn"),
+            ("⌘⇧P / ⌘⇧M", "Projects filter popout / model & thinking settings"),
             ("⌘⇧G", "Toggle Git commit panel"),
             ("⌘⇧A", "Archive current chat"),
             ("⌘↵  (in panels)", "Save skill / Commit & Push / Create PR"),
@@ -7090,7 +8537,7 @@ impl Render for ChatWindow {
             .usage
             .filter(|(_, size)| *size > 0)
             .map(|(used, size)| used as f64 / size as f64);
-        let usage_text = usage_ratio.map(|r| format!("Chat {:.0}% full", r * 100.0));
+        let context_bd = self.context_breakdown();
         let is_long_chat =
             self.active_session.is_some() && !self.busy && usage_ratio.is_some_and(|r| r >= LONG_CHAT_RATIO);
 
@@ -7126,8 +8573,7 @@ impl Render for ChatWindow {
         });
         let has_loading_models = !loading_models.is_empty();
         let has_model = self.selected_model.is_some();
-        let vm_blocked_builtin = false;
-        let can_send = !self.busy && proj.is_some() && has_model;
+        let can_send = !self.busy && !self.compacting && proj.is_some() && has_model;
 
         let judge_loading = matches!(
             *self.backend.app.judge_status.lock().unwrap(),
@@ -7148,7 +8594,9 @@ impl Render for ChatWindow {
             .filter(|b| matches!(b, ChatBlock::User { .. }))
             .count()
             <= 1;
-        let working_text = if waiting_for_user {
+        let working_text = if self.compacting {
+            "Compacting earlier turns…".to_string()
+        } else if waiting_for_user {
             "Waiting for you: allow or deny the request above.".to_string()
         } else if let Some((_, name, frac, stage)) = &selected_loading {
             format!("Loading {name} — {stage} ({:.0}%)", frac * 100.0)
@@ -7210,12 +8658,6 @@ impl Render for ChatWindow {
             .map(|block| self.render_block(block, window, cx).into_any_element())
             .collect();
 
-        let active_sid_for_arch = self.active_session.clone();
-        let active_pid_for_arch = self.selected_project.clone();
-        let active_not_archived = match (&active_pid_for_arch, &active_sid_for_arch) {
-            (Some(pid), Some(sid)) => !self.is_archived(pid, sid),
-            _ => false,
-        };
         let archived_toggle_focus = window
             .use_keyed_state("toggle-archived-focus", cx, |_, cx| cx.focus_handle())
             .read(cx)
@@ -7297,14 +8739,19 @@ impl Render for ChatWindow {
                     this.open_projects_popout(window, cx);
                 }
             }))
-            .on_action(cx.listener(|this, _: &FocusModelPicker, window, cx| {
-                this.model_select.update(cx, |s, cx| s.focus(window, cx));
-            }))
-            .on_action(cx.listener(|this, _: &FocusReasoningPicker, window, cx| {
-                if this.selected_model.is_some() {
-                    this.reasoning_select
-                        .update(cx, |s, cx| s.focus(window, cx));
+            .on_action(cx.listener(|this, _: &FocusModelPicker, _, cx| {
+                this.show_model_popover = !this.show_model_popover;
+                if this.show_model_popover {
+                    this.show_context_popover = false;
                 }
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &FocusReasoningPicker, _, cx| {
+                this.show_model_popover = !this.show_model_popover;
+                if this.show_model_popover {
+                    this.show_context_popover = false;
+                }
+                cx.notify();
             }))
             .on_action(cx.listener(|this, _: &ArchiveActiveChat, window, cx| {
                 if let (Some(pid), Some(sid)) =
@@ -7610,10 +9057,10 @@ impl Render for ChatWindow {
                                         col.when_some(
                                             active_proj_badge.clone(),
                                             |col, (mono, pname, iso, bg, fg)| {
-                                                let env_label = match iso {
-                                                    Isolation::MacosSandbox => "macOS sandbox",
-                                                    Isolation::LinuxVm => "Linux VM",
-                                                };
+                                                let draft_model = self
+                                                    .selected_model
+                                                    .as_deref()
+                                                    .map(|id| self.model_name(id));
                                                 col.child(
                                                     v_flex()
                                                         .flex_shrink_0()
@@ -7679,10 +9126,28 @@ impl Render for ChatWindow {
                                                                 .child("New chat"),
                                                         )
                                                         .child(
-                                                            div()
-                                                                .text_xs()
-                                                                .text_color(p.muted)
-                                                                .child(env_label),
+                                                            h_flex()
+                                                                .items_center()
+                                                                .gap_1p5()
+                                                                .child(render_isolation_icon(
+                                                                    "draft-iso",
+                                                                    iso,
+                                                                    p,
+                                                                ))
+                                                                .when_some(
+                                                                    draft_model,
+                                                                    |row, model| {
+                                                                        row.child(
+                                                                            div()
+                                                                                .flex_1()
+                                                                                .min_w_0()
+                                                                                .text_xs()
+                                                                                .text_color(p.muted)
+                                                                                .truncate()
+                                                                                .child(model),
+                                                                        )
+                                                                    },
+                                                                ),
                                                         ),
                                                 )
                                             },
@@ -7886,6 +9351,9 @@ impl Render for ChatWindow {
                                             .truncate()
                                             .child(active_title),
                                     )
+                                    .when(self.active_parent_id.is_some(), |row| {
+                                        row.child(Tag::secondary().small().child("Branch"))
+                                    })
                                     .when_some(
                                         header_project_settings,
                                         |row, (pid, pname, ppath)| {
@@ -7907,57 +9375,45 @@ impl Render for ChatWindow {
                             .child(
                                 h_flex()
                                     .flex_shrink_0()
-                                    .gap_2()
+                                    .gap_1p5()
                                     .items_center()
-                                    .when(active_not_archived, |row| {
-                                        let pid = active_pid_for_arch.clone().unwrap();
-                                        let sid = active_sid_for_arch.clone().unwrap();
-                                        row.child(
-                                            Button::new("header-archive")
-                                                .ghost()
-                                                .small()
-                                                .label("Archive")
-                                                .tooltip("Archive this chat (⌘⇧A)")
-                                                .on_click(cx.listener(move |this, _, window, cx| {
-                                                    this.archive_chat(
-                                                        pid.clone(),
-                                                        sid.clone(),
-                                                        true,
-                                                        window,
-                                                        cx,
-                                                    );
-                                                })),
-                                        )
-                                    })
-                                    .when_some(usage_text, |row, usage| {
-                                        row.child(Tag::secondary().small().child(usage))
+                                    .when_some(context_bd.as_ref(), |row, bd| {
+                                        row.child(self.render_context_popover(
+                                            bd,
+                                            selected_is_running,
+                                            p,
+                                            is_dark,
+                                            cx,
+                                        ))
                                     })
                                     .when_some(selected_spec_badge, |row, spec| {
-                                        row.child(Tag::secondary().small().child(format!("⚡ {spec}")))
-                                    })
-                                    .child(
-                                        div()
-                                            .w(px(192.0))
-                                            .h(px(28.0))
-                                            .flex_shrink_0()
-                                            .child(Select::new(&self.model_select).small()),
-                                    )
-                                    .when(has_model, |row| {
                                         row.child(
-                                            div()
-                                                .w(px(122.0))
-                                                .h(px(28.0))
-                                                .flex_shrink_0()
-                                                .child(Select::new(&self.reasoning_select).small()),
+                                            Button::new("header-spec-badge")
+                                                .ghost()
+                                                .xsmall()
+                                                .icon(IconName::Zap)
+                                                .tooltip(format!(
+                                                    "Speculative decoding active ({spec}) — speeds up edits and repeated code with identical output"
+                                                )),
                                         )
                                     })
+                                    .child(self.render_model_thinking_popover(&loaded, p, cx))
                                     .when(selected_is_running, |row| {
                                         let mid = self.selected_model.clone();
+                                        let unload_tip = mid
+                                            .as_deref()
+                                            .map(|id| {
+                                                format!("Unload {} to free memory", self.model_name(id))
+                                            })
+                                            .unwrap_or_else(|| {
+                                                "Unload the running model to free memory".into()
+                                            });
                                         row.child(
                                             Button::new("header-unload")
+                                                .ghost()
                                                 .small()
-                                                .label("Unload")
-                                                .tooltip("Unload the running model to free memory")
+                                                .icon(IconName::Eject)
+                                                .tooltip(unload_tip)
                                                 .on_click(cx.listener(move |this, _, _, cx| {
                                                     if this.busy {
                                                         this.stop_current(cx);
@@ -8155,23 +9611,6 @@ impl Render for ChatWindow {
                                 ),
                         )
                     })
-                    .when(vm_blocked_builtin, |col| {
-                        col.child(
-                            h_flex()
-                                .flex_shrink_0()
-                                .px_4()
-                                .py_2()
-                                .gap_2()
-                                .items_center()
-                                .justify_between()
-                                .bg(p.warn.opacity(0.14))
-                                .border_b_1()
-                                .border_color(p.line)
-                                .child(div().text_xs().child(
-                                    "Linux VM projects require OpenCode; switch this project to macOS sandbox in Settings or install OpenCode.",
-                                )),
-                        )
-                    })
                     .when_some(self.pending_send.as_ref(), |col, pending| {
                         let display_text = pending.display_text.clone();
                         let prompt_text = pending.prompt_text.clone();
@@ -8235,6 +9674,7 @@ impl Render for ChatWindow {
                         let pct = (usage_ratio.unwrap_or(0.0) * 100.0).round() as u64;
                         let pid = self.selected_project.clone().unwrap_or_default();
                         let sid = self.active_session.clone().unwrap();
+                        let can_compact = self.engine == ChatEngine::Builtin && selected_is_running;
                         col.child(
                             h_flex()
                                 .flex_shrink_0()
@@ -8246,12 +9686,28 @@ impl Render for ChatWindow {
                                 .border_b_1()
                                 .border_color(p.line)
                                 .child(div().flex_1().text_xs().text_color(p.muted).child(format!(
-                                    "This chat is {pct}% full. Long chats get slower and less reliable. If this task is done, start a new chat."
+                                    "This chat is {pct}% full. Compact earlier turns to free context, or start a new chat."
                                 )))
+                                .when(can_compact, |row| {
+                                    row.child(
+                                        Button::new("compact-long-chat")
+                                            .primary()
+                                            .small()
+                                            .disabled(self.compacting)
+                                            .label(if self.compacting {
+                                                "Compacting…"
+                                            } else {
+                                                "Compact chat"
+                                            })
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.compact_current_chat(window, cx);
+                                            })),
+                                    )
+                                })
                                 .child(
                                     Button::new("archive-long-chat")
                                         .small()
-                                        .label("Archive and start a new chat")
+                                        .label("Archive & new chat")
                                         .on_click(cx.listener(move |this, _, window, cx| {
                                             this.archive_chat(
                                                 pid.clone(),
@@ -8292,7 +9748,7 @@ impl Render for ChatWindow {
                             .vertical_scrollbar(&self.scroll_handle),
                     )
                     // Working status line (+ Jump to bottom when scrolled up)
-                    .when(self.busy || (!self.auto_scroll && !is_empty), |col| {
+                    .when(self.busy || self.compacting || (!self.auto_scroll && !is_empty), |col| {
                         col.child(
                             h_flex()
                                 .flex_shrink_0()
@@ -8305,7 +9761,7 @@ impl Render for ChatWindow {
                                     h_flex()
                                         .gap_2()
                                         .items_center()
-                                        .when(self.busy, |row| {
+                                        .when(self.busy || self.compacting, |row| {
                                             row.child(
                                                 div()
                                                     .size(px(8.0))
@@ -8599,34 +10055,76 @@ impl Render for ChatWindow {
                                                 }),
                                         ),
                                     )
-                                    .child(
+                                    .child({
+                                        let steer_supported = self.busy
+                                            && self.engine == ChatEngine::Builtin
+                                            && self.active_session.is_some()
+                                            && !self.creating_session
+                                            && !self.compacting;
+                                        let has_draft = !composer_val.trim().is_empty()
+                                            || !self.pending_images.is_empty()
+                                            || self.active_skill.is_some();
+                                        let can_steer = steer_supported && has_draft;
                                         h_flex()
                                             .w_full()
                                             .items_center()
                                             .justify_between()
                                             .gap_2()
                                             .child(
-                                                Button::new("attach-image-btn")
-                                                    .ghost()
-                                                    .xsmall()
-                                                    .icon(IconName::Paperclip)
-                                                    .tooltip(
-                                                        "Attach image (⌘⇧I, or drag & drop / ⌘V)",
+                                                h_flex()
+                                                    .items_center()
+                                                    .gap_2()
+                                                    .child(
+                                                        Button::new("attach-image-btn")
+                                                            .ghost()
+                                                            .xsmall()
+                                                            .icon(IconName::Paperclip)
+                                                            .tooltip(
+                                                                "Attach image (⌘⇧I, or drag & drop / ⌘V)",
+                                                            )
+                                                            .on_click(cx.listener(
+                                                                |this, _, window, cx| {
+                                                                    this.choose_images(window, cx);
+                                                                },
+                                                            )),
                                                     )
-                                                    .on_click(cx.listener(
-                                                        |this, _, window, cx| {
-                                                            this.choose_images(window, cx);
-                                                        },
-                                                    )),
+                                                    .when(steer_supported, |row| {
+                                                        row.child(
+                                                            div()
+                                                                .text_xs()
+                                                                .text_color(p.muted)
+                                                                .child("Type to steer mid-turn (Enter)"),
+                                                        )
+                                                    }),
                                             )
                                             .child(if self.busy {
-                                                Button::new("stop-btn")
-                                                    .danger()
-                                                    .small()
-                                                    .label("Stop")
-                                                    .on_click(cx.listener(|this, _, _, cx| {
-                                                        this.stop_current(cx);
-                                                    }))
+                                                h_flex()
+                                                    .items_center()
+                                                    .gap_1p5()
+                                                    .when(can_steer, |row| {
+                                                        row.child(
+                                                            Button::new("steer-btn")
+                                                                .primary()
+                                                                .small()
+                                                                .label("Steer")
+                                                                .tooltip("Guide the running agent mid-turn (Enter)")
+                                                                .on_click(cx.listener(
+                                                                    |this, _, window, cx| {
+                                                                        this.send_current(window, cx);
+                                                                    },
+                                                                )),
+                                                        )
+                                                    })
+                                                    .child(
+                                                        Button::new("stop-btn")
+                                                            .danger()
+                                                            .small()
+                                                            .label("Stop")
+                                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                                this.stop_current(cx);
+                                                            })),
+                                                    )
+                                                    .into_any_element()
                                             } else {
                                                 Button::new("send-btn")
                                                     .primary()
@@ -8638,8 +10136,9 @@ impl Render for ChatWindow {
                                                             this.send_current(window, cx);
                                                         },
                                                     ))
-                                            }),
-                                    ),
+                                                    .into_any_element()
+                                            })
+                                    }),
                             )
                     }),
             )
@@ -8785,6 +10284,24 @@ fn compute_diff(old_text: &str, new_text: &str) -> Vec<DiffLine> {
     out
 }
 
+fn builtin_pending_approval(call_id: String) -> PendingApproval {
+    PendingApproval {
+        request_id: call_id,
+        options: vec![
+            PermissionOption {
+                option_id: "allow".into(),
+                kind: "allow_once".into(),
+                label: "Allow".into(),
+            },
+            PermissionOption {
+                option_id: "deny".into(),
+                kind: "reject_once".into(),
+                label: "Deny".into(),
+            },
+        ],
+    }
+}
+
 fn parse_permission_options(options: &Value) -> Vec<PermissionOption> {
     let items: Vec<&Value> = options.as_array().into_iter().flatten().collect();
     let has_reject_once = items
@@ -8813,24 +10330,63 @@ fn parse_permission_options(options: &Value) -> Vec<PermissionOption> {
         .collect()
 }
 
-fn reasoning_key(level: ReasoningLevel) -> &'static str {
-    match level {
-        ReasoningLevel::Default => "default",
-        ReasoningLevel::Off => "off",
-        ReasoningLevel::Low => "low",
-        ReasoningLevel::Medium => "medium",
-        ReasoningLevel::High => "high",
+fn render_isolation_icon(
+    id: impl Into<gpui_kit::ElementId>,
+    isolation: Isolation,
+    p: crate::theme::Palette,
+) -> impl IntoElement {
+    let (icon, color, tip) = match isolation {
+        Isolation::MacosSandbox => (
+            IconName::ShieldCheck,
+            p.muted.opacity(0.85),
+            "macOS sandbox — commands run inside Apple Seatbelt isolation",
+        ),
+        Isolation::LinuxVm => (
+            IconName::Container,
+            p.accent,
+            "Linux VM — commands run inside an isolated Linux container",
+        ),
+    };
+    div()
+        .id(id)
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .tooltip(move |window, cx| Tooltip::new(tip).build(window, cx))
+        .child(Icon::new(icon).size(px(12.0)).text_color(color))
+}
+
+fn est_str_tokens(text: &str) -> u64 {
+    if text.is_empty() {
+        0
+    } else {
+        (text.len() as u64).div_ceil(4).max(1)
     }
 }
 
-fn parse_reasoning_key(key: &str) -> ReasoningLevel {
-    match key {
-        "off" => ReasoningLevel::Off,
-        "low" => ReasoningLevel::Low,
-        "medium" => ReasoningLevel::Medium,
-        "high" => ReasoningLevel::High,
-        _ => ReasoningLevel::Default,
+fn format_tokens(tokens: u64) -> String {
+    if tokens >= 100_000 {
+        format!("{}k", (tokens + 500) / 1_000)
+    } else if tokens >= 1_000 {
+        format!("{:.1}k", tokens as f64 / 1_000.0)
+    } else {
+        tokens.to_string()
     }
+}
+
+/// Smoothly shifts ring color from green (low usage) → amber (~55%) → red (90%+).
+fn context_ring_color(ratio: f64, is_dark: bool) -> Hsla {
+    let t = ratio.clamp(0.0, 1.0) as f32;
+    let hue = if t <= 0.55 {
+        let u = t / 0.55;
+        0.39 - u * (0.39 - 0.13)
+    } else {
+        let u = ((t - 0.55) / 0.40).min(1.0);
+        0.13 * (1.0 - u)
+    };
+    let sat = if is_dark { 0.72 } else { 0.74 };
+    let light = if is_dark { 0.56 } else { 0.44 };
+    hsla(hue, sat, light, 1.0)
 }
 
 fn acp_update_phase(update: &Value) -> Option<WorkingPhase> {

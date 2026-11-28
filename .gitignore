@@ -2,8 +2,7 @@
 /dist
 **/*.rs.bk
 .DS_Store
-/app/gen
-# Bundled programs, fetched by app/build.rs from app/sidecars.json
-/app/binaries
+# Bundled programs, fetched by scripts/fetch-llama-cpp.sh from app-gpui/sidecars.json
+/app-gpui/binaries
 # Local Cargo patch overrides (e.g. developing against a local ../entropy checkout)
 /.cargo/config.toml

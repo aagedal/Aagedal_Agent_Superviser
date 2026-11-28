@@ -1,7 +1,6 @@
 //! Shared UI-agnostic application runtime for Agent Superviser.
 //!
-//! Both the Tauri menu bar app (`app/`) and the native GPUI app (`app-gpui/`) drive
-//! the same `App`, `Engines` (OpenCode ACP), `Chats` (built-in agent), downloads,
+//! Drives `App`, `Engines` (OpenCode ACP), `Chats` (Entropy built-in agent), downloads,
 //! model servers, guard proxy, and file-opening security rules through [`events::EventBus`].
 
 pub mod acp;

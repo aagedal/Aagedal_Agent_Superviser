@@ -1,5 +1,5 @@
 //! Agent Superviser color tokens applied on top of GPUI Kit's theme.
-//! Matches the light/dark palette and deepening-green setup accents from `app/ui/style.css`.
+//! Shared light/dark color palette and deepening-green setup accents.
 
 use gpui_kit::component::theme::{Theme, ThemeMode};
 use gpui_kit::{App, Hsla, Window, rgb};

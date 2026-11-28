@@ -83,8 +83,8 @@ cp "$ROOT/app-gpui/Info.plist" "$CONTENTS/Info.plist"
 cp "$BIN" "$MACOS/agent-superviser-gpui"
 chmod +x "$MACOS/agent-superviser-gpui"
 
-# Generate AppIcon.icns from app/icons/*.png.
-python3 - "$ROOT/app/icons" "$ICNS" <<'PY'
+# Generate AppIcon.icns from app-gpui/icons/*.png.
+python3 - "$ROOT/app-gpui/icons" "$ICNS" <<'PY'
 import os, struct, sys
 
 icons_dir, out_path = sys.argv[1], sys.argv[2]
@@ -111,7 +111,7 @@ if [ "$BUNDLE_LLAMA" -eq 1 ]; then
   else
     "$ROOT/scripts/fetch-llama-cpp.sh"
   fi
-  cp -R "$ROOT/app/binaries/llama.cpp" "$RESOURCES/llama.cpp"
+  cp -R "$ROOT/app-gpui/binaries/llama.cpp" "$RESOURCES/llama.cpp"
   chmod +x "$RESOURCES/llama.cpp/llama-server"
 fi
 
