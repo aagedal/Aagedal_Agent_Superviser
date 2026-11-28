@@ -24,24 +24,17 @@ jobs:
       - name: Check version consistency
         run: |
           python3 - <<'EOF'
-          import json, plistlib, tomllib
+          import plistlib, tomllib
           cargo = tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"]
           plist = plistlib.load(open("app-gpui/Info.plist", "rb"))["CFBundleShortVersionString"]
-          tauri = json.load(open("app/tauri.conf.json"))["version"]
-          assert cargo == plist == tauri, f"Version mismatch: Cargo.toml={cargo}, app-gpui/Info.plist={plist}, app/tauri.conf.json={tauri}"
+          assert cargo == plist, f"Version mismatch: Cargo.toml={cargo}, app-gpui/Info.plist={plist}"
           EOF
-
-      - name: Check UI JavaScript syntax
-        run: |
-          for file in app/ui/*.js; do
-            node --check "$file"
-          done
 
       - name: Install Rust
         run: rustup update stable
 
       - name: Clippy
-        run: cargo clippy -p superviser-core -p superviser-guard -p superviser-scan -p superviser-backend -p agent-superviser-gpui --all-targets -- -D warnings
+        run: cargo clippy --workspace --all-targets -- -D warnings
 
-      - name: Test crates
-        run: cargo test -p superviser-core -p superviser-guard -p superviser-scan -p superviser-backend -p agent-superviser-gpui
+      - name: Test workspace
+        run: cargo test --workspace

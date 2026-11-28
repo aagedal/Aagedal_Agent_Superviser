@@ -33,7 +33,7 @@ impl AppGlobals {
     }
 }
 
-/// Sets the macOS Dock tile and app-switcher (`⌘Tab`) icon from the bundled `app/icons/icon.png`
+/// Sets the macOS Dock tile and app-switcher (`⌘Tab`) icon from the bundled `app-gpui/icons/icon.png`
 /// so the icon appears both inside `.app` bundles and when launched directly via `cargo run` or
 /// a standalone binary.
 #[cfg(target_os = "macos")]
@@ -45,7 +45,7 @@ pub fn set_app_icon() {
     let Some(mtm) = MainThreadMarker::new() else {
         return;
     };
-    let bytes = include_bytes!("../../app/icons/icon.png");
+    let bytes = include_bytes!("../icons/icon.png");
     let data = NSData::with_bytes(bytes);
     let Some(image) = NSImage::initWithData(NSImage::alloc(), &data) else {
         tracing::warn!("failed to decode bundled app icon PNG");

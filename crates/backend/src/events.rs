@@ -1,4 +1,4 @@
-//! UI-agnostic event bus bridging Tokio background tasks to Tauri webviews or GPUI views.
+//! UI-agnostic event bus bridging Tokio background tasks to GPUI views and tray controllers.
 //!
 //! Uses unbounded per-subscriber channels rather than a fixed-capacity broadcast ring so
 //! bursts such as OpenCode ACP `session/load` replays never drop updates or permission asks.
@@ -35,6 +35,8 @@ pub enum ChatEvent {
     Message { chat: String, message: Value },
     /// The reply so far.
     Delta { chat: String, content: String, reasoning: String },
+    /// Live stdout/stderr chunk from a running tool (such as `bash`).
+    ToolOutput { chat: String, call: String, chunk: String },
     /// A call waits for the user's yes or no.
     Approval { chat: String, call: String, name: String, arguments: String },
     /// Live context window usage (tokens used out of model context size).

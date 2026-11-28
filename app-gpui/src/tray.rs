@@ -69,7 +69,7 @@ impl TrayController {
 }
 
 fn load_tray_icon() -> Result<Icon> {
-    let bytes = include_bytes!("../../app/icons/tray.png");
+    let bytes = include_bytes!("../icons/tray.png");
     let img = image::load_from_memory(bytes)
         .context("decoding tray.png")?
         .into_rgba8();

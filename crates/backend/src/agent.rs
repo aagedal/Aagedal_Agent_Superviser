@@ -1,10 +1,11 @@
 //! Bridges the standalone [`entropy`] coding harness crate into Agent Superviser's runtime (`App`),
 //! macOS Seatbelt sandbox, Apple `container` Linux VM, guard proxy, and live sub-agent tracker.
 
+use std::collections::HashMap;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail};
@@ -16,9 +17,10 @@ use superviser_core::sandbox::{Isolation, Network, seatbelt};
 use superviser_core::secrets;
 use entropy::{
     ApprovalPolicy, Chat, ChatStore, CommandOutput, CommandRunner, EventSink, HarnessEvent,
-    MAX_STEPS, ModelEndpoint, PathMapper, PromptConfig, SessionManager, SubagentEvent,
-    SubagentHandler, SubagentObserver, SubagentRequest, ToolCall, TurnConfig, Workspace,
-    WorkspaceFolder, compact_chat, run_process, run_subagent_loop, run_turn,
+    MAX_STEPS, ModelEndpoint, OutputCallback, PathMapper, PromptConfig, SessionManager,
+    SubagentEvent, SubagentHandler, SubagentObserver, SubagentRequest, ToolCall, TurnConfig,
+    Workspace, WorkspaceFolder, compact_chat, run_process, run_process_streaming,
+    run_subagent_loop, run_turn,
 };
 use tokio::sync::watch;
 
@@ -26,10 +28,21 @@ use crate::events::{AppEvent, ChatEvent, EventBus};
 use crate::state::App;
 use crate::subagents::{SubagentRecord, SubagentState, SubagentStep, now_ms};
 
+/// A tool call currently waiting on user approval in the built-in harness.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingToolApproval {
+    pub call: String,
+    pub name: String,
+    pub arguments: String,
+}
+
+type ApprovalMap = Arc<Mutex<HashMap<(String, String), PendingToolApproval>>>;
+
 /// Active harness turns and tool-approval channels.
 #[derive(Default)]
 pub struct Chats {
     sessions: SessionManager,
+    pending_approvals: ApprovalMap,
 }
 
 impl Chats {
@@ -41,7 +54,35 @@ impl Chats {
         self.sessions.busy_since(chat)
     }
 
+    /// Pending tool approvals currently awaiting a yes/no answer for `chat`.
+    pub fn pending_approvals(&self, chat: &str) -> Vec<PendingToolApproval> {
+        self.pending_approvals
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|((c, _), _)| c == chat)
+            .map(|(_, v)| v.clone())
+            .collect()
+    }
+
+    /// Every chat's currently pending tool approvals, keyed by chat id.
+    pub fn all_pending_approvals(&self) -> HashMap<String, Vec<PendingToolApproval>> {
+        let mut out: HashMap<String, Vec<PendingToolApproval>> = HashMap::new();
+        for ((chat, _), approval) in self.pending_approvals.lock().unwrap().iter() {
+            out.entry(chat.clone()).or_default().push(approval.clone());
+        }
+        out
+    }
+
+    fn clear_approvals_for_chat(&self, chat: &str) {
+        self.pending_approvals
+            .lock()
+            .unwrap()
+            .retain(|(c, _), _| c != chat);
+    }
+
     pub fn stop(&self, chat: &str) {
+        self.clear_approvals_for_chat(chat);
         self.sessions.stop(chat);
     }
 
@@ -52,6 +93,7 @@ impl Chats {
 
     /// Stops `chat` and marks it deleted so an active turn won't save its file back to disk.
     pub fn stop_and_delete(&self, chat: &str) {
+        self.clear_approvals_for_chat(chat);
         self.sessions.stop_and_delete(chat);
     }
 
@@ -62,10 +104,15 @@ impl Chats {
 
     /// Stops every active turn (when the app quits).
     pub fn stop_all(&self) {
+        self.pending_approvals.lock().unwrap().clear();
         self.sessions.stop_all();
     }
 
     pub fn answer(&self, chat: &str, call: &str, allow: bool) {
+        self.pending_approvals
+            .lock()
+            .unwrap()
+            .remove(&(chat.to_string(), call.to_string()));
         self.sessions.answer(chat, call, allow);
     }
 }
@@ -147,6 +194,7 @@ pub fn send(
 
     chat.messages.push(message.clone());
     if let Err(e) = store.save(&mut chat) {
+        app.chats.clear_approvals_for_chat(&chat.id);
         app.chats.sessions.end_turn(&chat.id);
         return Err(e);
     }
@@ -178,6 +226,7 @@ pub fn send(
             steer_rx,
         )
         .await;
+        app.chats.clear_approvals_for_chat(&chat.id);
         app.chats.sessions.end_turn(&chat.id);
         app.bus.emit(AppEvent::Chat(ChatEvent::State {
             chat: chat.id.clone(),
@@ -361,7 +410,10 @@ async fn run_project_turn(
         Approvals::Never => ApprovalPolicy::Never,
     };
 
-    let sink = Arc::new(BusEventSink { bus: app.bus.clone() });
+    let sink = Arc::new(BusEventSink {
+        bus: app.bus.clone(),
+        pending_approvals: app.chats.pending_approvals.clone(),
+    });
     let cfg = TurnConfig {
         store,
         endpoint,
@@ -377,20 +429,47 @@ async fn run_project_turn(
 
 struct BusEventSink {
     bus: EventBus,
+    pending_approvals: ApprovalMap,
 }
 
 impl EventSink for BusEventSink {
     fn emit(&self, event: HarnessEvent) {
         let mapped = match event {
-            HarnessEvent::Message { chat, message } => ChatEvent::Message { chat, message },
+            HarnessEvent::Message { chat, message } => {
+                if message["role"].as_str() == Some("tool")
+                    && let Some(call_id) = message["tool_call_id"].as_str()
+                {
+                    self.pending_approvals
+                        .lock()
+                        .unwrap()
+                        .remove(&(chat.clone(), call_id.to_string()));
+                }
+                ChatEvent::Message { chat, message }
+            }
             HarnessEvent::Delta { chat, content, reasoning } => ChatEvent::Delta { chat, content, reasoning },
-            HarnessEvent::ToolOutput { .. } => return,
+            HarnessEvent::ToolOutput { chat, call, chunk } => ChatEvent::ToolOutput { chat, call, chunk },
             HarnessEvent::Approval { chat, call, name, arguments } => {
+                self.pending_approvals.lock().unwrap().insert(
+                    (chat.clone(), call.clone()),
+                    PendingToolApproval {
+                        call: call.clone(),
+                        name: name.clone(),
+                        arguments: arguments.clone(),
+                    },
+                );
                 ChatEvent::Approval { chat, call, name, arguments }
             }
             HarnessEvent::Usage { chat, used, size } => ChatEvent::Usage { chat, used, size },
             HarnessEvent::Notice { chat, text } => ChatEvent::Notice { chat, text },
-            HarnessEvent::State { chat, busy, error } => ChatEvent::State { chat, busy, error },
+            HarnessEvent::State { chat, busy, error } => {
+                if !busy {
+                    self.pending_approvals
+                        .lock()
+                        .unwrap()
+                        .retain(|(c, _), _| c != &chat);
+                }
+                ChatEvent::State { chat, busy, error }
+            }
         };
         self.bus.emit(AppEvent::Chat(mapped));
     }
@@ -415,6 +494,17 @@ impl CommandRunner for SeatbeltRunner {
         let cmd = seatbelt::shell(&self.profile, &self.main, command);
         Box::pin(run_process(cmd, timeout, cancel))
     }
+
+    fn run_streaming(
+        &self,
+        command: &str,
+        timeout: Duration,
+        cancel: watch::Receiver<bool>,
+        on_output: Option<OutputCallback>,
+    ) -> Pin<Box<dyn Future<Output = Result<CommandOutput, String>> + Send + '_>> {
+        let cmd = seatbelt::shell(&self.profile, &self.main, command);
+        Box::pin(run_process_streaming(cmd, timeout, cancel, on_output))
+    }
 }
 
 struct LinuxVmRunner {
@@ -434,6 +524,17 @@ impl CommandRunner for LinuxVmRunner {
     ) -> Pin<Box<dyn Future<Output = Result<CommandOutput, String>> + Send + '_>> {
         let cmd = self.vm.shell_command(command);
         Box::pin(run_process(cmd, timeout, cancel))
+    }
+
+    fn run_streaming(
+        &self,
+        command: &str,
+        timeout: Duration,
+        cancel: watch::Receiver<bool>,
+        on_output: Option<OutputCallback>,
+    ) -> Pin<Box<dyn Future<Output = Result<CommandOutput, String>> + Send + '_>> {
+        let cmd = self.vm.shell_command(command);
+        Box::pin(run_process_streaming(cmd, timeout, cancel, on_output))
     }
 }
 
@@ -477,21 +578,22 @@ impl SubagentHandler for BackendSubagentHandler {
 /// Picks the best currently-loaded model for a sub-agent: if the machine has another lighter
 /// model loaded alongside `parent_alias`, route the sub-agent there to avoid evicting the
 /// main model's KV cache; otherwise stay on `parent_alias`.
-fn pick_subagent_model(app: &App, parent_alias: &str) -> (String, String) {
+/// Returns `(alias, display_name, context_window)`.
+fn pick_subagent_model(app: &App, parent_alias: &str) -> (String, String, u64) {
     let loaded = app.loaded_models();
-    if let Some((other, _)) = loaded
+    if let Some((other, ctx)) = loaded
         .iter()
         .filter(|(m, _)| m.alias != parent_alias)
         .min_by_key(|(m, _)| m.model.quant.size)
     {
-        return (other.alias.clone(), other.model.name.clone());
+        return (other.alias.clone(), other.model.name.clone(), *ctx);
     }
-    let name = loaded
+    let (name, ctx) = loaded
         .iter()
         .find(|(m, _)| m.alias == parent_alias)
-        .map(|(m, _)| m.model.name.clone())
-        .unwrap_or_else(|| parent_alias.to_string());
-    (parent_alias.to_string(), name)
+        .map(|(m, ctx)| (m.model.name.clone(), *ctx))
+        .unwrap_or_else(|| (parent_alias.to_string(), 32_768));
+    (parent_alias.to_string(), name, ctx)
 }
 
 struct BackendSubagentObserver<'a> {
@@ -599,7 +701,7 @@ async fn run_subagent(
         Err(msg) => return msg,
     };
 
-    let (model_alias, model_name) = pick_subagent_model(app, parent_model_alias);
+    let (model_alias, model_name, context_window) = pick_subagent_model(app, parent_model_alias);
     let guard = match app.guard_url() {
         Some(g) => g,
         None => return "Sub-agent error: the guard is not running.".into(),
@@ -616,7 +718,7 @@ async fn run_subagent(
         ),
         api_key,
         model: model_alias,
-        context_window: 32_768,
+        context_window,
     };
 
     let (cancel_tx, cancel_rx) = watch::channel(false);
@@ -706,6 +808,107 @@ mod tests {
         );
         let blocked = ws.run("bash", r#"{"command": "uname"}"#, cancel).await;
         assert!(!blocked.contains("Darwin") && !blocked.contains("exit code 0"), "{blocked}");
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[test]
+    fn bus_event_sink_forwards_tool_output_and_tracks_approvals() {
+        let bus = EventBus::new();
+        let mut rx = bus.subscribe();
+        let chats = Chats::default();
+        let sink = BusEventSink {
+            bus,
+            pending_approvals: chats.pending_approvals.clone(),
+        };
+        sink.emit(HarnessEvent::ToolOutput {
+            chat: "chat-1".into(),
+            call: "call-1".into(),
+            chunk: "line 1\n".into(),
+        });
+        match rx.try_recv() {
+            Ok(AppEvent::Chat(ChatEvent::ToolOutput { chat, call, chunk })) => {
+                assert_eq!(chat, "chat-1");
+                assert_eq!(call, "call-1");
+                assert_eq!(chunk, "line 1\n");
+            }
+            other => panic!("expected ChatEvent::ToolOutput, got {other:?}"),
+        }
+
+        sink.emit(HarnessEvent::Approval {
+            chat: "chat-1".into(),
+            call: "call-2".into(),
+            name: "bash".into(),
+            arguments: r#"{"command":"ls -R"}"#.into(),
+        });
+        assert_eq!(
+            chats.pending_approvals("chat-1"),
+            vec![PendingToolApproval {
+                call: "call-2".into(),
+                name: "bash".into(),
+                arguments: r#"{"command":"ls -R"}"#.into(),
+            }]
+        );
+        // Answering clears the pending approval.
+        chats.answer("chat-1", "call-2", true);
+        assert!(chats.pending_approvals("chat-1").is_empty());
+
+        // Tool completion or end-of-turn also clears any remaining pending approval.
+        sink.emit(HarnessEvent::Approval {
+            chat: "chat-1".into(),
+            call: "call-3".into(),
+            name: "bash".into(),
+            arguments: "{}".into(),
+        });
+        assert_eq!(chats.pending_approvals("chat-1").len(), 1);
+        sink.emit(HarnessEvent::State {
+            chat: "chat-1".into(),
+            busy: false,
+            error: None,
+        });
+        assert!(chats.pending_approvals("chat-1").is_empty());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn seatbelt_runner_streams_tool_output() {
+        let root = std::env::temp_dir().join(format!("superviser-seatbelt-stream-{}", std::process::id()));
+        let main = root.join("app");
+        std::fs::create_dir_all(&main).unwrap();
+        let paths = superviser_core::paths::Paths::at(root.join("data"));
+        let main = std::fs::canonicalize(&main).unwrap();
+        let profile = seatbelt::write_project_profile(
+            &paths,
+            &main,
+            &[],
+            Network::LocalOnly,
+            &[],
+            "test-stream",
+        )
+        .unwrap();
+        let runner: Arc<dyn CommandRunner> = Arc::new(SeatbeltRunner { profile, main: main.clone() });
+        let ws = Workspace::new(
+            &[WorkspaceFolder { path: main, writable: true }],
+            Some(runner),
+            true,
+        )
+        .unwrap();
+        let (_tx, cancel) = watch::channel(false);
+        let chunks = Arc::new(std::sync::Mutex::new(String::new()));
+        let chunks_cb = chunks.clone();
+        let cb: OutputCallback = Arc::new(move |chunk: &str| {
+            chunks_cb.lock().unwrap().push_str(chunk);
+        });
+        let out = ws
+            .run_streaming(
+                "bash",
+                r#"{"command": "echo alpha && echo beta"}"#,
+                cancel,
+                Some(cb),
+            )
+            .await;
+        assert!(out.contains("alpha") && out.contains("beta"), "{out}");
+        let streamed = chunks.lock().unwrap().clone();
+        assert!(streamed.contains("alpha") && streamed.contains("beta"), "streamed={streamed:?}");
         std::fs::remove_dir_all(root).ok();
     }
 }
