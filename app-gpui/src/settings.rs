@@ -1,11 +1,15 @@
-//! Settings window wired end-to-end to `superviser-backend`:
+//! Settings & Server window wired end-to-end to `superviser-backend`:
+//! - Mode switcher in header (`Chat` | `Server`)
+//! - Chat mode tabs: Models, Projects, Safety
+//! - Server mode tabs: Models, Connect, Safety (with live server & guard status strip)
 //! - Global active download progress bar with ETA and Cancel
 //! - Models tab: Suggested picks, full catalog + HF search (Check fit + Download), On this Mac
-//!   (Load / Unload / Room-check / Delete / Other apps rescan / Saved conversations)
-//! - Projects tab: New project, Chat, Open in OpenCode, inline Project editor (isolation,
+//!   (Load / Unload / Room-check / Delete / Other apps rescan / Saved conversations), HF token
+//! - Projects tab (Chat mode): New project, Chat, inline Project editor (isolation,
 //!   related folders, internet, allowed hosts, tool groups, approvals, blocked programs, MCP off), Delete
-//! - Safety tab: real d3-mini judge download & toggle (with fail-closed) + live guard call feed
-//! - Connect tab: real OpenCode setup + auto-configure toggle, guard URL/API key + Regenerate, HF token
+//! - Safety tab: real d3-mini judge download & toggle (with fail-closed), image attachment paths (Chat mode),
+//!   and live guard call feed
+//! - Connect tab (Server mode): guard URL/model/API key + Regenerate, external harness setup guides
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -28,7 +32,7 @@ use gpui_kit::{
     StatefulInteractiveElement, Styled, Subscription, Window, div, px,
 };
 use superviser_backend::files;
-use superviser_backend::{AppEvent, DownloadEvent, JUDGE_DOWNLOAD, JudgeStatus, LoadState};
+use superviser_backend::{AppEvent, AppMode, DownloadEvent, JUDGE_DOWNLOAD, JudgeStatus, LoadState};
 use superviser_core::catalog::{Catalog, CatalogModel, Fit, ModelFormat, Role};
 use superviser_core::hub::{SearchFormat, SearchHit};
 use superviser_core::installed::{self, Source};
@@ -42,12 +46,50 @@ use crate::backend::Backend;
 use crate::setup::format_eta;
 use crate::theme::{gib, palette, whole_gib};
 use crate::windows::{
-    choose_folder, choose_project_folder, open_chat, open_setup,
+    choose_folder, choose_project_folder, close_settings_overlay, open_chat, open_setup,
 };
 use crate::{
     Dismiss, FocusSearch, NextTab, PrevTab, SelectTab1, SelectTab2, SelectTab3, SelectTab4,
     ToggleShortcutsHelp,
 };
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettingsTab {
+    Models,
+    Projects,
+    Safety,
+    Connect,
+}
+
+impl SettingsTab {
+    pub fn for_mode(mode: AppMode) -> &'static [Self] {
+        match mode {
+            AppMode::Chat => &[Self::Models, Self::Projects, Self::Safety],
+            AppMode::Server => &[Self::Models, Self::Connect, Self::Safety],
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Models => "Models",
+            Self::Projects => "Projects",
+            Self::Safety => "Safety",
+            Self::Connect => "Connect",
+        }
+    }
+
+    pub fn coerce_for_mode(self, mode: AppMode) -> Self {
+        let tabs = Self::for_mode(mode);
+        if tabs.contains(&self) {
+            self
+        } else {
+            match (mode, self) {
+                (AppMode::Server, Self::Projects) => Self::Connect,
+                _ => Self::Models,
+            }
+        }
+    }
+}
 
 struct PendingLoad {
     model_id: String,
@@ -91,7 +133,7 @@ pub struct SettingsWindow {
     backend: Arc<Backend>,
     focus_handle: FocusHandle,
     scroll_handle: ScrollHandle,
-    active_tab: usize,
+    active_tab: SettingsTab,
     model_filter: usize, // 0 = Suggested, 1 = On this Mac
     search_input: Entity<InputState>,
     hf_token_input: Entity<InputState>,
@@ -126,7 +168,7 @@ impl Focusable for SettingsWindow {
 impl SettingsWindow {
     pub fn new(
         backend: Arc<Backend>,
-        initial_tab: usize,
+        initial_tab: SettingsTab,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -184,6 +226,9 @@ impl SettingsWindow {
                         }
                         cx.notify();
                     }
+                    AppEvent::Mode(mode) => {
+                        this.on_mode_changed(mode, cx);
+                    }
                     AppEvent::Status(_)
                     | AppEvent::LoadProgress { .. }
                     | AppEvent::GuardCall(_)
@@ -199,11 +244,12 @@ impl SettingsWindow {
         })
         .detach();
 
+        let mode = backend.app.mode();
         let mut this = Self {
             backend,
             focus_handle,
             scroll_handle: ScrollHandle::new(),
-            active_tab: initial_tab.min(3),
+            active_tab: initial_tab.coerce_for_mode(mode),
             model_filter: 0,
             search_input,
             hf_token_input,
@@ -230,14 +276,6 @@ impl SettingsWindow {
         };
         this.refresh_connect_info(cx);
         this
-    }
-
-    fn has_running_model(&self) -> bool {
-        self.backend
-            .app
-            .models()
-            .iter()
-            .any(|m| matches!(m.state, LoadState::Running { .. }))
     }
 
     fn refresh_connect_info(&mut self, cx: &mut Context<Self>) {
@@ -268,11 +306,40 @@ impl SettingsWindow {
         .detach();
     }
 
-    pub fn set_tab(&mut self, tab: usize, cx: &mut Context<Self>) {
-        let next = tab.min(3);
-        let switched_to_connect = next == 3 && self.active_tab != 3;
+    pub fn set_tab(&mut self, tab: SettingsTab, cx: &mut Context<Self>) {
+        let mode = self.backend.app.mode();
+        let next = tab.coerce_for_mode(mode);
+        let switched_to_connect = next == SettingsTab::Connect && self.active_tab != SettingsTab::Connect;
         self.active_tab = next;
         if switched_to_connect {
+            self.refresh_connect_info(cx);
+        }
+        cx.notify();
+    }
+
+    fn select_tab_index(&mut self, ix: usize, cx: &mut Context<Self>) {
+        let tabs = SettingsTab::for_mode(self.backend.app.mode());
+        if let Some(&tab) = tabs.get(ix) {
+            self.set_tab(tab, cx);
+        }
+    }
+
+    fn cycle_tab(&mut self, delta: isize, cx: &mut Context<Self>) {
+        let tabs = SettingsTab::for_mode(self.backend.app.mode());
+        let cur_ix = tabs
+            .iter()
+            .position(|&t| t == self.active_tab)
+            .unwrap_or(0) as isize;
+        let len = tabs.len() as isize;
+        let next_ix = ((cur_ix + delta).rem_euclid(len)) as usize;
+        self.set_tab(tabs[next_ix], cx);
+    }
+
+    pub fn on_mode_changed(&mut self, mode: AppMode, cx: &mut Context<Self>) {
+        self.active_tab = self.active_tab.coerce_for_mode(mode);
+        if mode == AppMode::Server {
+            self.editing_project = None;
+            self.confirm_delete_project = None;
             self.refresh_connect_info(cx);
         }
         cx.notify();
@@ -284,7 +351,10 @@ impl SettingsWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.active_tab = 1;
+        if self.backend.app.mode() != AppMode::Chat {
+            return;
+        }
+        self.active_tab = SettingsTab::Projects;
         if let Some(proj) = self.backend.app.project(project_id) {
             self.start_editing_project(proj, window, cx);
         } else {
@@ -357,6 +427,10 @@ impl SettingsWindow {
         }
     }
 
+    pub fn focus(&self, window: &mut Window, cx: &mut Context<Self>) {
+        self.focus_handle.focus(window, cx);
+    }
+
     fn handle_dismiss(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.show_shortcuts_help {
             self.show_shortcuts_help = false;
@@ -369,6 +443,8 @@ impl SettingsWindow {
         {
             self.focus_handle.focus(window, cx);
             cx.notify();
+        } else if self.backend.app.mode() == AppMode::Chat {
+            close_settings_overlay(cx);
         }
     }
 
@@ -1871,6 +1947,67 @@ impl SettingsWindow {
                         })),
                 )
             })
+            .child(self.render_hf_token_card(cx))
+    }
+
+    fn render_hf_token_card(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let is_dark = cx.theme().mode == ThemeMode::Dark;
+        let p = palette(is_dark);
+        let hf_token_set = self.connect_info.hf_token_set;
+
+        v_flex()
+            .p_3()
+            .gap_2()
+            .rounded(px(10.0))
+            .bg(p.panel)
+            .border_1()
+            .border_color(p.line)
+            .child(
+                h_flex()
+                    .justify_between()
+                    .items_center()
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                            .child("Hugging Face token (optional, for gated models)"),
+                    )
+                    .child(
+                        Tag::secondary()
+                            .small()
+                            .child(if hf_token_set { "Saved in Keychain" } else { "Not set" }),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child(div().flex_1().child(Input::new(&self.hf_token_input)))
+                    .child(
+                        Button::new("save-hf-token")
+                            .primary()
+                            .small()
+                            .label("Save")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.save_hf_token(window, cx);
+                            })),
+                    )
+                    .when(hf_token_set, |row| {
+                        row.child(
+                            Button::new("clear-hf-token")
+                                .small()
+                                .label("Clear")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    match secrets::set_hf_token(None) {
+                                        Ok(()) => {
+                                            this.connect_info.hf_token_set = false;
+                                            this.set_notice("Removed Hugging Face token.", false, cx);
+                                        }
+                                        Err(e) => this.set_notice(format!("{e:#}"), true, cx),
+                                    }
+                                })),
+                        )
+                    }),
+            )
     }
 
     fn render_project_editor(
@@ -2225,7 +2362,6 @@ impl SettingsWindow {
         let is_dark = cx.theme().mode == ThemeMode::Dark;
         let p = palette(is_dark);
         let projects = self.backend.app.settings.lock().unwrap().projects.clone();
-        let has_running_model = self.has_running_model();
 
         v_flex()
             .gap_3()
@@ -2259,7 +2395,6 @@ impl SettingsWindow {
             .children(projects.iter().enumerate().map(|(i, proj)| {
                 let pid = proj.id.clone();
                 let pid_chat = pid.clone();
-                let pid_open = pid.clone();
                 let pid_del = pid.clone();
                 let proj_clone = proj.clone();
                 let is_editing = self
@@ -2332,34 +2467,6 @@ impl SettingsWindow {
                                             .on_click(move |_, _, cx| {
                                                 open_chat(Some(pid_chat.clone()), cx);
                                             }),
-                                    )
-                                    .child(
-                                        Button::new(("proj-term", i))
-                                            .small()
-                                            .disabled(!has_running_model)
-                                            .label("OpenCode")
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                let app = this.backend.app.clone();
-                                                let id = pid_open.clone();
-                                                let (tx, rx) = tokio::sync::oneshot::channel();
-                                                this.backend.tokio.spawn(async move {
-                                                    let res = tokio::task::spawn_blocking(move || {
-                                                        app.open_project(&id)
-                                                    })
-                                                    .await
-                                                    .unwrap_or_else(|e| Err(e.into()))
-                                                    .map_err(|e| format!("{e:#}"));
-                                                    let _ = tx.send(res);
-                                                });
-                                                cx.spawn(async move |this, cx| {
-                                                    if let Ok(Err(e)) = rx.await {
-                                                        let _ = this.update(cx, |this, cx| {
-                                                            this.set_notice(e, true, cx);
-                                                        });
-                                                    }
-                                                })
-                                                .detach();
-                                            })),
                                     )
                                     .child(
                                         Button::new(("proj-edit", i))
@@ -2519,6 +2626,7 @@ impl SettingsWindow {
     fn render_safety_tab(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let is_dark = cx.theme().mode == ThemeMode::Dark;
         let p = palette(is_dark);
+        let mode = self.backend.app.mode();
         let events: Vec<_> = self
             .backend
             .app
@@ -2678,38 +2786,40 @@ impl SettingsWindow {
                             })),
                     ),
             )
-            .child(
-                v_flex()
-                    .p_3()
-                    .gap_2()
-                    .rounded(px(10.0))
-                    .bg(p.panel)
-                    .border_1()
-                    .border_color(p.line)
-                    .child(
-                        div()
-                            .text_sm()
-                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                            .child("Image attachments"),
-                    )
-                    .child(
-                        Checkbox::new("include-image-paths")
-                            .checked(include_image_paths)
-                            .label("Share local file paths for dragged & dropped images")
-                            .on_click(cx.listener(|this, checked, _, cx| {
-                                if let Err(e) =
-                                    this.backend.app.set_include_image_paths(*checked)
-                                {
-                                    this.set_notice(format!("{e:#}"), true, cx);
-                                } else {
-                                    cx.notify();
-                                }
-                            })),
-                    )
-                    .child(div().text_xs().text_color(p.muted).child(
-                        "Includes the file path alongside dragged-and-dropped images so the agent can inspect metadata (EXIF, dimensions) or run local image tools inside the sandbox. Turn off to send only image pixels.",
-                    )),
-            )
+            .when(mode == AppMode::Chat, |col| {
+                col.child(
+                    v_flex()
+                        .p_3()
+                        .gap_2()
+                        .rounded(px(10.0))
+                        .bg(p.panel)
+                        .border_1()
+                        .border_color(p.line)
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                .child("Image attachments"),
+                        )
+                        .child(
+                            Checkbox::new("include-image-paths")
+                                .checked(include_image_paths)
+                                .label("Share local file paths for dragged & dropped images")
+                                .on_click(cx.listener(|this, checked, _, cx| {
+                                    if let Err(e) =
+                                        this.backend.app.set_include_image_paths(*checked)
+                                    {
+                                        this.set_notice(format!("{e:#}"), true, cx);
+                                    } else {
+                                        cx.notify();
+                                    }
+                                })),
+                        )
+                        .child(div().text_xs().text_color(p.muted).child(
+                            "Includes the file path alongside dragged-and-dropped images so the agent can inspect metadata (EXIF, dimensions) or run local image tools inside the sandbox. Turn off to send only image pixels.",
+                        )),
+                )
+            })
             .child(
                 div()
                     .text_sm()
@@ -2721,7 +2831,14 @@ impl SettingsWindow {
                     div()
                         .text_sm()
                         .text_color(p.muted)
-                        .child("No tool calls recorded yet. Calls made by OpenCode or the chat agent appear here live."),
+                        .child(match mode {
+                            AppMode::Chat => {
+                                "No tool calls recorded yet. Calls made by the chat agent appear here live."
+                            }
+                            AppMode::Server => {
+                                "No tool calls recorded yet. Calls made by external harnesses through the local API appear here live."
+                            }
+                        }),
                 )
             })
             .children(events.iter().enumerate().map(|(i, ev)| {
@@ -2780,7 +2897,6 @@ impl SettingsWindow {
             "•".repeat(api_key.len().clamp(12, 32))
         };
         let llama_ver = self.connect_info.llama_ver.clone();
-        let hf_token_set = self.connect_info.hf_token_set;
         let guides = self.backend.app.connect_guides();
         let model_alias = self
             .backend
@@ -2858,13 +2974,13 @@ impl SettingsWindow {
                 div()
                     .text_lg()
                     .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                    .child("Connect an external harness"),
+                    .child("Connect an external harness or Chat UI"),
             )
             .child(
                 div()
                     .text_xs()
                     .text_color(p.muted)
-                    .child("Agent Superviser's built-in harness (Entropy) works out of the box with under 1k tokens of prompt overhead. External harnesses (Pi, OpenCode, Codex CLI, or any OpenAI-compatible client) can connect through the guarded local API below."),
+                    .child("Connect Pi, OpenCode, Codex CLI, or any OpenAI-compatible client to your locally running models through the guarded API below."),
             )
             // OpenAI-compatible endpoint card
             .child(
@@ -3002,62 +3118,6 @@ impl SettingsWindow {
             )
             // External harness setup guides (Pi, OpenCode, Codex CLI, OpenAI-compatible)
             .children(guide_cards)
-            // Hugging Face token card
-            .child(
-                v_flex()
-                    .p_3()
-                    .gap_2()
-                    .rounded(px(10.0))
-                    .bg(p.panel)
-                    .border_1()
-                    .border_color(p.line)
-                    .child(
-                        h_flex()
-                            .justify_between()
-                            .items_center()
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                    .child("Hugging Face token (optional, for gated models)"),
-                            )
-                            .child(
-                                Tag::secondary()
-                                    .small()
-                                    .child(if hf_token_set { "Saved in Keychain" } else { "Not set" }),
-                            ),
-                    )
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .child(div().flex_1().child(Input::new(&self.hf_token_input)))
-                            .child(
-                                Button::new("save-hf-token")
-                                    .primary()
-                                    .small()
-                                    .label("Save")
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.save_hf_token(window, cx);
-                                    })),
-                            )
-                            .when(hf_token_set, |row| {
-                                row.child(
-                                    Button::new("clear-hf-token")
-                                        .small()
-                                        .label("Clear")
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            match secrets::set_hf_token(None) {
-                                                Ok(()) => {
-                                                    this.connect_info.hf_token_set = false;
-                                                    this.set_notice("Removed Hugging Face token.", false, cx);
-                                                }
-                                                Err(e) => this.set_notice(format!("{e:#}"), true, cx),
-                                            }
-                                        })),
-                                )
-                            }),
-                    ),
-            )
     }
 }
 
@@ -3065,6 +3125,20 @@ impl Render for SettingsWindow {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let is_dark = cx.theme().mode == ThemeMode::Dark;
         let p = palette(is_dark);
+        let mode = self.backend.app.mode();
+        let tabs = SettingsTab::for_mode(mode);
+        let active_tab = self.active_tab.coerce_for_mode(mode);
+        let selected_ix = tabs.iter().position(|&t| t == active_tab).unwrap_or(0);
+
+        let mut tab_bar = TabBar::new("settings-tabs")
+            .underline()
+            .selected_index(selected_ix)
+            .on_click(cx.listener(|this, ix, _, cx| {
+                this.select_tab_index(*ix, cx);
+            }));
+        for tab in tabs {
+            tab_bar = tab_bar.child(Tab::new().label(tab.label()));
+        }
 
         v_flex()
             .size_full()
@@ -3073,30 +3147,25 @@ impl Render for SettingsWindow {
             .track_focus(&self.focus_handle)
             .key_context("SettingsWindow")
             .on_action(cx.listener(|this, _: &SelectTab1, _, cx| {
-                this.set_tab(0, cx);
+                this.select_tab_index(0, cx);
             }))
             .on_action(cx.listener(|this, _: &SelectTab2, _, cx| {
-                this.set_tab(1, cx);
+                this.select_tab_index(1, cx);
             }))
             .on_action(cx.listener(|this, _: &SelectTab3, _, cx| {
-                this.set_tab(2, cx);
+                this.select_tab_index(2, cx);
             }))
             .on_action(cx.listener(|this, _: &SelectTab4, _, cx| {
-                this.set_tab(3, cx);
+                this.select_tab_index(3, cx);
             }))
             .on_action(cx.listener(|this, _: &PrevTab, _, cx| {
-                let next = if this.active_tab == 0 {
-                    3
-                } else {
-                    this.active_tab - 1
-                };
-                this.set_tab(next, cx);
+                this.cycle_tab(-1, cx);
             }))
             .on_action(cx.listener(|this, _: &NextTab, _, cx| {
-                this.set_tab((this.active_tab + 1) % 4, cx);
+                this.cycle_tab(1, cx);
             }))
             .on_action(cx.listener(|this, _: &FocusSearch, window, cx| {
-                this.active_tab = 0;
+                this.active_tab = SettingsTab::Models;
                 this.model_filter = 0;
                 this.show_all_models = true;
                 this.search_input.update(cx, |s, cx| s.focus(window, cx));
@@ -3115,6 +3184,7 @@ impl Render for SettingsWindow {
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
                 this.handle_key_down(ev, window, cx);
             }))
+            // Mode-scoped navigation tabs
             .child(
                 h_flex()
                     .flex_shrink_0()
@@ -3122,38 +3192,33 @@ impl Render for SettingsWindow {
                     .pt_2()
                     .items_center()
                     .justify_between()
+                    .gap_3()
                     .bg(p.panel)
                     .border_b_1()
                     .border_color(p.line)
-                    .child(
-                        TabBar::new("settings-tabs")
-                            .underline()
-                            .selected_index(self.active_tab)
-                            .on_click(cx.listener(|this, ix, _, cx| {
-                                this.set_tab(*ix, cx);
-                            }))
-                            .child(Tab::new().label("Models"))
-                            .child(Tab::new().label("Projects"))
-                            .child(Tab::new().label("Safety"))
-                            .child(Tab::new().label("Connect")),
-                    )
+                    .child(tab_bar)
                     .child(
                         h_flex()
+                            .flex_shrink_0()
                             .gap_2()
                             .pb_1()
-                            .child(
-                                Button::new("nav-chat")
-                                    .small()
-                                    .label("Open Chat")
-                                    .on_click(|_, _, cx| open_chat(None, cx)),
-                            )
+                            .items_center()
                             .child(
                                 Button::new("nav-setup")
                                     .ghost()
                                     .small()
                                     .label("Setup guide")
                                     .on_click(|_, _, cx| open_setup(cx)),
-                            ),
+                            )
+                            .when(mode == AppMode::Chat, |row| {
+                                row.child(
+                                    Button::new("close-settings-overlay")
+                                        .small()
+                                        .label("Done")
+                                        .tooltip("Close settings (Esc)")
+                                        .on_click(|_, _, cx| close_settings_overlay(cx)),
+                                )
+                            }),
                     ),
             )
             .when_some(self.render_download_bar(cx), |col, bar| col.child(bar))
@@ -3187,6 +3252,14 @@ impl Render for SettingsWindow {
                 )
             })
             .when(self.show_shortcuts_help, |col| {
+                let shortcuts_text = match mode {
+                    AppMode::Chat => {
+                        "Shortcuts: ⌘1–3 switch tabs · ⌃Tab / ⌘⇧[ ] cycle tabs · ⌘F search models · ⌘S / ⌘↵ save project · Esc dismiss · Tab / ⇧Tab move focus"
+                    }
+                    AppMode::Server => {
+                        "Shortcuts: ⌘1–3 switch tabs · ⌃Tab / ⌘⇧[ ] cycle tabs · ⌘F search models · Esc dismiss · Tab / ⇧Tab move focus"
+                    }
+                };
                 col.child(
                     h_flex()
                         .flex_shrink_0()
@@ -3200,11 +3273,7 @@ impl Render for SettingsWindow {
                         .border_b_1()
                         .border_color(p.accent)
                         .text_xs()
-                        .child(
-                            div().text_color(p.muted).child(
-                                "Shortcuts: ⌘1–4 switch tabs · ⌃Tab / ⌘⇧[ ] cycle tabs · ⌘F search models · ⌘S / ⌘↵ save project · Esc dismiss · Tab / ⇧Tab move focus",
-                            ),
-                        )
+                        .child(div().text_color(p.muted).child(shortcuts_text))
                         .child(
                             Button::new("close-settings-shortcuts")
                                 .ghost()
@@ -3228,11 +3297,15 @@ impl Render for SettingsWindow {
                             .track_scroll(&self.scroll_handle)
                             .size_full()
                             .overflow_y_scrollbar()
-                            .child(v_flex().w_full().p_5().child(match self.active_tab {
-                                0 => self.render_models_tab(cx).into_any_element(),
-                                1 => self.render_projects_tab(cx).into_any_element(),
-                                2 => self.render_safety_tab(cx).into_any_element(),
-                                _ => self.render_connect_tab(cx).into_any_element(),
+                            .child(v_flex().w_full().p_5().child(match active_tab {
+                                SettingsTab::Models => self.render_models_tab(cx).into_any_element(),
+                                SettingsTab::Projects => {
+                                    self.render_projects_tab(cx).into_any_element()
+                                }
+                                SettingsTab::Safety => self.render_safety_tab(cx).into_any_element(),
+                                SettingsTab::Connect => {
+                                    self.render_connect_tab(cx).into_any_element()
+                                }
                             })),
                     ),
             )
@@ -3246,4 +3319,41 @@ fn split_tokens(input: &str) -> Vec<String> {
         .filter(|s| !s.is_empty())
         .map(str::to_string)
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn settings_tabs_match_active_mode() {
+        assert_eq!(
+            SettingsTab::for_mode(AppMode::Chat),
+            &[SettingsTab::Models, SettingsTab::Projects, SettingsTab::Safety]
+        );
+        assert_eq!(
+            SettingsTab::for_mode(AppMode::Server),
+            &[SettingsTab::Models, SettingsTab::Connect, SettingsTab::Safety]
+        );
+    }
+
+    #[test]
+    fn settings_tab_coercion_across_modes() {
+        assert_eq!(
+            SettingsTab::Connect.coerce_for_mode(AppMode::Chat),
+            SettingsTab::Models
+        );
+        assert_eq!(
+            SettingsTab::Projects.coerce_for_mode(AppMode::Server),
+            SettingsTab::Connect
+        );
+        assert_eq!(
+            SettingsTab::Safety.coerce_for_mode(AppMode::Chat),
+            SettingsTab::Safety
+        );
+        assert_eq!(
+            SettingsTab::Safety.coerce_for_mode(AppMode::Server),
+            SettingsTab::Safety
+        );
+    }
 }

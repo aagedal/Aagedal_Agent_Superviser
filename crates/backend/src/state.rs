@@ -104,6 +104,33 @@ impl ReasoningLevel {
     }
 }
 
+/// Primary UI mode of Agent Superviser.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AppMode {
+    /// Integrated chat window, sandboxed projects, and local model management.
+    #[default]
+    Chat,
+    /// Standalone guarded local model server for external harnesses or Chat UIs.
+    Server,
+}
+
+impl AppMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Chat => "Chat",
+            Self::Server => "Server",
+        }
+    }
+
+    pub fn other(self) -> Self {
+        match self {
+            Self::Chat => Self::Server,
+            Self::Server => Self::Chat,
+        }
+    }
+}
+
 fn default_true() -> bool {
     true
 }
@@ -111,6 +138,12 @@ fn default_true() -> bool {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
+    /// UI mode: integrated Chat app or standalone guarded Server for external harnesses.
+    #[serde(default)]
+    pub mode: AppMode,
+    /// Whether the user has explicitly chosen Chat or Server mode on first launch (or switched modes).
+    #[serde(default)]
+    pub mode_chosen: bool,
     pub guard_port: u16,
     /// Block flagged calls (true) or only log them.
     pub block: bool,
@@ -154,6 +187,8 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
+            mode: AppMode::default(),
+            mode_chosen: false,
             guard_port: DEFAULT_GUARD_PORT,
             block: true,
             judge: false,
@@ -384,14 +419,67 @@ impl App {
         Ok(status)
     }
 
-    /// Whether to offer the setup guide: not finished or skipped, and not set up some other way
-    /// (a model that fits on this Mac and a project, from Settings).
-    pub fn needs_setup(&self) -> bool {
-        let (done, projects) = {
-            let settings = self.settings.lock().unwrap();
-            (settings.setup_done, !settings.projects.is_empty())
+    /// Current UI mode (integrated Chat or standalone Server).
+    pub fn mode(&self) -> AppMode {
+        self.settings.lock().unwrap().mode
+    }
+
+    /// Whether the user has explicitly picked Chat or Server mode yet.
+    pub fn mode_chosen(&self) -> bool {
+        self.settings.lock().unwrap().mode_chosen
+    }
+
+    /// Sets and persists the UI mode (marking mode as chosen) and notifies all open windows
+    /// and tray controllers.
+    pub fn set_mode(&self, mode: AppMode) -> anyhow::Result<()> {
+        let changed = {
+            let mut settings = self.settings.lock().unwrap();
+            let changed = settings.mode != mode || !settings.mode_chosen;
+            settings.mode = mode;
+            settings.mode_chosen = true;
+            changed
         };
-        !done && !(projects && self.installed().iter().any(|m| self.fit(&m.model).is_some()))
+        if changed {
+            self.save_settings()?;
+            self.bus.emit(AppEvent::Mode(mode));
+        }
+        Ok(())
+    }
+
+    /// Whether to offer the setup guide / first-launch mode chooser:
+    /// always shown until a mode has been explicitly chosen, or until setup is finished/skipped
+    /// or the active mode already has its prerequisites (a fitting model, plus a project in Chat mode).
+    pub fn needs_setup(&self) -> bool {
+        let (done, mode, mode_chosen, has_projects) = {
+            let settings = self.settings.lock().unwrap();
+            (
+                settings.setup_done,
+                settings.mode,
+                settings.mode_chosen,
+                !settings.projects.is_empty(),
+            )
+        };
+        let has_model = self.installed().iter().any(|m| self.fit(&m.model).is_some());
+        Self::needs_setup_for(done, mode, mode_chosen, has_model, has_projects)
+    }
+
+    fn needs_setup_for(
+        setup_done: bool,
+        mode: AppMode,
+        mode_chosen: bool,
+        has_model: bool,
+        has_projects: bool,
+    ) -> bool {
+        if !mode_chosen {
+            return true;
+        }
+        if setup_done {
+            return false;
+        }
+        match mode {
+            AppMode::Chat => !(has_model && has_projects),
+            AppMode::Server => !has_model,
+        }
     }
 
     /// Whether `model` is loaded, or on its way.
@@ -1790,5 +1878,55 @@ impl App {
     /// Synchronous shutdown helper for UI quit callbacks.
     pub fn shutdown(&self, handle: &tokio::runtime::Handle) {
         handle.block_on(self.shutdown_async());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn settings_mode_defaults_to_chat_when_missing() {
+        let settings: Settings = serde_json::from_str(r#"{"guard_port": 8787}"#).unwrap();
+        assert_eq!(settings.mode, AppMode::Chat);
+        assert!(!settings.mode_chosen);
+    }
+
+    #[test]
+    fn settings_mode_round_trips_server_and_chat() {
+        for mode in [AppMode::Chat, AppMode::Server] {
+            let settings = Settings {
+                mode,
+                mode_chosen: true,
+                ..Default::default()
+            };
+            let json = serde_json::to_string(&settings).unwrap();
+            let parsed: Settings = serde_json::from_str(&json).unwrap();
+            assert_eq!(parsed.mode, mode);
+            assert!(parsed.mode_chosen);
+        }
+    }
+
+    #[test]
+    fn needs_setup_respects_mode_requirements() {
+        // Before a mode has been explicitly chosen, always prompt on first launch.
+        assert!(App::needs_setup_for(true, AppMode::Chat, false, true, true));
+        assert!(App::needs_setup_for(true, AppMode::Server, false, true, false));
+
+        // Once mode is chosen and setup is done, never prompt again.
+        assert!(!App::needs_setup_for(true, AppMode::Chat, true, false, false));
+        assert!(!App::needs_setup_for(true, AppMode::Server, true, false, false));
+
+        // Chat mode requires both a model and a project.
+        assert!(App::needs_setup_for(false, AppMode::Chat, true, false, false));
+        assert!(App::needs_setup_for(false, AppMode::Chat, true, true, false));
+        assert!(App::needs_setup_for(false, AppMode::Chat, true, false, true));
+        assert!(!App::needs_setup_for(false, AppMode::Chat, true, true, true));
+
+        // Server mode only requires a model (no project needed).
+        assert!(App::needs_setup_for(false, AppMode::Server, true, false, false));
+        assert!(App::needs_setup_for(false, AppMode::Server, true, false, true));
+        assert!(!App::needs_setup_for(false, AppMode::Server, true, true, false));
+        assert!(!App::needs_setup_for(false, AppMode::Server, true, true, true));
     }
 }

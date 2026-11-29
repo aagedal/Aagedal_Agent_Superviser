@@ -1,36 +1,85 @@
-//! 3-step Setup Guide wired to the real `superviser-backend` runtime:
-//! pick/download a model, pick a project folder, optionally enable the judge, and start chatting.
+//! Guided Setup wired to the real `superviser-backend` runtime:
+//! choose Chat mode or Server mode, pick/download a model, pick a project folder (Chat mode only),
+//! optionally enable the judge, and start chatting or serving.
 
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Instant;
 
+use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::tag::Tag;
 use gpui_kit::component::theme::{ActiveTheme, ThemeMode};
-use gpui_kit::component::{Disableable, Sizable, h_flex, v_flex};
+use gpui_kit::component::{Disableable, Icon, Sizable, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     App, Context, FocusHandle, Focusable, InteractiveElement, IntoElement, KeyDownEvent,
     ParentElement, Render, StatefulInteractiveElement, Styled, Window, div, px,
 };
-use superviser_backend::{AppEvent, DownloadEvent, JUDGE_DOWNLOAD};
+use superviser_backend::{AppEvent, AppMode, DownloadEvent, JUDGE_DOWNLOAD};
 use superviser_core::catalog::Role;
 use superviser_core::installed;
 
 use crate::backend::Backend;
+use crate::settings::SettingsTab;
 use crate::theme::{gib, palette, whole_gib};
-use crate::windows::{AppGlobals, choose_project_folder, open_chat, open_settings};
-use crate::{Dismiss, NextStep, PrevStep, SelectStep1, SelectStep2, SelectStep3};
+use crate::windows::{
+    AppGlobals, choose_project_folder, open_chat, open_settings, switch_mode,
+};
+use crate::{Dismiss, NextStep, PrevStep, SelectStep1, SelectStep2, SelectStep3, SelectStep4};
 
-const STEPS: [&str; 3] = ["Model", "Folder", "Start"];
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SetupStep {
+    Mode,
+    Model,
+    Folder,
+    Start,
+}
+
+impl SetupStep {
+    fn for_mode(mode: AppMode) -> &'static [Self] {
+        match mode {
+            AppMode::Chat => &[Self::Mode, Self::Model, Self::Folder, Self::Start],
+            AppMode::Server => &[Self::Mode, Self::Model, Self::Start],
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Mode => "Mode",
+            Self::Model => "Model",
+            Self::Folder => "Folder",
+            Self::Start => "Start",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FinishTarget {
+    Chat,
+    ServerConnect,
+    Settings,
+}
+
+struct ModeCardSpec {
+    id: &'static str,
+    btn_id: &'static str,
+    icon: IconName,
+    mode: AppMode,
+    selected: bool,
+    first_launch: bool,
+    cta_label: &'static str,
+    title: &'static str,
+    subtitle: &'static str,
+    bullets: &'static [&'static str],
+}
 
 pub struct SetupWindow {
     backend: Arc<Backend>,
     focus_handle: FocusHandle,
-    step_focus_handles: [FocusHandle; 3],
+    step_focus_handles: [FocusHandle; 4],
     step: usize,
     chosen_model: Option<String>,
     downloads: HashMap<String, (DownloadEvent, Instant)>,
@@ -46,7 +95,12 @@ impl Focusable for SetupWindow {
 impl SetupWindow {
     pub fn new(backend: Arc<Backend>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let focus_handle = cx.focus_handle();
-        let step_focus_handles = [cx.focus_handle(), cx.focus_handle(), cx.focus_handle()];
+        let step_focus_handles = [
+            cx.focus_handle(),
+            cx.focus_handle(),
+            cx.focus_handle(),
+            cx.focus_handle(),
+        ];
         focus_handle.focus(window, cx);
 
         let mut downloads = HashMap::new();
@@ -76,6 +130,10 @@ impl SetupWindow {
                         }
                         cx.notify();
                     }
+                    AppEvent::Mode(_) => {
+                        this.clamp_step();
+                        cx.notify();
+                    }
                     AppEvent::Discovery
                     | AppEvent::Projects
                     | AppEvent::Status(_)
@@ -101,25 +159,87 @@ impl SetupWindow {
         }
     }
 
+    fn steps(&self) -> &'static [SetupStep] {
+        SetupStep::for_mode(self.backend.app.mode())
+    }
+
+    fn clamp_step(&mut self) {
+        let max = self.steps().len().saturating_sub(1);
+        if self.step > max {
+            self.step = max;
+        }
+    }
+
     fn go_to_step(&mut self, step: usize, cx: &mut Context<Self>) {
-        self.step = step.min(STEPS.len() - 1);
+        let max = self.steps().len().saturating_sub(1);
+        self.step = step.min(max);
         cx.notify();
     }
 
+    fn choose_initial_mode(
+        &mut self,
+        chosen: AppMode,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.backend.app.mode_chosen() {
+            return;
+        }
+        switch_mode(chosen, false, cx);
+
+        let (setup_done, first_project_id) = {
+            let s = self.backend.app.settings.lock().unwrap();
+            (s.setup_done, s.projects.first().map(|pr| pr.id.clone()))
+        };
+        let has_model = self.resolved_model().is_some();
+        let already_ready = setup_done
+            && match chosen {
+                AppMode::Chat => has_model && first_project_id.is_some(),
+                AppMode::Server => has_model,
+            };
+
+        if already_ready {
+            match chosen {
+                AppMode::Chat => open_chat(first_project_id, cx),
+                AppMode::Server => open_settings(Some(SettingsTab::Connect), cx),
+            }
+            window.remove_window();
+        } else {
+            window.set_window_title("Set Up Agent Superviser");
+            self.step = 1;
+            cx.notify();
+        }
+    }
+
     fn handle_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.backend.app.mode_chosen() {
+            return;
+        }
         let key = event.keystroke.key.as_str();
         let mods = &event.keystroke.modifiers;
         if key == "enter" && (mods.platform || mods.control) {
             cx.stop_propagation();
-            if self.step < 2 {
+            let steps = self.steps();
+            if self.step + 1 < steps.len() {
                 self.go_to_step(self.step + 1, cx);
             } else {
-                let projects = self.backend.app.settings.lock().unwrap().projects.clone();
-                let proj_id = projects.first().map(|pr| pr.id.clone());
+                let mode = self.backend.app.mode();
                 let model_id = self.resolved_model().map(|(id, _, _)| id);
                 let has_downloading = self.downloads.keys().any(|id| id != JUDGE_DOWNLOAD);
-                if proj_id.is_some() && (model_id.is_some() || has_downloading) {
-                    self.finish_setup("chat", proj_id, model_id, window, cx);
+                let model_ok = model_id.is_some() || has_downloading;
+                match mode {
+                    AppMode::Chat => {
+                        let projects = self.backend.app.settings.lock().unwrap().projects.clone();
+                        let proj_id = projects.first().map(|pr| pr.id.clone());
+                        if proj_id.is_some() && model_ok {
+                            self.finish_setup(FinishTarget::Chat, proj_id, model_id, window, cx);
+                        }
+                    }
+                    AppMode::Server => {
+                        if model_ok {
+                            self.finish_setup(FinishTarget::ServerConnect, None, model_id, window, cx);
+                        }
+                    }
                 }
             }
         }
@@ -141,7 +261,7 @@ impl SetupWindow {
 
     fn finish_setup(
         &self,
-        open_target: &'static str,
+        target: FinishTarget,
         project_id: Option<String>,
         model_id: Option<String>,
         window: &mut Window,
@@ -156,8 +276,8 @@ impl SetupWindow {
         }
         cx.global::<AppGlobals>().refresh_tray();
 
-        // Start loading the chosen model in the background so Chat finds it loading immediately.
-        if open_target == "chat"
+        // Start loading the chosen model in the background so Chat or Server finds it loading immediately.
+        if matches!(target, FinishTarget::Chat | FinishTarget::ServerConnect)
             && let Some(mid) = model_id
             && !self.backend.app.loading_or_loaded(&mid)
         {
@@ -170,9 +290,10 @@ impl SetupWindow {
             self.backend.spawn_load_model(mid, unload);
         }
 
-        match open_target {
-            "chat" => open_chat(project_id, cx),
-            _ => open_settings(None, cx),
+        match target {
+            FinishTarget::Chat => open_chat(project_id, cx),
+            FinishTarget::ServerConnect => open_settings(Some(SettingsTab::Connect), cx),
+            FinishTarget::Settings => open_settings(None, cx),
         }
         window.remove_window();
     }
@@ -309,6 +430,109 @@ impl SetupWindow {
             )
             .child(div().text_sm().text_color(p.muted).child(detail.to_string()))
     }
+
+    fn mode_card(
+        &self,
+        spec: ModeCardSpec,
+        p: crate::theme::Palette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let mode = spec.mode;
+        let selected = spec.selected;
+        let first_launch = spec.first_launch;
+        v_flex()
+            .id(spec.id)
+            .flex_1()
+            .min_w_0()
+            .cursor_pointer()
+            .p_5()
+            .gap_3()
+            .justify_between()
+            .rounded(px(12.0))
+            .bg(p.panel)
+            .border_2()
+            .border_color(if selected { p.accent } else { p.line })
+            .hover(move |s| {
+                if selected {
+                    s
+                } else {
+                    s.border_color(p.accent.opacity(0.65))
+                }
+            })
+            .on_click(cx.listener(move |this, _, window, cx| {
+                if first_launch {
+                    this.choose_initial_mode(mode, window, cx);
+                } else {
+                    switch_mode(mode, false, cx);
+                }
+            }))
+            .child(
+                v_flex()
+                    .gap_3()
+                    .child(
+                        h_flex()
+                            .justify_between()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                h_flex()
+                                    .gap_2()
+                                    .items_center()
+                                    .child(
+                                        h_flex()
+                                            .size(px(30.0))
+                                            .rounded(px(8.0))
+                                            .items_center()
+                                            .justify_center()
+                                            .bg(if selected {
+                                                p.accent.opacity(0.18)
+                                            } else {
+                                                p.chip
+                                            })
+                                            .text_color(if selected { p.accent } else { p.text })
+                                            .child(Icon::new(spec.icon)),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_base()
+                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                            .child(spec.title),
+                                    ),
+                            )
+                            .when(selected, |row| {
+                                row.child(Tag::primary().small().child("Active"))
+                            }),
+                    )
+                    .child(div().text_sm().text_color(p.muted).child(spec.subtitle))
+                    .child(
+                        v_flex().gap_2().children(spec.bullets.iter().map(|line| {
+                            h_flex()
+                                .gap_2()
+                                .items_start()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(if selected { p.accent } else { p.muted })
+                                        .child("•"),
+                                )
+                                .child(div().flex_1().text_xs().text_color(p.text).child(*line))
+                        })),
+                    ),
+            )
+            .when(first_launch, |card| {
+                card.child(
+                    h_flex().pt_2().child(
+                        Button::new(spec.btn_id)
+                            .primary()
+                            .w_full()
+                            .label(spec.cta_label)
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.choose_initial_mode(mode, window, cx);
+                            })),
+                    ),
+                )
+            })
+    }
 }
 
 impl Render for SetupWindow {
@@ -316,10 +540,129 @@ impl Render for SetupWindow {
         let is_dark = cx.theme().mode == ThemeMode::Dark;
         let p = palette(is_dark);
 
+        let mode_chosen = self.backend.app.mode_chosen();
+        let mode = self.backend.app.mode();
+        let steps = SetupStep::for_mode(mode);
+        let step_count = steps.len();
+        let cur_ix = self.step.min(step_count - 1);
+        let cur_step = steps[cur_ix];
+
         let installed = self.backend.app.installed();
         let ready = self.resolved_model();
-        let projects = self.backend.app.settings.lock().unwrap().projects.clone();
+        let (setup_done, projects) = {
+            let s = self.backend.app.settings.lock().unwrap();
+            (s.setup_done, s.projects.clone())
+        };
         let project = projects.first().cloned();
+        let chat_already_ready = setup_done && ready.is_some() && project.is_some();
+        let server_already_ready = setup_done && ready.is_some();
+
+        if !mode_chosen {
+            return v_flex()
+                .size_full()
+                .bg(p.bg)
+                .text_color(p.text)
+                .track_focus(&self.focus_handle)
+                .key_context("SetupWindow")
+                .on_action(cx.listener(|this, _: &Dismiss, _, cx| {
+                    if this.error.take().is_some() {
+                        cx.notify();
+                    }
+                }))
+                .child(
+                    div().flex_1().min_h_0().w_full().child(
+                        div()
+                            .id("setup-welcome-body")
+                            .size_full()
+                            .overflow_y_scrollbar()
+                            .child(
+                                v_flex()
+                                    .w_full()
+                                    .p_6()
+                                    .gap_5()
+                                    .child(
+                                        v_flex()
+                                            .gap_1p5()
+                                            .child(
+                                                div()
+                                                    .text_xl()
+                                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                    .child("Welcome to Agent Superviser"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_sm()
+                                                    .text_color(p.muted)
+                                                    .child("Choose how you want to use Agent Superviser. Both modes run local models behind the safety guard, and you can switch modes at any time."),
+                                            ),
+                                    )
+                                    .when_some(self.render_downloads_banner(cx), |col, banner| {
+                                        col.child(banner)
+                                    })
+                                    .child(
+                                        h_flex()
+                                            .gap_4()
+                                            .items_stretch()
+                                            .child(self.mode_card(
+                                                ModeCardSpec {
+                                                    id: "welcome-mode-chat",
+                                                    btn_id: "welcome-btn-chat",
+                                                    icon: IconName::Bot,
+                                                    mode: AppMode::Chat,
+                                                    selected: false,
+                                                    first_launch: true,
+                                                    cta_label: if chat_already_ready {
+                                                        "Open Chat Mode →"
+                                                    } else {
+                                                        "Continue in Chat Mode →"
+                                                    },
+                                                    title: "Chat Mode",
+                                                    subtitle: "Everything integrated into one app.",
+                                                    bullets: &[
+                                                        "Built-in Entropy coding agent and chat window",
+                                                        "Sandboxed projects with per-folder permissions",
+                                                        "Local models managed automatically behind the guard",
+                                                    ],
+                                                },
+                                                p,
+                                                cx,
+                                            ))
+                                            .child(self.mode_card(
+                                                ModeCardSpec {
+                                                    id: "welcome-mode-server",
+                                                    btn_id: "welcome-btn-server",
+                                                    icon: IconName::Globe,
+                                                    mode: AppMode::Server,
+                                                    selected: false,
+                                                    first_launch: true,
+                                                    cta_label: if server_already_ready {
+                                                        "Open Server Mode →"
+                                                    } else {
+                                                        "Continue in Server Mode →"
+                                                    },
+                                                    title: "Server Mode",
+                                                    subtitle: "Use your own harness or Chat UI.",
+                                                    bullets: &[
+                                                        "Guarded OpenAI-compatible local API",
+                                                        "Copyable configs for Pi, OpenCode, Codex CLI & more",
+                                                        "Focused server UI without chat or project management",
+                                                    ],
+                                                },
+                                                p,
+                                                cx,
+                                            )),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(p.muted)
+                                            .child("Tip: You can switch between Chat Mode and Server Mode anytime from the top bar or the menu bar icon."),
+                                    ),
+                            ),
+                    ),
+                )
+                .into_any_element();
+        }
         let offers = self
             .backend
             .app
@@ -336,25 +679,50 @@ impl Render for SetupWindow {
             .find(|(d, _)| d.id != JUDGE_DOWNLOAD)
             .map(|(d, _)| d.name.clone());
 
-        let step_colors = [
-            (p.green_1, p.on_green_1),
-            (p.green_2, p.on_green_2),
-            (p.green_3, p.on_green_3),
-        ];
+        let step_color = |i: usize, total: usize| -> (gpui_kit::Hsla, gpui_kit::Hsla) {
+            if i == 0 {
+                (p.green_1, p.on_green_1)
+            } else if i + 1 == total {
+                (p.green_3, p.on_green_3)
+            } else {
+                (p.green_2, p.on_green_2)
+            }
+        };
 
-        let notes = [
-            ready
-                .as_ref()
-                .map(|(_, name, _)| name.clone())
-                .or_else(|| downloading_model.as_ref().map(|n| format!("Downloading {n}…")))
-                .unwrap_or_else(|| "Not chosen yet".into()),
-            project
-                .as_ref()
-                .map(|pr| pr.name.clone())
-                .unwrap_or_else(|| "Not chosen yet".into()),
-            "Open the chat".into(),
-        ];
-        let done = [ready.is_some(), project.is_some(), false];
+        let model_note = ready
+            .as_ref()
+            .map(|(_, name, _)| name.clone())
+            .or_else(|| downloading_model.as_ref().map(|n| format!("Downloading {n}…")))
+            .unwrap_or_else(|| "Not chosen yet".into());
+        let folder_note = project
+            .as_ref()
+            .map(|pr| pr.name.clone())
+            .unwrap_or_else(|| "Not chosen yet".into());
+        let mode_note = match mode {
+            AppMode::Chat => "Integrated app".to_string(),
+            AppMode::Server => "Guarded API server".to_string(),
+        };
+        let start_note = match mode {
+            AppMode::Chat => "Open the chat".to_string(),
+            AppMode::Server => "Connect your UI".to_string(),
+        };
+
+        let step_note = |step: SetupStep| -> String {
+            match step {
+                SetupStep::Mode => mode_note.clone(),
+                SetupStep::Model => model_note.clone(),
+                SetupStep::Folder => folder_note.clone(),
+                SetupStep::Start => start_note.clone(),
+            }
+        };
+        let step_done = |step: SetupStep| -> bool {
+            match step {
+                SetupStep::Mode => true,
+                SetupStep::Model => ready.is_some(),
+                SetupStep::Folder => project.is_some(),
+                SetupStep::Start => false,
+            }
+        };
 
         let (judge_on, judge_fail_closed) = {
             let s = self.backend.app.settings.lock().unwrap();
@@ -374,6 +742,14 @@ impl Render for SetupWindow {
                 req + judge_mem > self.backend.app.hardware.model_budget
             });
 
+        let next_button_label = match (cur_step, mode) {
+            (SetupStep::Mode, _) => "Next: pick a model",
+            (SetupStep::Model, AppMode::Chat) => "Next: choose a folder",
+            (SetupStep::Model, AppMode::Server) => "Next: start",
+            (SetupStep::Folder, _) => "Next: start",
+            (SetupStep::Start, _) => "Done",
+        };
+
         v_flex()
             .size_full()
             .bg(p.bg)
@@ -389,11 +765,15 @@ impl Render for SetupWindow {
             .on_action(cx.listener(|this, _: &SelectStep3, _, cx| {
                 this.go_to_step(2, cx);
             }))
+            .on_action(cx.listener(|this, _: &SelectStep4, _, cx| {
+                this.go_to_step(3, cx);
+            }))
             .on_action(cx.listener(|this, _: &PrevStep, _, cx| {
                 this.go_to_step(this.step.saturating_sub(1), cx);
             }))
             .on_action(cx.listener(|this, _: &NextStep, _, cx| {
-                this.go_to_step((this.step + 1).min(STEPS.len() - 1), cx);
+                let max = this.steps().len().saturating_sub(1);
+                this.go_to_step((this.step + 1).min(max), cx);
             }))
             .on_action(cx.listener(|this, _: &Dismiss, _, cx| {
                 if this.error.take().is_some() {
@@ -429,9 +809,22 @@ impl Render for SetupWindow {
                                             Button::new("skip-setup")
                                                 .link()
                                                 .small()
-                                                .label("Skip setup and go to Advanced Settings")
+                                                .label(match mode {
+                                                    AppMode::Chat => {
+                                                        "Skip setup and go to Settings"
+                                                    }
+                                                    AppMode::Server => {
+                                                        "Skip setup and open Server Window"
+                                                    }
+                                                })
                                                 .on_click(cx.listener(|this, _, window, cx| {
-                                                    this.finish_setup("settings", None, None, window, cx);
+                                                    this.finish_setup(
+                                                        FinishTarget::Settings,
+                                                        None,
+                                                        None,
+                                                        window,
+                                                        cx,
+                                                    );
                                                 })),
                                         ),
                                 )
@@ -439,15 +832,17 @@ impl Render for SetupWindow {
                                 .when_some(self.render_downloads_banner(cx), |col, banner| {
                                     col.child(banner)
                                 })
-                                // 3 deepening-green step pills
+                                // Deepening-green step pills
                                 .child(
                                     h_flex()
                                         .gap_2()
-                                        .children(STEPS.iter().enumerate().map(|(i, label)| {
-                                            let is_current = self.step == i;
-                                            let (step_bg, step_fg) = step_colors[i];
+                                        .children(steps.iter().enumerate().map(|(i, &step_kind)| {
+                                            let is_current = cur_ix == i;
+                                            let (step_bg, step_fg) = step_color(i, step_count);
                                             let pill_focus = self.step_focus_handles[i].clone();
                                             let is_focused = pill_focus.is_focused(window);
+                                            let is_done = step_done(step_kind);
+                                            let note = step_note(step_kind);
                                             h_flex()
                                                 .id(("step-pill", i))
                                                 .track_focus(&pill_focus)
@@ -480,6 +875,7 @@ impl Render for SetupWindow {
                                                         if mods.platform || mods.control || mods.alt {
                                                             return;
                                                         }
+                                                        let count = this.steps().len();
                                                         match ev.keystroke.key.as_str() {
                                                             "enter" | "space" => {
                                                                 cx.stop_propagation();
@@ -488,7 +884,7 @@ impl Render for SetupWindow {
                                                             "left" => {
                                                                 cx.stop_propagation();
                                                                 let prev = if i == 0 {
-                                                                    STEPS.len() - 1
+                                                                    count - 1
                                                                 } else {
                                                                     i - 1
                                                                 };
@@ -498,7 +894,7 @@ impl Render for SetupWindow {
                                                             }
                                                             "right" => {
                                                                 cx.stop_propagation();
-                                                                let next = (i + 1) % STEPS.len();
+                                                                let next = (i + 1) % count;
                                                                 this.step_focus_handles[next]
                                                                     .focus(window, cx);
                                                                 this.go_to_step(next, cx);
@@ -511,7 +907,7 @@ impl Render for SetupWindow {
                                                             }
                                                             "end" => {
                                                                 cx.stop_propagation();
-                                                                let last = STEPS.len() - 1;
+                                                                let last = count - 1;
                                                                 this.step_focus_handles[last]
                                                                     .focus(window, cx);
                                                                 this.go_to_step(last, cx);
@@ -529,19 +925,19 @@ impl Render for SetupWindow {
                                                         .text_xs()
                                                         .bg(if is_current {
                                                             step_fg
-                                                        } else if done[i] {
+                                                        } else if is_done {
                                                             step_bg
                                                         } else {
                                                             p.chip
                                                         })
                                                         .text_color(if is_current {
                                                             step_bg
-                                                        } else if done[i] {
+                                                        } else if is_done {
                                                             step_fg
                                                         } else {
                                                             p.muted
                                                         })
-                                                        .child(if done[i] {
+                                                        .child(if is_done {
                                                             "✓".to_string()
                                                         } else {
                                                             (i + 1).to_string()
@@ -554,21 +950,78 @@ impl Render for SetupWindow {
                                                             div()
                                                                 .text_sm()
                                                                 .font_weight(gpui_kit::FontWeight::MEDIUM)
-                                                                .child(*label),
+                                                                .child(step_kind.label()),
                                                         )
                                                         .child(
                                                             div()
                                                                 .text_xs()
                                                                 .truncate()
                                                                 .opacity(0.8)
-                                                                .child(notes[i].clone()),
+                                                                .child(note),
                                                         ),
                                                 )
                                         })),
                                 )
                                 // Step content
-                                .child(match self.step {
-                                    0 => v_flex()
+                                .child(match cur_step {
+                                    SetupStep::Mode => v_flex()
+                                        .gap_3()
+                                        .child(
+                                            div()
+                                                .text_base()
+                                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                .child("How do you want to use Agent Superviser?"),
+                                        )
+                                        .child(div().text_sm().text_color(p.muted).child(
+                                            "Pick the workflow that fits you best. Both modes run local models behind the safety guard, and you can switch modes at any time from Settings or the menu bar.",
+                                        ))
+                                        .child(
+                                            h_flex()
+                                                .gap_3()
+                                                .items_stretch()
+                                                .child(self.mode_card(
+                                                    ModeCardSpec {
+                                                        id: "setup-mode-chat",
+                                                        btn_id: "setup-btn-chat",
+                                                        icon: IconName::Bot,
+                                                        mode: AppMode::Chat,
+                                                        selected: mode == AppMode::Chat,
+                                                        first_launch: false,
+                                                        cta_label: "Chat Mode",
+                                                        title: "Chat Mode",
+                                                        subtitle: "Everything integrated into one app.",
+                                                        bullets: &[
+                                                            "Built-in Entropy coding agent and chat window",
+                                                            "Sandboxed projects with per-folder permissions",
+                                                            "Local models managed automatically behind the guard",
+                                                        ],
+                                                    },
+                                                    p,
+                                                    cx,
+                                                ))
+                                                .child(self.mode_card(
+                                                    ModeCardSpec {
+                                                        id: "setup-mode-server",
+                                                        btn_id: "setup-btn-server",
+                                                        icon: IconName::Globe,
+                                                        mode: AppMode::Server,
+                                                        selected: mode == AppMode::Server,
+                                                        first_launch: false,
+                                                        cta_label: "Server Mode",
+                                                        title: "Server Mode",
+                                                        subtitle: "Use your own harness or Chat UI.",
+                                                        bullets: &[
+                                                            "Guarded OpenAI-compatible local API",
+                                                            "Copyable configs for Pi, OpenCode, Codex CLI & more",
+                                                            "Clean server UI focused on models, guard & connection details",
+                                                        ],
+                                                    },
+                                                    p,
+                                                    cx,
+                                                )),
+                                        )
+                                        .into_any_element(),
+                                    SetupStep::Model => v_flex()
                                         .gap_3()
                                         .child(
                                             div()
@@ -734,7 +1187,7 @@ impl Render for SetupWindow {
                                                 })
                                         }))
                                         .into_any_element(),
-                                    1 => v_flex()
+                                    SetupStep::Folder => v_flex()
                                         .gap_3()
                                         .child(
                                             div()
@@ -788,11 +1241,19 @@ impl Render for SetupWindow {
                                             ),
                                         )
                                         .into_any_element(),
-                                    _ => {
+                                    SetupStep::Start => {
                                         let proj_id = project.as_ref().map(|pr| pr.id.clone());
                                         let model_id = ready.as_ref().map(|(id, _, _)| id.clone());
-                                        let can_start = proj_id.is_some()
-                                            && (model_id.is_some() || downloading_model.is_some());
+                                        let model_ok =
+                                            model_id.is_some() || downloading_model.is_some();
+                                        let can_start = match mode {
+                                            AppMode::Chat => proj_id.is_some() && model_ok,
+                                            AppMode::Server => model_ok,
+                                        };
+                                        let guard_detail = match self.backend.app.guard_url() {
+                                            Some(url) => format!("Guarded OpenAI API at {url}"),
+                                            None => "Guard proxy ready on localhost".into(),
+                                        };
                                         v_flex()
                                             .gap_3()
                                             .child(
@@ -805,21 +1266,40 @@ impl Render for SetupWindow {
                                                 v_flex()
                                                     .gap_2()
                                                     .child(Self::checklist_row(
-                                                        done[0],
-                                                        "Model",
-                                                        &notes[0],
+                                                        true,
+                                                        "Mode",
+                                                        match mode {
+                                                            AppMode::Chat => "Chat mode (integrated app)",
+                                                            AppMode::Server => "Server mode (local guarded API)",
+                                                        },
                                                         p,
                                                     ))
                                                     .child(Self::checklist_row(
-                                                        done[1],
-                                                        "Folder",
-                                                        &notes[1],
+                                                        ready.is_some(),
+                                                        "Model",
+                                                        &model_note,
                                                         p,
                                                     ))
+                                                    .when(mode == AppMode::Chat, |col| {
+                                                        col.child(Self::checklist_row(
+                                                            project.is_some(),
+                                                            "Folder",
+                                                            &folder_note,
+                                                            p,
+                                                        ))
+                                                    })
                                                     .child(Self::checklist_row(
                                                         true,
-                                                        "Safety",
-                                                        "Guard & macOS sandbox active on every tool call",
+                                                        match mode {
+                                                            AppMode::Chat => "Safety",
+                                                            AppMode::Server => "Local API",
+                                                        },
+                                                        match mode {
+                                                            AppMode::Chat => {
+                                                                "Guard & macOS sandbox active on every tool call"
+                                                            }
+                                                            AppMode::Server => &guard_detail,
+                                                        },
                                                         p,
                                                     )),
                                             )
@@ -884,14 +1364,23 @@ impl Render for SetupWindow {
                                             })
                                             .child(
                                                 h_flex().mt_2().child(
-                                                    Button::new("start-chat")
+                                                    Button::new("start-app")
                                                         .primary()
                                                         .disabled(!can_start)
-                                                        .label("Start chatting")
+                                                        .label(match mode {
+                                                            AppMode::Chat => "Start chatting",
+                                                            AppMode::Server => "Start server",
+                                                        })
                                                         .on_click(cx.listener(
                                                             move |this, _, window, cx| {
+                                                                let target = match mode {
+                                                                    AppMode::Chat => FinishTarget::Chat,
+                                                                    AppMode::Server => {
+                                                                        FinishTarget::ServerConnect
+                                                                    }
+                                                                };
                                                                 this.finish_setup(
-                                                                    "chat",
+                                                                    target,
                                                                     proj_id.clone(),
                                                                     model_id.clone(),
                                                                     window,
@@ -920,7 +1409,7 @@ impl Render for SetupWindow {
                     .child(
                         Button::new("setup-back")
                             .label("Back")
-                            .disabled(self.step == 0)
+                            .disabled(cur_ix == 0)
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.step = this.step.saturating_sub(1);
                                 cx.notify();
@@ -929,18 +1418,16 @@ impl Render for SetupWindow {
                     .child(
                         Button::new("setup-next")
                             .primary()
-                            .label(match self.step {
-                                0 => "Next: choose a folder",
-                                1 => "Next: start",
-                                _ => "Done",
-                            })
-                            .disabled(self.step >= 2)
+                            .label(next_button_label)
+                            .disabled(cur_ix + 1 >= step_count)
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.step = (this.step + 1).min(2);
+                                let max = this.steps().len().saturating_sub(1);
+                                this.step = (this.step + 1).min(max);
                                 cx.notify();
                             })),
                     ),
             )
+            .into_any_element()
     }
 }
 

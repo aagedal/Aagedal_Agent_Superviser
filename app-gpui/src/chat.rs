@@ -43,6 +43,7 @@ use superviser_core::sandbox::Isolation;
 use entropy::Chat;
 
 use crate::backend::Backend;
+use crate::settings::SettingsTab;
 use crate::theme::palette;
 use crate::windows::{choose_project_folder, open_project_settings, open_settings, open_setup};
 use crate::{
@@ -2354,7 +2355,7 @@ impl ChatWindow {
                                                         this.show_model_popover = false;
                                                     });
                                                 }
-                                                open_settings(Some(0), cx);
+                                                open_settings(Some(SettingsTab::Models), cx);
                                             })
                                     }),
                             )
@@ -4093,7 +4094,7 @@ impl ChatWindow {
                 self.sync_selected_model();
                 cx.notify();
             }
-            AppEvent::GuardCall(_) | AppEvent::Download(_) => {}
+            AppEvent::GuardCall(_) | AppEvent::Download(_) | AppEvent::Mode(_) => {}
         }
     }
 
@@ -11153,6 +11154,75 @@ impl ChatWindow {
                     })),
             )
     }
+    /// Model, thinking, context, speculative-decoding, and unload controls rendered inside the
+    /// unified window toolbar when in Chat Mode.
+    pub fn render_toolbar_controls(&self, cx: &mut Context<Self>) -> gpui_kit::AnyElement {
+        let is_dark = cx.theme().mode == ThemeMode::Dark;
+        let p = palette(is_dark);
+        let loaded = self.backend.app.models();
+        let context_bd = self.context_breakdown();
+        let selected_is_running = self.selected_model.as_deref().is_some_and(|id| {
+            loaded
+                .iter()
+                .any(|m| m.id == id && matches!(m.state, LoadState::Running { .. }))
+        });
+        let selected_spec_badge = self.selected_model.as_deref().and_then(|id| {
+            loaded.iter().find_map(|m| {
+                if m.id == id && matches!(m.state, LoadState::Running { .. }) {
+                    m.speculative.clone()
+                } else {
+                    None
+                }
+            })
+        });
+
+        h_flex()
+            .flex_shrink_0()
+            .gap_1p5()
+            .items_center()
+            .when_some(context_bd.as_ref(), |row, bd| {
+                row.child(self.render_context_popover(
+                    bd,
+                    selected_is_running,
+                    p,
+                    is_dark,
+                    cx,
+                ))
+            })
+            .when_some(selected_spec_badge, |row, spec| {
+                row.child(
+                    Button::new("toolbar-spec-badge")
+                        .ghost()
+                        .xsmall()
+                        .icon(IconName::Zap)
+                        .tooltip(format!(
+                            "Speculative decoding active ({spec}) — speeds up edits and repeated code with identical output"
+                        )),
+                )
+            })
+            .child(self.render_model_thinking_popover(&loaded, p, cx))
+            .when(selected_is_running, |row| {
+                let mid = self.selected_model.clone();
+                let unload_tip = mid
+                    .as_deref()
+                    .map(|id| format!("Unload {} to free memory", self.model_name(id)))
+                    .unwrap_or_else(|| "Unload the running model to free memory".into());
+                row.child(
+                    Button::new("toolbar-unload")
+                        .ghost()
+                        .small()
+                        .icon(IconName::Eject)
+                        .tooltip(unload_tip)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if this.busy {
+                                this.stop_current(cx);
+                            }
+                            this.backend.spawn_unload_model(mid.clone());
+                        })),
+                )
+            })
+            .into_any_element()
+    }
 }
 
 impl Render for ChatWindow {
@@ -11186,7 +11256,6 @@ impl Render for ChatWindow {
             .usage
             .filter(|(_, size)| *size > 0)
             .map(|(used, size)| used as f64 / size as f64);
-        let context_bd = self.context_breakdown();
         let is_long_chat =
             self.active_session.is_some() && !self.busy && usage_ratio.is_some_and(|r| r >= LONG_CHAT_RATIO);
 
@@ -11207,15 +11276,6 @@ impl Render for ChatWindow {
             loaded
                 .iter()
                 .any(|m| m.id == id && matches!(m.state, LoadState::Running { .. }))
-        });
-        let selected_spec_badge = self.selected_model.as_deref().and_then(|id| {
-            loaded.iter().find_map(|m| {
-                if m.id == id && matches!(m.state, LoadState::Running { .. }) {
-                    m.speculative.clone()
-                } else {
-                    None
-                }
-            })
         });
         let selected_loading = self.selected_model.as_deref().and_then(|id| {
             loading_models.iter().find(|(mid, _, _, _)| mid == id).cloned()
@@ -12063,57 +12123,6 @@ impl Render for ChatWindow {
                                             )
                                         },
                                     ),
-                            )
-                            .child(
-                                h_flex()
-                                    .flex_shrink_0()
-                                    .gap_1p5()
-                                    .items_center()
-                                    .when_some(context_bd.as_ref(), |row, bd| {
-                                        row.child(self.render_context_popover(
-                                            bd,
-                                            selected_is_running,
-                                            p,
-                                            is_dark,
-                                            cx,
-                                        ))
-                                    })
-                                    .when_some(selected_spec_badge, |row, spec| {
-                                        row.child(
-                                            Button::new("header-spec-badge")
-                                                .ghost()
-                                                .xsmall()
-                                                .icon(IconName::Zap)
-                                                .tooltip(format!(
-                                                    "Speculative decoding active ({spec}) — speeds up edits and repeated code with identical output"
-                                                )),
-                                        )
-                                    })
-                                    .child(self.render_model_thinking_popover(&loaded, p, cx))
-                                    .when(selected_is_running, |row| {
-                                        let mid = self.selected_model.clone();
-                                        let unload_tip = mid
-                                            .as_deref()
-                                            .map(|id| {
-                                                format!("Unload {} to free memory", self.model_name(id))
-                                            })
-                                            .unwrap_or_else(|| {
-                                                "Unload the running model to free memory".into()
-                                            });
-                                        row.child(
-                                            Button::new("header-unload")
-                                                .ghost()
-                                                .small()
-                                                .icon(IconName::Eject)
-                                                .tooltip(unload_tip)
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    if this.busy {
-                                                        this.stop_current(cx);
-                                                    }
-                                                    this.backend.spawn_unload_model(mid.clone());
-                                                })),
-                                        )
-                                    }),
                             ),
                     )
                     // Git bar (Commit, Push, PR) — runs on host outside the sandbox
@@ -12399,7 +12408,7 @@ impl Render for ChatWindow {
                                         .primary()
                                         .small()
                                         .label("Models…")
-                                        .on_click(|_, _, cx| open_settings(Some(0), cx)),
+                                        .on_click(|_, _, cx| open_settings(Some(SettingsTab::Models), cx)),
                                 ),
                         )
                     })
