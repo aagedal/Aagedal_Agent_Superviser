@@ -1,9 +1,97 @@
-//! Setup instructions and ready-to-paste config snippets for external coding harnesses
-//! (Pi, OpenCode, Codex CLI, and any OpenAI-compatible client) connecting to Agent Superviser's
-//! guarded local API.
+//! Setup instructions, ready-to-paste config snippets, and one-click automatic configuration
+//! for external coding harnesses (Pi, OpenCode, Codex CLI, Claude Code, and any OpenAI/Anthropic-
+//! compatible client) connecting to Agent Superviser's guarded local API.
 
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, bail};
+use jsonc_parser::ParseOptions;
+use jsonc_parser::cst::{CstInputValue, CstObject, CstRootNode};
 use serde::Serialize;
-use serde_json::json;
+use serde_json::{Value, json};
+
+use crate::opencode;
+use crate::paths::write_private;
+
+/// External harnesses that Agent Superviser can configure automatically on disk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum AutoSetupHarness {
+    Pi,
+    OpenCode,
+    Codex,
+    ClaudeCode,
+}
+
+impl AutoSetupHarness {
+    pub const ALL: &'static [Self] = &[Self::Pi, Self::OpenCode, Self::Codex, Self::ClaudeCode];
+
+    pub fn from_guide_id(id: &str) -> Option<Self> {
+        match id {
+            "pi" => Some(Self::Pi),
+            "opencode" => Some(Self::OpenCode),
+            "codex" => Some(Self::Codex),
+            "claude-code" => Some(Self::ClaudeCode),
+            _ => None,
+        }
+    }
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Pi => "pi",
+            Self::OpenCode => "opencode",
+            Self::Codex => "codex",
+            Self::ClaudeCode => "claude-code",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Pi => "Pi",
+            Self::OpenCode => "OpenCode",
+            Self::Codex => "Codex CLI",
+            Self::ClaudeCode => "Claude Code",
+        }
+    }
+
+    /// Primary config file that [`install_harness`] creates or updates.
+    pub fn config_path(self) -> Option<PathBuf> {
+        match self {
+            Self::Pi => pi_config_dir().map(|d| d.join("models.json")),
+            Self::OpenCode => opencode::config_path(),
+            Self::Codex => codex_config_dir().map(|d| d.join("config.toml")),
+            Self::ClaudeCode => claude_config_dir().map(|d| d.join("settings.json")),
+        }
+    }
+}
+
+/// One loaded model written into an auto-configured harness.
+#[derive(Debug, Clone)]
+pub struct AutoSetupModel {
+    pub alias: String,
+    pub name: String,
+    pub context: u64,
+}
+
+/// Live server details used by [`install_harness`].
+#[derive(Debug, Clone)]
+pub struct AutoSetupParams {
+    /// Guard OpenAI-compatible base URL (ending in `/v1`).
+    pub base_url: String,
+    pub api_key: String,
+    pub api_key_file: PathBuf,
+    pub models: Vec<AutoSetupModel>,
+    pub default_model: String,
+}
+
+/// What [`install_harness`] wrote and backed up.
+#[derive(Debug, Clone, Serialize)]
+pub struct AutoSetupResult {
+    pub harness: AutoSetupHarness,
+    pub files: Vec<PathBuf>,
+    pub backups: Vec<PathBuf>,
+    pub summary: String,
+}
 
 /// One ready-to-paste setup guide shown in the Connect tab.
 #[derive(Debug, Clone, Serialize)]
@@ -14,6 +102,7 @@ pub struct HarnessGuide {
     pub file_path: &'static str,
     pub snippet: String,
     pub notes: String,
+    pub auto_setup: Option<AutoSetupHarness>,
 }
 
 /// Parameters describing the live guarded local API endpoint.
@@ -134,8 +223,9 @@ pub fn guides(params: &ConnectParams<'_>) -> Vec<HarnessGuide> {
             file_path: "~/.pi/agent/models.json",
             snippet: pi_models,
             notes: format!(
-                "Save to ~/.pi/agent/models.json, then run `pi` and pick `{model}` via /model (or set defaultProvider=\"superviser\" and defaultModel=\"{model}\" in ~/.pi/agent/settings.json).{scope_note}"
+                "Auto set up writes ~/.pi/agent/models.json and sets the default model in ~/.pi/agent/settings.json (backing up existing files first). Or save manually, then run `pi` and pick `{model}` via /model.{scope_note}"
             ),
+            auto_setup: Some(AutoSetupHarness::Pi),
         },
         HarnessGuide {
             id: "opencode",
@@ -144,8 +234,9 @@ pub fn guides(params: &ConnectParams<'_>) -> Vec<HarnessGuide> {
             file_path: "~/.config/opencode/opencode.json",
             snippet: opencode_json,
             notes: format!(
-                "Merge into ~/.config/opencode/opencode.json (or opencode.jsonc). Every tool call passes through Agent Superviser's guard.{scope_note}"
+                "Auto set up merges the `superviser` provider into ~/.config/opencode/opencode.json (or opencode.jsonc) while preserving your comments and other providers (with a .bak backup). Every tool call passes through Agent Superviser's guard.{scope_note}"
             ),
+            auto_setup: Some(AutoSetupHarness::OpenCode),
         },
         HarnessGuide {
             id: "codex",
@@ -154,18 +245,20 @@ pub fn guides(params: &ConnectParams<'_>) -> Vec<HarnessGuide> {
             file_path: "~/.codex/config.toml",
             snippet: codex_toml,
             notes: format!(
-                "Add to ~/.codex/config.toml and export SUPERVISER_API_KEY with the API key above before launching `codex`.{scope_note}"
+                "Auto set up updates ~/.codex/config.toml with a guarded `superviser` provider and Authorization header (0600 permissions, .bak backup) so `codex` works without shell exports. For manual setup, add the snippet above and export SUPERVISER_API_KEY.{scope_note}"
             ),
+            auto_setup: Some(AutoSetupHarness::Codex),
         },
         HarnessGuide {
             id: "claude-code",
             name: "Claude Code",
             subtitle: "Anthropic Messages API (/v1/messages) routed through the local guard",
-            file_path: "Shell environment",
+            file_path: "~/.claude/settings.json (or shell env)",
             snippet: claude_snippet,
             notes: format!(
-                "Works with llama.cpp models via llama-server's native Anthropic Messages endpoint. Tool calls are scanned and guarded in real time.{scope_note}"
+                "Auto set up merges ANTHROPIC_BASE_URL, ANTHROPIC_AUTH_TOKEN, and the active model into ~/.claude/settings.json (0600 permissions, .bak backup). If you were previously signed in with claude.ai, run `/logout` inside Claude Code once. Works with llama.cpp models via llama-server's native Anthropic Messages endpoint.{scope_note}"
             ),
+            auto_setup: Some(AutoSetupHarness::ClaudeCode),
         },
         HarnessGuide {
             id: "openai",
@@ -176,13 +269,502 @@ pub fn guides(params: &ConnectParams<'_>) -> Vec<HarnessGuide> {
             notes: format!(
                 "Works with any tool supporting OpenAI Chat Completions (/v1/chat/completions), Anthropic Messages (/v1/messages), and /v1/models.{scope_note}"
             ),
+            auto_setup: None,
         },
     ]
+}
+
+fn pi_config_dir() -> Option<PathBuf> {
+    if let Some(dir) = std::env::var_os("PI_CODING_AGENT_DIR").filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(dir));
+    }
+    directories::BaseDirs::new().map(|d| d.home_dir().join(".pi").join("agent"))
+}
+
+fn codex_config_dir() -> Option<PathBuf> {
+    if let Some(dir) = std::env::var_os("CODEX_HOME").filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(dir));
+    }
+    directories::BaseDirs::new().map(|d| d.home_dir().join(".codex"))
+}
+
+fn claude_config_dir() -> Option<PathBuf> {
+    if let Some(dir) = std::env::var_os("CLAUDE_CONFIG_DIR").filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(dir));
+    }
+    directories::BaseDirs::new().map(|d| d.home_dir().join(".claude"))
+}
+
+fn set_cst(object: &CstObject, key: &str, value: Value) {
+    let value = to_cst(value);
+    match object.get(key) {
+        Some(prop) => prop.set_value(value),
+        None => {
+            object.append(key, value);
+        }
+    }
+}
+
+fn to_cst(value: Value) -> CstInputValue {
+    match value {
+        Value::Null => CstInputValue::Null,
+        Value::Bool(b) => CstInputValue::Bool(b),
+        Value::Number(n) => CstInputValue::Number(n.to_string()),
+        Value::String(s) => CstInputValue::String(s),
+        Value::Array(items) => CstInputValue::Array(items.into_iter().map(to_cst).collect()),
+        Value::Object(map) => {
+            CstInputValue::Object(map.into_iter().map(|(k, v)| (k, to_cst(v))).collect())
+        }
+    }
+}
+
+fn read_or_empty(path: &Path) -> anyhow::Result<String> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => Ok(text),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+        Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
+    }
+}
+
+fn backup_path(path: &Path) -> PathBuf {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| format!("{e}.bak"))
+        .unwrap_or_else(|| "bak".into());
+    path.with_extension(ext)
+}
+
+fn write_with_backup(path: &Path, original: &str, updated: &str, private: bool) -> anyhow::Result<Option<PathBuf>> {
+    if updated == original {
+        return Ok(None);
+    }
+    let mut backup = None;
+    if !original.is_empty() {
+        let bak = backup_path(path);
+        write_private(&bak, original.as_bytes())
+            .with_context(|| format!("backing up {}", path.display()))?;
+        backup = Some(bak);
+    }
+    if private {
+        write_private(path, updated.as_bytes())
+            .with_context(|| format!("writing {}", path.display()))?;
+    } else {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(path, updated).with_context(|| format!("writing {}", path.display()))?;
+    }
+    Ok(backup)
+}
+
+/// Pure JSON/JSONC merger for Pi's `models.json`. Preserves comments and other providers.
+pub fn apply_pi_models(original: &str, params: &AutoSetupParams) -> anyhow::Result<String> {
+    let text = if original.trim().is_empty() { "{}\n" } else { original };
+    let root = CstRootNode::parse(text, &ParseOptions::default())
+        .map_err(|e| anyhow::anyhow!("parsing Pi models.json: {e}"))?;
+    let Some(config) = root.object_value() else {
+        bail!("Pi models.json is not a JSON object");
+    };
+    let models: Vec<Value> = params
+        .models
+        .iter()
+        .map(|m| {
+            let ctx = m.context.max(32_768);
+            let max_out = 16_384u64.min(ctx / 4);
+            json!({
+                "id": m.alias,
+                "name": m.name,
+                "contextWindow": ctx,
+                "maxTokens": max_out,
+            })
+        })
+        .collect();
+    let provider = json!({
+        "baseUrl": params.base_url,
+        "api": "openai-completions",
+        "apiKey": params.api_key,
+        "models": models,
+    });
+    let providers = config.object_value_or_set("providers");
+    set_cst(&providers, opencode::PROVIDER_ID, provider);
+    Ok(root.to_string())
+}
+
+/// Pure JSON/JSONC merger for Pi's `settings.json`. Preserves comments and other settings.
+pub fn apply_pi_settings(original: &str, default_model: &str) -> anyhow::Result<String> {
+    let text = if original.trim().is_empty() { "{}\n" } else { original };
+    let root = CstRootNode::parse(text, &ParseOptions::default())
+        .map_err(|e| anyhow::anyhow!("parsing Pi settings.json: {e}"))?;
+    let Some(config) = root.object_value() else {
+        bail!("Pi settings.json is not a JSON object");
+    };
+    set_cst(&config, "defaultProvider", Value::String(opencode::PROVIDER_ID.into()));
+    set_cst(&config, "defaultModel", Value::String(default_model.into()));
+    Ok(root.to_string())
+}
+
+fn toml_escape(s: &str) -> String {
+    s.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+fn toml_table_header(trimmed: &str) -> Option<&str> {
+    if !trimmed.starts_with('[') {
+        return None;
+    }
+    let without_comment = trimmed.split('#').next().unwrap_or(trimmed).trim();
+    if without_comment.starts_with('[') && without_comment.ends_with(']') {
+        Some(without_comment)
+    } else {
+        None
+    }
+}
+
+fn is_toml_table_header(trimmed: &str) -> bool {
+    toml_table_header(trimmed).is_some()
+}
+
+fn toml_assignment_key(trimmed: &str) -> Option<&str> {
+    if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with('[') {
+        return None;
+    }
+    let (lhs, _) = trimmed.split_once('=')?;
+    Some(lhs.trim())
+}
+
+/// Pure TOML merger for Codex CLI's `config.toml`. Preserves comments, other top-level keys,
+/// and all other `[sections]`, while setting `model_provider`, `model`, and `[model_providers.superviser]`.
+pub fn apply_codex_config(original: &str, params: &AutoSetupParams) -> String {
+    let provider_line = format!("model_provider = \"{}\"", opencode::PROVIDER_ID);
+    let model_line = format!("model = \"{}\"", toml_escape(&params.default_model));
+    let section_lines = vec![
+        format!("[model_providers.{}]", opencode::PROVIDER_ID),
+        "name = \"Agent Superviser (local, guarded)\"".to_string(),
+        format!("base_url = \"{}\"", toml_escape(&params.base_url)),
+        format!(
+            "http_headers = {{ \"Authorization\" = \"Bearer {}\" }}",
+            toml_escape(&params.api_key)
+        ),
+        "wire_api = \"chat\"".to_string(),
+    ];
+
+    let lines: Vec<&str> = if original.is_empty() {
+        Vec::new()
+    } else {
+        original.lines().collect()
+    };
+
+    // Split into top-level lines (before first `[table]`) and table sections.
+    let first_table = lines
+        .iter()
+        .position(|l| is_toml_table_header(l.trim()))
+        .unwrap_or(lines.len());
+
+    let mut top: Vec<String> = Vec::new();
+    let mut saw_provider = false;
+    let mut saw_model = false;
+    for &line in &lines[..first_table] {
+        match toml_assignment_key(line.trim()) {
+            Some("model_provider") => {
+                if !saw_provider {
+                    top.push(provider_line.clone());
+                    saw_provider = true;
+                }
+            }
+            Some("model") => {
+                if !saw_model {
+                    top.push(model_line.clone());
+                    saw_model = true;
+                }
+            }
+            _ => top.push(line.to_string()),
+        }
+    }
+    // Insert missing top-level keys right before trailing blank lines of the top section.
+    let mut insert_at = top.len();
+    while insert_at > 0 && top[insert_at - 1].trim().is_empty() {
+        insert_at -= 1;
+    }
+    if !saw_model {
+        top.insert(insert_at, model_line);
+    }
+    if !saw_provider {
+        top.insert(insert_at, provider_line);
+    }
+
+    // Walk remaining lines, replacing any existing `[model_providers.superviser]` section.
+    let target_header = format!("[model_providers.{}]", opencode::PROVIDER_ID);
+    let mut rest: Vec<String> = Vec::new();
+    let mut replaced_section = false;
+    let mut i = first_table;
+    while i < lines.len() {
+        let trimmed = lines[i].trim();
+        if toml_table_header(trimmed) == Some(target_header.as_str()) {
+            // Skip all lines until the next table header.
+            i += 1;
+            while i < lines.len() && !is_toml_table_header(lines[i].trim()) {
+                i += 1;
+            }
+            if !replaced_section {
+                rest.extend(section_lines.clone());
+                if i < lines.len() {
+                    rest.push(String::new());
+                }
+                replaced_section = true;
+            }
+        } else {
+            rest.push(lines[i].to_string());
+            i += 1;
+        }
+    }
+
+    let mut out = top;
+    if !rest.is_empty() {
+        if out.last().is_some_and(|l| !l.trim().is_empty()) {
+            out.push(String::new());
+        }
+        out.extend(rest);
+    }
+    if !replaced_section {
+        while out.last().is_some_and(|l| l.trim().is_empty()) {
+            out.pop();
+        }
+        if !out.is_empty() {
+            out.push(String::new());
+        }
+        out.extend(section_lines);
+    }
+
+    let mut rendered = out.join("\n");
+    rendered.push('\n');
+    rendered
+}
+
+/// Pure JSON/JSONC merger for Claude Code's `settings.json`. Preserves permissions and other `env` keys.
+pub fn apply_claude_settings(original: &str, params: &AutoSetupParams) -> anyhow::Result<String> {
+    let text = if original.trim().is_empty() { "{}\n" } else { original };
+    let root = CstRootNode::parse(text, &ParseOptions::default())
+        .map_err(|e| anyhow::anyhow!("parsing Claude Code settings.json: {e}"))?;
+    let Some(config) = root.object_value() else {
+        bail!("Claude Code settings.json is not a JSON object");
+    };
+    let anthropic_base = params
+        .base_url
+        .strip_suffix("/v1")
+        .unwrap_or(&params.base_url)
+        .trim_end_matches('/');
+    let env = config.object_value_or_set("env");
+    set_cst(&env, "ANTHROPIC_BASE_URL", Value::String(anthropic_base.into()));
+    set_cst(&env, "ANTHROPIC_AUTH_TOKEN", Value::String(params.api_key.clone()));
+    set_cst(&env, "ANTHROPIC_API_KEY", Value::String(params.api_key.clone()));
+    set_cst(&env, "ANTHROPIC_MODEL", Value::String(params.default_model.clone()));
+    set_cst(
+        &env,
+        "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC",
+        Value::String("1".into()),
+    );
+    set_cst(&config, "model", Value::String(params.default_model.clone()));
+    Ok(root.to_string())
+}
+
+/// Automatically writes/merges Agent Superviser's guarded configuration into `harness`'s
+/// standard config file(s), creating `.bak` backups of any existing files first.
+pub fn install_harness(
+    harness: AutoSetupHarness,
+    params: &AutoSetupParams,
+) -> anyhow::Result<AutoSetupResult> {
+    match harness {
+        AutoSetupHarness::Pi => {
+            let dir = pi_config_dir().context("no home directory")?;
+            install_pi_in(&dir, params)
+        }
+        AutoSetupHarness::OpenCode => {
+            let setup = opencode::Setup {
+                base_url: params.base_url.clone(),
+                api_key_file: params.api_key_file.clone(),
+                models: params
+                    .models
+                    .iter()
+                    .map(|m| opencode::SetupModel {
+                        alias: m.alias.clone(),
+                        name: m.name.clone(),
+                        context: m.context,
+                    })
+                    .collect(),
+                default_model: Some(params.default_model.clone()),
+            };
+            let installed = opencode::install(&setup)?;
+            let count = params.models.len();
+            let mut summary = format!(
+                "Configured OpenCode with {count} model{} (default: {}) in {}. Models load automatically on demand.",
+                if count == 1 { "" } else { "s" },
+                params.default_model,
+                installed.path.display()
+            );
+            if let Some(bak) = &installed.backup {
+                summary.push_str(&format!(" Backed up previous config to {}.", bak.display()));
+            }
+            if installed.restarted_service {
+                summary.push_str(" Restarted the OpenCode service.");
+            }
+            Ok(AutoSetupResult {
+                harness,
+                files: vec![installed.path],
+                backups: installed.backup.into_iter().collect(),
+                summary,
+            })
+        }
+        AutoSetupHarness::Codex => {
+            let dir = codex_config_dir().context("no home directory")?;
+            install_codex_in(&dir, params)
+        }
+        AutoSetupHarness::ClaudeCode => {
+            let dir = claude_config_dir().context("no home directory")?;
+            install_claude_in(&dir, params)
+        }
+    }
+}
+
+fn install_pi_in(dir: &Path, params: &AutoSetupParams) -> anyhow::Result<AutoSetupResult> {
+    let models_path = dir.join("models.json");
+    let settings_path = dir.join("settings.json");
+    let orig_models = read_or_empty(&models_path)?;
+    let orig_settings = read_or_empty(&settings_path)?;
+    let new_models = apply_pi_models(&orig_models, params)?;
+    let new_settings = apply_pi_settings(&orig_settings, &params.default_model)?;
+
+    let mut backups = Vec::new();
+    if let Some(b) = write_with_backup(&models_path, &orig_models, &new_models, true)? {
+        backups.push(b);
+    }
+    if let Some(b) = write_with_backup(&settings_path, &orig_settings, &new_settings, false)? {
+        backups.push(b);
+    }
+    let count = params.models.len();
+    let mut summary = format!(
+        "Configured Pi with {count} model{} (default: {}) in {} and {}. Models load automatically on demand when picked via `/model`.",
+        if count == 1 { "" } else { "s" },
+        params.default_model,
+        models_path.display(),
+        settings_path.display(),
+    );
+    if !backups.is_empty() {
+        summary.push_str(" Saved .bak backup(s) first.");
+    }
+    Ok(AutoSetupResult {
+        harness: AutoSetupHarness::Pi,
+        files: vec![models_path, settings_path],
+        backups,
+        summary,
+    })
+}
+
+fn install_codex_in(dir: &Path, params: &AutoSetupParams) -> anyhow::Result<AutoSetupResult> {
+    let path = dir.join("config.toml");
+    let orig = read_or_empty(&path)?;
+    let updated = apply_codex_config(&orig, params);
+    let backup = write_with_backup(&path, &orig, &updated, true)?;
+    let mut summary = format!(
+        "Configured Codex CLI in {} (default: {}). Any installed model loads automatically on demand (or pass `codex -m <alias>`).",
+        path.display(),
+        params.default_model
+    );
+    if let Some(bak) = &backup {
+        summary.push_str(&format!(" Backed up previous config to {}.", bak.display()));
+    }
+    Ok(AutoSetupResult {
+        harness: AutoSetupHarness::Codex,
+        files: vec![path],
+        backups: backup.into_iter().collect(),
+        summary,
+    })
+}
+
+fn install_claude_in(dir: &Path, params: &AutoSetupParams) -> anyhow::Result<AutoSetupResult> {
+    let path = dir.join("settings.json");
+    let orig = read_or_empty(&path)?;
+    let updated = apply_claude_settings(&orig, params)?;
+    let backup = write_with_backup(&path, &orig, &updated, true)?;
+    let mut summary = format!(
+        "Configured Claude Code in {} (default: {}). Requested models load automatically on demand (use `/logout` once if previously signed in to claude.ai).",
+        path.display(),
+        params.default_model
+    );
+    if let Some(bak) = &backup {
+        summary.push_str(&format!(" Backed up previous config to {}.", bak.display()));
+    }
+    Ok(AutoSetupResult {
+        harness: AutoSetupHarness::ClaudeCode,
+        files: vec![path],
+        backups: backup.into_iter().collect(),
+        summary,
+    })
+}
+
+/// Best-effort check whether `harness`'s config file already points at Agent Superviser.
+pub fn is_configured(harness: AutoSetupHarness) -> bool {
+    let Some(path) = harness.config_path() else {
+        return false;
+    };
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return false;
+    };
+    match harness {
+        AutoSetupHarness::Pi => {
+            jsonc_parser::parse_to_serde_value::<Value>(&text, &ParseOptions::default())
+                .ok()
+                .and_then(|v| v.get("providers")?.get(opencode::PROVIDER_ID).cloned())
+                .is_some()
+        }
+        AutoSetupHarness::OpenCode => {
+            jsonc_parser::parse_to_serde_value::<Value>(&text, &ParseOptions::default())
+                .ok()
+                .is_some_and(|v| {
+                    v.get("provider").and_then(|p| p.get(opencode::PROVIDER_ID)).is_some()
+                        || v.get("providers").and_then(|p| p.get(opencode::PROVIDER_ID)).is_some()
+                })
+        }
+        AutoSetupHarness::Codex => {
+            let target = format!("[model_providers.{}]", opencode::PROVIDER_ID);
+            text.lines()
+                .any(|l| toml_table_header(l.trim()) == Some(target.as_str()))
+        }
+        AutoSetupHarness::ClaudeCode => {
+            jsonc_parser::parse_to_serde_value::<Value>(&text, &ParseOptions::default())
+                .ok()
+                .and_then(|v| {
+                    let env = v.get("env")?;
+                    let base = env.get("ANTHROPIC_BASE_URL")?.as_str()?;
+                    let has_key = env.get("ANTHROPIC_AUTH_TOKEN").is_some()
+                        || env.get("ANTHROPIC_API_KEY").is_some();
+                    Some(
+                        has_key
+                            && (base.starts_with("http://127.0.0.1")
+                                || base.starts_with("http://localhost")),
+                    )
+                })
+                .unwrap_or(false)
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn sample_params() -> AutoSetupParams {
+        AutoSetupParams {
+            base_url: "http://127.0.0.1:8787/v1".into(),
+            api_key: "sk-local-secret".into(),
+            api_key_file: PathBuf::from("/tmp/key"),
+            models: vec![AutoSetupModel {
+                alias: "qwen3-27b".into(),
+                name: "Qwen3.8 27B".into(),
+                context: 65_536,
+            }],
+            default_model: "qwen3-27b".into(),
+        }
+    }
 
     #[test]
     fn generates_guides_for_pi_opencode_codex_claude_and_openai() {
@@ -196,6 +778,11 @@ mod tests {
         });
         let ids: Vec<&str> = list.iter().map(|g| g.id).collect();
         assert_eq!(ids, ["pi", "opencode", "codex", "claude-code", "openai"]);
+        assert_eq!(list[0].auto_setup, Some(AutoSetupHarness::Pi));
+        assert_eq!(list[1].auto_setup, Some(AutoSetupHarness::OpenCode));
+        assert_eq!(list[2].auto_setup, Some(AutoSetupHarness::Codex));
+        assert_eq!(list[3].auto_setup, Some(AutoSetupHarness::ClaudeCode));
+        assert_eq!(list[4].auto_setup, None);
         assert!(list[0].snippet.contains("\"baseUrl\": \"http://127.0.0.1:8787/v1\""));
         assert!(list[0].snippet.contains("\"qwen3-27b\""));
         assert!(list[1].snippet.contains("\"superviser/qwen3-27b\""));
@@ -217,5 +804,103 @@ mod tests {
         assert!(list[0].snippet.contains("\"baseUrl\": \"http://127.0.0.1:8787/projects/ab12/v1\""));
         assert!(list[3].snippet.contains("ANTHROPIC_BASE_URL=\"http://127.0.0.1:8787/projects/ab12\""));
         assert!(list.iter().all(|g| g.notes.contains("my-site")));
+    }
+
+    #[test]
+    fn pi_auto_setup_preserves_existing_providers_and_settings() {
+        let existing_models = r#"{
+  // User comment
+  "providers": {
+    "other": { "baseUrl": "https://example.com/v1" }
+  }
+}"#;
+        let updated_models = apply_pi_models(existing_models, &sample_params()).unwrap();
+        assert!(updated_models.contains("// User comment"));
+        assert!(updated_models.contains("\"other\""));
+        assert!(updated_models.contains("\"superviser\""));
+        assert!(updated_models.contains("\"qwen3-27b\""));
+
+        let existing_settings = r#"{ "theme": "dark" }"#;
+        let updated_settings = apply_pi_settings(existing_settings, "qwen3-27b").unwrap();
+        let parsed: Value = serde_json::from_str(&updated_settings).unwrap();
+        assert_eq!(parsed["theme"], "dark");
+        assert_eq!(parsed["defaultProvider"], "superviser");
+        assert_eq!(parsed["defaultModel"], "qwen3-27b");
+    }
+
+    #[test]
+    fn codex_auto_setup_merges_and_updates_without_clobbering_other_sections() {
+        let existing = "\
+# My Codex config
+approval_policy = \"on-request\"
+model_provider = \"openai\"
+model = \"gpt-5\"
+
+[model_providers.custom]
+name = \"Custom\"
+base_url = \"https://example.com/v1\"
+
+[model_providers.superviser] # old local entry
+name = \"Old\"
+base_url = \"http://127.0.0.1:9999/v1\"
+env_key = \"OLD_KEY\"
+
+[mcp_servers.docs] # keep me
+command = \"npx\"
+";
+        let updated = apply_codex_config(existing, &sample_params());
+        assert!(updated.contains("# My Codex config"));
+        assert!(updated.contains("approval_policy = \"on-request\""));
+        assert!(updated.contains("model_provider = \"superviser\""));
+        assert!(updated.contains("model = \"qwen3-27b\""));
+        assert!(updated.contains("[model_providers.custom]"));
+        assert!(updated.contains("[mcp_servers.docs]"));
+        assert!(updated.contains("base_url = \"http://127.0.0.1:8787/v1\""));
+        assert!(updated.contains("Bearer sk-local-secret"));
+        assert!(!updated.contains("OLD_KEY"));
+        assert_eq!(updated.matches("[model_providers.superviser]").count(), 1);
+    }
+
+    #[test]
+    fn claude_auto_setup_preserves_existing_permissions_and_env() {
+        let existing = r#"{
+  "permissions": { "allow": ["Read"] },
+  "env": {
+    "CUSTOM_VAR": "keep-me"
+  }
+}"#;
+        let updated = apply_claude_settings(existing, &sample_params()).unwrap();
+        let parsed: Value = serde_json::from_str(&updated).unwrap();
+        assert_eq!(parsed["permissions"]["allow"][0], "Read");
+        assert_eq!(parsed["env"]["CUSTOM_VAR"], "keep-me");
+        assert_eq!(parsed["env"]["ANTHROPIC_BASE_URL"], "http://127.0.0.1:8787");
+        assert_eq!(parsed["env"]["ANTHROPIC_AUTH_TOKEN"], "sk-local-secret");
+        assert_eq!(parsed["env"]["ANTHROPIC_MODEL"], "qwen3-27b");
+        assert_eq!(parsed["model"], "qwen3-27b");
+    }
+
+    #[test]
+    fn install_helpers_create_backups_and_write_files() {
+        let root = std::env::temp_dir().join(format!("superviser-connect-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let pi_dir = root.join("pi");
+        std::fs::create_dir_all(&pi_dir).unwrap();
+        std::fs::write(pi_dir.join("models.json"), r#"{"providers":{}}"#).unwrap();
+
+        let pi_res = install_pi_in(&pi_dir, &sample_params()).unwrap();
+        assert_eq!(pi_res.files.len(), 2);
+        assert_eq!(pi_res.backups.len(), 1);
+        assert!(pi_dir.join("models.json.bak").exists());
+
+        let codex_dir = root.join("codex");
+        let codex_res = install_codex_in(&codex_dir, &sample_params()).unwrap();
+        assert!(codex_res.files[0].exists());
+        assert!(codex_res.backups.is_empty());
+
+        let claude_dir = root.join("claude");
+        let claude_res = install_claude_in(&claude_dir, &sample_params()).unwrap();
+        assert!(claude_res.files[0].exists());
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

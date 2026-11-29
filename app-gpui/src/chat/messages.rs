@@ -1718,34 +1718,95 @@ impl ChatWindow {
                             .child(format_guard_note(note))
                     }))
                     .when(show_actions, |col| {
+                        let copy_tip: SharedString = if copied {
+                            "Copied reply markdown".into()
+                        } else {
+                            "Copy reply markdown".into()
+                        };
                         col.child(
                             h_flex()
-                                .gap_1()
+                                .mt_0p5()
+                                .gap_1p5()
                                 .items_center()
                                 .child(
-                                    Button::new(("copy-msg", block_id))
-                                        .ghost()
-                                        .xsmall()
-                                        .label(if copied { "Copied" } else { "Copy" })
-                                        .tooltip("Copy reply markdown")
+                                    div()
+                                        .id(("copy-msg", block_id))
+                                        .size(px(26.0))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .rounded(px(6.0))
+                                        .cursor_pointer()
+                                        .border_1()
+                                        .bg(if copied {
+                                            p.good.opacity(0.12)
+                                        } else {
+                                            p.panel
+                                        })
+                                        .border_color(if copied {
+                                            p.good.opacity(0.55)
+                                        } else {
+                                            p.line
+                                        })
+                                        .text_color(if copied { p.good } else { p.muted })
+                                        .hover(move |s| {
+                                            if copied {
+                                                s.bg(p.good.opacity(0.18))
+                                                    .border_color(p.good.opacity(0.75))
+                                            } else {
+                                                s.bg(p.chip)
+                                                    .border_color(p.accent.opacity(0.65))
+                                                    .text_color(p.text)
+                                            }
+                                        })
+                                        .active(move |s| s.bg(p.accent.opacity(0.18)))
+                                        .tooltip(move |window, cx| {
+                                            Tooltip::new(copy_tip.clone()).build(window, cx)
+                                        })
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             cx.write_to_clipboard(ClipboardItem::new_string(
                                                 copy_text.clone(),
                                             ));
                                             this.copied_block = Some(block_id);
                                             cx.notify();
-                                        })),
+                                        }))
+                                        .child(
+                                            Icon::new(if copied {
+                                                IconName::Check
+                                            } else {
+                                                IconName::Copy
+                                            })
+                                            .size(px(13.0)),
+                                        ),
                                 )
                                 .when_some(fork_keep, |row, keep| {
                                     row.child(
-                                        Button::new(("fork-msg", block_id))
-                                            .ghost()
-                                            .xsmall()
-                                            .label("Branch")
-                                            .tooltip("Fork a new chat starting from this reply")
+                                        div()
+                                            .id(("fork-msg", block_id))
+                                            .size(px(26.0))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .rounded(px(6.0))
+                                            .cursor_pointer()
+                                            .border_1()
+                                            .bg(p.panel)
+                                            .border_color(p.line)
+                                            .text_color(p.muted)
+                                            .hover(move |s| {
+                                                s.bg(p.chip)
+                                                    .border_color(p.accent.opacity(0.65))
+                                                    .text_color(p.text)
+                                            })
+                                            .active(move |s| s.bg(p.accent.opacity(0.18)))
+                                            .tooltip(|window, cx| {
+                                                Tooltip::new("Branch a new chat from this reply")
+                                                    .build(window, cx)
+                                            })
                                             .on_click(cx.listener(move |this, _, window, cx| {
                                                 this.fork_at(keep, window, cx);
-                                            })),
+                                            }))
+                                            .child(Icon::new(IconName::GitBranch).size(px(13.0))),
                                     )
                                 }),
                         )

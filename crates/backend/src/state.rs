@@ -350,6 +350,8 @@ pub struct App {
     last_activity: Mutex<HashMap<String, Instant>>,
     /// Active in-flight guard requests per running model id.
     active_calls: Mutex<HashMap<String, usize>>,
+    /// Serializes on-demand model loads triggered by incoming external harness requests.
+    on_demand_load_lock: tokio::sync::Mutex<()>,
     next_load_id: AtomicU64,
     /// PIDs of model servers currently starting (`wait_ready`), so quit can stop them too.
     loading_pids: Mutex<HashMap<u64, u32>>,
@@ -410,6 +412,7 @@ impl App {
             models: Mutex::new(Vec::new()),
             last_activity: Mutex::new(HashMap::new()),
             active_calls: Mutex::new(HashMap::new()),
+            on_demand_load_lock: tokio::sync::Mutex::new(()),
             next_load_id: AtomicU64::new(1),
             loading_pids: Mutex::new(HashMap::new()),
             judge_server: tokio::sync::Mutex::new(None),
@@ -534,6 +537,7 @@ impl App {
         };
         tracing::info!("found {} models from other apps", discovery.models.len());
         *self.discovery.lock().unwrap() = discovery;
+        self.sync_available_models();
     }
 
     /// Rescans other apps' caches and notifies subscribers.
@@ -726,6 +730,7 @@ impl App {
             ..Default::default()
         };
         let call_app = Arc::downgrade(self);
+        let load_app = Arc::downgrade(self);
         let options = ProxyOptions {
             api_key: Some(secrets::local_api_key(&self.paths)?),
             upstream_api_key: Some(secrets::upstream_api_key(&self.paths)?),
@@ -742,6 +747,16 @@ impl App {
                     _awake: AwakeAfter(Some(Awake::hold())),
                 })
             })),
+            // Load any compatible installed model on demand when a harness requests it.
+            on_load_model: Some(Arc::new(move |requested_model| {
+                let load_app = load_app.clone();
+                Box::pin(async move {
+                    let Some(app) = load_app.upgrade() else {
+                        return Err("Agent Superviser is shutting down".into());
+                    };
+                    app.ensure_model_loaded(requested_model).await
+                })
+            })),
         };
         let server = GuardServer::start(listener, config, options).await?;
         tracing::info!("guard listening on {}", server.addr);
@@ -752,6 +767,7 @@ impl App {
         }
         *self.guard.lock().unwrap() = Some(server);
         self.sync_projects();
+        self.sync_available_models();
         Ok(())
     }
 
@@ -842,7 +858,10 @@ impl App {
             app.downloads.lock().unwrap().remove(&task_id);
             app.active_downloads.lock().unwrap().remove(&task_id);
             let (finished, error) = match result {
-                Ok(_) => (true, None),
+                Ok(_) => {
+                    app.sync_available_models();
+                    (true, None)
+                }
                 Err(e) => (false, Some(format!("{e:#}"))),
             };
             app.bus.emit(AppEvent::Download(DownloadEvent {
@@ -906,7 +925,10 @@ impl App {
             app.downloads.lock().unwrap().remove(JUDGE_DOWNLOAD);
             app.active_downloads.lock().unwrap().remove(JUDGE_DOWNLOAD);
             let (finished, error) = match result {
-                Ok(_) => (true, None),
+                Ok(_) => {
+                    app.sync_available_models();
+                    (true, None)
+                }
                 Err(e) => (false, Some(format!("{e:#}"))),
             };
             app.bus.emit(AppEvent::Download(DownloadEvent {
@@ -967,6 +989,7 @@ impl App {
         }
         self.conversations.forget(id);
         installed::remove(&self.paths, id)?;
+        self.sync_available_models();
         self.bus.emit(AppEvent::Discovery);
         Ok(())
     }
@@ -1822,7 +1845,169 @@ impl App {
         if let Some(guard) = self.guard.lock().unwrap().as_ref() {
             guard.set_upstream_targets(by_alias, default);
         }
+        self.sync_available_models();
         self.sync_reasoning();
+    }
+
+    /// Publishes every compatible installed model alias to the guard so `GET /v1/models`
+    /// advertises all models harnesses can request (including unloaded ones loaded on demand).
+    pub fn sync_available_models(&self) {
+        let mut aliases = Vec::new();
+        for (m, _) in self.connect_models() {
+            if !aliases.contains(&m.alias) {
+                aliases.push(m.alias);
+            }
+        }
+        if let Some(guard) = self.guard.lock().unwrap().as_ref() {
+            guard.set_available_models(aliases);
+        }
+    }
+
+    async fn running_target_for(&self, id: &str) -> Option<UpstreamTarget> {
+        let running = self.running.lock().await;
+        running.get(id).map(|r| {
+            UpstreamTarget::with_model_override(
+                r.server.base_url(),
+                r.server.upstream_model_override().map(str::to_string),
+            )
+        })
+    }
+
+    async fn running_target_matching(&self, requested: Option<&str>) -> Option<UpstreamTarget> {
+        let models = self.models();
+        let running = |m: &&LoadedModel| matches!(m.state, LoadState::Running { .. });
+        let matched = match requested {
+            Some(req) => models
+                .iter()
+                .find(|m| running(m) && (m.alias == req || m.id == req))
+                .or_else(|| {
+                    models
+                        .iter()
+                        .find(|m| running(m) && m.alias.eq_ignore_ascii_case(req))
+                }),
+            None => models.iter().find(running),
+        }?;
+        self.running_target_for(&matched.id).await
+    }
+
+    /// Ensures the requested model (by alias or id, or the default compatible model if omitted)
+    /// is loaded and ready to serve a guard request, unloading idle models if memory is needed.
+    pub async fn ensure_model_loaded(&self, requested: Option<String>) -> Result<UpstreamTarget, String> {
+        // Fast path: already running.
+        if let Some(target) = self.running_target_matching(requested.as_deref()).await {
+            return Ok(target);
+        }
+
+        let _load_guard = self.on_demand_load_lock.lock().await;
+
+        // Re-check after acquiring lock in case a concurrent request just finished loading it.
+        if let Some(target) = self.running_target_matching(requested.as_deref()).await {
+            return Ok(target);
+        }
+
+        let available = self.connect_models();
+        let resolved = match requested.as_deref() {
+            Some(req) => available
+                .iter()
+                .find(|(m, _)| m.alias == req || m.id == req)
+                .or_else(|| available.iter().find(|(m, _)| m.alias.eq_ignore_ascii_case(req)))
+                .map(|(m, _)| m.clone()),
+            None => available.first().map(|(m, _)| m.clone()),
+        };
+
+        let target_model = match resolved {
+            Some(m) => m,
+            None => {
+                // Unknown model name (e.g. a harness sending a hardcoded model id): fall back to
+                // the currently running default model if one exists, otherwise load the primary
+                // compatible installed model.
+                if let Some(default_running) = self.running_target_matching(None).await {
+                    return Ok(default_running);
+                }
+                if let Some((primary, _)) = available.first() {
+                    if let Some(req) = requested.as_deref() {
+                        tracing::info!(
+                            "guard: requested model `{req}` is not installed; loading default `{}` on demand",
+                            primary.alias
+                        );
+                    }
+                    primary.clone()
+                } else {
+                    return Err(
+                        "No compatible models are installed in Agent Superviser. Download a model first."
+                            .into(),
+                    );
+                }
+            }
+        };
+
+        // If the UI or another path already started loading this exact model, wait for it.
+        let is_already_loading = self
+            .models()
+            .iter()
+            .any(|m| m.id == target_model.id && matches!(m.state, LoadState::Loading { .. }));
+        if is_already_loading {
+            let mut rx = self.bus.subscribe();
+            loop {
+                if let Some(target) = self.running_target_for(&target_model.id).await {
+                    return Ok(target);
+                }
+                let state = self
+                    .models()
+                    .into_iter()
+                    .find(|m| m.id == target_model.id)
+                    .map(|m| m.state);
+                match state {
+                    Some(LoadState::Running { .. }) => {
+                        if let Some(target) = self.running_target_for(&target_model.id).await {
+                            return Ok(target);
+                        }
+                    }
+                    Some(LoadState::Loading { .. }) => {
+                        if rx.recv().await.is_none() {
+                            return Err("Agent Superviser is shutting down".into());
+                        }
+                    }
+                    Some(LoadState::Failed { error }) => return Err(error),
+                    None => break,
+                }
+            }
+        }
+
+        // Check memory room and swap out idle models if needed.
+        let room = self
+            .room_for(&target_model.id)
+            .map_err(|e| format!("{e:#}"))?;
+        if !room.fits {
+            let busy_unload = {
+                let active = self.active_calls.lock().unwrap();
+                room.unload
+                    .iter()
+                    .any(|id| active.get(id).copied().unwrap_or(0) > 0)
+            };
+            if busy_unload {
+                return Err(format!(
+                    "Cannot swap to {} while another model is busy answering a request; try again in a moment.",
+                    target_model.model.name
+                ));
+            }
+            for unload_id in room.unload {
+                tracing::info!(
+                    "guard: unloading `{unload_id}` to make room for on-demand load of `{}`",
+                    target_model.alias
+                );
+                self.unload_model(Some(&unload_id)).await;
+            }
+        }
+
+        tracing::info!("guard: loading `{}` on demand for incoming request", target_model.alias);
+        self.load_model(&target_model.id)
+            .await
+            .map_err(|e| format!("{e:#}"))?;
+
+        self.running_target_for(&target_model.id)
+            .await
+            .ok_or_else(|| format!("{} finished loading but is not ready", target_model.model.name))
     }
 
     /// Remembered reasoning level for an installed model (`Default` if unset).
@@ -1875,16 +2060,17 @@ impl App {
         }
     }
 
-    /// Adds the loaded models to OpenCode's global config, the most recently used as its default.
+    /// Adds all compatible installed models to OpenCode's global config, with the most recently
+    /// used (or primary) model as its default.
     pub fn setup_opencode(&self) -> anyhow::Result<opencode::Installed> {
-        let loaded = self.loaded_models();
-        let Some((latest, _)) = loaded.first() else { bail!("load a model first") };
+        let models = self.connect_models();
+        let Some((primary, _)) = models.first() else { bail!("install a compatible model first") };
         let base_url = self.guard_url().context("the guard is not running")?;
         secrets::local_api_key(&self.paths)?;
         let setup = opencode::Setup {
             base_url,
             api_key_file: self.paths.local_api_key(),
-            models: loaded
+            models: models
                 .iter()
                 .map(|(m, context)| opencode::SetupModel {
                     alias: m.alias.clone(),
@@ -1892,7 +2078,7 @@ impl App {
                     context: *context,
                 })
                 .collect(),
-            default_model: Some(latest.alias.clone()),
+            default_model: Some(primary.alias.clone()),
         };
         opencode::install(&setup)
     }
@@ -1986,13 +2172,63 @@ impl App {
         self.connect_guides_for(None)
     }
 
+    /// Models available to configure in external harnesses, ordered by priority:
+    /// currently running models first, then any loading model, then the last-used fitting model,
+    /// then all remaining fitting installed models.
+    pub fn connect_models(&self) -> Vec<(InstalledModel, u64)> {
+        let mut out: Vec<(InstalledModel, u64)> = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+
+        for (m, ctx) in self.loaded_models() {
+            if seen.insert(m.id.clone()) {
+                out.push((m, ctx));
+            }
+        }
+
+        let loading_ids: Vec<String> = self
+            .models
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|m| matches!(m.state, LoadState::Loading { .. }))
+            .map(|m| m.id.clone())
+            .collect();
+        for id in loading_ids {
+            if seen.insert(id.clone())
+                && let Some(m) = self.find_installed(&id)
+                && let Some(fit) = self.fit(&m.model)
+            {
+                out.push((m, fit.context));
+            }
+        }
+
+        let last_id = self.settings.lock().unwrap().last_model.clone();
+        if let Some(id) = last_id
+            && seen.insert(id.clone())
+            && let Some(m) = self.find_installed(&id)
+            && let Some(fit) = self.fit(&m.model)
+        {
+            out.push((m, fit.context));
+        }
+
+        for m in self.installed() {
+            if seen.insert(m.id.clone())
+                && let Some(fit) = self.fit(&m.model)
+            {
+                out.push((m, fit.context));
+            }
+        }
+
+        out
+    }
+
     /// Setup guides scoped either globally (`None`) or to a specific project's guard rules (`Some(id)`).
     pub fn connect_guides_for(&self, project_id: Option<&str>) -> Vec<superviser_core::connect::HarnessGuide> {
         let project = project_id.and_then(|id| self.project(id));
         let base_url = self.connect_base_url(project_id).unwrap_or_default();
         let api_key = secrets::local_api_key(&self.paths).unwrap_or_default();
-        let latest = self.latest_model();
-        let (alias, name, ctx) = match latest {
+        let primary = self.connect_models().into_iter().next();
+        let (alias, name, ctx) = match primary {
             Some((m, ctx)) => (m.alias, m.model.name, ctx),
             None => (String::new(), String::new(), superviser_core::catalog::MIN_CONTEXT),
         };
@@ -2004,6 +2240,38 @@ impl App {
             context_window: ctx,
             project_name: project.as_ref().map(|p| p.name.as_str()),
         })
+    }
+
+    /// Automatically writes/merges Agent Superviser's guarded configuration into an external
+    /// harness's config file(s), creating `.bak` backups first.
+    pub fn auto_setup_harness(
+        &self,
+        harness: superviser_core::connect::AutoSetupHarness,
+        project_id: Option<&str>,
+    ) -> anyhow::Result<superviser_core::connect::AutoSetupResult> {
+        let models = self.connect_models();
+        let Some((primary, _)) = models.first() else {
+            bail!("Install a compatible model first so Agent Superviser knows which model to configure.");
+        };
+        let base_url = self
+            .connect_base_url(project_id)
+            .context("the guard is not running")?;
+        let api_key = secrets::local_api_key(&self.paths)?;
+        let params = superviser_core::connect::AutoSetupParams {
+            base_url,
+            api_key,
+            api_key_file: self.paths.local_api_key(),
+            models: models
+                .iter()
+                .map(|(m, context)| superviser_core::connect::AutoSetupModel {
+                    alias: m.alias.clone(),
+                    name: m.model.name.clone(),
+                    context: *context,
+                })
+                .collect(),
+            default_model: primary.alias.clone(),
+        };
+        superviser_core::connect::install_harness(harness, &params)
     }
 
     pub fn delete_project(&self, id: &str) -> anyhow::Result<()> {

@@ -26,7 +26,8 @@ use crate::backend::Backend;
 use crate::settings::SettingsTab;
 use crate::theme::{gib, palette, whole_gib};
 use crate::windows::{
-    AppGlobals, choose_project_folder, open_chat, open_settings, switch_mode,
+    AppGlobals, choose_project_folder, open_chat_and_close_setup, open_settings_and_close_setup,
+    switch_mode,
 };
 use crate::{Dismiss, NextStep, PrevStep, SelectStep1, SelectStep2, SelectStep3, SelectStep4};
 
@@ -193,17 +194,33 @@ impl SetupWindow {
         };
         let has_model = self.resolved_model().is_some();
         let already_ready = setup_done
-            && match chosen {
+            || match chosen {
                 AppMode::Chat => has_model && first_project_id.is_some(),
                 AppMode::Server => has_model,
             };
 
         if already_ready {
-            match chosen {
-                AppMode::Chat => open_chat(first_project_id, cx),
-                AppMode::Server => open_settings(Some(SettingsTab::Connect), cx),
+            if !setup_done {
+                {
+                    let mut settings = self.backend.app.settings.lock().unwrap();
+                    settings.setup_done = true;
+                }
+                if let Err(e) = self.backend.app.save_settings() {
+                    tracing::warn!("saving setup_done: {e:#}");
+                }
+                cx.global::<AppGlobals>().refresh_tray();
             }
-            window.remove_window();
+            match chosen {
+                AppMode::Chat => open_chat_and_close_setup(first_project_id, cx),
+                AppMode::Server => {
+                    let tab = if has_model {
+                        SettingsTab::Connect
+                    } else {
+                        SettingsTab::Models
+                    };
+                    open_settings_and_close_setup(Some(tab), cx);
+                }
+            }
         } else {
             window.set_window_title("Set Up Agent Superviser");
             self.step = 1;
@@ -264,7 +281,7 @@ impl SetupWindow {
         target: FinishTarget,
         project_id: Option<String>,
         model_id: Option<String>,
-        window: &mut Window,
+        _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         {
@@ -291,11 +308,12 @@ impl SetupWindow {
         }
 
         match target {
-            FinishTarget::Chat => open_chat(project_id, cx),
-            FinishTarget::ServerConnect => open_settings(Some(SettingsTab::Connect), cx),
-            FinishTarget::Settings => open_settings(None, cx),
+            FinishTarget::Chat => open_chat_and_close_setup(project_id, cx),
+            FinishTarget::ServerConnect => {
+                open_settings_and_close_setup(Some(SettingsTab::Connect), cx)
+            }
+            FinishTarget::Settings => open_settings_and_close_setup(None, cx),
         }
-        window.remove_window();
     }
 
     fn render_downloads_banner(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
@@ -503,7 +521,31 @@ impl SetupWindow {
                                 row.child(Tag::primary().small().child("Active"))
                             }),
                     )
-                    .child(div().text_sm().text_color(p.muted).child(spec.subtitle))
+                    .child(if let Some((before, after)) = spec.subtitle.split_once("harness") {
+                        h_flex()
+                            .flex_wrap()
+                            .items_baseline()
+                            .gap(px(3.0))
+                            .text_sm()
+                            .text_color(p.muted)
+                            .child(before.trim_end())
+                            .child(crate::learn::concept_popover(
+                                format!("{}-harness-pop", spec.id),
+                                "harness",
+                                &crate::learn::HARNESS_CONCEPT,
+                                px(14.0),
+                                gpui_kit::FontWeight::MEDIUM,
+                                p,
+                            ))
+                            .child(after.trim_start())
+                            .into_any_element()
+                    } else {
+                        div()
+                            .text_sm()
+                            .text_color(p.muted)
+                            .child(spec.subtitle)
+                            .into_any_element()
+                    })
                     .child(
                         v_flex().gap_2().children(spec.bullets.iter().map(|line| {
                             h_flex()
@@ -554,8 +596,8 @@ impl Render for SetupWindow {
             (s.setup_done, s.projects.clone())
         };
         let project = projects.first().cloned();
-        let chat_already_ready = setup_done && ready.is_some() && project.is_some();
-        let server_already_ready = setup_done && ready.is_some();
+        let chat_already_ready = setup_done || (ready.is_some() && project.is_some());
+        let server_already_ready = setup_done || ready.is_some();
 
         if !mode_chosen {
             return v_flex()

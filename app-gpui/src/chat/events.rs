@@ -262,23 +262,48 @@ impl ChatWindow {
                 ..
             } => {
                 if self.active_session.as_deref() == Some(chat.as_str()) && size > 0 {
+                    let prev = self.usage.unwrap_or_default();
                     // Preserve last real KV-cache telemetry if an intermediate pre-flight estimate arrives.
-                    let prev_cached = if estimated {
-                        self.usage.map(|u| (u.cached, u.cache_write)).unwrap_or((0, 0))
-                    } else {
-                        (0, 0)
-                    };
+                    let (last_real_prompt, next_cached, next_cache_write, session_prompt, session_cached, session_turns) =
+                        if estimated {
+                            (
+                                prev.last_real_prompt,
+                                if cached == 0 { prev.cached } else { cached },
+                                if cache_write == 0 { prev.cache_write } else { cache_write },
+                                prev.session_prompt,
+                                prev.session_cached,
+                                prev.session_turns,
+                            )
+                        } else if prompt > 0 {
+                            (
+                                prompt,
+                                cached,
+                                cache_write,
+                                prev.session_prompt.saturating_add(prompt),
+                                prev.session_cached.saturating_add(cached),
+                                prev.session_turns.saturating_add(1),
+                            )
+                        } else {
+                            (
+                                prev.last_real_prompt,
+                                cached,
+                                cache_write,
+                                prev.session_prompt,
+                                prev.session_cached,
+                                prev.session_turns,
+                            )
+                        };
                     self.usage = Some(UsageTelemetry {
                         used,
                         size,
                         prompt,
-                        cached: if estimated && cached == 0 { prev_cached.0 } else { cached },
-                        cache_write: if estimated && cache_write == 0 {
-                            prev_cached.1
-                        } else {
-                            cache_write
-                        },
+                        cached: next_cached,
+                        cache_write: next_cache_write,
                         estimated,
+                        last_real_prompt,
+                        session_prompt,
+                        session_cached,
+                        session_turns,
                     });
                     cx.notify();
                 }

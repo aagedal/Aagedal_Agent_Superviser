@@ -16,6 +16,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use gpui_kit::assets::IconName;
+use gpui_kit::component::Icon;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
@@ -34,6 +35,7 @@ use gpui_kit::{
 use superviser_backend::files;
 use superviser_backend::{AppEvent, AppMode, DownloadEvent, JUDGE_DOWNLOAD, JudgeStatus, LoadState};
 use superviser_core::catalog::{Catalog, CatalogModel, Fit, ModelFormat, Role};
+use superviser_core::connect::{self, AutoSetupHarness};
 use superviser_core::hub::{SearchFormat, SearchHit};
 use superviser_core::installed::{self, Source};
 use superviser_core::mlx::{self, MlxRuntimeStatus};
@@ -118,6 +120,7 @@ struct ConnectInfo {
     api_key: String,
     hf_token_set: bool,
     harnesses: Vec<(sandbox::ExternalHarness, bool)>,
+    configured_harnesses: HashSet<AutoSetupHarness>,
 }
 
 impl Default for ConnectInfo {
@@ -130,6 +133,7 @@ impl Default for ConnectInfo {
                 .iter()
                 .map(|&h| (h, h == sandbox::ExternalHarness::Shell))
                 .collect(),
+            configured_harnesses: HashSet::new(),
         }
     }
 }
@@ -156,6 +160,8 @@ pub struct SettingsWindow {
     editing_project: Option<ProjectEditor>,
     connect_info: ConnectInfo,
     connect_project: Option<String>,
+    expanded_guide: Option<&'static str>,
+    setting_up_harness: Option<AutoSetupHarness>,
     notice: Option<(String, bool)>, // (message, is_error)
     rescanning: bool,
     reveal_key: bool,
@@ -273,6 +279,8 @@ impl SettingsWindow {
             editing_project: None,
             connect_info: ConnectInfo::default(),
             connect_project: None,
+            expanded_guide: None,
+            setting_up_harness: None,
             notice: None,
             rescanning: false,
             reveal_key: false,
@@ -299,6 +307,11 @@ impl SettingsWindow {
                 harnesses: sandbox::ExternalHarness::ALL
                     .iter()
                     .map(|&h| (h, h.installed()))
+                    .collect(),
+                configured_harnesses: AutoSetupHarness::ALL
+                    .iter()
+                    .copied()
+                    .filter(|&h| connect::is_configured(h))
                     .collect(),
             })
             .await;
@@ -343,6 +356,48 @@ impl SettingsWindow {
                     }
                     Err(e) => {
                         this.set_notice(e, true, cx);
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn auto_setup_harness(&mut self, harness: AutoSetupHarness, cx: &mut Context<Self>) {
+        if self.setting_up_harness.is_some() {
+            return;
+        }
+        self.setting_up_harness = Some(harness);
+        self.notice = None;
+        cx.notify();
+
+        let app = self.backend.app.clone();
+        let project_id = self.connect_project.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.backend.tokio.spawn(async move {
+            let res = tokio::task::spawn_blocking(move || {
+                app.auto_setup_harness(harness, project_id.as_deref())
+                    .map(|r| r.summary)
+                    .map_err(|e| format!("{e:#}"))
+            })
+            .await
+            .unwrap_or_else(|e| Err(format!("auto-setup task failed: {e}")));
+            let _ = tx.send(res);
+        });
+
+        cx.spawn(async move |this, cx| {
+            if let Ok(res) = rx.await {
+                let _ = this.update(cx, |this, cx| {
+                    this.setting_up_harness = None;
+                    match res {
+                        Ok(summary) => {
+                            this.connect_info.configured_harnesses.insert(harness);
+                            this.set_notice(summary, false, cx);
+                            this.refresh_connect_info(cx);
+                        }
+                        Err(err) => {
+                            this.set_notice(err, true, cx);
+                        }
                     }
                 });
             }
@@ -3024,13 +3079,16 @@ impl SettingsWindow {
         };
         let llama_ver = self.connect_info.llama_ver.clone();
         let guides = self.backend.app.connect_guides_for(selected_pid);
-        let model_alias = self
-            .backend
-            .app
-            .latest_model()
+        let has_running_model = self.backend.app.latest_model().is_some();
+        let connect_models = self.backend.app.connect_models();
+        let connect_model_count = connect_models.len();
+        let has_connect_model = connect_model_count > 0;
+        let model_alias = connect_models
+            .into_iter()
+            .next()
             .map(|(m, _)| m.alias)
-            .unwrap_or_else(|| "(load a model first)".into());
-        let has_model = self.backend.app.latest_model().is_some();
+            .unwrap_or_else(|| "(install a model first)".into());
+        let has_model = has_running_model;
 
         let base_url_copy = base_url.clone();
         let api_key_copy = api_key.clone();
@@ -3060,7 +3118,23 @@ impl SettingsWindow {
             None => "Global endpoint: runs the guard scanner and self-protection without project-specific tool or program blocks.".into(),
         };
 
-        let launch_card = selected_project.as_ref().map(|proj| {
+        let is_installed = |id: &str| -> bool {
+            let target = match id {
+                "pi" => Some(sandbox::ExternalHarness::Pi),
+                "opencode" => Some(sandbox::ExternalHarness::OpenCode),
+                "codex" => Some(sandbox::ExternalHarness::Codex),
+                "claude-code" => Some(sandbox::ExternalHarness::ClaudeCode),
+                _ => None,
+            };
+            target.is_some_and(|h| {
+                self.connect_info
+                    .harnesses
+                    .iter()
+                    .any(|&(eh, inst)| eh == h && inst)
+            })
+        };
+
+        let launch_section = selected_project.as_ref().map(|proj| {
             let pid = proj.id.clone();
             let proj_name = proj.name.clone();
             let is_vm = proj.isolation == Isolation::LinuxVm;
@@ -3085,7 +3159,7 @@ impl SettingsWindow {
                         harness.label().to_string()
                     };
                     let mut btn = Button::new(("launch-harness", ix))
-                        .small()
+                        .xsmall()
                         .label(label)
                         .disabled(!enabled);
                     if harness == sandbox::ExternalHarness::Shell && enabled {
@@ -3098,11 +3172,9 @@ impl SettingsWindow {
                 .collect();
 
             v_flex()
-                .p_3()
-                .gap_2()
-                .rounded(px(10.0))
-                .bg(p.panel)
-                .border_1()
+                .pt_2()
+                .gap_1p5()
+                .border_t_1()
                 .border_color(p.line)
                 .child(
                     h_flex()
@@ -3111,20 +3183,16 @@ impl SettingsWindow {
                         .gap_2()
                         .child(
                             div()
-                                .text_sm()
+                                .text_xs()
                                 .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                .child(format!("Launch in “{proj_name}” sandbox")),
+                                .text_color(p.text)
+                                .child(format!("Launch in “{proj_name}” sandbox (isolated config)")),
                         )
                         .child(Tag::secondary().small().child(iso_label)),
                 )
-                .child(
-                    div().text_xs().text_color(p.muted).child(
-                        "Starts the harness inside this project's sandbox with an isolated config dir and /projects/<id>/v1 pre-wired—no manual config copy needed.",
-                    ),
-                )
-                .child(h_flex().flex_wrap().gap_2().children(harness_buttons))
-                .when(!has_model, |card| {
-                    card.child(
+                .child(h_flex().flex_wrap().gap_1p5().children(harness_buttons))
+                .when(!has_model, |col| {
+                    col.child(
                         div().text_xs().text_color(p.muted).child(
                             "Load a model to launch Pi, Codex, Claude Code, or OpenCode. Sandboxed Shell can open anytime.",
                         ),
@@ -3132,12 +3200,374 @@ impl SettingsWindow {
                 })
         });
 
-        let guide_cards: Vec<_> = guides
+        let setting_up = self.setting_up_harness;
+        let guide_rows: Vec<_> = guides
             .into_iter()
-            .map(|g| {
+            .enumerate()
+            .map(|(ix, g)| {
                 let id = g.id;
-                let snippet = g.snippet.clone();
+                let expanded = self.expanded_guide == Some(id);
+                let snippet_copy_row = g.snippet.clone();
+                let snippet_copy_drawer = g.snippet.clone();
                 let copied = self.copied_field == Some(id);
+                let auto = g.auto_setup;
+                let configured = auto.is_some_and(|h| self.connect_info.configured_harnesses.contains(&h));
+                let installed = is_installed(id);
+                let is_busy = auto.is_some() && setting_up == auto;
+
+                v_flex()
+                    .when(ix > 0, |row| row.border_t_1().border_color(p.line))
+                    .child(
+                        h_flex()
+                            .px_3()
+                            .py_2()
+                            .gap_2()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                h_flex()
+                                    .id(("guide-toggle", ix))
+                                    .flex_1()
+                                    .min_w_0()
+                                    .cursor_pointer()
+                                    .gap_2()
+                                    .items_center()
+                                    .rounded(px(6.0))
+                                    .py(px(2.0))
+                                    .hover(|d| d.bg(p.chip.opacity(0.6)))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.expanded_guide = if this.expanded_guide == Some(id) {
+                                            None
+                                        } else {
+                                            Some(id)
+                                        };
+                                        cx.notify();
+                                    }))
+                                    .child(
+                                        Icon::new(if expanded {
+                                            IconName::ChevronDown
+                                        } else {
+                                            IconName::ChevronRight
+                                        })
+                                        .size(px(13.0))
+                                        .flex_shrink_0()
+                                        .text_color(p.muted),
+                                    )
+                                    .child(
+                                        v_flex()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .gap(px(1.0))
+                                            .child(
+                                                h_flex()
+                                                    .gap_1p5()
+                                                    .items_center()
+                                                    .child(
+                                                        div()
+                                                            .text_sm()
+                                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                            .text_color(p.text)
+                                                            .child(g.name),
+                                                    )
+                                                    .when(configured, |r| {
+                                                        r.child(
+                                                            div()
+                                                                .px_1p5()
+                                                                .py(px(0.5))
+                                                                .rounded(px(4.0))
+                                                                .bg(p.good.opacity(0.16))
+                                                                .text_size(px(10.0))
+                                                                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                                                .text_color(p.good)
+                                                                .child("Configured"),
+                                                        )
+                                                    })
+                                                    .when(!configured && installed, |r| {
+                                                        r.child(
+                                                            div()
+                                                                .px_1p5()
+                                                                .py(px(0.5))
+                                                                .rounded(px(4.0))
+                                                                .bg(p.chip)
+                                                                .text_size(px(10.0))
+                                                                .text_color(p.muted)
+                                                                .child("Installed"),
+                                                        )
+                                                    }),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(p.muted)
+                                                    .truncate()
+                                                    .child(g.subtitle),
+                                            ),
+                                    ),
+                            )
+                            .child(
+                                h_flex()
+                                    .flex_shrink_0()
+                                    .gap_1p5()
+                                    .items_center()
+                                    .map(|actions| match auto {
+                                        Some(harness) => {
+                                            let label = if is_busy {
+                                                "Setting up…"
+                                            } else if configured {
+                                                "Update config"
+                                            } else {
+                                                "Auto set up"
+                                            };
+                                            let tip = if !has_connect_model {
+                                                "Download or install a compatible model first so Agent Superviser knows which model to configure"
+                                            } else if configured {
+                                                "Update this harness's config file with your installed models and guarded endpoint (.bak backup saved first)"
+                                            } else {
+                                                "Automatically configure this harness for the local guarded API (.bak backup saved first)"
+                                            };
+                                            let mut btn = Button::new(gpui_kit::SharedString::from(format!(
+                                                "auto-setup-{id}"
+                                            )))
+                                            .small()
+                                            .label(label)
+                                            .tooltip(tip)
+                                            .disabled(!has_connect_model || setting_up.is_some());
+                                            if !configured && has_connect_model && setting_up.is_none() {
+                                                btn = btn.primary();
+                                            }
+                                            actions.child(btn.on_click(cx.listener(
+                                                move |this, _, _, cx| {
+                                                    this.auto_setup_harness(harness, cx);
+                                                },
+                                            )))
+                                        }
+                                        None => actions.child(
+                                            Button::new(gpui_kit::SharedString::from(format!(
+                                                "copy-env-{id}"
+                                            )))
+                                            .small()
+                                            .label(if copied { "Copied" } else { "Copy env" })
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.copy_text(id, snippet_copy_row.clone(), cx);
+                                            })),
+                                        ),
+                                    })
+                                    .child(
+                                        Button::new(gpui_kit::SharedString::from(format!(
+                                            "toggle-guide-{id}"
+                                        )))
+                                        .ghost()
+                                        .small()
+                                        .label(if expanded { "Hide" } else { "Instructions" })
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.expanded_guide = if this.expanded_guide == Some(id) {
+                                                None
+                                            } else {
+                                                Some(id)
+                                            };
+                                            cx.notify();
+                                        })),
+                                    ),
+                            ),
+                    )
+                    .when(expanded, |row| {
+                        row.child(
+                            v_flex()
+                                .px_3()
+                                .py_2p5()
+                                .gap_2()
+                                .bg(p.bg.opacity(0.65))
+                                .border_t_1()
+                                .border_color(p.line)
+                                .child(
+                                    h_flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(p.muted)
+                                                .child(format!("File: {}", g.file_path)),
+                                        )
+                                        .child(
+                                            Button::new(gpui_kit::SharedString::from(format!(
+                                                "copy-guide-{id}"
+                                            )))
+                                            .xsmall()
+                                            .label(if copied { "Copied" } else { "Copy config" })
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.copy_text(id, snippet_copy_drawer.clone(), cx);
+                                            })),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .p_2()
+                                        .rounded(px(6.0))
+                                        .bg(p.bg)
+                                        .border_1()
+                                        .border_color(p.line)
+                                        .text_xs()
+                                        .font_family("Menlo")
+                                        .child(g.snippet),
+                                )
+                                .child(div().text_xs().text_color(p.muted).child(g.notes)),
+                        )
+                    })
+            })
+            .collect();
+
+        v_flex()
+            .gap_3()
+            .child(
+                v_flex()
+                    .gap_1()
+                    .child(
+                        h_flex()
+                            .flex_wrap()
+                            .items_baseline()
+                            .gap(px(4.0))
+                            .child(
+                                div()
+                                    .text_lg()
+                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                    .child("Connect an external"),
+                            )
+                            .child(crate::learn::concept_popover(
+                                "connect-title-harness",
+                                "harness",
+                                &crate::learn::HARNESS_CONCEPT,
+                                px(18.0),
+                                gpui_kit::FontWeight::SEMIBOLD,
+                                p,
+                            ))
+                            .child(
+                                div()
+                                    .text_lg()
+                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                    .child("or Chat UI"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(p.muted)
+                            .child("Auto-configure a supported tool in one click, or expand any row for manual setup instructions."),
+                    ),
+            )
+            // Compact Guard scope + sandboxed launcher card (only shown when projects exist)
+            .when(!projects.is_empty(), |col| {
+                col.child(
+                    v_flex()
+                        .p_3()
+                        .gap_2()
+                        .rounded(px(10.0))
+                        .bg(p.panel)
+                        .border_1()
+                        .border_color(p.line)
+                        .child(
+                            h_flex()
+                                .flex_wrap()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                        .child("Guard scope"),
+                                )
+                                .child(
+                                    h_flex()
+                                        .flex_wrap()
+                                        .gap_1()
+                                        .child({
+                                            let mut btn = Button::new("connect-scope-global")
+                                                .xsmall()
+                                                .label("Global (/v1)");
+                                            if selected_project.is_none() {
+                                                btn = btn.primary();
+                                            }
+                                            btn.on_click(cx.listener(|this, _, _, cx| {
+                                                this.connect_project = None;
+                                                cx.notify();
+                                            }))
+                                        })
+                                        .children(projects.iter().enumerate().map(|(ix, proj)| {
+                                            let pid = proj.id.clone();
+                                            let is_selected =
+                                                selected_pid == Some(proj.id.as_str());
+                                            let mut btn = Button::new(("connect-scope-proj", ix))
+                                                .xsmall()
+                                                .label(proj.name.clone());
+                                            if is_selected {
+                                                btn = btn.primary();
+                                            }
+                                            btn.on_click(cx.listener(move |this, _, _, cx| {
+                                                this.connect_project = Some(pid.clone());
+                                                cx.notify();
+                                            }))
+                                        })),
+                                ),
+                        )
+                        .child(div().text_xs().text_color(p.muted).child(scope_summary))
+                        .when_some(launch_section, |card, section| card.child(section)),
+                )
+            })
+            // Compact minimal list of harnesses with one-click Auto set up & expandable instructions
+            .child(
+                v_flex()
+                    .rounded(px(10.0))
+                    .bg(p.panel)
+                    .border_1()
+                    .border_color(p.line)
+                    .overflow_hidden()
+                    .child(
+                        h_flex()
+                            .px_3()
+                            .py_2()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .border_b_1()
+                            .border_color(p.line)
+                            .child(
+                                h_flex()
+                                    .items_baseline()
+                                    .gap(px(4.0))
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                            .child("Choose a"),
+                                    )
+                                    .child(crate::learn::concept_popover(
+                                        "connect-pick-harness",
+                                        "harness",
+                                        &crate::learn::HARNESS_CONCEPT,
+                                        px(14.0),
+                                        gpui_kit::FontWeight::SEMIBOLD,
+                                        p,
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(p.muted)
+                                    .child(if has_connect_model {
+                                        format!(
+                                            "{connect_model_count} available model{} · loads on demand",
+                                            if connect_model_count == 1 { "" } else { "s" }
+                                        )
+                                    } else {
+                                        "Install a model to enable Auto set up".into()
+                                    }),
+                            ),
+                    )
+                    .children(guide_rows),
+            )
+            // Compact OpenAI/Anthropic-compatible endpoint card
+            .child(
                 v_flex()
                     .p_3()
                     .gap_2()
@@ -3151,128 +3581,13 @@ impl SettingsWindow {
                             .justify_between()
                             .gap_2()
                             .child(
-                                v_flex()
-                                    .gap_0p5()
-                                    .child(
-                                        div()
-                                            .text_sm()
-                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                            .child(g.name),
-                                    )
-                                    .child(div().text_xs().text_color(p.muted).child(g.subtitle)),
+                                div()
+                                    .text_sm()
+                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                    .child("Local guarded API"),
                             )
-                            .child(
-                                Button::new(gpui_kit::SharedString::from(format!("copy-guide-{id}")))
-                                    .small()
-                                    .label(if copied { "Copied" } else { "Copy config" })
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.copy_text(id, snippet.clone(), cx);
-                                    })),
-                            ),
+                            .child(div().text_xs().text_color(p.muted).child(llama_ver)),
                     )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(p.muted)
-                            .child(format!("File: {}", g.file_path)),
-                    )
-                    .child(
-                        div()
-                            .p_2()
-                            .rounded(px(6.0))
-                            .bg(p.bg)
-                            .border_1()
-                            .border_color(p.line)
-                            .text_xs()
-                            .font_family("Menlo")
-                            .child(g.snippet),
-                    )
-                    .child(div().text_xs().text_color(p.muted).child(g.notes))
-            })
-            .collect();
-
-        v_flex()
-            .gap_3()
-            .child(
-                div()
-                    .text_lg()
-                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                    .child("Connect an external harness or Chat UI"),
-            )
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(p.muted)
-                    .child("Connect Pi, OpenCode, Codex CLI, Claude Code, or any OpenAI/Anthropic-compatible client to your locally running models through the guarded API below."),
-            )
-            // Project scope selector card (only shown when projects exist)
-            .when(!projects.is_empty(), |col| {
-                col.child(
-                    v_flex()
-                        .p_3()
-                        .gap_2()
-                        .rounded(px(10.0))
-                        .bg(p.panel)
-                        .border_1()
-                        .border_color(p.line)
-                        .child(
-                            div()
-                                .text_sm()
-                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                .child("Guard scope"),
-                        )
-                        .child(
-                            h_flex()
-                                .flex_wrap()
-                                .gap_1()
-                                .child({
-                                    let mut btn = Button::new("connect-scope-global")
-                                        .small()
-                                        .label("Global (/v1)");
-                                    if selected_project.is_none() {
-                                        btn = btn.primary();
-                                    }
-                                    btn.on_click(cx.listener(|this, _, _, cx| {
-                                        this.connect_project = None;
-                                        cx.notify();
-                                    }))
-                                })
-                                .children(projects.iter().enumerate().map(|(ix, proj)| {
-                                    let pid = proj.id.clone();
-                                    let is_selected = selected_pid == Some(proj.id.as_str());
-                                    let mut btn = Button::new(("connect-scope-proj", ix))
-                                        .small()
-                                        .label(proj.name.clone());
-                                    if is_selected {
-                                        btn = btn.primary();
-                                    }
-                                    btn.on_click(cx.listener(move |this, _, _, cx| {
-                                        this.connect_project = Some(pid.clone());
-                                        cx.notify();
-                                    }))
-                                })),
-                        )
-                        .child(div().text_xs().text_color(p.muted).child(scope_summary)),
-                )
-            })
-            // One-click sandboxed external harness launcher (when scoped to a project)
-            .when_some(launch_card, |col, card| col.child(card))
-            // OpenAI-compatible endpoint card
-            .child(
-                v_flex()
-                    .p_3()
-                    .gap_2()
-                    .rounded(px(10.0))
-                    .bg(p.panel)
-                    .border_1()
-                    .border_color(p.line)
-                    .child(
-                        div()
-                            .text_sm()
-                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                            .child("Local guarded API"),
-                    )
-                    .child(div().text_xs().text_color(p.muted).child(llama_ver))
                     .child(
                         h_flex()
                             .gap_2()
@@ -3380,7 +3695,7 @@ impl SettingsWindow {
                                             Ok(new_key) => {
                                                 this.connect_info.api_key = new_key;
                                                 this.set_notice(
-                                                    "Generated a new local API key. Update external harnesses with the new key.",
+                                                    "Generated a new local API key. Click Update config on your harnesses to refresh them.",
                                                     false,
                                                     cx,
                                                 );
@@ -3391,8 +3706,6 @@ impl SettingsWindow {
                             ),
                     ),
             )
-            // External harness setup guides (Pi, OpenCode, Codex CLI, OpenAI-compatible)
-            .children(guide_cards)
     }
 }
 
