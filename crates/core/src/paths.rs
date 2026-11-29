@@ -86,6 +86,21 @@ impl Paths {
         self.cache.join("conversations")
     }
 
+    /// Persisted sub-agent timelines and transcripts, by project and parent chat.
+    pub fn subagents_dir(&self) -> PathBuf {
+        self.data.join("subagents")
+    }
+
+    /// Turn-level workspace checkpoints (git tree SHAs), by project and chat.
+    pub fn checkpoints_dir(&self) -> PathBuf {
+        self.data.join("checkpoints")
+    }
+
+    /// Isolated Python virtual environment managed by the app for `mlx-lm`.
+    pub fn mlx_venv(&self) -> PathBuf {
+        self.data.join("mlx-venv")
+    }
+
     pub fn settings(&self) -> PathBuf {
         self.data.join("settings.json")
     }

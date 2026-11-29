@@ -7,17 +7,28 @@ use serde::Serialize;
 
 use crate::state::App;
 
-/// Editors offered in "Open with", if installed.
+/// Editors offered as the default code editor / in "Open with", if installed.
 pub const EDITORS: &[&str] = &[
-    "Visual Studio Code",
     "Cursor",
+    "Visual Studio Code",
     "Zed",
+    "Windsurf",
     "Sublime Text",
     "BBEdit",
     "Nova",
     "Xcode",
+    "CotEditor",
     "TextEdit",
 ];
+
+/// Compact button label for an editor name (e.g. `"Visual Studio Code"` → `"VS Code"`).
+pub fn short_editor_label(editor: &str) -> &str {
+    match editor {
+        "Visual Studio Code" => "VS Code",
+        "Sublime Text" => "Sublime",
+        other => other,
+    }
+}
 
 /// Kinds of file whose default app runs them: opening one would run the agent's code
 /// outside the sandbox, so they only open in an editor or Finder.
@@ -76,13 +87,96 @@ pub fn project_file(app: &App, project: &str, path: &str) -> Option<FileInfo> {
     })
 }
 
-/// The editors installed, for "Open with".
+/// The editors installed, for "Open with" and Default Code Editor settings.
 pub fn editors() -> Vec<&'static str> {
     EDITORS.iter().copied().filter(|name| installed_app(name)).collect()
 }
 
-/// Opens a project file in its default app (`how` = `default`), in one of [`EDITORS`]
-/// (`editor`, with `editor` set), or shows it in Finder (`finder`).
+/// Resolves the effective default code editor: the user's configured preference if installed,
+/// otherwise the first installed editor from [`EDITORS`].
+pub fn resolve_default_editor(configured: Option<&str>) -> Option<&'static str> {
+    if let Some(pref) = configured
+        && let Some(&matched) = EDITORS.iter().find(|&&e| e == pref && installed_app(e))
+    {
+        return Some(matched);
+    }
+    editors().into_iter().next()
+}
+
+/// Extracts up to `max` unique existing project files referenced in backticks (for example
+/// `` `presentation.html` `` or `` `src/main.rs:42` ``) inside an assistant message.
+pub fn extract_project_files(
+    app: &App,
+    project_id: &str,
+    text: &str,
+    max: usize,
+) -> Vec<(String, FileInfo)> {
+    let mut out = Vec::new();
+    let mut seen_paths = std::collections::HashSet::new();
+    let mut rest = text;
+    while let Some(start) = rest.find('`') {
+        let after = &rest[start + 1..];
+        // Skip fenced code blocks (```...```).
+        if after.starts_with("``") {
+            let body = &after[2..];
+            if let Some(end) = body.find("```") {
+                rest = &body[end + 3..];
+                continue;
+            }
+            break;
+        }
+        let Some(end) = after.find('`') else { break };
+        let raw = after[..end].trim();
+        rest = &after[end + 1..];
+        if raw.is_empty()
+            || raw.len() > 240
+            || raw.contains('\n')
+            || raw.contains(char::is_whitespace)
+            || raw.starts_with("http://")
+            || raw.starts_with("https://")
+        {
+            continue;
+        }
+        // Strip optional `:line` or `:line:col` suffix.
+        let candidate = strip_line_suffix(raw);
+        if candidate.is_empty() {
+            continue;
+        }
+        if let Some(info) = project_file(app, project_id, candidate)
+            && !info.is_dir
+            && seen_paths.insert(info.path.clone())
+        {
+            out.push((candidate.to_string(), info));
+            if out.len() >= max {
+                break;
+            }
+        }
+    }
+    out
+}
+
+fn strip_line_suffix(raw: &str) -> &str {
+    // Handles `foo.rs:42`, `foo.rs:42:10`, or `foo.rs#L42`.
+    let base = raw.split('#').next().unwrap_or(raw);
+    let mut parts = base.rsplitn(3, ':');
+    let last = parts.next().unwrap_or("");
+    if !last.is_empty() && last.bytes().all(|b| b.is_ascii_digit()) {
+        let second = parts.next().unwrap_or("");
+        if !second.is_empty() && second.bytes().all(|b| b.is_ascii_digit()) {
+            if let Some(prefix) = parts.next() {
+                return prefix;
+            }
+        } else if let Some(prefix) = base.strip_suffix(&format!(":{last}")) {
+            return prefix;
+        }
+    }
+    base
+}
+
+/// Opens a project file in its default system app (`how` = `"default"`, or `"default_force"`
+/// after explicit user confirmation for files that may execute code/scripts like `.html`/`.sh`),
+/// in a code editor (`"editor"`, using `editor` or the app's configured default editor),
+/// or reveals it in Finder (`"finder"`).
 pub fn open_file(
     app: &App,
     project_id: &str,
@@ -102,14 +196,17 @@ pub fn open_file(
             command.arg("-R");
         }
         "editor" => {
-            let editor = editor
+            let configured = app.default_editor();
+            let chosen = editor
                 .filter(|e| EDITORS.contains(e) && installed_app(e))
-                .ok_or_else(|| anyhow::anyhow!("that editor isn't installed"))?;
-            command.args(["-a", editor]);
+                .or_else(|| resolve_default_editor(configured.as_deref()))
+                .ok_or_else(|| anyhow::anyhow!("no supported code editor is installed"))?;
+            command.args(["-a", chosen]);
         }
+        "default_force" => {}
         _ if runs_code(&file) => {
             anyhow::bail!(
-                "{} could run as a program, outside the sandbox. Open it in an editor or show it in Finder.",
+                "{} could run as a program, outside the sandbox. Open it in an editor or confirm opening in its default app.",
                 file.display()
             );
         }
@@ -136,4 +233,20 @@ pub fn open_url(url: &str) -> std::io::Result<()> {
         "xdg-open"
     };
     std::process::Command::new(opener).arg(url).status().map(|_| ())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strips_line_and_column_suffixes_and_shortens_editor_labels() {
+        assert_eq!(strip_line_suffix("presentation.html"), "presentation.html");
+        assert_eq!(strip_line_suffix("src/main.rs:42"), "src/main.rs");
+        assert_eq!(strip_line_suffix("src/main.rs:42:10"), "src/main.rs");
+        assert_eq!(strip_line_suffix("src/main.rs#L10-L20"), "src/main.rs");
+        assert_eq!(short_editor_label("Visual Studio Code"), "VS Code");
+        assert_eq!(short_editor_label("Sublime Text"), "Sublime");
+        assert_eq!(short_editor_label("Zed"), "Zed");
+    }
 }

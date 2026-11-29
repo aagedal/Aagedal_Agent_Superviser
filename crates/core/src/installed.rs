@@ -8,7 +8,7 @@ use std::sync::atomic::AtomicBool;
 use anyhow::Context;
 use serde::{Deserialize, Serialize};
 
-use crate::catalog::CatalogModel;
+use crate::catalog::{CatalogModel, ModelFormat};
 use crate::hub::{self, Hub};
 use crate::paths::Paths;
 use crate::quant;
@@ -57,9 +57,13 @@ pub struct InstalledModel {
 }
 
 impl InstalledModel {
-    /// The file llama.cpp loads; it finds the other shards next to it.
+    /// The path the runtime loads: the entry `.gguf` shard for GGUF models, or the model
+    /// directory containing `config.json` + `.safetensors` for MLX models.
     pub fn entry_path(&self) -> Option<PathBuf> {
-        self.model.quant.entry_file().map(|f| self.dir.join(quant::local_path(&f.path)))
+        match self.model.format {
+            ModelFormat::Gguf => self.model.quant.entry_file().map(|f| self.dir.join(quant::local_path(&f.path))),
+            ModelFormat::Mlx => Some(self.dir.clone()),
+        }
     }
 }
 
@@ -70,8 +74,31 @@ pub fn model_id(model: &CatalogModel) -> String {
 /// `unsloth/Qwen3.5-9B-GGUF` → `qwen3.5-9b`.
 pub fn alias(repo: &str) -> String {
     let name = repo.rsplit('/').next().unwrap_or(repo);
-    let name = name.strip_suffix("-GGUF").or_else(|| name.strip_suffix("-gguf")).unwrap_or(name);
+    let name = name
+        .strip_suffix("-GGUF")
+        .or_else(|| name.strip_suffix("-gguf"))
+        .or_else(|| name.strip_suffix("-MLX"))
+        .or_else(|| name.strip_suffix("-mlx"))
+        .unwrap_or(name);
     name.to_ascii_lowercase()
+}
+
+/// Format-aware alias: appends `-mlx` for MLX models when the name doesn't already carry `mlx`,
+/// preventing alias collisions if both GGUF and MLX copies of a model are loaded side by side.
+pub fn alias_for(repo: &str, format: ModelFormat) -> String {
+    let base = alias(repo);
+    if format.is_mlx() && !base.contains("mlx") {
+        format!("{base}-mlx")
+    } else {
+        base
+    }
+}
+
+fn local_file_dest(dir: &Path, model: &CatalogModel, rel_path: &str) -> PathBuf {
+    match model.format {
+        ModelFormat::Gguf => dir.join(quant::local_path(rel_path)),
+        ModelFormat::Mlx => dir.join(rel_path),
+    }
 }
 
 fn model_dir(paths: &Paths, model: &CatalogModel) -> anyhow::Result<PathBuf> {
@@ -203,7 +230,7 @@ pub async fn install_to(
     let total = model.quant.size;
     let mut finished = 0u64;
     for file in &model.quant.files {
-        let dest = dir.join(quant::local_path(&file.path));
+        let dest = local_file_dest(&dir, model, &file.path);
         anyhow::ensure!(dest.starts_with(&dir) && !file.path.contains(".."), "unsafe file path {}", file.path);
         if std::fs::metadata(&dest).is_ok_and(|m| m.len() == file.size) {
             if let Some(expected) = &file.sha256 {
@@ -225,7 +252,7 @@ pub async fn install_to(
     }
     let installed = InstalledModel {
         id: model_id(model),
-        alias: alias(&model.repo),
+        alias: alias_for(&model.repo, model.format),
         model: model.clone(),
         installed_at: time::OffsetDateTime::now_utc().format(&time::format_description::well_known::Rfc3339)?,
         source: Source::App,
@@ -266,7 +293,7 @@ fn missing_bytes(dir: &Path, model: &CatalogModel) -> u64 {
         .files
         .iter()
         .map(|file| {
-            let dest = dir.join(quant::local_path(&file.path));
+            let dest = local_file_dest(dir, model, &file.path);
             let have = match std::fs::metadata(&dest) {
                 Ok(m) if m.len() == file.size => file.size,
                 _ => std::fs::metadata(hub::part_path(&dest)).map_or(0, |m| m.len()),

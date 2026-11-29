@@ -17,16 +17,16 @@ use superviser_core::sandbox::{Isolation, Network, seatbelt};
 use superviser_core::secrets;
 use entropy::{
     ApprovalPolicy, Chat, ChatStore, CommandOutput, CommandRunner, EventSink, HarnessEvent,
-    MAX_STEPS, ModelEndpoint, OutputCallback, PathMapper, PromptConfig, SessionManager,
-    SubagentEvent, SubagentHandler, SubagentObserver, SubagentRequest, ToolCall, TurnConfig,
-    Workspace, WorkspaceFolder, compact_chat, run_process, run_process_streaming,
-    run_subagent_loop, run_turn,
+    MAX_STEPS, MAX_SUBAGENT_STEPS, ModelEndpoint, OutputCallback, PathMapper, PromptConfig,
+    SessionManager, SubagentEvent, SubagentHandler, SubagentObserver, SubagentPersistence,
+    SubagentRequest, ToolCall, TurnConfig, Workspace, WorkspaceFolder, compact_chat, run_process,
+    run_process_streaming, run_subagent_loop_with_options, run_turn,
 };
 use tokio::sync::watch;
 
 use crate::events::{AppEvent, ChatEvent, EventBus};
 use crate::state::App;
-use crate::subagents::{SubagentRecord, SubagentState, SubagentStep, now_ms};
+use crate::subagents::{SubagentFollowUp, SubagentRecord, SubagentState, SubagentStep, now_ms};
 
 /// A tool call currently waiting on user approval in the built-in harness.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -89,6 +89,11 @@ impl Chats {
     /// Sends a Pi-style mid-turn steering message to a running chat.
     pub fn steer(&self, chat: &str, message: Value) -> bool {
         self.sessions.steer(chat, message)
+    }
+
+    /// Queues a follow-up message drained only after the current turn finishes its tool work.
+    pub fn follow_up(&self, chat: &str, message: Value) -> bool {
+        self.sessions.follow_up(chat, message)
     }
 
     /// Stops `chat` and marks it deleted so an active turn won't save its file back to disk.
@@ -190,7 +195,17 @@ pub fn send(
         Some(id) => store.load(&project.id, id)?,
         None => Chat::new(&project.id),
     };
-    let (stopped, steer_rx) = app.chats.sessions.begin_turn(&chat.id, &project.id)?;
+    let (stopped, steer_rx, follow_up_rx) = app.chats.sessions.begin_turn(&chat.id, &project.id)?;
+
+    // Capture a lightweight Git tree snapshot before this turn so `/rewind` can restore code + chat
+    // and the Diff Review Drawer can show changes made during this chat.
+    let turn_msg_index = chat.messages.len();
+    if let Err(e) = app
+        .checkpoints
+        .capture(project.main(), &project.id, &chat.id, turn_msg_index)
+    {
+        tracing::debug!("checkpoint capture skipped: {e:#}");
+    }
 
     chat.messages.push(message.clone());
     if let Err(e) = store.save(&mut chat) {
@@ -224,6 +239,7 @@ pub fn send(
             &mut chat,
             stopped,
             steer_rx,
+            follow_up_rx,
         )
         .await;
         app.chats.clear_approvals_for_chat(&chat.id);
@@ -275,6 +291,7 @@ struct IsolationRuntime {
     prompt_cfg: PromptConfig,
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_project_turn(
     app: &Arc<App>,
     project: &Project,
@@ -283,6 +300,7 @@ async fn run_project_turn(
     chat: &mut Chat,
     stopped: watch::Receiver<bool>,
     steer_rx: tokio::sync::mpsc::UnboundedReceiver<Value>,
+    follow_up_rx: tokio::sync::mpsc::UnboundedReceiver<Value>,
 ) -> anyhow::Result<()> {
     let (model_alias, context_window) = model_info;
     let main = std::fs::canonicalize(project.main())
@@ -424,7 +442,7 @@ async fn run_project_turn(
         extra_tools: Vec::new(),
         max_steps: MAX_STEPS,
     };
-    run_turn(&app.chats.sessions, sink, cfg, chat, stopped, steer_rx).await
+    run_turn(&app.chats.sessions, sink, cfg, chat, stopped, steer_rx, follow_up_rx).await
 }
 
 struct BusEventSink {
@@ -601,23 +619,37 @@ struct BackendSubagentObserver<'a> {
     project_id: String,
 }
 
+fn estimate_subagent_tokens(rec: &SubagentRecord) -> u64 {
+    let mut chars = rec.prompt.len();
+    for s in &rec.steps {
+        chars += s.verb.len() + s.subject.len() + s.output.as_deref().map_or(0, str::len);
+    }
+    chars += rec.result.as_deref().map_or(0, str::len);
+    for f in &rec.follow_ups {
+        chars += f.question.len() + f.answer.as_deref().map_or(0, str::len);
+    }
+    ((chars as u64) / 4).max(1)
+}
+
 impl SubagentObserver for BackendSubagentObserver<'_> {
     fn on_event(&self, event: SubagentEvent) {
         match event {
             SubagentEvent::Started {
                 id,
                 parent_chat,
+                child_chat,
                 role,
                 title,
                 prompt,
                 model_label,
             } => {
+                let child_id = child_chat.unwrap_or_else(|| format!("subagent:{id}"));
                 self.app.subagents.upsert(
                     SubagentRecord {
                         id,
                         project: self.project_id.clone(),
                         parent_session: parent_chat,
-                        child_session: None,
+                        child_session: Some(child_id),
                         role,
                         title,
                         prompt,
@@ -629,6 +661,8 @@ impl SubagentObserver for BackendSubagentObserver<'_> {
                         live_text: None,
                         result: None,
                         error: None,
+                        tokens: None,
+                        follow_ups: Vec::new(),
                         cancellable: true,
                     },
                     &self.app.bus,
@@ -645,46 +679,264 @@ impl SubagentObserver for BackendSubagentObserver<'_> {
                     });
                 });
             }
-            SubagentEvent::StepFinished { id, step_id, failed, preview } => {
+            SubagentEvent::StepFinished {
+                id,
+                step_id,
+                failed,
+                preview,
+                full_output,
+            } => {
+                let output = if full_output.trim().is_empty() {
+                    preview
+                } else {
+                    full_output
+                };
                 self.app.subagents.update_with(&id, &self.app.bus, |rec| {
                     if let Some(step) = rec.steps.iter_mut().find(|s| s.id == step_id) {
                         step.status = if failed { "failed" } else { "completed" }.into();
-                        step.output = Some(preview);
+                        step.output = Some(output);
+                    }
+                    if rec.tokens.is_none() {
+                        rec.tokens = Some(estimate_subagent_tokens(rec));
+                    }
+                });
+            }
+            SubagentEvent::Usage { id, usage } => {
+                self.app.subagents.update_transient(&id, &self.app.bus, |rec| {
+                    if usage.total_tokens > 0 {
+                        rec.tokens = Some(usage.total_tokens);
                     }
                 });
             }
             SubagentEvent::LiveText { id, text } => {
-                self.app.subagents.update_with(&id, &self.app.bus, |rec| {
+                self.app.subagents.update_transient(&id, &self.app.bus, |rec| {
                     rec.live_text = Some(text);
                 });
             }
-            SubagentEvent::Completed { id, result } => {
+            SubagentEvent::Completed {
+                id,
+                result,
+                usage,
+                child_chat,
+            } => {
                 self.app.subagents.update_with(&id, &self.app.bus, |rec| {
                     rec.state = SubagentState::Completed;
                     rec.finished_ms = Some(now_ms());
                     rec.cancellable = false;
                     rec.live_text = None;
                     rec.result = Some(result);
+                    if let Some(cid) = child_chat {
+                        rec.child_session = Some(cid);
+                    }
+                    rec.tokens = usage
+                        .filter(|u| u.total_tokens > 0)
+                        .map(|u| u.total_tokens)
+                        .or(rec.tokens)
+                        .or_else(|| Some(estimate_subagent_tokens(rec)));
                 });
             }
-            SubagentEvent::Cancelled { id, reason } => {
+            SubagentEvent::Cancelled {
+                id,
+                reason,
+                usage,
+                child_chat,
+            } => {
                 self.app.subagents.update_with(&id, &self.app.bus, |rec| {
                     rec.state = SubagentState::Cancelled;
                     rec.finished_ms = Some(now_ms());
                     rec.cancellable = false;
                     rec.error = Some(reason);
+                    if let Some(cid) = child_chat {
+                        rec.child_session = Some(cid);
+                    }
+                    rec.tokens = usage
+                        .filter(|u| u.total_tokens > 0)
+                        .map(|u| u.total_tokens)
+                        .or(rec.tokens)
+                        .or_else(|| Some(estimate_subagent_tokens(rec)));
                 });
             }
-            SubagentEvent::Failed { id, error } => {
+            SubagentEvent::Failed {
+                id,
+                error,
+                usage,
+                child_chat,
+            } => {
                 self.app.subagents.update_with(&id, &self.app.bus, |rec| {
                     rec.state = SubagentState::Failed;
                     rec.finished_ms = Some(now_ms());
                     rec.cancellable = false;
                     rec.error = Some(error);
+                    if let Some(cid) = child_chat {
+                        rec.child_session = Some(cid);
+                    }
+                    rec.tokens = usage
+                        .filter(|u| u.total_tokens > 0)
+                        .map(|u| u.total_tokens)
+                        .or(rec.tokens)
+                        .or_else(|| Some(estimate_subagent_tokens(rec)));
                 });
             }
         }
     }
+}
+
+/// Builds a concise prompt context summarizing a sub-agent's task, steps, outputs, and prior result.
+fn subagent_context_summary(rec: &SubagentRecord) -> String {
+    let mut out = format!("Original delegated task ({}):\n{}\n", rec.role, rec.prompt);
+    if !rec.steps.is_empty() {
+        out.push_str("\nSteps and findings collected:\n");
+        for (i, step) in rec.steps.iter().enumerate() {
+            out.push_str(&format!("{}. {} {} [{}]\n", i + 1, step.verb, step.subject, step.status));
+            if let Some(body) = &step.output {
+                let clipped: String = body.chars().take(1_500).collect();
+                out.push_str(&clipped);
+                out.push('\n');
+            }
+        }
+    }
+    if let Some(result) = &rec.result {
+        out.push_str("\nInitial summary:\n");
+        out.push_str(result);
+        out.push('\n');
+    }
+    out
+}
+
+/// Sends a one-shot no-tools chat completion against `endpoint` and returns the assistant text.
+async fn one_shot_completion(
+    endpoint: &ModelEndpoint,
+    messages: Vec<Value>,
+) -> anyhow::Result<(String, Option<u64>)> {
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(120))
+        .build()?;
+    let body = json!({
+        "model": endpoint.model,
+        "messages": messages,
+        "stream": false,
+    });
+    let resp = client
+        .post(&endpoint.completions_url)
+        .bearer_auth(&endpoint.api_key)
+        .json(&body)
+        .send()
+        .await?
+        .error_for_status()?;
+    let data: Value = resp.json().await?;
+    let text = data
+        .pointer("/choices/0/message/content")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let usage = data.pointer("/usage/total_tokens").and_then(Value::as_u64);
+    Ok((text, usage))
+}
+
+/// Asks a follow-up question directly inside a completed sub-agent's preserved context so the
+/// user can probe its findings without polluting the parent chat's context window.
+pub fn followup_subagent(
+    app: Arc<App>,
+    subagent_id: &str,
+    question: &str,
+) -> anyhow::Result<()> {
+    let question = question.trim().to_string();
+    if question.is_empty() {
+        bail!("Enter a follow-up question.");
+    }
+    let rec = app
+        .subagents
+        .get(subagent_id)
+        .context("that sub-agent is no longer available")?;
+    if rec.state.is_active() {
+        bail!("Wait for the sub-agent to finish before sending a follow-up.");
+    }
+    let project = app
+        .project(&rec.project)
+        .context("that project no longer exists")?;
+    let (loaded_model, context_window) = app
+        .latest_model()
+        .context("Load a model first to ask a sub-agent follow-up.")?;
+    let guard = app.guard_url().context("the guard is not running")?;
+    let api_key = secrets::local_api_key(&app.paths)?;
+    let endpoint = ModelEndpoint {
+        completions_url: format!(
+            "{}{}/v1/chat/completions",
+            guard.trim_end_matches("/v1"),
+            project.guard_path()
+        ),
+        api_key,
+        model: loaded_model.alias.clone(),
+        context_window,
+    };
+
+    let asked_ms = now_ms();
+    let followup_index = {
+        let mut idx = 0usize;
+        app.subagents.update_with(subagent_id, &app.bus, |r| {
+            idx = r.follow_ups.len();
+            r.follow_ups.push(SubagentFollowUp {
+                question: question.clone(),
+                answer: None,
+                error: None,
+                asked_ms,
+                answered_ms: None,
+            });
+        });
+        idx
+    };
+
+    let sub_id = subagent_id.to_string();
+    tokio::spawn(async move {
+        let _awake = Awake::hold();
+        let mut messages = vec![
+            json!({
+                "role": "system",
+                "content": "You are continuing a completed read-only coding research sub-agent. Answer the user's clarifying follow-up concisely using the collected findings below. Cite exact file paths and symbols when available.",
+            }),
+            json!({
+                "role": "user",
+                "content": subagent_context_summary(&rec),
+            }),
+        ];
+        for prior in &rec.follow_ups {
+            messages.push(json!({ "role": "user", "content": prior.question }));
+            if let Some(ans) = &prior.answer {
+                messages.push(json!({ "role": "assistant", "content": ans }));
+            }
+        }
+        messages.push(json!({ "role": "user", "content": question }));
+
+        match one_shot_completion(&endpoint, messages).await {
+            Ok((answer, usage)) => {
+                app.subagents.update_with(&sub_id, &app.bus, |r| {
+                    if let Some(fu) = r.follow_ups.get_mut(followup_index) {
+                        fu.answer = Some(if answer.is_empty() {
+                            "(no response)".into()
+                        } else {
+                            answer
+                        });
+                        fu.answered_ms = Some(now_ms());
+                    }
+                    if let Some(u) = usage {
+                        r.tokens = Some(r.tokens.unwrap_or(0).saturating_add(u));
+                    } else {
+                        r.tokens = Some(estimate_subagent_tokens(r));
+                    }
+                });
+            }
+            Err(e) => {
+                app.subagents.update_with(&sub_id, &app.bus, |r| {
+                    if let Some(fu) = r.follow_ups.get_mut(followup_index) {
+                        fu.error = Some(format!("{e:#}"));
+                        fu.answered_ms = Some(now_ms());
+                    }
+                });
+            }
+        }
+    });
+    Ok(())
 }
 
 async fn run_subagent(
@@ -728,7 +980,11 @@ async fn run_subagent(
         app,
         project_id: project.id.clone(),
     };
-    let result = run_subagent_loop(
+    let persistence = SubagentPersistence {
+        store: ChatStore::in_data_dir(&app.paths.data),
+        project_id: project.id.clone(),
+    };
+    let result = run_subagent_loop_with_options(
         &project.name,
         &parent_chat_id,
         folders,
@@ -738,6 +994,8 @@ async fn run_subagent(
         parent_stopped,
         cancel_rx,
         Some(&observer),
+        Some(&persistence),
+        MAX_SUBAGENT_STEPS,
     )
     .await;
 

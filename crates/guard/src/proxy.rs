@@ -59,15 +59,34 @@ pub struct ProxyOptions {
 /// See [`ProxyOptions::on_model_call`].
 pub type CallHook = Arc<dyn Fn() -> Box<dyn Send> + Send + Sync>;
 
+/// One upstream model server target behind the guard.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpstreamTarget {
+    pub url: String,
+    /// Optional model id to substitute into forwarded JSON request bodies (e.g. `"default_model"`
+    /// for `mlx_lm.server`, which maps `--model` to `default_model` internally).
+    pub model_override: Option<String>,
+}
+
+impl UpstreamTarget {
+    pub fn new(url: impl Into<String>) -> Self {
+        Self { url: url.into().trim_end_matches('/').to_string(), model_override: None }
+    }
+
+    pub fn with_model_override(url: impl Into<String>, model_override: Option<String>) -> Self {
+        Self { url: url.into().trim_end_matches('/').to_string(), model_override }
+    }
+}
+
 /// The model servers requests go to: by the model a request names, else the default.
 #[derive(Default)]
 struct Upstreams {
-    by_model: HashMap<String, String>,
-    default: Option<String>,
+    by_model: HashMap<String, UpstreamTarget>,
+    default: Option<UpstreamTarget>,
 }
 
 impl Upstreams {
-    fn pick(&self, model: Option<&str>) -> Option<String> {
+    fn pick(&self, model: Option<&str>) -> Option<UpstreamTarget> {
         model.and_then(|m| self.by_model.get(m)).or(self.default.as_ref()).cloned()
     }
 }
@@ -178,8 +197,20 @@ impl GuardServer {
     /// Points requests at the server of the model they name (model name → `http://127.0.0.1:PORT`),
     /// and those naming none of them at `default`. `/v1/models` lists the named ones.
     pub fn set_upstreams(&self, by_model: HashMap<String, String>, default: Option<String>) {
-        let trim = |u: String| u.trim_end_matches('/').to_string();
-        *self.state.upstreams.write().unwrap() = Upstreams { by_model: by_model.into_iter().map(|(m, u)| (m, trim(u))).collect(), default: default.map(trim) };
+        self.set_upstream_targets(
+            by_model.into_iter().map(|(m, u)| (m, UpstreamTarget::new(u))).collect(),
+            default.map(UpstreamTarget::new),
+        );
+    }
+
+    /// Like [`GuardServer::set_upstreams`], allowing per-upstream request `model` overrides
+    /// (for backends such as `mlx_lm.server` that expect `"default_model"`).
+    pub fn set_upstream_targets(&self, by_model: HashMap<String, UpstreamTarget>, default: Option<UpstreamTarget>) {
+        let trim = |t: UpstreamTarget| UpstreamTarget::with_model_override(t.url, t.model_override);
+        *self.state.upstreams.write().unwrap() = Upstreams {
+            by_model: by_model.into_iter().map(|(m, u)| (m, trim(u))).collect(),
+            default: default.map(trim),
+        };
     }
 
     /// Sets per-model `reasoning_effort` defaults (`"none"`, `"low"`, `"medium"`, `"high"`),
@@ -206,7 +237,7 @@ impl GuardServer {
 
     /// Where requests naming no loaded model go.
     pub fn upstream(&self) -> Option<String> {
-        self.state.upstreams.read().unwrap().default.clone()
+        self.state.upstreams.read().unwrap().default.as_ref().map(|u| u.url.clone())
     }
 
     pub fn stop(&mut self) {
@@ -278,10 +309,11 @@ async fn forward_inner(state: &Arc<AppState>, request: Request) -> Response {
         },
         None => (None, path_and_query.to_string()),
     };
-    // Every loaded model, not just one server's.
+    // Every loaded model, not just one server's (and normalize aliases for servers like MLX
+    // that otherwise advertise raw filesystem paths).
     if parts.method == Method::GET && path_and_query.split('?').next().is_some_and(|p| p.ends_with("/v1/models") || p == "/models") {
         let upstreams = state.upstreams.read().unwrap();
-        if upstreams.by_model.len() > 1 {
+        if upstreams.by_model.len() > 1 || upstreams.by_model.values().any(|t| t.model_override.is_some()) {
             let mut names: Vec<&String> = upstreams.by_model.keys().collect();
             names.sort();
             let data: Vec<Value> = names.into_iter().map(|id| json!({ "id": id, "object": "model", "owned_by": "agent-superviser" })).collect();
@@ -324,9 +356,19 @@ async fn forward_inner(state: &Arc<AppState>, request: Request) -> Response {
         return error(StatusCode::SERVICE_UNAVAILABLE, "no model is loaded; load one from the Agent Superviser menu");
     };
     let reasoning_level = state.reasoning.read().unwrap().pick(model.as_deref());
-    let (body, request_json) = match (request_json, reasoning_level) {
-        (Some(mut req), Some(level)) if is_model_endpoint && req.get("reasoning_effort").is_none() => {
-            if let Some(obj) = req.as_object_mut() {
+    let (body, request_json) = match request_json {
+        Some(mut req) if is_model_endpoint => {
+            let mut mutated = false;
+            if let Some(target_model) = &upstream.model_override
+                && let Some(obj) = req.as_object_mut()
+            {
+                obj.insert("model".into(), Value::String(target_model.clone()));
+                mutated = true;
+            }
+            if let Some(level) = reasoning_level
+                && req.get("reasoning_effort").is_none()
+                && let Some(obj) = req.as_object_mut()
+            {
                 obj.insert("reasoning_effort".into(), Value::String(level.clone()));
                 // Also set `chat_template_kwargs.enable_thinking` when not explicitly set so
                 // hybrid models whose template checks `enable_thinking` honor Off/Low/Med/High.
@@ -337,11 +379,16 @@ async fn forward_inner(state: &Arc<AppState>, request: Request) -> Response {
                 {
                     map.insert("enable_thinking".into(), Value::Bool(enable));
                 }
+                mutated = true;
             }
-            let new_body = Bytes::from(crate::compact_json(&req));
-            (new_body, Some(req))
+            if mutated {
+                let new_body = Bytes::from(crate::compact_json(&req));
+                (new_body, Some(req))
+            } else {
+                (body, Some(req))
+            }
         }
-        (req, _) => (body, req),
+        req => (body, req),
     };
     let judge = state.judge.read().unwrap().clone();
     let guard = request_json.map(|r| {
@@ -357,7 +404,7 @@ async fn forward_inner(state: &Arc<AppState>, request: Request) -> Response {
 
     let busy = guard.as_ref().and(state.options.on_model_call.as_ref()).map(|hook| hook());
 
-    let url = format!("{upstream}{path_and_query}");
+    let url = format!("{}{path_and_query}", upstream.url);
     let mut upstream_request = state.client.request(parts.method.clone(), &url).body(body);
     for (name, value) in &parts.headers {
         if !SKIP_REQUEST.contains(&name.as_str()) {
@@ -719,5 +766,54 @@ mod tests {
             .unwrap();
         let seen3: Value = serde_json::from_str(r3["choices"][0]["message"]["content"].as_str().unwrap()).unwrap();
         assert_eq!(seen3["reasoning_effort"], "low");
+    }
+
+    #[tokio::test]
+    async fn rewrites_model_for_mlx_upstream_and_normalizes_models_list() {
+        let echo_app = axum::Router::new().fallback(|body: Bytes| async move {
+            let received: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+            let reply = json!({
+                "choices": [{ "message": { "role": "assistant", "content": received.to_string() }, "finish_reason": "stop" }]
+            });
+            ([(header::CONTENT_TYPE, "application/json")], reply.to_string())
+        });
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, echo_app).await.unwrap() });
+        let upstream = format!("http://{addr}");
+
+        let server = guard_server(None).await;
+        let target = UpstreamTarget::with_model_override(upstream, Some("default_model".into()));
+        server.set_upstream_targets(
+            HashMap::from([("qwen3-8b-mlx".into(), target.clone())]),
+            Some(target),
+        );
+        let client = reqwest::Client::new();
+
+        // /v1/models lists our clean alias even when only one MLX server is loaded.
+        let models: Value = client
+            .get(format!("http://{}/v1/models", server.addr))
+            .bearer_auth("client-key")
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(models["data"][0]["id"], "qwen3-8b-mlx");
+
+        // /v1/chat/completions rewrites model → default_model before hitting mlx_lm.server.
+        let r: Value = client
+            .post(format!("http://{}/v1/chat/completions", server.addr))
+            .bearer_auth("client-key")
+            .json(&json!({ "model": "qwen3-8b-mlx", "messages": [{"role": "user", "content": "hi"}] }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let seen: Value = serde_json::from_str(r["choices"][0]["message"]["content"].as_str().unwrap()).unwrap();
+        assert_eq!(seen["model"], "default_model");
     }
 }

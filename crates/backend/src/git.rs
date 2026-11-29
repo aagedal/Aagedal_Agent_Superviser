@@ -83,6 +83,131 @@ pub struct PrDraft {
     pub body: String,
 }
 
+/// One changed file in a structured unified diff (for the Diff Review Drawer).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiffFile {
+    pub path: String,
+    pub added: usize,
+    pub removed: usize,
+    pub patch: String,
+}
+
+/// Parsed multi-file diff summary and patches.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiffReport {
+    pub files: Vec<DiffFile>,
+    pub total_added: usize,
+    pub total_removed: usize,
+}
+
+/// Parses standard `git diff` output into per-file patches with `+N / -M` line counts.
+pub fn parse_unified_diff(raw: &str) -> DiffReport {
+    let mut files: Vec<DiffFile> = Vec::new();
+    let mut cur_path: Option<String> = None;
+    let mut cur_lines: Vec<&str> = Vec::new();
+    let mut cur_added = 0usize;
+    let mut cur_removed = 0usize;
+
+    let flush = |files: &mut Vec<DiffFile>,
+                 path: &mut Option<String>,
+                 lines: &mut Vec<&str>,
+                 added: &mut usize,
+                 removed: &mut usize| {
+        if let Some(p) = path.take() {
+            files.push(DiffFile {
+                path: p,
+                added: *added,
+                removed: *removed,
+                patch: lines.join("\n"),
+            });
+            lines.clear();
+            *added = 0;
+            *removed = 0;
+        }
+    };
+
+    for line in raw.lines() {
+        if let Some(rest) = line.strip_prefix("diff --git ") {
+            flush(&mut files, &mut cur_path, &mut cur_lines, &mut cur_added, &mut cur_removed);
+            // Format: `diff --git a/path b/path`
+            let path = rest
+                .split(" b/")
+                .nth(1)
+                .map(|s| s.trim().trim_matches('"').to_string())
+                .unwrap_or_else(|| rest.trim().to_string());
+            cur_path = Some(path);
+            cur_lines.push(line);
+            continue;
+        }
+        if cur_path.is_none() {
+            continue;
+        }
+        if line.starts_with('+') && !line.starts_with("+++") {
+            cur_added += 1;
+        } else if line.starts_with('-') && !line.starts_with("---") {
+            cur_removed += 1;
+        }
+        cur_lines.push(line);
+    }
+    flush(&mut files, &mut cur_path, &mut cur_lines, &mut cur_added, &mut cur_removed);
+
+    let total_added = files.iter().map(|f| f.added).sum();
+    let total_removed = files.iter().map(|f| f.removed).sum();
+    DiffReport { files, total_added, total_removed }
+}
+
+/// Computes the full working-tree diff (`git diff HEAD` plus newly created untracked text files).
+pub async fn working_tree_diff(root: &Path) -> anyhow::Result<DiffReport> {
+    let diff_out = run_output("git", &["diff", "--no-color", "HEAD"], root, GIT_TIMEOUT).await;
+    let mut raw = match diff_out {
+        Ok(out) if out.status.success() => String::from_utf8_lossy(&out.stdout).into_owned(),
+        _ => {
+            // Fallback for repos without an initial commit yet.
+            run_output("git", &["diff", "--no-color"], root, GIT_TIMEOUT)
+                .await
+                .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+                .unwrap_or_default()
+        }
+    };
+
+    // Include untracked non-ignored files as synthetic added-file diffs (capped per file).
+    if let Ok(out) =
+        run_output("git", &["ls-files", "--others", "--exclude-standard"], root, GIT_TIMEOUT).await
+        && out.status.success()
+    {
+        let untracked = String::from_utf8_lossy(&out.stdout);
+        for rel in untracked.lines().filter(|l| !l.trim().is_empty()).take(40) {
+            let full = root.join(rel);
+            let Ok(bytes) = std::fs::read(&full) else { continue };
+            if bytes.len() > 256_000 || bytes.contains(&0) {
+                if !raw.is_empty() && !raw.ends_with('\n') {
+                    raw.push('\n');
+                }
+                raw.push_str(&format!(
+                    "diff --git a/{rel} b/{rel}\nnew file\nBinary or large file ({} bytes)\n",
+                    bytes.len()
+                ));
+                continue;
+            }
+            let text = String::from_utf8_lossy(&bytes);
+            if !raw.is_empty() && !raw.ends_with('\n') {
+                raw.push('\n');
+            }
+            let line_count = text.lines().count();
+            raw.push_str(&format!(
+                "diff --git a/{rel} b/{rel}\nnew file\n--- /dev/null\n+++ b/{rel}\n@@ -0,0 +1,{line_count} @@\n"
+            ));
+            for line in text.lines().take(400) {
+                raw.push('+');
+                raw.push_str(line);
+                raw.push('\n');
+            }
+        }
+    }
+
+    Ok(parse_unified_diff(&raw))
+}
+
 /// Resolves `program` preferring Homebrew (`/opt/homebrew/bin`, `/usr/local/bin`) and the
 /// current `PATH` before `/usr/bin` (whose `git` is Apple's `xcrun` shim), while still
 /// falling back to the user's login-shell `PATH` for Finder-launched apps.

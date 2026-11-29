@@ -34,7 +34,7 @@ use serde_json::Value;
 use superviser_backend::attachments::{self, ImageAttachment, MAX_IMAGES_PER_MESSAGE};
 use superviser_backend::explain::{self, TokenKind};
 use superviser_backend::files;
-use superviser_backend::git::{self, GitStatus};
+use superviser_backend::git::{self, DiffReport, GitStatus};
 use superviser_backend::skills::{self, Skill, SkillScope};
 use superviser_backend::subagents::{self, SubagentRecord, SubagentState};
 use superviser_backend::{AcpEvent, AppEvent, ChatEvent, JudgeStatus, LoadState, ReasoningLevel};
@@ -58,6 +58,20 @@ const LONG_CHAT_RATIO: f64 = 0.6;
 enum ChatEngine {
     OpenCode,
     Builtin,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DiffScope {
+    WorkingTree,
+    ThisChat,
+}
+
+#[derive(Clone)]
+struct QueuedFollowup {
+    display_text: String,
+    prompt_text: String,
+    images: Vec<AttachedImage>,
+    model_id: String,
 }
 
 #[derive(Clone)]
@@ -554,6 +568,37 @@ pub struct ChatWindow {
     git_notice: Option<GitNotice>,
     subagents: Vec<SubagentRecord>,
     inspected_subagent: Option<String>,
+    subagent_full_view: bool,
+    expanded_subagent_steps: HashSet<(String, String)>,
+    subagent_followup_input: Entity<InputState>,
+    _subagent_followup_sub: Subscription,
+    subagent_followup_error: Option<String>,
+    // @file workspace autocomplete
+    workspace_files: Vec<String>,
+    workspace_files_project: Option<String>,
+    at_file_selected: usize,
+    at_file_dismissed_token: Option<String>,
+    // Follow-up queue (distinct from mid-turn steering)
+    queued_followups: Vec<QueuedFollowup>,
+    queue_paused: bool,
+    // Turn checkpoints & Rewind menu
+    checkpoints: HashSet<usize>,
+    rewind_menu_msg: Option<usize>,
+    // Multi-scope Diff Review Drawer
+    show_diff_drawer: bool,
+    diff_scope: DiffScope,
+    diff_report: Option<DiffReport>,
+    diff_loading: bool,
+    diff_error: Option<String>,
+    diff_selected_file: Option<String>,
+    // In-chat transcript find bar (⌘⌥F)
+    show_transcript_find: bool,
+    transcript_find_input: Entity<InputState>,
+    _transcript_find_sub: Subscription,
+    transcript_find_idx: usize,
+    // Opening highlighted files (confirmation when default app may execute code, e.g. .html/.sh)
+    confirm_open_file: Option<(String, String)>,
+    file_open_error: Option<String>,
     show_shortcuts_help: bool,
     _composer_sub: Subscription,
 }
@@ -635,9 +680,46 @@ impl ChatWindow {
             },
         );
 
+        let subagent_followup_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Ask this sub-agent a follow-up question…")
+        });
+        let subagent_followup_sub = cx.subscribe_in(
+            &subagent_followup_input,
+            window,
+            |this, _, event: &InputEvent, window, cx| match event {
+                InputEvent::PressEnter { .. } => {
+                    this.submit_subagent_followup(window, cx);
+                }
+                InputEvent::Change => {
+                    this.subagent_followup_error = None;
+                    cx.notify();
+                }
+                _ => {}
+            },
+        );
+
+        let transcript_find_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("Find in this chat…")
+        });
+        let transcript_find_sub = cx.subscribe_in(
+            &transcript_find_input,
+            window,
+            |this, _, event: &InputEvent, _window, cx| match event {
+                InputEvent::Change => {
+                    this.transcript_find_idx = 0;
+                    cx.notify();
+                }
+                InputEvent::PressEnter { shift, .. } => {
+                    this.step_transcript_find(!*shift, cx);
+                }
+                _ => {}
+            },
+        );
+
         let composer = cx.new(|cx| {
             TextareaState::new(window, cx)
-                .placeholder("Ask the agent… Drop/paste images or type / for commands & skills")
+                .placeholder("Ask the agent… Type @ for files, / for commands & skills, ⌥↵ to queue while busy")
                 .rows(2)
                 .auto_grow(2, 6)
         });
@@ -653,12 +735,20 @@ impl ChatWindow {
                 InputEvent::Change => {
                     this.show_slash_menu = false;
                     this.slash_selected = 0;
+                    this.at_file_selected = 0;
                     if let Some(sid) = this.active_session.as_deref() {
                         this.done_sessions.remove(sid);
                     }
                     let val = this.composer.read(cx).value().trim_start().to_string();
                     if this.slash_dismissed_query.as_deref() != Some(val.as_str()) {
                         this.slash_dismissed_query = None;
+                    }
+                    if let Some((_, tok)) = extract_at_token(&this.composer.read(cx).value()) {
+                        if this.at_file_dismissed_token.as_deref() != Some(tok.as_str()) {
+                            this.at_file_dismissed_token = None;
+                        }
+                    } else {
+                        this.at_file_dismissed_token = None;
                     }
                     cx.notify();
                 }
@@ -772,12 +862,38 @@ impl ChatWindow {
             git_notice: None,
             subagents: Vec::new(),
             inspected_subagent: None,
+            subagent_full_view: false,
+            expanded_subagent_steps: HashSet::new(),
+            subagent_followup_input,
+            _subagent_followup_sub: subagent_followup_sub,
+            subagent_followup_error: None,
+            workspace_files: Vec::new(),
+            workspace_files_project: None,
+            at_file_selected: 0,
+            at_file_dismissed_token: None,
+            queued_followups: Vec::new(),
+            queue_paused: false,
+            checkpoints: HashSet::new(),
+            rewind_menu_msg: None,
+            show_diff_drawer: false,
+            diff_scope: DiffScope::WorkingTree,
+            diff_report: None,
+            diff_loading: false,
+            diff_error: None,
+            diff_selected_file: None,
+            show_transcript_find: false,
+            transcript_find_input,
+            _transcript_find_sub: transcript_find_sub,
+            transcript_find_idx: 0,
+            confirm_open_file: None,
+            file_open_error: None,
             show_shortcuts_help: false,
             _composer_sub: composer_sub,
         };
 
         this.refresh_skills();
         if selected_project.is_some() {
+            this.refresh_workspace_files(cx);
             this.refresh_sessions(cx);
             this.refresh_git(true, cx);
         }
@@ -996,6 +1112,16 @@ impl ChatWindow {
 
     fn is_any_text_input_focused(&self, window: &Window, cx: &App) -> bool {
         if self.composer.read(cx).focus_handle(cx).is_focused(window)
+            || self
+                .subagent_followup_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+            || self
+                .transcript_find_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
             || self
                 .sidebar_search
                 .read(cx)
@@ -1238,6 +1364,125 @@ impl ChatWindow {
             }
         }
 
+        // 1b. @file fuzzy path autocomplete while composer has an active @token.
+        if let Some((start_byte, token)) = self.active_at_query(cx) {
+            let matches = self.at_file_matches(&token);
+            if !mods.platform && !mods.control && !mods.alt {
+                match key {
+                    "down" if !matches.is_empty() => {
+                        self.at_file_selected = (self.at_file_selected + 1) % matches.len();
+                        cx.stop_propagation();
+                        cx.notify();
+                        return;
+                    }
+                    "up" if !matches.is_empty() => {
+                        self.at_file_selected = if self.at_file_selected == 0 {
+                            matches.len() - 1
+                        } else {
+                            self.at_file_selected - 1
+                        };
+                        cx.stop_propagation();
+                        cx.notify();
+                        return;
+                    }
+                    "tab" | "enter" if !mods.shift && !matches.is_empty() => {
+                        let idx = self.at_file_selected.min(matches.len() - 1);
+                        let chosen = matches[idx].clone();
+                        cx.stop_propagation();
+                        self.apply_at_file(start_byte, &chosen, window, cx);
+                        return;
+                    }
+                    "escape" => {
+                        self.at_file_dismissed_token = Some(token);
+                        cx.stop_propagation();
+                        cx.notify();
+                        return;
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        // 1c. Follow-up queue while busy: Alt+Enter or Tab (with text in composer) queues
+        // for after this turn finishes, keeping Enter as immediate Pi-style mid-turn steer.
+        let composer_focused = self.composer.read(cx).focus_handle(cx).is_focused(window);
+        if composer_focused
+            && self.busy
+            && !self.composer.read(cx).value().trim().is_empty()
+            && ((mods.alt && !mods.platform && !mods.control && key == "enter")
+                || (!mods.platform && !mods.control && !mods.alt && !mods.shift && key == "tab"))
+        {
+            cx.stop_propagation();
+            self.queue_followup_current(window, cx);
+            return;
+        }
+
+        // 1d. Sub-agent directional keyboard navigation (OpenCode / Codex ergonomics):
+        // ⌘⌥↓ open/focus active sub-agent, ⌘⌥[/] cycle siblings, ⌘⌥↑ step back to parent, ⌘⇧K stop.
+        if (mods.platform || mods.control) && mods.alt && !mods.shift {
+            match key {
+                "down" if !self.subagents.is_empty() => {
+                    cx.stop_propagation();
+                    self.open_or_focus_subagent(cx);
+                    return;
+                }
+                "[" if !self.subagents.is_empty() => {
+                    cx.stop_propagation();
+                    self.cycle_subagent(-1, cx);
+                    return;
+                }
+                "]" if !self.subagents.is_empty() => {
+                    cx.stop_propagation();
+                    self.cycle_subagent(1, cx);
+                    return;
+                }
+                "up" if self.inspected_subagent.is_some() => {
+                    cx.stop_propagation();
+                    self.step_back_subagent(window, cx);
+                    return;
+                }
+                "f" => {
+                    cx.stop_propagation();
+                    self.toggle_transcript_find(window, cx);
+                    return;
+                }
+                _ => {}
+            }
+        }
+
+        // 1e. Power-user chat shortcuts: ⌘⇧D diff drawer, ⌘⇧E toggle all tools, ⌘⇧T toggle thinking, ⌘⇧K stop sub-agent.
+        if (mods.platform || mods.control) && mods.shift && !mods.alt {
+            match key {
+                "d" => {
+                    cx.stop_propagation();
+                    self.toggle_diff_drawer(None, cx);
+                    return;
+                }
+                "e" => {
+                    cx.stop_propagation();
+                    self.toggle_all_tools(cx);
+                    return;
+                }
+                "t" => {
+                    cx.stop_propagation();
+                    self.toggle_all_thinking(cx);
+                    return;
+                }
+                "k" => {
+                    if let Some(id) = self
+                        .inspected_subagent
+                        .clone()
+                        .filter(|id| self.subagents.iter().any(|s| &s.id == id && s.state.is_active() && s.cancellable))
+                    {
+                        cx.stop_propagation();
+                        self.cancel_subagent(id, cx);
+                        return;
+                    }
+                }
+                _ => {}
+            }
+        }
+
         // 2. Cmd+Enter / Ctrl+Enter panel & confirmation submission shortcuts.
         if (mods.platform || mods.control) && key == "enter" {
             if self.skill_editor.is_some() {
@@ -1331,12 +1576,30 @@ impl ChatWindow {
             self.show_skills_panel = false;
             self.focus_composer(window, cx);
             cx.notify();
+        } else if self.show_transcript_find {
+            self.show_transcript_find = false;
+            self.transcript_find_input
+                .update(cx, |s, cx| s.set_value("", window, cx));
+            self.focus_composer(window, cx);
+            cx.notify();
+        } else if self.confirm_open_file.take().is_some() || self.file_open_error.take().is_some() {
+            cx.notify();
+        } else if self.rewind_menu_msg.take().is_some() {
+            cx.notify();
         } else if self.git_panel.is_some() {
             self.git_panel = None;
             self.focus_composer(window, cx);
             cx.notify();
+        } else if self.show_diff_drawer {
+            self.show_diff_drawer = false;
+            self.focus_composer(window, cx);
+            cx.notify();
+        } else if self.subagent_full_view {
+            self.subagent_full_view = false;
+            cx.notify();
         } else if self.inspected_subagent.is_some() {
             self.inspected_subagent = None;
+            self.subagent_full_view = false;
             self.focus_composer(window, cx);
             cx.notify();
         } else if self.confirm_delete_chat.take().is_some() || self.pending_send.take().is_some() {
@@ -2332,7 +2595,10 @@ impl ChatWindow {
         self.git_panel = None;
         self.git_notice = None;
         self.git_status = None;
+        self.show_diff_drawer = false;
+        self.diff_report = None;
         self.refresh_skills();
+        self.refresh_workspace_files(cx);
         self.show_chat(None, window, cx);
         self.refresh_sessions(cx);
         self.refresh_git(true, cx);
@@ -2351,7 +2617,10 @@ impl ChatWindow {
             self.git_panel = None;
             self.git_notice = None;
             self.git_status = None;
+            self.show_diff_drawer = false;
+            self.diff_report = None;
             self.refresh_skills();
+            self.refresh_workspace_files(cx);
             self.refresh_git(true, cx);
         }
         self.show_chat(Some(session_id), window, cx);
@@ -2559,10 +2828,28 @@ impl ChatWindow {
         self.pending_images.clear();
         self.attach_notice = None;
         self.confirm_delete_chat = None;
+        self.confirm_open_file = None;
+        self.file_open_error = None;
         self.inspected_subagent = None;
+        self.subagent_full_view = false;
+        self.subagent_followup_error = None;
+        self.rewind_menu_msg = None;
+        self.queued_followups.clear();
+        self.queue_paused = false;
         self.subagents = match (&self.selected_project, &session_id) {
             (Some(pid), Some(sid)) => self.backend.app.subagents.for_session(pid, sid),
             _ => Vec::new(),
+        };
+        self.checkpoints = match (&self.selected_project, &session_id) {
+            (Some(pid), Some(sid)) => self
+                .backend
+                .app
+                .checkpoints
+                .list(pid, sid)
+                .into_iter()
+                .map(|c| c.msg_index)
+                .collect(),
+            _ => HashSet::new(),
         };
         if !self.creating_session {
             self.buffered_events.clear();
@@ -3605,6 +3892,10 @@ impl ChatWindow {
             .or_else(|| self.selected_model.clone());
         match superviser_backend::agent::fork(&self.backend.app, &pid, &sid, keep_messages) {
             Ok(forked) => {
+                self.backend
+                    .app
+                    .checkpoints
+                    .copy_for_fork(&pid, &sid, &forked.id, keep_messages);
                 if let Some(mid) = inherited_model {
                     let _ = self.backend.app.set_chat_model(&pid, &forked.id, Some(mid));
                 }
@@ -3624,6 +3915,9 @@ impl ChatWindow {
 
     fn stop_current(&mut self, cx: &mut Context<Self>) {
         self.send_gen += 1;
+        if !self.queued_followups.is_empty() {
+            self.queue_paused = true;
+        }
         if let (Some(pid), Some(sid)) = (self.selected_project.clone(), self.active_session.clone()) {
             self.cancel_remote(&pid, &sid);
         } else {
@@ -3782,8 +4076,8 @@ impl ChatWindow {
                 self.refresh_sessions(cx);
                 cx.notify();
             }
-            AppEvent::Acp(ev) => self.handle_acp_event(ev, cx),
-            AppEvent::Chat(ev) => self.handle_chat_event(ev, cx),
+            AppEvent::Acp(ev) => self.handle_acp_event(ev, window, cx),
+            AppEvent::Chat(ev) => self.handle_chat_event(ev, window, cx),
             AppEvent::Subagent(rec) => self.handle_subagent_event(rec, cx),
             AppEvent::Download(dl) if dl.finished => {
                 self.sync_selected_model();
@@ -3793,7 +4087,12 @@ impl ChatWindow {
         }
     }
 
-    fn handle_acp_event(&mut self, event: AcpEvent, cx: &mut Context<Self>) {
+    fn handle_acp_event(
+        &mut self,
+        event: AcpEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         match event {
             AcpEvent::Starting { project, text } => {
                 if self.selected_project.as_deref() == Some(project.as_str()) {
@@ -3883,7 +4182,7 @@ impl ChatWindow {
                     if self.selected_project.as_deref() == Some(project.as_str())
                         && self.active_session.as_deref() == Some(session.as_str())
                     {
-                        self.finish_turn(error, stop_reason, cx);
+                        self.finish_turn(error, stop_reason, window, cx);
                         cx.notify();
                     } else {
                         self.refresh_sessions(cx);
@@ -3893,7 +4192,12 @@ impl ChatWindow {
         }
     }
 
-    fn handle_chat_event(&mut self, event: ChatEvent, cx: &mut Context<Self>) {
+    fn handle_chat_event(
+        &mut self,
+        event: ChatEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         match event {
             ChatEvent::Message { chat, message } => {
                 if message["role"].as_str() == Some("assistant")
@@ -3920,6 +4224,18 @@ impl ChatWindow {
                 }
                 let msg_idx = self.builtin_msg_count;
                 self.builtin_msg_count += 1;
+                if message["role"].as_str() == Some("user")
+                    && let (Some(pid), Some(sid)) = (&self.selected_project, &self.active_session)
+                {
+                    self.checkpoints = self
+                        .backend
+                        .app
+                        .checkpoints
+                        .list(pid, sid)
+                        .into_iter()
+                        .map(|c| c.msg_index)
+                        .collect();
+                }
                 self.apply_builtin_message(&message, None, false, Some(msg_idx));
                 self.scroll_if_following();
                 cx.notify();
@@ -4022,7 +4338,7 @@ impl ChatWindow {
                         self.refresh_sessions(cx);
                         return;
                     }
-                    self.finish_turn(error, None, cx);
+                    self.finish_turn(error, None, window, cx);
                     cx.notify();
                 }
             }
@@ -4033,6 +4349,7 @@ impl ChatWindow {
         &mut self,
         error: Option<String>,
         stop_reason: Option<String>,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if let Some(sid) = &self.active_session {
@@ -4043,13 +4360,21 @@ impl ChatWindow {
         self.working_since = None;
         self.working_phase = WorkingPhase::ReadingPrompt;
         self.seal_live_blocks();
-        if stop_reason.as_deref() == Some("cancelled") {
+        let cancelled = stop_reason.as_deref() == Some("cancelled");
+        if cancelled {
+            if !self.queued_followups.is_empty() {
+                self.queue_paused = true;
+            }
             self.blocks.push(ChatBlock::StatusNote {
                 text: "Stopped.".into(),
                 is_error: false,
             });
         }
+        let had_error = error.is_some();
         if let Some(err) = error {
+            if !self.queued_followups.is_empty() {
+                self.queue_paused = true;
+            }
             self.blocks.push(ChatBlock::StatusNote {
                 text: err,
                 is_error: true,
@@ -4057,7 +4382,24 @@ impl ChatWindow {
         }
         self.refresh_sessions(cx);
         self.refresh_git(false, cx);
+        if self.show_diff_drawer {
+            self.refresh_diff_drawer(cx);
+        }
         self.scroll_if_following();
+
+        // Auto-dispatch the next queued follow-up when the turn finished cleanly and queue isn't paused.
+        if !cancelled && !had_error && !self.queue_paused && !self.queued_followups.is_empty() {
+            let next = self.queued_followups.remove(0);
+            self.dispatch_send(
+                next.display_text,
+                next.prompt_text,
+                next.images,
+                next.model_id,
+                Vec::new(),
+                window,
+                cx,
+            );
+        }
     }
 
     fn seal_live_blocks(&mut self) {
@@ -5733,59 +6075,135 @@ impl ChatWindow {
             ChatBlock::User {
                 text,
                 images,
+                msg_index,
                 steered,
                 ..
-            } => h_flex().w_full().flex_shrink_0().justify_end().child(
+            } => {
+                let cp_idx = (*msg_index).filter(|idx| {
+                    self.engine == ChatEngine::Builtin
+                        && !self.busy
+                        && !self.compacting
+                        && self.checkpoints.contains(idx)
+                });
+                let rewind_open = cp_idx.is_some() && self.rewind_menu_msg == cp_idx;
                 v_flex()
-                    .max_w(px(560.0))
-                    .px_3()
-                    .py_2()
-                    .gap_2()
-                    .rounded(px(10.0))
-                    .bg(p.accent)
-                    .text_color(p.accent_text)
-                    .text_sm()
-                    .when(*steered, |bubble| {
-                        bubble.child(
-                            div()
-                                .text_size(px(10.0))
-                                .font_weight(gpui_kit::FontWeight::MEDIUM)
-                                .text_color(p.accent_text.opacity(0.8))
-                                .child("↳ Steered mid-turn"),
-                        )
-                    })
-                    .when(!images.is_empty(), |bubble| {
-                        bubble.child(
+                    .w_full()
+                    .flex_shrink_0()
+                    .items_end()
+                    .gap_1()
+                    .child(
+                        v_flex()
+                            .max_w(px(560.0))
+                            .px_3()
+                            .py_2()
+                            .gap_2()
+                            .rounded(px(10.0))
+                            .bg(p.accent)
+                            .text_color(p.accent_text)
+                            .text_sm()
+                            .when(*steered, |bubble| {
+                                bubble.child(
+                                    div()
+                                        .text_size(px(10.0))
+                                        .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                        .text_color(p.accent_text.opacity(0.8))
+                                        .child("↳ Steered mid-turn"),
+                                )
+                            })
+                            .when(!images.is_empty(), |bubble| {
+                                bubble.child(
+                                    h_flex()
+                                        .flex_wrap()
+                                        .gap_2()
+                                        .children(images.iter().map(|attached| {
+                                            v_flex()
+                                                .gap_1()
+                                                .max_w(px(220.0))
+                                                .when_some(attached.preview.clone(), |card, preview| {
+                                                    card.child(
+                                                        img(preview)
+                                                            .max_w(px(220.0))
+                                                            .max_h(px(160.0))
+                                                            .object_fit(ObjectFit::Contain)
+                                                            .rounded(px(6.0))
+                                                            .border_1()
+                                                            .border_color(p.accent_text.opacity(0.25)),
+                                                    )
+                                                })
+                                                .child(
+                                                    div()
+                                                        .text_size(px(10.0))
+                                                        .text_color(p.accent_text.opacity(0.85))
+                                                        .truncate()
+                                                        .child(attached.attachment.name.clone()),
+                                                )
+                                        })),
+                                )
+                            })
+                            .when(!text.is_empty(), |bubble| bubble.child(text.clone())),
+                    )
+                    .when_some(cp_idx, |col, idx| {
+                        col.child(
                             h_flex()
-                                .flex_wrap()
-                                .gap_2()
-                                .children(images.iter().map(|attached| {
-                                    v_flex()
-                                        .gap_1()
-                                        .max_w(px(220.0))
-                                        .when_some(attached.preview.clone(), |card, preview| {
-                                            card.child(
-                                                img(preview)
-                                                    .max_w(px(220.0))
-                                                    .max_h(px(160.0))
-                                                    .object_fit(ObjectFit::Contain)
-                                                    .rounded(px(6.0))
-                                                    .border_1()
-                                                    .border_color(p.accent_text.opacity(0.25)),
-                                            )
-                                        })
-                                        .child(
-                                            div()
-                                                .text_size(px(10.0))
-                                                .text_color(p.accent_text.opacity(0.85))
-                                                .truncate()
-                                                .child(attached.attachment.name.clone()),
-                                        )
-                                })),
+                                .gap_1()
+                                .items_center()
+                                .child(
+                                    Button::new(("rewind-toggle", idx))
+                                        .ghost()
+                                        .xsmall()
+                                        .label(if rewind_open { "Rewind ▾" } else { "↺ Rewind" })
+                                        .tooltip("Restore workspace files and/or chat to before this message")
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.rewind_menu_msg = if this.rewind_menu_msg == Some(idx) {
+                                                None
+                                            } else {
+                                                Some(idx)
+                                            };
+                                            cx.notify();
+                                        })),
+                                ),
                         )
+                        .when(rewind_open, |col| {
+                            col.child(
+                                h_flex()
+                                    .px_2()
+                                    .py_1p5()
+                                    .gap_1p5()
+                                    .items_center()
+                                    .rounded(px(8.0))
+                                    .bg(p.panel)
+                                    .border_1()
+                                    .border_color(p.accent.opacity(0.5))
+                                    .child(
+                                        Button::new(("rewind-both", idx))
+                                            .primary()
+                                            .xsmall()
+                                            .label("Restore code & chat")
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.rewind_to_checkpoint(idx, true, true, window, cx);
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new(("rewind-code", idx))
+                                            .xsmall()
+                                            .label("Restore code only")
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.rewind_to_checkpoint(idx, true, false, window, cx);
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new(("rewind-chat", idx))
+                                            .xsmall()
+                                            .ghost()
+                                            .label("Branch chat only")
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.rewind_to_checkpoint(idx, false, true, window, cx);
+                                            })),
+                                    ),
+                            )
+                        })
                     })
-                    .when(!text.is_empty(), |bubble| bubble.child(text.clone())),
-            ),
+            }
             ChatBlock::Thinking { id, text, open, .. } => {
                 let block_id = *id;
                 let arrow = if *open { "▾" } else { "▸" };
@@ -5874,6 +6292,76 @@ impl ChatWindow {
                                         .selectable(true),
                                 ),
                         )
+                    })
+                    .when(show_actions, |col| {
+                        let mentioned = self
+                            .selected_project
+                            .as_deref()
+                            .map(|pid| files::extract_project_files(&self.backend.app, pid, text, 6))
+                            .unwrap_or_default();
+                        col.when(!mentioned.is_empty(), |col| {
+                            let ed_label = self.effective_editor_label();
+                            col.child(
+                                h_flex()
+                                    .flex_wrap()
+                                    .gap_1p5()
+                                    .items_center()
+                                    .children(mentioned.into_iter().enumerate().map(|(fi, (label, _info))| {
+                                        let id_base = block_id.saturating_mul(16).saturating_add(fi);
+                                        let p_default = label.clone();
+                                        let p_editor = label.clone();
+                                        let p_finder = label.clone();
+                                        h_flex()
+                                            .px_2()
+                                            .py(px(2.0))
+                                            .gap_1()
+                                            .items_center()
+                                            .rounded(px(6.0))
+                                            .bg(p.panel)
+                                            .border_1()
+                                            .border_color(p.line)
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_family("Menlo")
+                                                    .text_color(p.accent)
+                                                    .child(label),
+                                            )
+                                            .child(
+                                                Button::new(("msg-file-open", id_base))
+                                                    .ghost()
+                                                    .xsmall()
+                                                    .label("Open")
+                                                    .tooltip("Open in default system app")
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.open_project_file(p_default.clone(), "default", cx);
+                                                    })),
+                                            )
+                                            .when_some(ed_label.clone(), |chip, ed| {
+                                                chip.child(
+                                                    Button::new(("msg-file-ed", id_base))
+                                                        .ghost()
+                                                        .xsmall()
+                                                        .label(ed.clone())
+                                                        .tooltip(format!("Open in default code editor ({ed})"))
+                                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                                            this.open_project_file(p_editor.clone(), "editor", cx);
+                                                        })),
+                                                )
+                                            })
+                                            .child(
+                                                Button::new(("msg-file-finder", id_base))
+                                                    .ghost()
+                                                    .xsmall()
+                                                    .icon(IconName::FolderOpen)
+                                                    .tooltip("Reveal in Finder")
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.open_project_file(p_finder.clone(), "finder", cx);
+                                                    })),
+                                            )
+                                    })),
+                            )
+                        })
                     })
                     .children(guard_notes.iter().map(|note| {
                         div()
@@ -6029,12 +6517,23 @@ impl ChatWindow {
                         )
                         .into_any_element()
                 } else {
+                    let resolved_file = self
+                        .selected_project
+                        .as_deref()
+                        .and_then(|pid| {
+                            let clean = subject.trim();
+                            (!clean.is_empty())
+                                .then(|| files::project_file(&self.backend.app, pid, clean))
+                                .flatten()
+                        })
+                        .filter(|info| !info.is_dir);
+                    let ed_label = resolved_file
+                        .as_ref()
+                        .and_then(|_| self.effective_editor_label());
+                    let file_path_open = subject.clone();
+                    let file_path_ed = subject.clone();
+                    let file_path_finder = subject.clone();
                     h_flex()
-                        .id(("tool-head", block_id))
-                        .track_focus(&tool_focus)
-                        .tab_stop(true)
-                        .tab_index(0)
-                        .cursor_pointer()
                         .px_3()
                         .py_2()
                         .gap_2()
@@ -6042,36 +6541,112 @@ impl ChatWindow {
                         .rounded(px(7.0))
                         .border_1()
                         .border_color(if tool_focused { p.accent } else { p.panel })
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.toggle_block_open(block_id, cx);
-                        }))
-                        .on_key_down(cx.listener(move |this, ev: &KeyDownEvent, _, cx| {
-                            let mods = &ev.keystroke.modifiers;
-                            if !mods.platform
-                                && !mods.control
-                                && !mods.alt
-                                && matches!(ev.keystroke.key.as_str(), "enter" | "space")
-                            {
-                                cx.stop_propagation();
-                                this.toggle_block_open(block_id, cx);
-                            }
-                        }))
-                        .child(div().text_xs().text_color(p.muted).child(arrow))
                         .child(
-                            div()
-                                .text_sm()
-                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                .child(verb.clone()),
-                        )
-                        .child(
-                            div()
+                            h_flex()
+                                .id(("tool-head", block_id))
+                                .track_focus(&tool_focus)
+                                .tab_stop(true)
+                                .tab_index(0)
                                 .flex_1()
-                                .text_xs()
-                                .text_color(p.accent)
-                                .truncate()
-                                .child(subject.clone()),
+                                .min_w_0()
+                                .cursor_pointer()
+                                .gap_2()
+                                .items_center()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.toggle_block_open(block_id, cx);
+                                }))
+                                .on_key_down(cx.listener(move |this, ev: &KeyDownEvent, _, cx| {
+                                    let mods = &ev.keystroke.modifiers;
+                                    if !mods.platform
+                                        && !mods.control
+                                        && !mods.alt
+                                        && matches!(ev.keystroke.key.as_str(), "enter" | "space")
+                                    {
+                                        cx.stop_propagation();
+                                        this.toggle_block_open(block_id, cx);
+                                    }
+                                }))
+                                .child(div().text_xs().text_color(p.muted).child(arrow))
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                        .child(verb.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .text_xs()
+                                        .text_color(p.accent)
+                                        .truncate()
+                                        .child(subject.clone()),
+                                ),
                         )
-                        .child(div().text_xs().text_color(state_color).child(status.clone()))
+                        .when(resolved_file.is_some(), |row| {
+                            row.child(
+                                h_flex()
+                                    .flex_shrink_0()
+                                    .gap_1()
+                                    .items_center()
+                                    .child(
+                                        Button::new(("tool-open-default", block_id))
+                                            .ghost()
+                                            .xsmall()
+                                            .label("Open")
+                                            .tooltip("Open in default system app")
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.open_project_file(
+                                                    file_path_open.clone(),
+                                                    "default",
+                                                    cx,
+                                                );
+                                            })),
+                                    )
+                                    .when_some(ed_label.clone(), |btns, ed| {
+                                        btns.child(
+                                            Button::new(("tool-open-editor", block_id))
+                                                .ghost()
+                                                .xsmall()
+                                                .label(ed.clone())
+                                                .tooltip(format!(
+                                                    "Open in default code editor ({ed}) — change in Settings → Projects"
+                                                ))
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    this.open_project_file(
+                                                        file_path_ed.clone(),
+                                                        "editor",
+                                                        cx,
+                                                    );
+                                                })),
+                                        )
+                                    })
+                                    .child(
+                                        Button::new(("tool-open-finder", block_id))
+                                            .ghost()
+                                            .xsmall()
+                                            .icon(IconName::FolderOpen)
+                                            .tooltip("Reveal in Finder")
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.open_project_file(
+                                                    file_path_finder.clone(),
+                                                    "finder",
+                                                    cx,
+                                                );
+                                            })),
+                                    ),
+                            )
+                        })
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .text_xs()
+                                .text_color(state_color)
+                                .child(status.clone()),
+                        )
                         .into_any_element()
                 };
 
@@ -6307,6 +6882,14 @@ impl ChatWindow {
             .pending_approvals_by_session
             .get(&s.id)
             .is_some_and(|list| !list.is_empty());
+        let active_subagent_count = self
+            .backend
+            .app
+            .subagents
+            .active_count_by_session()
+            .get(&(s.project_id.clone(), s.id.clone()))
+            .copied()
+            .unwrap_or(0);
         let working_elapsed = self
             .working_since_by_session
             .get(&s.id)
@@ -6320,7 +6903,16 @@ impl ChatWindow {
             if !footer_meta.is_empty() {
                 footer_meta.push_str(" · ");
             }
-            footer_meta.push_str("branch");
+            footer_meta.push_str("↳ branch");
+        }
+        if active_subagent_count > 0 {
+            if !footer_meta.is_empty() {
+                footer_meta.push_str(" · ");
+            }
+            footer_meta.push_str(&format!(
+                "● {active_subagent_count} agent{}",
+                if active_subagent_count == 1 { "" } else { "s" }
+            ));
         }
 
         v_flex()
@@ -6584,8 +7176,104 @@ impl ChatWindow {
     fn toggle_inspect_subagent(&mut self, id: String, cx: &mut Context<Self>) {
         if self.inspected_subagent.as_deref() == Some(id.as_str()) {
             self.inspected_subagent = None;
+            self.subagent_full_view = false;
         } else {
             self.inspected_subagent = Some(id);
+            self.show_diff_drawer = false;
+            self.subagent_followup_error = None;
+        }
+        cx.notify();
+    }
+
+    fn open_or_focus_subagent(&mut self, cx: &mut Context<Self>) {
+        if self.inspected_subagent.is_some() {
+            // Second ⌘⌥↓ steps into Level 3 Full Transcript view.
+            self.subagent_full_view = true;
+            cx.notify();
+            return;
+        }
+        let target = self
+            .subagents
+            .iter()
+            .rev()
+            .find(|s| s.state.is_active())
+            .or_else(|| self.subagents.last())
+            .map(|s| s.id.clone());
+        if let Some(id) = target {
+            self.inspected_subagent = Some(id);
+            self.show_diff_drawer = false;
+            self.subagent_followup_error = None;
+            cx.notify();
+        }
+    }
+
+    fn cycle_subagent(&mut self, delta: isize, cx: &mut Context<Self>) {
+        if self.subagents.is_empty() {
+            return;
+        }
+        let len = self.subagents.len() as isize;
+        let next_idx = match self
+            .inspected_subagent
+            .as_deref()
+            .and_then(|id| self.subagents.iter().position(|s| s.id == id))
+        {
+            Some(cur) => ((cur as isize + delta).rem_euclid(len)) as usize,
+            None => if delta >= 0 { 0 } else { self.subagents.len() - 1 },
+        };
+        self.inspected_subagent = Some(self.subagents[next_idx].id.clone());
+        self.show_diff_drawer = false;
+        self.subagent_followup_error = None;
+        cx.notify();
+    }
+
+    fn step_back_subagent(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.subagent_full_view {
+            self.subagent_full_view = false;
+            cx.notify();
+        } else if self.inspected_subagent.is_some() {
+            self.inspected_subagent = None;
+            self.focus_composer(window, cx);
+            cx.notify();
+        }
+    }
+
+    fn toggle_subagent_step_output(
+        &mut self,
+        subagent_id: String,
+        step_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        let key = (subagent_id, step_id);
+        if !self.expanded_subagent_steps.remove(&key) {
+            self.expanded_subagent_steps.insert(key);
+        }
+        cx.notify();
+    }
+
+    fn submit_subagent_followup(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(sub_id) = self.inspected_subagent.clone() else {
+            return;
+        };
+        let question = self
+            .subagent_followup_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        if question.is_empty() {
+            return;
+        }
+        let app = self.backend.app.clone();
+        let _guard = self.backend.tokio.enter();
+        match superviser_backend::agent::followup_subagent(app, &sub_id, &question) {
+            Ok(()) => {
+                self.subagent_followup_error = None;
+                self.subagent_followup_input
+                    .update(cx, |s, cx| s.set_value("", window, cx));
+            }
+            Err(e) => {
+                self.subagent_followup_error = Some(format!("{e:#}"));
+            }
         }
         cx.notify();
     }
@@ -6594,6 +7282,14 @@ impl ChatWindow {
         let app = self.backend.app.clone();
         app.subagents.cancel(&id, &app.bus);
         cx.notify();
+    }
+
+    fn format_tokens_short(tokens: u64) -> String {
+        if tokens >= 1000 {
+            format!("{:.1}k tok", tokens as f64 / 1000.0)
+        } else {
+            format!("{tokens} tok")
+        }
     }
 
     fn subagent_elapsed(rec: &SubagentRecord) -> String {
@@ -6831,119 +7527,255 @@ impl ChatWindow {
             }))
     }
 
+    /// Right-hand split inspector drawer (Level 2) or full-width transcript drill-down (Level 3)
+    /// for navigating sub-agent work without squeezing vertical chat space.
     fn render_subagent_inspector(
         &self,
         rec: &SubagentRecord,
+        full_view: bool,
         p: crate::theme::Palette,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let (glyph, color) = Self::subagent_status_visual(rec.state, p);
         let elapsed = Self::subagent_elapsed(rec);
         let sub_id_stop = rec.id.clone();
+        let sub_id_for_steps = rec.id.clone();
         let child_sid = rec.child_session.clone();
-        let output_body = rec
-            .result
-            .clone()
-            .or_else(|| rec.live_text.clone());
+        let output_body = rec.result.clone().or_else(|| rec.live_text.clone());
+        let total = self.subagents.len();
+        let cur_idx = self
+            .subagents
+            .iter()
+            .position(|s| s.id == rec.id)
+            .unwrap_or(0);
+        let parent_title = self
+            .active_session
+            .as_deref()
+            .and_then(|id| self.sessions.iter().find(|s| s.id == id))
+            .map(|s| s.title.clone())
+            .unwrap_or_else(|| "Parent chat".into());
+        let is_opencode_child = self.engine == ChatEngine::OpenCode
+            && child_sid
+                .as_deref()
+                .is_some_and(|s| !s.starts_with("subagent:"));
 
-        v_flex()
-            .flex_shrink_0()
-            .max_h(px(300.0))
-            .bg(p.bg)
-            .border_b_1()
-            .border_color(p.accent.opacity(0.6))
+        let root = if full_view {
+            v_flex().flex_1().min_w_0().min_h_0().bg(p.bg)
+        } else {
+            v_flex()
+                .w(px(420.0))
+                .flex_shrink_0()
+                .min_h_0()
+                .h_full()
+                .bg(p.bg)
+                .border_l_1()
+                .border_color(p.accent.opacity(0.45))
+        };
+
+        root
+            // Level 3 Breadcrumb bar when drilled into Full Transcript view
+            .when(full_view, |panel| {
+                panel.child(
+                    h_flex()
+                        .flex_shrink_0()
+                        .px_4()
+                        .py_2()
+                        .gap_2()
+                        .items_center()
+                        .justify_between()
+                        .bg(p.chip)
+                        .border_b_1()
+                        .border_color(p.line)
+                        .child(
+                            h_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .gap_2()
+                                .items_center()
+                                .child(
+                                    Button::new("subagent-back-parent")
+                                        .xsmall()
+                                        .primary()
+                                        .label("← Back to Parent")
+                                        .tooltip("Return to split view or parent chat (⌘⌥↑)")
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.step_back_subagent(window, cx);
+                                        })),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(p.muted)
+                                        .truncate()
+                                        .child(format!(
+                                            "{parent_title}  ›  {}: {}",
+                                            rec.role, rec.title
+                                        )),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(p.muted)
+                                .child("⌘⌥[ / ⌘⌥] siblings · ⌘⌥↑ back"),
+                        ),
+                )
+            })
+            // Inspector header with sibling stepper, model/token/status badges, Full view toggle, Stop & Close
             .child(
-                h_flex()
+                v_flex()
                     .flex_shrink_0()
-                    .px_4()
+                    .px_3()
                     .py_2()
-                    .gap_2()
-                    .items_center()
-                    .justify_between()
+                    .gap_1p5()
                     .bg(p.panel)
                     .border_b_1()
                     .border_color(p.line)
                     .child(
                         h_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .gap_2()
                             .items_center()
-                            .child(div().text_xs().text_color(color).child(glyph))
-                            .child(Tag::secondary().small().child(rec.role.clone()))
+                            .justify_between()
+                            .gap_2()
                             .child(
-                                div()
+                                h_flex()
                                     .flex_1()
                                     .min_w_0()
-                                    .text_sm()
-                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                    .truncate()
-                                    .child(rec.title.clone()),
+                                    .gap_1p5()
+                                    .items_center()
+                                    .child(div().text_xs().text_color(color).child(glyph))
+                                    .child(Tag::secondary().small().child(rec.role.clone()))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .text_sm()
+                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                            .truncate()
+                                            .child(rec.title.clone()),
+                                    ),
+                            )
+                            .child(
+                                h_flex()
+                                    .flex_shrink_0()
+                                    .gap_1()
+                                    .items_center()
+                                    .when(total > 1, |row| {
+                                        row.child(
+                                            Button::new("subagent-prev")
+                                                .xsmall()
+                                                .ghost()
+                                                .label("◀")
+                                                .tooltip("Previous sub-agent (⌘⌥[)")
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.cycle_subagent(-1, cx);
+                                                })),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(p.muted)
+                                                .child(format!("{}/{total}", cur_idx + 1)),
+                                        )
+                                        .child(
+                                            Button::new("subagent-next")
+                                                .xsmall()
+                                                .ghost()
+                                                .label("▶")
+                                                .tooltip("Next sub-agent (⌘⌥])")
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.cycle_subagent(1, cx);
+                                                })),
+                                        )
+                                    })
+                                    .child(
+                                        Button::new("subagent-toggle-full")
+                                            .xsmall()
+                                            .ghost()
+                                            .label(if full_view { "Split" } else { "Full" })
+                                            .tooltip(if full_view {
+                                                "Return to side-by-side split inspector"
+                                            } else {
+                                                "Expand to full transcript view (⌘⌥↓)"
+                                            })
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.subagent_full_view = !this.subagent_full_view;
+                                                cx.notify();
+                                            })),
+                                    )
+                                    .when(rec.state.is_active() && rec.cancellable, |row| {
+                                        row.child(
+                                            Button::new("subagent-inspector-stop")
+                                                .xsmall()
+                                                .danger()
+                                                .label("Stop")
+                                                .tooltip("Stop running sub-agent (⌘⇧K)")
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.cancel_subagent(sub_id_stop.clone(), cx);
+                                                })),
+                                        )
+                                    })
+                                    .child(
+                                        Button::new("subagent-inspector-close")
+                                            .xsmall()
+                                            .ghost()
+                                            .label("×")
+                                            .tooltip("Close sub-agent inspector (Esc)")
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.inspected_subagent = None;
+                                                this.subagent_full_view = false;
+                                                this.focus_composer(window, cx);
+                                                cx.notify();
+                                            })),
+                                    ),
                             ),
                     )
                     .child(
                         h_flex()
-                            .flex_shrink_0()
-                            .gap_2()
+                            .flex_wrap()
                             .items_center()
-                            .when_some(rec.model.clone(), |row, m| {
-                                row.child(Tag::secondary().small().child(m))
-                            })
+                            .gap_2()
                             .child(
                                 div()
                                     .text_xs()
                                     .text_color(color)
                                     .child(format!("{} · {elapsed}", rec.state.label())),
                             )
-                            .when_some(
-                                child_sid.filter(|_| self.engine == ChatEngine::OpenCode),
-                                |row, sid| {
-                                    row.child(
-                                        Button::new("subagent-open-session")
-                                            .xsmall()
-                                            .label("Open session")
-                                            .on_click(cx.listener(move |this, _, window, cx| {
-                                                this.show_chat(Some(sid.clone()), window, cx);
-                                            })),
-                                    )
-                                },
-                            )
-                            .when(rec.state.is_active() && rec.cancellable, |row| {
+                            .when_some(rec.model.clone(), |row, m| {
+                                row.child(Tag::secondary().small().child(m))
+                            })
+                            .when_some(rec.tokens, |row, tok| {
                                 row.child(
-                                    Button::new("subagent-inspector-stop")
-                                        .xsmall()
-                                        .danger()
-                                        .label("Stop")
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.cancel_subagent(sub_id_stop.clone(), cx);
-                                        })),
+                                    Tag::secondary()
+                                        .small()
+                                        .child(Self::format_tokens_short(tok)),
                                 )
                             })
-                            .child(
-                                Button::new("subagent-inspector-close")
-                                    .xsmall()
-                                    .ghost()
-                                    .label("Close")
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.inspected_subagent = None;
-                                        this.focus_composer(window, cx);
-                                        cx.notify();
-                                    })),
-                            ),
+                            .when(is_opencode_child, |row| {
+                                let sid = child_sid.clone().unwrap_or_default();
+                                row.child(
+                                    Button::new("subagent-open-session")
+                                        .xsmall()
+                                        .label("Open OpenCode session")
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.show_chat(Some(sid.clone()), window, cx);
+                                        })),
+                                )
+                            }),
                     ),
             )
+            // Scrollable body: Task, expandable Steps with `step.output`, Error, Result/Live output, Follow-ups
             .child(
                 div()
                     .id("subagent-inspector-body")
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
-                    .px_4()
-                    .py_2()
+                    .px_3()
+                    .py_3()
                     .child(
                         v_flex()
                             .w_full()
-                            .gap_2()
+                            .gap_3()
                             .when(!rec.prompt.is_empty(), |col| {
                                 col.child(
                                     v_flex()
@@ -6957,8 +7789,8 @@ impl ChatWindow {
                                         )
                                         .child(
                                             div()
-                                                .px_2()
-                                                .py_1()
+                                                .px_2p5()
+                                                .py_2()
                                                 .rounded(px(6.0))
                                                 .bg(p.chip)
                                                 .text_xs()
@@ -6971,57 +7803,191 @@ impl ChatWindow {
                                     v_flex()
                                         .gap_1()
                                         .child(
-                                            div()
-                                                .text_xs()
-                                                .font_weight(gpui_kit::FontWeight::MEDIUM)
-                                                .text_color(p.muted)
-                                                .child(format!("Steps ({})", rec.steps.len())),
+                                            h_flex()
+                                                .justify_between()
+                                                .items_center()
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                                        .text_color(p.muted)
+                                                        .child(format!(
+                                                            "Steps ({}) — click to inspect output",
+                                                            rec.steps.len()
+                                                        )),
+                                                ),
                                         )
-                                        .children(rec.steps.iter().map(|step| {
+                                        .children(rec.steps.iter().enumerate().map(|(si, step)| {
                                             let st_color = match step.status.as_str() {
                                                 "failed" => p.bad,
                                                 "in_progress" => p.accent,
                                                 _ => p.good,
                                             };
-                                            h_flex()
-                                                .px_2()
-                                                .py(px(3.0))
-                                                .gap_2()
-                                                .items_center()
-                                                .rounded(px(5.0))
+                                            let has_output = step
+                                                .output
+                                                .as_deref()
+                                                .is_some_and(|o| !o.trim().is_empty());
+                                            let is_open = self.expanded_subagent_steps.contains(&(
+                                                sub_id_for_steps.clone(),
+                                                step.id.clone(),
+                                            ));
+                                            let sub_click = sub_id_for_steps.clone();
+                                            let step_click = step.id.clone();
+                                            let step_out_copy = step.output.clone();
+
+                                            v_flex()
+                                                .rounded(px(6.0))
                                                 .bg(p.panel)
                                                 .border_1()
-                                                .border_color(p.line)
+                                                .border_color(if is_open { p.accent } else { p.line })
                                                 .child(
-                                                    div()
-                                                        .text_xs()
-                                                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                                        .child(step.verb.clone()),
+                                                    h_flex()
+                                                        .id(("subagent-step-row", si))
+                                                        .px_2()
+                                                        .py(px(4.0))
+                                                        .gap_1p5()
+                                                        .items_center()
+                                                        .when(has_output, |row| {
+                                                            row.cursor_pointer().on_click(
+                                                                cx.listener(move |this, _, _, cx| {
+                                                                    this.toggle_subagent_step_output(
+                                                                        sub_click.clone(),
+                                                                        step_click.clone(),
+                                                                        cx,
+                                                                    );
+                                                                }),
+                                                            )
+                                                        })
+                                                        .child(
+                                                            div()
+                                                                .text_xs()
+                                                                .text_color(p.muted)
+                                                                .child(if !has_output {
+                                                                    "·"
+                                                                } else if is_open {
+                                                                    "▾"
+                                                                } else {
+                                                                    "▸"
+                                                                }),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .text_xs()
+                                                                .font_weight(
+                                                                    gpui_kit::FontWeight::SEMIBOLD,
+                                                                )
+                                                                .child(step.verb.clone()),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .flex_1()
+                                                                .min_w_0()
+                                                                .text_xs()
+                                                                .font_family("Menlo")
+                                                                .text_color(p.muted)
+                                                                .truncate()
+                                                                .child(step.subject.clone()),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .text_xs()
+                                                                .text_color(st_color)
+                                                                .child(step.status.clone()),
+                                                        ),
                                                 )
-                                                .child(
-                                                    div()
-                                                        .flex_1()
-                                                        .min_w_0()
-                                                        .text_xs()
-                                                        .font_family("Menlo")
-                                                        .text_color(p.muted)
-                                                        .truncate()
-                                                        .child(step.subject.clone()),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .text_xs()
-                                                        .text_color(st_color)
-                                                        .child(step.status.clone()),
-                                                )
+                                                .when(is_open && has_output, |card| {
+                                                    let out_text =
+                                                        step_out_copy.clone().unwrap_or_default();
+                                                    let out_for_clip = out_text.clone();
+                                                    let step_file = self
+                                                        .selected_project
+                                                        .as_deref()
+                                                        .and_then(|pid| {
+                                                            let clean = step.subject.trim();
+                                                            (!clean.is_empty())
+                                                                .then(|| files::project_file(&self.backend.app, pid, clean))
+                                                                .flatten()
+                                                        })
+                                                        .filter(|info| !info.is_dir);
+                                                    let ed_lbl = step_file
+                                                        .as_ref()
+                                                        .and_then(|_| self.effective_editor_label());
+                                                    let sf_open = step.subject.clone();
+                                                    let sf_ed = step.subject.clone();
+                                                    card.child(
+                                                        v_flex()
+                                                            .px_2()
+                                                            .pb_2()
+                                                            .pt_1()
+                                                            .gap_1()
+                                                            .border_t_1()
+                                                            .border_color(p.line)
+                                                            .bg(p.bg)
+                                                            .child(
+                                                                div()
+                                                                    .max_h(px(220.0))
+                                                                    .id(("subagent-step-out", si))
+                                                                    .overflow_y_scroll()
+                                                                    .text_xs()
+                                                                    .font_family("Menlo")
+                                                                    .text_color(p.text)
+                                                                    .child(out_text),
+                                                            )
+                                                            .child(
+                                                                h_flex()
+                                                                    .justify_end()
+                                                                    .gap_1()
+                                                                    .when(step_file.is_some(), |row| {
+                                                                        row.child(
+                                                                            Button::new(("sub-step-open", si))
+                                                                                .xsmall()
+                                                                                .ghost()
+                                                                                .label("Open")
+                                                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                                                    this.open_project_file(sf_open.clone(), "default", cx);
+                                                                                })),
+                                                                        )
+                                                                        .when_some(ed_lbl.clone(), |r, ed| {
+                                                                            r.child(
+                                                                                Button::new(("sub-step-ed", si))
+                                                                                    .xsmall()
+                                                                                    .ghost()
+                                                                                    .label(ed)
+                                                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                                                        this.open_project_file(sf_ed.clone(), "editor", cx);
+                                                                                    })),
+                                                                            )
+                                                                        })
+                                                                    })
+                                                                    .child(
+                                                                        Button::new((
+                                                                            "sub-step-copy",
+                                                                            si,
+                                                                        ))
+                                                                        .xsmall()
+                                                                        .ghost()
+                                                                        .label("Copy output")
+                                                                        .on_click(cx.listener(
+                                                                            move |_, _, _, cx| {
+                                                                                cx.write_to_clipboard(
+                                                                                    ClipboardItem::new_string(
+                                                                                        out_for_clip.clone(),
+                                                                                    ),
+                                                                                );
+                                                                            },
+                                                                        )),
+                                                                    ),
+                                                            ),
+                                                    )
+                                                })
                                         })),
                                 )
                             })
                             .when_some(rec.error.clone(), |col, err| {
                                 col.child(
                                     div()
-                                        .px_2()
-                                        .py_1()
+                                        .px_2p5()
+                                        .py_2()
                                         .rounded(px(6.0))
                                         .bg(p.bad.opacity(0.14))
                                         .text_xs()
@@ -7039,7 +8005,7 @@ impl ChatWindow {
                                                 .font_weight(gpui_kit::FontWeight::MEDIUM)
                                                 .text_color(p.muted)
                                                 .child(if rec.result.is_some() {
-                                                    "Result"
+                                                    "Summary"
                                                 } else {
                                                     "Live output"
                                                 }),
@@ -7062,8 +8028,1048 @@ impl ChatWindow {
                                                 ),
                                         ),
                                 )
+                            })
+                            // Follow-up Q&A thread inside this sub-agent's own context
+                            .when(!rec.follow_ups.is_empty(), |col| {
+                                col.child(
+                                    v_flex()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                                .text_color(p.muted)
+                                                .child(format!(
+                                                    "Follow-ups ({})",
+                                                    rec.follow_ups.len()
+                                                )),
+                                        )
+                                        .children(rec.follow_ups.iter().enumerate().map(
+                                            |(fi, fu)| {
+                                                v_flex()
+                                                    .gap_1()
+                                                    .child(
+                                                        div()
+                                                            .px_2p5()
+                                                            .py_1p5()
+                                                            .rounded(px(6.0))
+                                                            .bg(p.accent.opacity(0.14))
+                                                            .text_xs()
+                                                            .child(format!("You: {}", fu.question)),
+                                                    )
+                                                    .when_some(fu.error.clone(), |b, err| {
+                                                        b.child(
+                                                            div()
+                                                                .px_2p5()
+                                                                .py_1p5()
+                                                                .rounded(px(6.0))
+                                                                .bg(p.bad.opacity(0.14))
+                                                                .text_xs()
+                                                                .text_color(p.bad)
+                                                                .child(err),
+                                                        )
+                                                    })
+                                                    .when_some(fu.answer.clone(), |b, ans| {
+                                                        b.child(
+                                                            div()
+                                                                .px_2p5()
+                                                                .py_2()
+                                                                .rounded(px(6.0))
+                                                                .bg(p.panel)
+                                                                .border_1()
+                                                                .border_color(p.line)
+                                                                .text_xs()
+                                                                .child(
+                                                                    TextView::markdown(
+                                                                        (
+                                                                            "subagent-fu-md",
+                                                                            fi + (rec.started_ms
+                                                                                as usize
+                                                                                & 0xffff),
+                                                                        ),
+                                                                        ans,
+                                                                    )
+                                                                    .selectable(true),
+                                                                ),
+                                                        )
+                                                    })
+                                                    .when(
+                                                        fu.answer.is_none() && fu.error.is_none(),
+                                                        |b| {
+                                                            b.child(
+                                                                div()
+                                                                    .text_xs()
+                                                                    .text_color(p.muted)
+                                                                    .child("Thinking…"),
+                                                            )
+                                                        },
+                                                    )
+                                            },
+                                        )),
+                                )
                             }),
                     ),
+            )
+            // Follow-up composer footer for completed sub-agents (queries sub-agent context without bloating parent chat)
+            .when(!rec.state.is_active(), |panel| {
+                panel.child(
+                    v_flex()
+                        .flex_shrink_0()
+                        .px_3()
+                        .py_2()
+                        .gap_1()
+                        .bg(p.panel)
+                        .border_t_1()
+                        .border_color(p.line)
+                        .when_some(self.subagent_followup_error.clone(), |col, err| {
+                            col.child(div().text_xs().text_color(p.bad).child(err))
+                        })
+                        .child(
+                            h_flex()
+                                .gap_1p5()
+                                .items_center()
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .child(Input::new(&self.subagent_followup_input).small()),
+                                )
+                                .child(
+                                    Button::new("subagent-followup-send")
+                                        .primary()
+                                        .xsmall()
+                                        .label("Ask")
+                                        .tooltip("Ask a follow-up in this sub-agent's context without adding tokens to the parent chat")
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.submit_subagent_followup(window, cx);
+                                        })),
+                                ),
+                        ),
+                )
+            })
+    }
+
+    // --- @file fuzzy workspace autocomplete ---
+
+    fn refresh_workspace_files(&mut self, cx: &mut Context<Self>) {
+        let Some(pid) = self.selected_project.clone() else {
+            self.workspace_files.clear();
+            self.workspace_files_project = None;
+            return;
+        };
+        let Some(project) = self.backend.app.project(&pid) else {
+            return;
+        };
+        let main_root = project.main().to_path_buf();
+        self.workspace_files_project = Some(pid.clone());
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.backend.tokio.spawn(async move {
+            let indexed = tokio::task::spawn_blocking(move || {
+                entropy::files::index_workspace_files(&main_root)
+            })
+            .await
+            .unwrap_or_default();
+            let _ = tx.send(indexed);
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(files) = rx.await else { return };
+            let _ = this.update(cx, |this, cx| {
+                if this.workspace_files_project.as_deref() == Some(pid.as_str()) {
+                    this.workspace_files = files;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn active_at_query(&self, cx: &App) -> Option<(usize, String)> {
+        if self.skill_editor.is_some()
+            || self.show_skills_panel
+            || self.active_slash_query(cx).is_some()
+            || self.workspace_files.is_empty()
+        {
+            return None;
+        }
+        let text = self.composer.read(cx).value().to_string();
+        let (start, token) = extract_at_token(&text)?;
+        if self.at_file_dismissed_token.as_deref() == Some(token.as_str()) {
+            return None;
+        }
+        Some((start, token))
+    }
+
+    fn at_file_matches(&self, token: &str) -> Vec<String> {
+        let q = token.strip_prefix('@').unwrap_or(token);
+        entropy::files::match_files(&self.workspace_files, q, 8)
+    }
+
+    fn apply_at_file(
+        &mut self,
+        start_byte: usize,
+        path: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let current = self.composer.read(cx).value().to_string();
+        if start_byte <= current.len() && current.is_char_boundary(start_byte) {
+            let replaced = format!("{}@{} ", &current[..start_byte], path);
+            self.composer
+                .update(cx, |s, cx| s.set_value(replaced, window, cx));
+        }
+        self.at_file_selected = 0;
+        self.at_file_dismissed_token = None;
+        self.focus_composer(window, cx);
+        cx.notify();
+    }
+
+    fn render_at_file_menu(
+        &self,
+        start_byte: usize,
+        token: &str,
+        p: crate::theme::Palette,
+        cx: &mut Context<Self>,
+    ) -> Option<Div> {
+        let matches = self.at_file_matches(token);
+        if matches.is_empty() {
+            return None;
+        }
+        let selected = self.at_file_selected.min(matches.len().saturating_sub(1));
+        Some(
+            v_flex()
+                .flex_shrink_0()
+                .mx_4()
+                .mb_1()
+                .p_1p5()
+                .gap_0p5()
+                .rounded(px(8.0))
+                .bg(p.panel)
+                .border_1()
+                .border_color(p.line)
+                .child(
+                    h_flex()
+                        .px_2()
+                        .py_0p5()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                .text_color(p.muted)
+                                .child("Reference workspace file"),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(p.muted)
+                                .child("↑/↓ select · Tab/↵ insert · Esc dismiss"),
+                        ),
+                )
+                .children(matches.into_iter().enumerate().map(|(i, path)| {
+                    let is_sel = i == selected;
+                    let chosen = path.clone();
+                    h_flex()
+                        .id(("at-file-item", i))
+                        .cursor_pointer()
+                        .px_2()
+                        .py_1()
+                        .rounded(px(5.0))
+                        .bg(if is_sel { p.accent.opacity(0.16) } else { p.panel })
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.apply_at_file(start_byte, &chosen, window, cx);
+                        }))
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_family("Menlo")
+                                .text_color(if is_sel { p.accent } else { p.text })
+                                .truncate()
+                                .child(format!("@{path}")),
+                        )
+                })),
+        )
+    }
+
+    // --- Follow-up queue (distinct from mid-turn steering) ---
+
+    fn queue_followup_current(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let raw = self.composer.read(cx).value().trim().to_string();
+        if raw.is_empty() && self.pending_images.is_empty() {
+            return;
+        }
+        let Some(model_id) = self.selected_model.clone() else {
+            return;
+        };
+        let (display_text, prompt_text) = if let Some(skill) = self.active_skill.take() {
+            let display = if raw.is_empty() {
+                format!("/{}", skill.name)
+            } else {
+                format!("/{} {raw}", skill.name)
+            };
+            let prompt = skills::format_skill_prompt(&skill, &raw);
+            (display, prompt)
+        } else {
+            (raw.clone(), raw)
+        };
+        let images = std::mem::take(&mut self.pending_images);
+        self.composer
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        self.attach_notice = None;
+        self.queue_paused = false;
+        self.queued_followups.push(QueuedFollowup {
+            display_text,
+            prompt_text,
+            images,
+            model_id,
+        });
+        cx.notify();
+    }
+
+    fn render_followup_queue(
+        &self,
+        p: crate::theme::Palette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let count = self.queued_followups.len();
+        let paused = self.queue_paused;
+        v_flex()
+            .flex_shrink_0()
+            .px_4()
+            .py_1p5()
+            .gap_1()
+            .bg(p.panel)
+            .border_t_1()
+            .border_color(p.accent.opacity(0.4))
+            .child(
+                h_flex()
+                    .justify_between()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(gpui_kit::FontWeight::MEDIUM)
+                            .text_color(if paused { p.warn } else { p.accent })
+                            .child(if paused {
+                                format!("Queued follow-ups ({count}) — paused after stop")
+                            } else {
+                                format!("Queued follow-ups ({count}) — will run after this turn")
+                            }),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_1()
+                            .when(paused && !self.busy, |row| {
+                                row.child(
+                                    Button::new("resume-followup-queue")
+                                        .primary()
+                                        .xsmall()
+                                        .label("Send next")
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.queue_paused = false;
+                                            if !this.queued_followups.is_empty() {
+                                                let next = this.queued_followups.remove(0);
+                                                this.dispatch_send(
+                                                    next.display_text,
+                                                    next.prompt_text,
+                                                    next.images,
+                                                    next.model_id,
+                                                    Vec::new(),
+                                                    window,
+                                                    cx,
+                                                );
+                                            }
+                                        })),
+                                )
+                            })
+                            .child(
+                                Button::new("clear-followup-queue")
+                                    .ghost()
+                                    .xsmall()
+                                    .label("Clear")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.queued_followups.clear();
+                                        this.queue_paused = false;
+                                        cx.notify();
+                                    })),
+                            ),
+                    ),
+            )
+            .children(self.queued_followups.iter().enumerate().map(|(i, item)| {
+                let preview = item.display_text.lines().next().unwrap_or(&item.display_text).to_string();
+                h_flex()
+                    .px_2()
+                    .py_1()
+                    .gap_2()
+                    .items_center()
+                    .rounded(px(6.0))
+                    .bg(p.chip)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_xs()
+                            .truncate()
+                            .child(format!("{}. {preview}", i + 1)),
+                    )
+                    .child(
+                        Button::new(("pop-queued-followup", i))
+                            .ghost()
+                            .xsmall()
+                            .label("↑ Edit")
+                            .tooltip("Pop back into composer to edit")
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                if i < this.queued_followups.len() {
+                                    let popped = this.queued_followups.remove(i);
+                                    this.composer.update(cx, |s, cx| {
+                                        s.set_value(popped.display_text, window, cx)
+                                    });
+                                    this.pending_images = popped.images;
+                                    this.focus_composer(window, cx);
+                                    cx.notify();
+                                }
+                            })),
+                    )
+                    .child(
+                        Button::new(("rm-queued-followup", i))
+                            .ghost()
+                            .xsmall()
+                            .label("×")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if i < this.queued_followups.len() {
+                                    this.queued_followups.remove(i);
+                                    if this.queued_followups.is_empty() {
+                                        this.queue_paused = false;
+                                    }
+                                    cx.notify();
+                                }
+                            })),
+                    )
+            }))
+    }
+
+    // --- Turn Checkpoints & Rewind (Code + Chat / Code Only / Chat Only) ---
+
+    fn rewind_to_checkpoint(
+        &mut self,
+        msg_index: usize,
+        restore_code: bool,
+        branch_chat: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.rewind_menu_msg = None;
+        if self.busy || self.compacting {
+            self.blocks.push(ChatBlock::StatusNote {
+                text: "Wait for the current turn to finish before rewinding.".into(),
+                is_error: false,
+            });
+            cx.notify();
+            return;
+        }
+        let (Some(pid), Some(sid)) = (self.selected_project.clone(), self.active_session.clone())
+        else {
+            return;
+        };
+        if restore_code {
+            let Some(root) = self.project_root() else {
+                return;
+            };
+            if let Err(e) = self.backend.app.checkpoints.restore(&root, &pid, &sid, msg_index) {
+                self.blocks.push(ChatBlock::StatusNote {
+                    text: format!("Couldn't restore workspace checkpoint: {e:#}"),
+                    is_error: true,
+                });
+                cx.notify();
+                return;
+            }
+            self.refresh_git(true, cx);
+            if self.show_diff_drawer {
+                self.refresh_diff_drawer(cx);
+            }
+        }
+        if branch_chat {
+            if msg_index == 0 {
+                // Rewind to before the very first message: start a fresh chat in this project.
+                self.show_chat(None, window, cx);
+                self.blocks.push(ChatBlock::StatusNote {
+                    text: "Restored workspace files to before turn 1 and started a fresh chat.".into(),
+                    is_error: false,
+                });
+                cx.notify();
+            } else {
+                self.fork_at(msg_index, window, cx);
+            }
+        } else if restore_code {
+            self.blocks.push(ChatBlock::StatusNote {
+                text: "Restored workspace files to this turn's checkpoint (chat history kept).".into(),
+                is_error: false,
+            });
+            self.scroll_if_following();
+            cx.notify();
+        }
+    }
+
+    // --- Multi-scope Diff Review Drawer (Working Tree vs This Chat) ---
+
+    fn toggle_diff_drawer(&mut self, scope: Option<DiffScope>, cx: &mut Context<Self>) {
+        if let Some(sc) = scope {
+            self.diff_scope = sc;
+            self.show_diff_drawer = true;
+            self.inspected_subagent = None;
+            self.subagent_full_view = false;
+            self.refresh_diff_drawer(cx);
+            cx.notify();
+            return;
+        }
+        self.show_diff_drawer = !self.show_diff_drawer;
+        if self.show_diff_drawer {
+            self.inspected_subagent = None;
+            self.subagent_full_view = false;
+            self.refresh_diff_drawer(cx);
+        }
+        cx.notify();
+    }
+
+    fn refresh_diff_drawer(&mut self, cx: &mut Context<Self>) {
+        let Some(root) = self.project_root() else {
+            self.diff_report = None;
+            self.diff_error = Some("Select a project first.".into());
+            cx.notify();
+            return;
+        };
+        let scope = self.diff_scope;
+        let pid = self.selected_project.clone();
+        let sid = self.active_session.clone();
+        let checkpoints = self.backend.app.checkpoints.clone();
+        self.diff_loading = true;
+        self.diff_error = None;
+        cx.notify();
+
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.backend.tokio.spawn(async move {
+            let res: Result<DiffReport, String> = match scope {
+                DiffScope::WorkingTree => git::working_tree_diff(&root)
+                    .await
+                    .map_err(|e| format!("{e:#}")),
+                DiffScope::ThisChat => match (pid, sid) {
+                    (Some(p), Some(s)) => {
+                        tokio::task::spawn_blocking(move || {
+                            checkpoints.diff_since_chat_start(&root, &p, &s)
+                        })
+                        .await
+                        .map_err(|e| format!("{e}"))
+                        .and_then(|r| r.map_err(|e| format!("{e:#}")))
+                        .map(|opt| match opt {
+                            Some(raw) => git::parse_unified_diff(&raw),
+                            None => DiffReport::default(),
+                        })
+                    }
+                    _ => Ok(DiffReport::default()),
+                },
+            };
+            let _ = tx.send(res);
+        });
+
+        cx.spawn(async move |this, cx| {
+            let Ok(res) = rx.await else { return };
+            let _ = this.update(cx, |this, cx| {
+                this.diff_loading = false;
+                match res {
+                    Ok(report) => {
+                        if this
+                            .diff_selected_file
+                            .as_deref()
+                            .is_none_or(|sel| !report.files.iter().any(|f| f.path == sel))
+                        {
+                            this.diff_selected_file =
+                                report.files.first().map(|f| f.path.clone());
+                        }
+                        this.diff_report = Some(report);
+                    }
+                    Err(e) => {
+                        this.diff_report = None;
+                        this.diff_error = Some(e);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn render_diff_drawer(
+        &self,
+        p: crate::theme::Palette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let scope = self.diff_scope;
+        let report = self.diff_report.as_ref();
+        let active_file = report.and_then(|r| {
+            self.diff_selected_file
+                .as_deref()
+                .and_then(|sel| r.files.iter().find(|f| f.path == sel))
+                .or_else(|| r.files.first())
+        });
+
+        v_flex()
+            .w(px(460.0))
+            .flex_shrink_0()
+            .min_h_0()
+            .h_full()
+            .bg(p.bg)
+            .border_l_1()
+            .border_color(p.line)
+            .child(
+                v_flex()
+                    .flex_shrink_0()
+                    .px_3()
+                    .py_2()
+                    .gap_1p5()
+                    .bg(p.panel)
+                    .border_b_1()
+                    .border_color(p.line)
+                    .child(
+                        h_flex()
+                            .justify_between()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                h_flex()
+                                    .gap_2()
+                                    .items_center()
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                            .child("Diff Review"),
+                                    )
+                                    .when_some(report, |row, r| {
+                                        row.child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(p.good)
+                                                .child(format!("+{}", r.total_added)),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(p.bad)
+                                                .child(format!("-{}", r.total_removed)),
+                                        )
+                                    }),
+                            )
+                            .child(
+                                h_flex()
+                                    .gap_1()
+                                    .items_center()
+                                    .child(
+                                        Button::new("diff-ask-review")
+                                            .xsmall()
+                                            .primary()
+                                            .disabled(self.busy)
+                                            .label("Review changes")
+                                            .tooltip("Ask the agent to review these changes for bugs & edge cases")
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                let prompt = "Review the current git diff for bugs, edge cases, regressions, and missed tests. Report concrete findings with file paths and line numbers before changing anything.";
+                                                this.composer.update(cx, |s, cx| {
+                                                    s.set_value(prompt, window, cx)
+                                                });
+                                                this.send_current(window, cx);
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("diff-refresh")
+                                            .xsmall()
+                                            .ghost()
+                                            .label("↻")
+                                            .tooltip("Refresh diff")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.refresh_diff_drawer(cx);
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("diff-close")
+                                            .xsmall()
+                                            .ghost()
+                                            .label("×")
+                                            .tooltip("Close diff drawer (Esc / ⌘⇧D)")
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.show_diff_drawer = false;
+                                                this.focus_composer(window, cx);
+                                                cx.notify();
+                                            })),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_1()
+                            .child({
+                                let btn = Button::new("diff-scope-wt").xsmall().label("Working Tree");
+                                let btn = if scope == DiffScope::WorkingTree {
+                                    btn.primary()
+                                } else {
+                                    btn.ghost()
+                                };
+                                btn.on_click(cx.listener(|this, _, _, cx| {
+                                    this.diff_scope = DiffScope::WorkingTree;
+                                    this.refresh_diff_drawer(cx);
+                                }))
+                            })
+                            .child({
+                                let btn = Button::new("diff-scope-chat").xsmall().label("This Chat");
+                                let btn = if scope == DiffScope::ThisChat {
+                                    btn.primary()
+                                } else {
+                                    btn.ghost()
+                                };
+                                btn.on_click(cx.listener(|this, _, _, cx| {
+                                    this.diff_scope = DiffScope::ThisChat;
+                                    this.refresh_diff_drawer(cx);
+                                }))
+                            }),
+                    ),
+            )
+            // File tabs strip
+            .when_some(report.filter(|r| !r.files.is_empty()), |panel, r| {
+                panel.child(
+                    h_flex()
+                        .flex_shrink_0()
+                        .flex_wrap()
+                        .px_3()
+                        .py_1p5()
+                        .gap_1()
+                        .bg(p.bg)
+                        .border_b_1()
+                        .border_color(p.line)
+                        .children(r.files.iter().enumerate().map(|(fi, f)| {
+                            let is_sel = active_file.is_some_and(|af| af.path == f.path);
+                            let path_click = f.path.clone();
+                            let short = f.path.rsplit('/').next().unwrap_or(&f.path).to_string();
+                            h_flex()
+                                .id(("diff-file-pill", fi))
+                                .cursor_pointer()
+                                .px_2()
+                                .py(px(2.0))
+                                .gap_1()
+                                .rounded(px(5.0))
+                                .border_1()
+                                .border_color(if is_sel { p.accent } else { p.line })
+                                .bg(if is_sel { p.accent.opacity(0.14) } else { p.chip })
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.diff_selected_file = Some(path_click.clone());
+                                    cx.notify();
+                                }))
+                                .child(div().text_xs().font_family("Menlo").child(short))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(p.good)
+                                        .child(format!("+{}", f.added)),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(p.bad)
+                                        .child(format!("-{}", f.removed)),
+                                )
+                        })),
+                )
+            })
+            // Diff patch body
+            .child(
+                div()
+                    .id("diff-drawer-body")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .p_3()
+                    .when(self.diff_loading, |d| {
+                        d.child(div().text_xs().text_color(p.muted).child("Loading diff…"))
+                    })
+                    .when_some(self.diff_error.clone(), |d, err| {
+                        d.child(div().text_xs().text_color(p.bad).child(err))
+                    })
+                    .when(!self.diff_loading && self.diff_error.is_none(), |d| {
+                        if let Some(file) = active_file {
+                            let ed_lbl = self.effective_editor_label();
+                            let p_open = file.path.clone();
+                            let p_ed = file.path.clone();
+                            let p_finder = file.path.clone();
+                            d.child(
+                                v_flex()
+                                    .w_full()
+                                    .gap_0p5()
+                                    .child(
+                                        h_flex()
+                                            .pb_1()
+                                            .gap_2()
+                                            .items_center()
+                                            .justify_between()
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .text_xs()
+                                                    .font_family("Menlo")
+                                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                    .text_color(p.muted)
+                                                    .truncate()
+                                                    .child(file.path.clone()),
+                                            )
+                                            .child(
+                                                h_flex()
+                                                    .flex_shrink_0()
+                                                    .gap_1()
+                                                    .child(
+                                                        Button::new("diff-file-open")
+                                                            .xsmall()
+                                                            .ghost()
+                                                            .label("Open")
+                                                            .tooltip("Open in default system app")
+                                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                                this.open_project_file(p_open.clone(), "default", cx);
+                                                            })),
+                                                    )
+                                                    .when_some(ed_lbl, |row, ed| {
+                                                        row.child(
+                                                            Button::new("diff-file-ed")
+                                                                .xsmall()
+                                                                .ghost()
+                                                                .label(ed.clone())
+                                                                .tooltip(format!("Open in default code editor ({ed})"))
+                                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                                    this.open_project_file(p_ed.clone(), "editor", cx);
+                                                                })),
+                                                        )
+                                                    })
+                                                    .child(
+                                                        Button::new("diff-file-finder")
+                                                            .xsmall()
+                                                            .ghost()
+                                                            .icon(IconName::FolderOpen)
+                                                            .tooltip("Reveal in Finder")
+                                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                                this.open_project_file(p_finder.clone(), "finder", cx);
+                                                            })),
+                                                    ),
+                                            ),
+                                    )
+                                    .children(file.patch.lines().take(600).map(|line| {
+                                        let (bg, fg) = if line.starts_with('+') && !line.starts_with("+++") {
+                                            (p.good.opacity(0.14), p.good)
+                                        } else if line.starts_with('-') && !line.starts_with("---") {
+                                            (p.bad.opacity(0.14), p.bad)
+                                        } else if line.starts_with("@@") {
+                                            (p.accent.opacity(0.12), p.accent)
+                                        } else {
+                                            (p.bg, p.text)
+                                        };
+                                        div()
+                                            .px_1()
+                                            .bg(bg)
+                                            .text_xs()
+                                            .font_family("Menlo")
+                                            .text_color(fg)
+                                            .child(line.to_string())
+                                    })),
+                            )
+                        } else {
+                            d.child(div().text_xs().text_color(p.muted).child(
+                                match scope {
+                                    DiffScope::WorkingTree => "No uncommitted changes in the working tree.",
+                                    DiffScope::ThisChat => "No changes recorded since this chat started.",
+                                },
+                            ))
+                        }
+                    }),
+            )
+    }
+
+    // --- Opening highlighted project files (default app, default code editor, Finder) ---
+
+    fn effective_editor_label(&self) -> Option<String> {
+        let configured = self.backend.app.default_editor();
+        let resolved = files::resolve_default_editor(configured.as_deref())?;
+        Some(files::short_editor_label(resolved).to_string())
+    }
+
+    fn open_project_file(&mut self, path: String, how: &'static str, cx: &mut Context<Self>) {
+        let Some(pid) = self.selected_project.clone() else {
+            return;
+        };
+        if how == "default"
+            && let Some(info) = files::project_file(&self.backend.app, &pid, &path)
+            && info.runs_code
+        {
+            self.confirm_open_file = Some((path, info.path));
+            self.file_open_error = None;
+            cx.notify();
+            return;
+        }
+        self.confirm_open_file = None;
+        match files::open_file(&self.backend.app, &pid, &path, how, None) {
+            Ok(()) => {
+                self.file_open_error = None;
+            }
+            Err(e) => {
+                self.file_open_error = Some(format!("{e:#}"));
+            }
+        }
+        cx.notify();
+    }
+
+    // --- Global Expand/Collapse & In-Chat Transcript Find ---
+
+    fn toggle_all_tools(&mut self, cx: &mut Context<Self>) {
+        let any_closed = self
+            .blocks
+            .iter()
+            .any(|b| matches!(b, ChatBlock::ToolCall(tc) if !tc.open));
+        for block in &mut self.blocks {
+            if let ChatBlock::ToolCall(tc) = block {
+                tc.open = any_closed;
+            }
+        }
+        cx.notify();
+    }
+
+    fn toggle_all_thinking(&mut self, cx: &mut Context<Self>) {
+        let any_closed = self
+            .blocks
+            .iter()
+            .any(|b| matches!(b, ChatBlock::Thinking { open, .. } if !*open));
+        for block in &mut self.blocks {
+            if let ChatBlock::Thinking { open, .. } = block {
+                *open = any_closed;
+            }
+        }
+        cx.notify();
+    }
+
+    fn toggle_transcript_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.show_transcript_find = !self.show_transcript_find;
+        if self.show_transcript_find {
+            self.transcript_find_idx = 0;
+            self.transcript_find_input
+                .update(cx, |s, cx| s.focus(window, cx));
+        } else {
+            self.transcript_find_input
+                .update(cx, |s, cx| s.set_value("", window, cx));
+            self.focus_composer(window, cx);
+        }
+        cx.notify();
+    }
+
+    fn transcript_find_matches(&self, query: &str) -> Vec<usize> {
+        let q = query.trim().to_ascii_lowercase();
+        if q.is_empty() {
+            return Vec::new();
+        }
+        self.blocks
+            .iter()
+            .enumerate()
+            .filter_map(|(i, b)| {
+                let hay = match b {
+                    ChatBlock::User { text, .. } => text.as_str(),
+                    ChatBlock::Assistant { text, .. } => text.as_str(),
+                    ChatBlock::Thinking { text, .. } => text.as_str(),
+                    ChatBlock::ToolCall(tc) => tc.subject.as_str(),
+                    ChatBlock::Compaction { summary, .. } => summary.as_str(),
+                    ChatBlock::StatusNote { text, .. } => text.as_str(),
+                };
+                hay.to_ascii_lowercase().contains(&q).then_some(i)
+            })
+            .collect()
+    }
+
+    fn step_transcript_find(&mut self, forward: bool, cx: &mut Context<Self>) {
+        let query = self.transcript_find_input.read(cx).value().to_string();
+        let matches = self.transcript_find_matches(&query);
+        if matches.is_empty() {
+            return;
+        }
+        let len = matches.len();
+        self.transcript_find_idx = if forward {
+            (self.transcript_find_idx + 1) % len
+        } else if self.transcript_find_idx == 0 {
+            len - 1
+        } else {
+            self.transcript_find_idx - 1
+        };
+        let block_idx = matches[self.transcript_find_idx];
+        let max_y = self.scroll_handle.max_offset().y.as_f32();
+        if max_y > 0.0 && !self.blocks.is_empty() {
+            let ratio = (block_idx as f32) / (self.blocks.len() as f32);
+            self.auto_scroll = false;
+            self.scroll_handle
+                .set_offset(point(px(0.0), px(-(ratio * max_y))));
+        }
+        cx.notify();
+    }
+
+    fn render_transcript_find_bar(
+        &self,
+        p: crate::theme::Palette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let query = self.transcript_find_input.read(cx).value().to_string();
+        let matches = self.transcript_find_matches(&query);
+        let status = if query.trim().is_empty() {
+            String::new()
+        } else if matches.is_empty() {
+            "0 matches".into()
+        } else {
+            format!(
+                "{} / {}",
+                (self.transcript_find_idx % matches.len()) + 1,
+                matches.len()
+            )
+        };
+        h_flex()
+            .flex_shrink_0()
+            .px_4()
+            .py_1p5()
+            .gap_2()
+            .items_center()
+            .bg(p.panel)
+            .border_b_1()
+            .border_color(p.line)
+            .child(
+                div()
+                    .w(px(260.0))
+                    .child(Input::new(&self.transcript_find_input).small()),
+            )
+            .child(div().text_xs().text_color(p.muted).child(status))
+            .child(
+                Button::new("find-prev")
+                    .xsmall()
+                    .ghost()
+                    .disabled(matches.is_empty())
+                    .label("↑")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.step_transcript_find(false, cx);
+                    })),
+            )
+            .child(
+                Button::new("find-next")
+                    .xsmall()
+                    .ghost()
+                    .disabled(matches.is_empty())
+                    .label("↓")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.step_transcript_find(true, cx);
+                    })),
+            )
+            .child(
+                Button::new("find-close")
+                    .xsmall()
+                    .ghost()
+                    .label("×")
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.toggle_transcript_find(window, cx);
+                    })),
             )
     }
 
@@ -7601,14 +9607,28 @@ impl ChatWindow {
                     )
                     .when(dirty > 0, |row| {
                         row.child(
-                            div()
-                                .text_xs()
-                                .text_color(p.warn)
-                                .child(format!("{dirty} changed")),
+                            Button::new("git-open-diff-dirty")
+                                .ghost()
+                                .xsmall()
+                                .label(format!("{dirty} changed ▸"))
+                                .tooltip("Review working-tree and per-chat diffs (⌘⇧D)")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.toggle_diff_drawer(Some(DiffScope::WorkingTree), cx);
+                                })),
                         )
                     })
                     .when(dirty == 0 && st.ahead == 0 && st.behind == 0, |row| {
                         row.child(div().text_xs().text_color(p.muted).child("Clean"))
+                            .child(
+                                Button::new("git-open-diff-clean")
+                                    .ghost()
+                                    .xsmall()
+                                    .label("Diff")
+                                    .tooltip("Open Diff Review Drawer (⌘⇧D)")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.toggle_diff_drawer(None, cx);
+                                    })),
+                            )
                     })
                     .when(st.ahead > 0, |row| {
                         row.child(
@@ -8435,8 +10455,14 @@ impl ChatWindow {
             ("⌘L / ⌘K", "Focus composer"),
             ("⌘[ / ⌘]  or  ⌘⌥↑ / ⌘⌥↓", "Previous / next chat"),
             ("↑ / ↓  (in chat list)", "Move between chats (Enter opens)"),
-            ("↑ / ↓ / Tab / Enter", "Navigate & pick / commands (/compact, /fork, skills)"),
+            ("↑ / ↓ / Tab / Enter", "Navigate / commands & @file workspace autocomplete"),
             ("Enter  (while busy)", "Steer the running agent mid-turn"),
+            ("⌥↵  or  Tab  (while busy)", "Queue follow-up message for after this turn"),
+            ("⌘⌥↓ / ⌘⌥↑", "Inspect sub-agent (full view on 2nd ⌘⌥↓) / step back"),
+            ("⌘⌥[ / ⌘⌥] / ⌘⇧K", "Cycle sibling sub-agents / stop inspected sub-agent"),
+            ("⌘⇧D", "Toggle multi-scope Diff Review Drawer"),
+            ("⌘⇧E / ⌘⇧T", "Expand/collapse all tool cards / thinking blocks"),
+            ("⌘⌥F", "Find in current chat transcript"),
             ("⌘⇧P / ⌘⇧M", "Projects filter popout / model & thinking settings"),
             ("⌘⇧G", "Toggle Git commit panel"),
             ("⌘⇧A", "Archive current chat"),
@@ -9351,8 +11377,23 @@ impl Render for ChatWindow {
                                             .truncate()
                                             .child(active_title),
                                     )
-                                    .when(self.active_parent_id.is_some(), |row| {
-                                        row.child(Tag::secondary().small().child("Branch"))
+                                    .when_some(self.active_parent_id.clone(), |row, parent_id| {
+                                        let parent_title = self
+                                            .sessions
+                                            .iter()
+                                            .find(|s| s.id == parent_id)
+                                            .map(|s| s.title.clone())
+                                            .unwrap_or_else(|| "parent chat".into());
+                                        row.child(
+                                            Button::new("header-jump-parent")
+                                                .ghost()
+                                                .xsmall()
+                                                .label("↳ Branch")
+                                                .tooltip(format!("Jump back to parent chat: {parent_title}"))
+                                                .on_click(cx.listener(move |this, _, window, cx| {
+                                                    this.show_chat(Some(parent_id.clone()), window, cx);
+                                                })),
+                                        )
                                     })
                                     .when_some(
                                         header_project_settings,
@@ -9482,17 +11523,117 @@ impl Render for ChatWindow {
                                 ),
                         )
                     })
-                    // Sub-agent tracking strip + inspector drawer (shown only when sub-agents exist)
+                    // Sub-agent tracking strip (shown only when sub-agents exist)
                     .when(!self.subagents.is_empty(), |col| {
                         col.child(self.render_subagent_strip(p, window, cx))
                     })
-                    .when_some(
-                        self.inspected_subagent
-                            .as_deref()
-                            .and_then(|id| self.subagents.iter().find(|s| s.id == id))
-                            .cloned(),
-                        |col, rec| col.child(self.render_subagent_inspector(&rec, p, cx)),
-                    )
+                    // In-chat transcript find bar (⌘⌥F)
+                    .when(self.show_transcript_find, |col| {
+                        col.child(self.render_transcript_find_bar(p, cx))
+                    })
+                    // Explicit confirmation when opening a file whose default app may execute code (e.g. .html, .sh)
+                    .when_some(self.confirm_open_file.clone(), |col, (display_path, _resolved)| {
+                        let p_force = display_path.clone();
+                        let p_editor = display_path.clone();
+                        let p_finder = display_path.clone();
+                        let ed_label = self.effective_editor_label();
+                        col.child(
+                            h_flex()
+                                .flex_shrink_0()
+                                .px_4()
+                                .py_2()
+                                .gap_2()
+                                .items_center()
+                                .justify_between()
+                                .bg(p.warn.opacity(0.14))
+                                .border_b_1()
+                                .border_color(p.warn)
+                                .child(div().flex_1().text_xs().child(format!(
+                                    "\"{display_path}\" can run code or scripts outside the sandbox when opened in its default app."
+                                )))
+                                .child(
+                                    h_flex()
+                                        .flex_shrink_0()
+                                        .gap_1p5()
+                                        .items_center()
+                                        .child(
+                                            Button::new("confirm-open-default-app")
+                                                .primary()
+                                                .xsmall()
+                                                .label("Open in default app")
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.open_project_file(
+                                                        p_force.clone(),
+                                                        "default_force",
+                                                        cx,
+                                                    );
+                                                })),
+                                        )
+                                        .when_some(ed_label, |row, ed| {
+                                            row.child(
+                                                Button::new("confirm-open-in-editor")
+                                                    .xsmall()
+                                                    .label(format!("Open in {ed}"))
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.open_project_file(
+                                                            p_editor.clone(),
+                                                            "editor",
+                                                            cx,
+                                                        );
+                                                    })),
+                                            )
+                                        })
+                                        .child(
+                                            Button::new("confirm-open-in-finder")
+                                                .xsmall()
+                                                .ghost()
+                                                .label("Finder")
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.open_project_file(
+                                                        p_finder.clone(),
+                                                        "finder",
+                                                        cx,
+                                                    );
+                                                })),
+                                        )
+                                        .child(
+                                            Button::new("cancel-open-file")
+                                                .xsmall()
+                                                .ghost()
+                                                .label("Cancel")
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.confirm_open_file = None;
+                                                    cx.notify();
+                                                })),
+                                        ),
+                                ),
+                        )
+                    })
+                    .when_some(self.file_open_error.clone(), |col, err| {
+                        col.child(
+                            h_flex()
+                                .flex_shrink_0()
+                                .px_4()
+                                .py_1p5()
+                                .gap_2()
+                                .items_center()
+                                .justify_between()
+                                .bg(p.bad.opacity(0.14))
+                                .border_b_1()
+                                .border_color(p.bad)
+                                .child(div().flex_1().text_xs().text_color(p.bad).child(err))
+                                .child(
+                                    Button::new("dismiss-file-open-err")
+                                        .xsmall()
+                                        .ghost()
+                                        .label("Dismiss")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.file_open_error = None;
+                                            cx.notify();
+                                        })),
+                                ),
+                        )
+                    })
                     // Model loading progress bar banner
                     .when(has_loading_models, |col| {
                         col.child(
@@ -9720,33 +11861,56 @@ impl Render for ChatWindow {
                                 ),
                         )
                     })
-                    // Message stream
-                    .child(
-                        div()
-                            .relative()
+                    // Main content area: message stream + right-side Split Sub-Agent Inspector / Diff Drawer,
+                    // OR Level 3 Full Sub-Agent Transcript View with Breadcrumb.
+                    .child({
+                        let inspected_rec = self
+                            .inspected_subagent
+                            .as_deref()
+                            .and_then(|id| self.subagents.iter().find(|s| s.id == id))
+                            .cloned();
+                        let full_sub = self.subagent_full_view && inspected_rec.is_some();
+                        h_flex()
                             .flex_1()
                             .min_h_0()
+                            .min_w_0()
                             .w_full()
-                            .child(
-                                div()
-                                    .id("chat-messages")
-                                    .track_scroll(&self.scroll_handle)
-                                    .size_full()
-                                    .overflow_y_scroll()
-                                    .child(
-                                        v_flex()
-                                            .w_full()
-                                            .px_5()
-                                            .py_4()
-                                            .gap_3()
-                                            .when(is_empty, |box_| {
-                                                box_.child(self.render_empty_state(cx))
-                                            })
-                                            .children(rendered_blocks),
-                                    ),
-                            )
-                            .vertical_scrollbar(&self.scroll_handle),
-                    )
+                            .when(!full_sub, |row| {
+                                row.child(
+                                    div()
+                                        .relative()
+                                        .flex_1()
+                                        .min_h_0()
+                                        .min_w_0()
+                                        .h_full()
+                                        .child(
+                                            div()
+                                                .id("chat-messages")
+                                                .track_scroll(&self.scroll_handle)
+                                                .size_full()
+                                                .overflow_y_scroll()
+                                                .child(
+                                                    v_flex()
+                                                        .w_full()
+                                                        .px_5()
+                                                        .py_4()
+                                                        .gap_3()
+                                                        .when(is_empty, |box_| {
+                                                            box_.child(self.render_empty_state(cx))
+                                                        })
+                                                        .children(rendered_blocks),
+                                                ),
+                                        )
+                                        .vertical_scrollbar(&self.scroll_handle),
+                                )
+                            })
+                            .when_some(inspected_rec, |row, rec| {
+                                row.child(self.render_subagent_inspector(&rec, full_sub, p, cx))
+                            })
+                            .when(self.show_diff_drawer && !full_sub, |row| {
+                                row.child(self.render_diff_drawer(p, cx))
+                            })
+                    })
                     // Working status line (+ Jump to bottom when scrolled up)
                     .when(self.busy || self.compacting || (!self.auto_scroll && !is_empty), |col| {
                         col.child(
@@ -9802,9 +11966,17 @@ impl Render for ChatWindow {
                     .when(self.show_shortcuts_help, |col| {
                         col.child(self.render_shortcuts_help(p, cx))
                     })
-                    // Slash autocomplete, Skills Manager, or Skill Creator drawer above composer
+                    // Slash autocomplete, @file autocomplete, Skills Manager, or Skill Creator drawer above composer
                     .when_some(slash_query, |col, q| {
                         col.child(self.render_slash_menu(&q, p, cx))
+                    })
+                    .when_some(
+                        self.active_at_query(cx)
+                            .and_then(|(start, tok)| self.render_at_file_menu(start, &tok, p, cx)),
+                        |col, menu| col.child(menu),
+                    )
+                    .when(!self.queued_followups.is_empty(), |col| {
+                        col.child(self.render_followup_queue(p, cx))
                     })
                     .when(self.show_skills_panel, |col| {
                         col.child(self.render_skills_panel(p, cx))
@@ -10523,5 +12695,24 @@ fn format_relative_time(epoch_secs: u64) -> String {
         format!("{}d", diff / 86_400)
     } else {
         format!("{}mo", diff / (86_400 * 30))
+    }
+}
+
+/// Extracts a trailing `@path` token at the end of the composer input for workspace file autocomplete.
+/// Returns `(start_byte_of_at, "@query")` when `@` begins at start-of-input or after whitespace.
+fn extract_at_token(input: &str) -> Option<(usize, String)> {
+    let trimmed_end = input.trim_end_matches(|c| c == '\r');
+    if trimmed_end.is_empty() || trimmed_end.ends_with(char::is_whitespace) {
+        return None;
+    }
+    let token_start = trimmed_end
+        .rfind(char::is_whitespace)
+        .map(|idx| idx + trimmed_end[idx..].chars().next().map_or(1, char::len_utf8))
+        .unwrap_or(0);
+    let token = &trimmed_end[token_start..];
+    if token.starts_with('@') {
+        Some((token_start, token.to_string()))
+    } else {
+        None
     }
 }

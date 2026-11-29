@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::hardware::Hardware;
 use crate::hub::{Hub, QuantGroup};
+use crate::mlx::MlxConfig;
 use crate::quant;
 
 /// Contexts we try, largest first. Our built-in harness uses under 1k tokens for its system
@@ -46,6 +47,28 @@ pub struct Catalog {
     pub judge: Option<CatalogModel>,
 }
 
+/// On-disk weight format and inference runtime for a model.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ModelFormat {
+    #[default]
+    Gguf,
+    Mlx,
+}
+
+impl ModelFormat {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Gguf => "GGUF",
+            Self::Mlx => "MLX",
+        }
+    }
+
+    pub fn is_mlx(self) -> bool {
+        matches!(self, Self::Mlx)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CatalogModel {
     pub repo: String,
@@ -54,6 +77,9 @@ pub struct CatalogModel {
     pub name: String,
     #[serde(default)]
     pub description: String,
+    /// Weight format / runtime backend (`gguf` for llama.cpp, `mlx` for Apple Silicon MLX).
+    #[serde(default)]
+    pub format: ModelFormat,
     /// How well it does agentic coding, 1 to 10: our judgment, set in `sources.json`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub capability: Option<u8>,
@@ -293,39 +319,74 @@ impl CatalogModel {
         conversation.min(ram_budget.saturating_sub(fit.required))
     }
 
-    /// Resolves a repo into a catalog entry: its default 4-bit quant, pinned to the current
-    /// commit, with the KV-cache size from that file's header.
+    /// Resolves a repo into a catalog entry: its default 4-bit GGUF quant, or its MLX safetensors
+    /// bundle when the repo is an MLX model, pinned to the current commit with KV-cache sizing.
     pub async fn resolve(hub: &Hub, repo: &str, name: Option<&str>, description: &str) -> anyhow::Result<Self> {
         let info = hub.model_info(repo).await?;
         let groups = hub.quant_groups(repo, &info.sha).await?;
-        let label = quant::preferred(groups.iter().map(|g| g.label.as_str()))
-            .ok_or_else(|| anyhow::anyhow!("{repo} has no 4-bit GGUF files"))?
-            .to_string();
-        let group = groups.into_iter().find(|g| g.label == label).unwrap();
-        let entry = group.entry_file().ok_or_else(|| anyhow::anyhow!("{repo}: no first shard for {label}"))?;
-        let header = hub.gguf_header(repo, &info.sha, &entry.path).await;
-        let (arch, context_length, kv) = match &header {
-            Ok(h) => (h.arch.clone(), h.context_length(), h.kv_cache()),
-            Err(e) => {
-                tracing::warn!("{repo}: {e:#}");
-                (String::new(), None, None)
-            }
-        };
+        if let Some(label) = quant::preferred(groups.iter().map(|g| g.label.as_str())).map(str::to_string) {
+            let group = groups.into_iter().find(|g| g.label == label).unwrap();
+            let entry = group.entry_file().ok_or_else(|| anyhow::anyhow!("{repo}: no first shard for {label}"))?;
+            let header = hub.gguf_header(repo, &info.sha, &entry.path).await;
+            let (arch, context_length, kv) = match &header {
+                Ok(h) => (h.arch.clone(), h.context_length(), h.kv_cache()),
+                Err(e) => {
+                    tracing::warn!("{repo}: {e:#}");
+                    (String::new(), None, None)
+                }
+            };
+            return Ok(Self {
+                repo: repo.to_string(),
+                revision: info.sha,
+                name: name.map(str::to_string).unwrap_or_else(|| display_name(repo)),
+                description: description.to_string(),
+                format: ModelFormat::Gguf,
+                capability: None,
+                active_params: None,
+                arch,
+                context_length,
+                kv_bytes_per_token: kv.map(|kv| kv.per_token),
+                kv_fixed_bytes: kv.map_or(0, |kv| kv.fixed),
+                sampling: None,
+                reasoning_budget: None,
+                spec_draft_n_max: None,
+                quant: group,
+            });
+        }
+
+        // Fall back to resolving as an Apple Silicon MLX safetensors repository.
+        let mlx_files = hub.mlx_repo_files(repo, &info.sha).await?;
+        if mlx_files.is_empty() {
+            anyhow::bail!("{repo} has no 4-bit GGUF files or MLX safetensors weights");
+        }
+        let config_json = hub.fetch_json(repo, &info.sha, "config.json").await?;
+        let mlx_cfg = MlxConfig::parse(&config_json, repo)?;
+        if mlx_cfg.is_non_chat() {
+            anyhow::bail!("{repo} ({}) is not a chat model", mlx_cfg.arch);
+        }
+        if !mlx_cfg.is_quant_allowed() {
+            anyhow::bail!("{repo} uses {}, which is below 4-bit", mlx_cfg.quant_label);
+        }
+        if let Some(ctx) = mlx_cfg.context_length.filter(|c| *c < MIN_CONTEXT) {
+            anyhow::bail!("{repo} has {}k context, which is too short for coding agents", ctx / 1024);
+        }
+        let size = mlx_files.iter().map(|f| f.size).sum();
         Ok(Self {
             repo: repo.to_string(),
             revision: info.sha,
             name: name.map(str::to_string).unwrap_or_else(|| display_name(repo)),
             description: description.to_string(),
+            format: ModelFormat::Mlx,
             capability: None,
             active_params: None,
-            arch,
-            context_length,
-            kv_bytes_per_token: kv.map(|kv| kv.per_token),
-            kv_fixed_bytes: kv.map_or(0, |kv| kv.fixed),
+            arch: mlx_cfg.arch,
+            context_length: mlx_cfg.context_length,
+            kv_bytes_per_token: mlx_cfg.kv.map(|kv| kv.per_token),
+            kv_fixed_bytes: mlx_cfg.kv.map_or(0, |kv| kv.fixed),
             sampling: None,
             reasoning_budget: None,
             spec_draft_n_max: None,
-            quant: group,
+            quant: QuantGroup { label: mlx_cfg.quant_label, files: mlx_files, size },
         })
     }
 }
@@ -346,10 +407,15 @@ pub fn fit(weights: u64, kv_per_token: Option<u64>, model_context: Option<u64>, 
     })
 }
 
-/// `unsloth/Qwen3.5-9B-GGUF` → `Qwen3.5 9B`.
+/// `unsloth/Qwen3.5-9B-GGUF` → `Qwen3.5 9B`, `mlx-community/Qwen3-8B-MLX-4bit` → `Qwen3 8B 4bit`.
 pub fn display_name(repo: &str) -> String {
     let name = repo.rsplit('/').next().unwrap_or(repo);
-    let name = name.strip_suffix("-GGUF").or_else(|| name.strip_suffix("-gguf")).unwrap_or(name);
+    let name = name
+        .strip_suffix("-GGUF")
+        .or_else(|| name.strip_suffix("-gguf"))
+        .or_else(|| name.strip_suffix("-MLX"))
+        .or_else(|| name.strip_suffix("-mlx"))
+        .unwrap_or(name);
     name.replace('-', " ")
 }
 
