@@ -1,0 +1,1478 @@
+//! Project/session lifecycle, image attachments, send/steer/compact/fork, and permissions.
+
+use super::*;
+
+impl ChatWindow {
+    pub fn select_project(
+        &mut self,
+        project_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if project_id.is_empty() {
+            return;
+        }
+        self.selected_project = Some(project_id);
+        self.git_panel = None;
+        self.git_notice = None;
+        self.git_status = None;
+        self.show_diff_drawer = false;
+        self.diff_report = None;
+        self.refresh_skills();
+        self.refresh_workspace_files(cx);
+        self.show_chat(None, window, cx);
+        self.refresh_sessions(cx);
+        self.refresh_git(true, cx);
+    }
+
+    pub(super) fn open_session(
+        &mut self,
+        project_id: String,
+        session_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.done_sessions.remove(&session_id);
+        if self.selected_project.as_deref() != Some(project_id.as_str()) {
+            self.selected_project = Some(project_id);
+            self.git_panel = None;
+            self.git_notice = None;
+            self.git_status = None;
+            self.show_diff_drawer = false;
+            self.diff_report = None;
+            self.refresh_skills();
+            self.refresh_workspace_files(cx);
+            self.refresh_git(true, cx);
+        }
+        self.show_chat(Some(session_id), window, cx);
+    }
+
+    pub(super) fn refresh_sessions(&mut self, cx: &mut Context<Self>) {
+        let projects = self.backend.app.settings.lock().unwrap().projects.clone();
+        if projects.is_empty() {
+            self.sessions.clear();
+            self.archived.clear();
+            self.starting_note = None;
+            self.sessions_error = None;
+            cx.notify();
+            return;
+        }
+        self.list_gen += 1;
+        let mine = self.list_gen;
+        let active_project = self.selected_project.clone();
+        if active_project
+            .as_deref()
+            .and_then(|pid| projects.iter().find(|p| p.id == pid))
+            .is_some_and(|p| p.isolation == Isolation::LinuxVm)
+            && self.sessions.is_empty()
+        {
+            self.starting_note = Some("Starting the Linux VM…".into());
+            cx.notify();
+        }
+
+        let app = self.backend.app.clone();
+        let engine = self.engine;
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.backend.tokio.spawn(async move {
+            let mut archived: HashSet<(String, String)> = HashSet::new();
+            for proj in &projects {
+                for cid in app.archived_chats(&proj.id) {
+                    archived.insert((proj.id.clone(), cid));
+                }
+            }
+            let installed_names: HashMap<String, String> = app
+                .installed()
+                .into_iter()
+                .map(|m| (m.id, m.model.name))
+                .collect();
+            let mut sessions: Vec<SessionMeta> = Vec::new();
+            let mut first_error: Option<String> = None;
+
+            match engine {
+                ChatEngine::OpenCode => {
+                    let per_proj = app
+                        .engines
+                        .sessions_for_projects(&app, &projects, active_project.as_deref())
+                        .await;
+                    for (pid, res) in per_proj {
+                        let Some(proj) = projects.iter().find(|p| p.id == pid) else {
+                            continue;
+                        };
+                        match res {
+                            Ok(raw) => {
+                                for s in raw.as_array().into_iter().flatten() {
+                                    let Some(id) = s["sessionId"].as_str().map(str::to_string)
+                                    else {
+                                        continue;
+                                    };
+                                    let raw_title = s["title"].as_str().unwrap_or("");
+                                    let title = if raw_title.starts_with("New session - ")
+                                        || raw_title.is_empty()
+                                    {
+                                        "New chat".to_string()
+                                    } else {
+                                        raw_title.to_string()
+                                    };
+                                    let updated_at = parse_session_timestamp(s);
+                                    let model_name = app.chat_model(&pid, &id).and_then(|mid| {
+                                        installed_names.get(&mid).cloned()
+                                    });
+                                    sessions.push(SessionMeta {
+                                        id,
+                                        project_id: pid.clone(),
+                                        project_name: proj.name.clone(),
+                                        isolation: proj.isolation,
+                                        title,
+                                        updated_at,
+                                        model_name,
+                                        parent_id: None,
+                                    });
+                                }
+                            }
+                            Err(e) => {
+                                if active_project.as_deref() == Some(pid.as_str())
+                                    || first_error.is_none()
+                                {
+                                    first_error = Some(e);
+                                }
+                            }
+                        }
+                    }
+                }
+                ChatEngine::Builtin => {
+                    for proj in &projects {
+                        for c in Chat::list_in(&app.paths.data, &proj.id) {
+                            let model_name = app
+                                .chat_model(&proj.id, &c.id)
+                                .and_then(|mid| installed_names.get(&mid).cloned());
+                            sessions.push(SessionMeta {
+                                id: c.id,
+                                project_id: proj.id.clone(),
+                                project_name: proj.name.clone(),
+                                isolation: proj.isolation,
+                                title: c.title,
+                                updated_at: (c.updated > 0).then_some(c.updated),
+                                model_name,
+                                parent_id: c.parent_id,
+                            });
+                        }
+                    }
+                }
+            }
+
+            let busy_map = match engine {
+                ChatEngine::OpenCode => app.engines.all_busy(),
+                ChatEngine::Builtin => sessions
+                    .iter()
+                    .filter_map(|s| {
+                        app.chats
+                            .busy_since(&s.id)
+                            .map(|since| (s.id.clone(), since))
+                    })
+                    .collect(),
+            };
+
+            // Keep busy sessions near the top, then most recently updated across all projects.
+            sessions.sort_by(|a, b| {
+                let a_busy = busy_map.contains_key(&a.id);
+                let b_busy = busy_map.contains_key(&b.id);
+                b_busy
+                    .cmp(&a_busy)
+                    .then_with(|| b.updated_at.unwrap_or(0).cmp(&a.updated_at.unwrap_or(0)))
+            });
+
+            let pending_map: HashMap<String, Vec<superviser_backend::agent::PendingToolApproval>> =
+                match engine {
+                    ChatEngine::OpenCode => HashMap::new(),
+                    ChatEngine::Builtin => app.chats.all_pending_approvals(),
+                };
+
+            let err = if sessions.is_empty() {
+                first_error
+            } else {
+                None
+            };
+            let _ = tx.send((sessions, archived, busy_map, pending_map, err));
+        });
+
+        cx.spawn(async move |this, cx| {
+            let Ok((sessions, archived, busy_map, pending_map, err)) = rx.await else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                if this.list_gen != mine {
+                    return;
+                }
+                this.starting_note = None;
+                this.sessions = sessions;
+                this.archived = archived;
+                this.sessions_error = err;
+                for (sid, since) in busy_map {
+                    this.working_since_by_session.entry(sid).or_insert(since);
+                }
+                if this.engine == ChatEngine::Builtin {
+                    this.pending_approvals_by_session.clear();
+                    for (sid, items) in pending_map {
+                        for item in items {
+                            this.record_pending_approval(
+                                &sid,
+                                item.call.clone(),
+                                builtin_pending_approval(item.call),
+                            );
+                        }
+                    }
+                    if let Some(active_sid) = this.active_session.clone() {
+                        this.reapply_pending_approvals(&active_sid);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn show_chat(&mut self, session_id: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
+        self.chat_gen += 1;
+        let mine = self.chat_gen;
+        self.send_gen += 1;
+        self.active_session = session_id.clone();
+        self.active_parent_id = None;
+        self.blocks.clear();
+        self.builtin_msg_count = 0;
+        self.compacting = false;
+        self.copied_block = None;
+        self.usage = None;
+        self.busy = false;
+        self.working_since = None;
+        self.working_phase = WorkingPhase::ReadingPrompt;
+        self.pending_send = None;
+        self.pending_images.clear();
+        self.attach_notice = None;
+        self.confirm_delete_chat = None;
+        self.confirm_open_file = None;
+        self.file_open_error = None;
+        self.expanded_work_groups.clear();
+        self.expanded_cli_groups.clear();
+        self.inspected_subagent = None;
+        self.subagent_full_view = false;
+        self.subagent_followup_error = None;
+        self.rewind_menu_msg = None;
+        self.queued_followups.clear();
+        self.queue_paused = false;
+        self.subagents = match (&self.selected_project, &session_id) {
+            (Some(pid), Some(sid)) => self.backend.app.subagents.for_session(pid, sid),
+            _ => Vec::new(),
+        };
+        self.checkpoints = match (&self.selected_project, &session_id) {
+            (Some(pid), Some(sid)) => self
+                .backend
+                .app
+                .checkpoints
+                .list(pid, sid)
+                .into_iter()
+                .map(|c| c.msg_index)
+                .collect(),
+            _ => HashSet::new(),
+        };
+        if !self.creating_session {
+            self.buffered_events.clear();
+        }
+
+        // Immediately restore known busy state for this session before async load returns.
+        if let Some(sid) = session_id.as_deref()
+            && let Some(since) = self.working_since_by_session.get(sid).copied()
+        {
+            self.busy = true;
+            self.working_since = Some(since);
+            self.working_phase = self
+                .working_phase_by_session
+                .get(sid)
+                .copied()
+                .unwrap_or(WorkingPhase::ReadingPrompt);
+        }
+
+        // Restore the chat's remembered model if still installed.
+        if let (Some(pid), Some(sid)) = (&self.selected_project, &session_id)
+            && let Some(own) = self.backend.app.chat_model(pid, sid)
+            && self
+                .backend
+                .app
+                .installed()
+                .iter()
+                .any(|m| m.id == own && self.backend.app.fit(&m.model).is_some())
+        {
+            self.selected_model = Some(own);
+        }
+
+        let (Some(pid), Some(sid)) = (self.selected_project.clone(), session_id) else {
+            self.focus_composer(window, cx);
+            cx.notify();
+            return;
+        };
+        self.focus_composer(window, cx);
+
+        let app = self.backend.app.clone();
+        let engine = self.engine;
+        let sid_for_ui = sid.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.backend.tokio.spawn(async move {
+            type LoadResult = (
+                Option<Instant>,
+                Option<Chat>,
+                Vec<superviser_backend::agent::PendingToolApproval>,
+            );
+            let res: Result<LoadResult, String> = match engine {
+                ChatEngine::OpenCode => async {
+                    let proj = app
+                        .project(&pid)
+                        .ok_or_else(|| "that project no longer exists".to_string())?;
+                    let eng = app
+                        .engines
+                        .get(&app, &proj)
+                        .await
+                        .map_err(|e| format!("{e:#}"))?;
+                    if !eng.is_busy(&sid) {
+                        eng.load_session(&sid)
+                            .await
+                            .map_err(|e| format!("{e:#}"))?;
+                    }
+                    Ok((eng.busy_since(&sid), None, Vec::new()))
+                }
+                .await,
+                ChatEngine::Builtin => match Chat::load_in(&app.paths.data, &pid, &sid) {
+                    Ok(chat) => {
+                        let busy_since = app.chats.busy_since(&chat.id);
+                        let approvals = app.chats.pending_approvals(&chat.id);
+                        Ok((busy_since, Some(chat), approvals))
+                    }
+                    Err(e) => Err(format!("{e:#}")),
+                },
+            };
+            let _ = tx.send(res);
+        });
+
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let Ok(result) = rx.await else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                if this.chat_gen != mine {
+                    return;
+                }
+                match result {
+                    Ok((busy_since, maybe_chat, backend_approvals)) => {
+                        if let Some(since) = busy_since {
+                            let remembered = this
+                                .working_since_by_session
+                                .entry(sid_for_ui.clone())
+                                .or_insert(since);
+                            if since < *remembered {
+                                *remembered = since;
+                            }
+                            this.busy = true;
+                            this.working_since = Some(*remembered);
+                            this.working_phase = this
+                                .working_phase_by_session
+                                .get(&sid_for_ui)
+                                .copied()
+                                .unwrap_or(WorkingPhase::ReadingPrompt);
+                            if this.engine == ChatEngine::Builtin {
+                                this.clear_session_approvals(&sid_for_ui);
+                                for item in backend_approvals {
+                                    this.record_pending_approval(
+                                        &sid_for_ui,
+                                        item.call.clone(),
+                                        builtin_pending_approval(item.call),
+                                    );
+                                }
+                            }
+                        } else {
+                            this.working_since_by_session.remove(&sid_for_ui);
+                            this.working_phase_by_session.remove(&sid_for_ui);
+                            this.clear_session_approvals(&sid_for_ui);
+                            this.busy = false;
+                            this.working_since = None;
+                        }
+                        if let Some(chat) = maybe_chat {
+                            this.replay_builtin_chat(&chat);
+                        }
+                        this.reapply_pending_approvals(&sid_for_ui);
+                        this.jump_to_bottom();
+                    }
+                    Err(err) => {
+                        this.blocks.push(ChatBlock::StatusNote {
+                            text: err,
+                            is_error: true,
+                        });
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn replay_builtin_chat(&mut self, chat: &Chat) {
+        self.blocks.clear();
+        self.expanded_work_groups.clear();
+        self.expanded_cli_groups.clear();
+        self.active_parent_id = chat.parent_id.clone();
+        self.builtin_msg_count = chat.messages.len();
+        let comp = chat.compaction.as_ref();
+        let mut comp_inserted = false;
+        for (i, msg) in chat.messages.iter().enumerate() {
+            if let Some(c) = comp
+                && !comp_inserted
+                && i == c.before_index
+            {
+                let id = self.next_id();
+                self.blocks.push(ChatBlock::Compaction {
+                    id,
+                    before_index: c.before_index,
+                    summary: c.summary.clone(),
+                    open: false,
+                });
+                comp_inserted = true;
+            }
+            self.apply_builtin_message(msg, Some(format!("m{i}")), true, Some(i));
+        }
+        if let Some(c) = comp
+            && !comp_inserted
+        {
+            let id = self.next_id();
+            self.blocks.push(ChatBlock::Compaction {
+                id,
+                before_index: c.before_index,
+                summary: c.summary.clone(),
+                open: false,
+            });
+        }
+        self.refresh_estimated_usage(chat);
+    }
+
+    pub(super) fn refresh_estimated_usage(&mut self, chat: &Chat) {
+        let context_window = self
+            .selected_model
+            .as_deref()
+            .and_then(|mid| {
+                self.backend.app.loaded(mid).map(|(_, ctx)| ctx).or_else(|| {
+                    self.backend
+                        .app
+                        .find_installed(mid)
+                        .and_then(|m| self.backend.app.fit(&m.model).map(|f| f.context))
+                })
+            })
+            .unwrap_or(0);
+        if context_window == 0 || chat.messages.is_empty() {
+            return;
+        }
+        let active = entropy::context::active_messages(chat);
+        let used = entropy::context::estimate_request_tokens(
+            &serde_json::json!({ "role": "system", "content": "" }),
+            &active,
+            &[],
+        );
+        self.usage = Some((used, context_window));
+    }
+
+    pub(super) fn archive_chat(
+        &mut self,
+        project_id: String,
+        chat_id: String,
+        archive: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Err(e) = self
+            .backend
+            .app
+            .set_chat_archived(&project_id, &chat_id, archive)
+        {
+            self.blocks.push(ChatBlock::StatusNote {
+                text: format!("{e:#}"),
+                is_error: true,
+            });
+            cx.notify();
+            return;
+        }
+        let key = (project_id, chat_id.clone());
+        if archive {
+            self.archived.insert(key);
+            if self.active_session.as_deref() == Some(chat_id.as_str()) {
+                self.show_chat(None, window, cx);
+            }
+        } else {
+            self.archived.remove(&key);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn delete_chat(
+        &mut self,
+        project_id: String,
+        chat_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let pid = project_id;
+        self.confirm_delete_chat = None;
+        let was_active = self.active_session.as_deref() == Some(chat_id.as_str());
+        if was_active {
+            self.show_chat(None, window, cx);
+        }
+        let app = self.backend.app.clone();
+        let engine = self.engine;
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.backend.tokio.spawn(async move {
+            let res: Result<(), String> = match engine {
+                ChatEngine::OpenCode => async {
+                    let proj = app
+                        .project(&pid)
+                        .ok_or_else(|| "that project no longer exists".to_string())?;
+                    let eng = app
+                        .engines
+                        .get(&app, &proj)
+                        .await
+                        .map_err(|e| format!("{e:#}"))?;
+                    eng.delete_session(&chat_id)
+                        .await
+                        .map_err(|e| format!("{e:#}"))?;
+                    app.forget_chat(&pid, &chat_id)
+                        .map_err(|e| format!("{e:#}"))
+                }
+                .await,
+                ChatEngine::Builtin => {
+                    app.chats.stop_and_delete(&chat_id);
+                    Chat::delete_in(&app.paths.data, &pid, &chat_id)
+                        .and_then(|_| app.forget_chat(&pid, &chat_id))
+                        .map_err(|e| format!("{e:#}"))
+                }
+            };
+            let _ = tx.send(res);
+        });
+        cx.spawn(async move |this, cx| {
+            let _ = rx.await;
+            let _ = this.update(cx, |this, cx| {
+                this.refresh_sessions(cx);
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn alloc_image_id(&mut self) -> usize {
+        let id = self.next_image_id;
+        self.next_image_id += 1;
+        id
+    }
+
+    pub(super) fn attach_image_paths(
+        &mut self,
+        paths: &[PathBuf],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut added = 0usize;
+        let mut errors: Vec<String> = Vec::new();
+        for path in paths {
+            if self.pending_images.len() >= MAX_IMAGES_PER_MESSAGE {
+                errors.push(format!("Maximum {MAX_IMAGES_PER_MESSAGE} images per message."));
+                break;
+            }
+            match ImageAttachment::from_path(path) {
+                Ok(att) => {
+                    let id = self.alloc_image_id();
+                    self.pending_images
+                        .push(AttachedImage::from_attachment(id, att));
+                    added += 1;
+                }
+                Err(e) => errors.push(format!("{e:#}")),
+            }
+        }
+        self.attach_notice = if errors.is_empty() {
+            None
+        } else {
+            Some(errors.join(" · "))
+        };
+        if added > 0 {
+            self.focus_composer(window, cx);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn attach_clipboard_item(
+        &mut self,
+        item: &ClipboardItem,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let mut attached_any = false;
+        let mut errors: Vec<String> = Vec::new();
+
+        // 1. Direct clipboard image (e.g. macOS screenshot via ⌘⌃⇧4 or Copy Image).
+        for entry in item.entries() {
+            if let ClipboardEntry::Image(gpui_img) = entry {
+                if self.pending_images.len() >= MAX_IMAGES_PER_MESSAGE {
+                    errors.push(format!("Maximum {MAX_IMAGES_PER_MESSAGE} images per message."));
+                    attached_any = true;
+                    break;
+                }
+                let id = self.alloc_image_id();
+                let name = format!("Screenshot {id}.{}", gpui_img.format.extension());
+                match AttachedImage::from_gpui_image(id, gpui_img, name) {
+                    Ok(attached) => {
+                        self.pending_images.push(attached);
+                        attached_any = true;
+                    }
+                    Err(e) => {
+                        errors.push(format!("{e:#}"));
+                        attached_any = true;
+                    }
+                }
+            }
+        }
+
+        // 2. Copied image files from Finder (⌘C on PNG/JPEG/etc., then ⌘V in chat).
+        if !attached_any {
+            let image_paths: Vec<PathBuf> = item
+                .entries()
+                .iter()
+                .filter_map(|e| match e {
+                    ClipboardEntry::ExternalPaths(paths) => Some(paths.paths()),
+                    _ => None,
+                })
+                .flatten()
+                .filter(|p| attachments::is_supported_image_path(p))
+                .cloned()
+                .collect();
+            if !image_paths.is_empty() {
+                self.attach_image_paths(&image_paths, window, cx);
+                return true;
+            }
+        }
+
+        if attached_any {
+            self.attach_notice = if errors.is_empty() {
+                None
+            } else {
+                Some(errors.join(" · "))
+            };
+            self.focus_composer(window, cx);
+            cx.notify();
+        }
+        attached_any
+    }
+
+    pub(super) fn choose_images(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: true,
+            prompt: Some("Attach images".into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Ok(Some(paths))) = rx.await else {
+                return;
+            };
+            if paths.is_empty() {
+                return;
+            }
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.attach_image_paths(&paths, window, cx);
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn remove_pending_image(&mut self, id: usize, cx: &mut Context<Self>) {
+        self.pending_images.retain(|img| img.id != id);
+        if self.pending_images.len() < MAX_IMAGES_PER_MESSAGE {
+            self.attach_notice = None;
+        }
+        cx.notify();
+    }
+
+    pub(super) fn send_current(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let raw = self.composer.read(cx).value().to_string();
+        let text = raw.trim().to_string();
+
+        // Handle local slash commands even while busy (opening skills panel / creator, compact, fork).
+        if let Some(after_slash) = text.strip_prefix('/') {
+            let (cmd_raw, rest) = match after_slash.split_once(char::is_whitespace) {
+                Some((c, r)) => (c.trim(), r.trim()),
+                None => (after_slash.trim(), ""),
+            };
+            let cmd = cmd_raw.to_ascii_lowercase();
+            if matches!(cmd.as_str(), "compact" | "summarize") {
+                self.composer
+                    .update(cx, |state, cx| state.set_value("", window, cx));
+                self.show_slash_menu = false;
+                self.compact_current_chat(window, cx);
+                return;
+            }
+            if matches!(cmd.as_str(), "fork" | "branch") {
+                self.composer
+                    .update(cx, |state, cx| state.set_value("", window, cx));
+                self.show_slash_menu = false;
+                self.fork_at(usize::MAX, window, cx);
+                return;
+            }
+            if matches!(cmd.as_str(), "new-skill" | "create-skill" | "skill-create") {
+                self.composer
+                    .update(cx, |state, cx| state.set_value("", window, cx));
+                self.show_slash_menu = false;
+                let (name_hint, goal_hint) = match rest.split_once(char::is_whitespace) {
+                    Some((n, g)) => (n.trim(), g.trim()),
+                    None => (rest, ""),
+                };
+                self.open_skill_editor(None, name_hint, goal_hint, window, cx);
+                return;
+            }
+            if cmd == "skills" || cmd.is_empty() {
+                self.composer
+                    .update(cx, |state, cx| state.set_value("", window, cx));
+                self.show_slash_menu = false;
+                self.refresh_skills();
+                self.show_skills_panel = !self.show_skills_panel || !cmd.is_empty();
+                self.skill_editor = None;
+                cx.notify();
+                return;
+            }
+        }
+
+        if self.compacting {
+            return;
+        }
+        let is_steer = self.busy
+            && self.engine == ChatEngine::Builtin
+            && self.active_session.is_some()
+            && !self.creating_session;
+        if self.busy && !is_steer {
+            return;
+        }
+
+        // Resolve slash-activated or pill-activated skill.
+        let (display_text, prompt_text) = if let Some(after_slash) = text.strip_prefix('/') {
+            let (cmd_raw, rest) = match after_slash.split_once(char::is_whitespace) {
+                Some((c, r)) => (c.trim(), r.trim()),
+                None => (after_slash.trim(), ""),
+            };
+            let slug = skills::slugify(cmd_raw);
+            let matched = self
+                .skills
+                .iter()
+                .find(|s| s.name == slug)
+                .cloned()
+                .or_else(|| {
+                    let prefix_matches: Vec<&Skill> = self
+                        .skills
+                        .iter()
+                        .filter(|s| s.name.starts_with(&slug))
+                        .collect();
+                    (prefix_matches.len() == 1).then(|| prefix_matches[0].clone())
+                });
+            let Some(skill) = matched else {
+                self.blocks.push(ChatBlock::StatusNote {
+                    text: format!(
+                        "Unknown command `/{cmd_raw}`. Try `/compact`, `/fork`, `/skills`, or `/new-skill`."
+                    ),
+                    is_error: false,
+                });
+                cx.notify();
+                return;
+            };
+            let display = if rest.is_empty() {
+                format!("/{}", skill.name)
+            } else {
+                format!("/{} {rest}", skill.name)
+            };
+            let prompt = skills::format_skill_prompt(&skill, rest);
+            (display, prompt)
+        } else if let Some(skill) = self.active_skill.clone() {
+            let display = if text.is_empty() {
+                format!("/{}", skill.name)
+            } else {
+                format!("/{} {text}", skill.name)
+            };
+            let prompt = skills::format_skill_prompt(&skill, &text);
+            (display, prompt)
+        } else {
+            if text.is_empty() && self.pending_images.is_empty() {
+                return;
+            }
+            (text.clone(), text)
+        };
+
+        let (Some(_pid), Some(model_id)) =
+            (self.selected_project.clone(), self.selected_model.clone())
+        else {
+            return;
+        };
+
+        if is_steer {
+            self.active_skill = None;
+            self.show_slash_menu = false;
+            self.attach_notice = None;
+            let images = std::mem::take(&mut self.pending_images);
+            self.composer
+                .update(cx, |state, cx| state.set_value("", window, cx));
+            self.dispatch_steer(display_text, prompt_text, images, model_id, window, cx);
+            return;
+        }
+
+        // Check if model needs room before clearing composer / sending.
+        let loaded = self.backend.app.models();
+        let is_running = loaded
+            .iter()
+            .any(|m| m.id == model_id && matches!(m.state, LoadState::Running { .. }));
+        let is_loading = loaded
+            .iter()
+            .any(|m| m.id == model_id && matches!(m.state, LoadState::Loading { .. }));
+
+        if !is_running && !is_loading {
+            match self.backend.app.room_for(&model_id) {
+                Ok(room) if !room.fits => {
+                    let model_name = self.model_name(&model_id);
+                    let unload_names: Vec<String> = room
+                        .unload
+                        .iter()
+                        .map(|id| {
+                            loaded
+                                .iter()
+                                .find(|m| &m.id == id)
+                                .map(|m| m.name.clone())
+                                .unwrap_or_else(|| id.clone())
+                        })
+                        .collect();
+                    self.pending_send = Some(PendingSend {
+                        display_text,
+                        prompt_text,
+                        images: self.pending_images.clone(),
+                        model_id,
+                        model_name,
+                        unload_ids: room.unload,
+                        unload_names,
+                    });
+                    cx.notify();
+                    return;
+                }
+                Err(e) => {
+                    self.blocks.push(ChatBlock::StatusNote {
+                        text: format!("{e:#}"),
+                        is_error: true,
+                    });
+                    cx.notify();
+                    return;
+                }
+                Ok(_) => {}
+            }
+        }
+
+        self.active_skill = None;
+        self.show_slash_menu = false;
+        self.attach_notice = None;
+        let images = std::mem::take(&mut self.pending_images);
+        self.composer
+            .update(cx, |state, cx| state.set_value("", window, cx));
+        self.dispatch_send(display_text, prompt_text, images, model_id, Vec::new(), window, cx);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn dispatch_send(
+        &mut self,
+        display_text: String,
+        prompt_text: String,
+        images: Vec<AttachedImage>,
+        model_id: String,
+        unload_first: Vec<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(pid) = self.selected_project.clone() else {
+            return;
+        };
+        self.pending_send = None;
+        self.active_skill = None;
+        self.send_gen += 1;
+        let my_send = self.send_gen;
+        let my_chat = self.chat_gen;
+        let start_session = self.active_session.clone();
+
+        // Optimistic user bubble (for OpenCode, ACP also replays user_message_chunk on load,
+        // while during prompt OpenCode doesn't echo our user text until replay).
+        let user_block_idx = self.blocks.len();
+        self.blocks.push(ChatBlock::User {
+            key: None,
+            text: display_text.clone(),
+            images: images.clone(),
+            msg_index: None,
+            steered: false,
+        });
+        let raw_images: Vec<ImageAttachment> = images.iter().map(|i| i.attachment.clone()).collect();
+        let started_at = Instant::now();
+        self.busy = true;
+        self.working_since = Some(started_at);
+        self.working_phase = WorkingPhase::StartingAgent;
+        if let Some(sid) = &start_session {
+            self.done_sessions.remove(sid);
+            self.clear_session_approvals(sid);
+            self.working_since_by_session.insert(sid.clone(), started_at);
+            self.working_phase_by_session
+                .insert(sid.clone(), WorkingPhase::StartingAgent);
+        }
+        if start_session.is_none() {
+            self.creating_session = true;
+        }
+        self.jump_to_bottom();
+        cx.notify();
+
+        let app = self.backend.app.clone();
+        let engine = self.engine;
+        let pid_task = pid.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.backend.tokio.spawn(async move {
+            let res: Result<String, String> = async {
+                // 1. Wait if already loading, or load (unloading LRU models if confirmed).
+                let mut waited = false;
+                while app
+                    .models()
+                    .iter()
+                    .any(|m| m.id == model_id && matches!(m.state, LoadState::Loading { .. }))
+                {
+                    waited = true;
+                    tokio::time::sleep(Duration::from_millis(300)).await;
+                }
+                let is_loaded = app.loaded(&model_id).is_some();
+                if waited && !is_loaded {
+                    let err = app
+                        .models()
+                        .into_iter()
+                        .find_map(|m| match m.state {
+                            LoadState::Failed { error } if m.id == model_id => Some(error),
+                            _ => None,
+                        })
+                        .unwrap_or_else(|| "the model failed to load".into());
+                    return Err(format!("Not sent: {err}"));
+                }
+                if !is_loaded {
+                    for old in unload_first {
+                        app.unload_model(Some(&old)).await;
+                    }
+                    app.load_model(&model_id)
+                        .await
+                        .map_err(|e| format!("{e:#}"))?;
+                }
+
+                // 2. Unarchive if sending to an archived chat.
+                if let Some(sid) = &start_session {
+                    let _ = app.set_chat_archived(&pid_task, sid, false);
+                }
+
+                // 3. Dispatch to OpenCode ACP or Built-in agent.
+                let target_session = match engine {
+                    ChatEngine::OpenCode => {
+                        let (installed_model, _) = app
+                            .loaded(&model_id)
+                            .ok_or_else(|| "Load the chat's model first.".to_string())?;
+                        app.touch(&installed_model.id);
+                        app.sync_upstreams().await;
+                        let proj = app
+                            .project(&pid_task)
+                            .ok_or_else(|| "that project no longer exists".to_string())?;
+                        let eng = app
+                            .engines
+                            .get(&app, &proj)
+                            .await
+                            .map_err(|e| format!("{e:#}"))?;
+                        let sid = match start_session {
+                            Some(s) => s,
+                            None => eng.new_session().await.map_err(|e| format!("{e:#}"))?,
+                        };
+                        let include_paths = app.settings.lock().unwrap().include_image_paths;
+                        let path_note = include_paths
+                            .then(|| attachments::format_image_paths_note(&raw_images, Some(&proj)))
+                            .flatten();
+                        eng.prompt(
+                            app.bus.clone(),
+                            &sid,
+                            &prompt_text,
+                            &raw_images,
+                            path_note,
+                            &installed_model.alias,
+                        )
+                        .map_err(|e| format!("{e:#}"))?;
+                        sid
+                    }
+                    ChatEngine::Builtin => superviser_backend::agent::send(
+                        app.clone(),
+                        &pid_task,
+                        start_session.as_deref(),
+                        &prompt_text,
+                        &raw_images,
+                        &model_id,
+                    )
+                    .map_err(|e| format!("{e:#}"))?,
+                };
+                let _ = app.set_chat_model(&pid_task, &target_session, Some(model_id));
+                Ok(target_session)
+            }
+            .await;
+            let _ = tx.send(res);
+        });
+
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(result) = rx.await else {
+                return;
+            };
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.creating_session = false;
+                if this.chat_gen != my_chat {
+                    if let Ok(target_session) = result {
+                        this.working_since_by_session
+                            .entry(target_session.clone())
+                            .or_insert(started_at);
+                        this.working_phase_by_session
+                            .entry(target_session)
+                            .or_insert(WorkingPhase::ReadingPrompt);
+                    }
+                    this.buffered_events.clear();
+                    return;
+                }
+                let cancelled = this.send_gen != my_send;
+                match result {
+                    Ok(target_session) => {
+                        if cancelled {
+                            this.cancel_remote(&pid, &target_session);
+                            this.buffered_events.clear();
+                            return;
+                        }
+                        this.archived.remove(&(pid.clone(), target_session.clone()));
+                        this.active_session = Some(target_session.clone());
+                        this.subagents = this
+                            .backend
+                            .app
+                            .subagents
+                            .for_session(&pid, &target_session);
+                        this.working_since_by_session
+                            .entry(target_session.clone())
+                            .or_insert(started_at);
+                        if this.working_phase == WorkingPhase::StartingAgent {
+                            this.working_phase = WorkingPhase::ReadingPrompt;
+                        }
+                        this.working_phase_by_session
+                            .insert(target_session, this.working_phase);
+                        let buffered = std::mem::take(&mut this.buffered_events);
+                        for ev in buffered {
+                            this.handle_app_event(ev, window, cx);
+                        }
+                        this.refresh_sessions(cx);
+                        cx.notify();
+                    }
+                    Err(err) => {
+                        this.buffered_events.clear();
+                        // Remove optimistic user bubble and restore unsent text.
+                        if user_block_idx < this.blocks.len() {
+                            this.blocks.remove(user_block_idx);
+                        }
+                        if this.composer.read(cx).value().trim().is_empty() && !display_text.is_empty() {
+                            this.composer.update(cx, |s, cx| {
+                                s.set_value(display_text.clone(), window, cx)
+                            });
+                        }
+                        if this.pending_images.is_empty() && !images.is_empty() {
+                            this.pending_images = images;
+                        }
+                        if let Some(sid) = &this.active_session {
+                            this.working_since_by_session.remove(sid);
+                            this.working_phase_by_session.remove(sid);
+                        }
+                        this.busy = false;
+                        this.working_since = None;
+                        if !cancelled {
+                            this.blocks.push(ChatBlock::StatusNote {
+                                text: err,
+                                is_error: true,
+                            });
+                        }
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn dispatch_steer(
+        &mut self,
+        display_text: String,
+        prompt_text: String,
+        images: Vec<AttachedImage>,
+        model_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (Some(pid), Some(sid)) = (self.selected_project.clone(), self.active_session.clone())
+        else {
+            return;
+        };
+        let my_chat = self.chat_gen;
+        let user_block_idx = self.blocks.len();
+        self.blocks.push(ChatBlock::User {
+            key: None,
+            text: display_text.clone(),
+            images: images.clone(),
+            msg_index: None,
+            steered: true,
+        });
+        let raw_images: Vec<ImageAttachment> = images.iter().map(|i| i.attachment.clone()).collect();
+        self.jump_to_bottom();
+        cx.notify();
+
+        let app = self.backend.app.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.backend.tokio.spawn(async move {
+            let res = superviser_backend::agent::send(
+                app,
+                &pid,
+                Some(&sid),
+                &prompt_text,
+                &raw_images,
+                &model_id,
+            )
+            .map_err(|e| format!("{e:#}"));
+            let _ = tx.send(res);
+        });
+
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(result) = rx.await else {
+                return;
+            };
+            let _ = this.update_in(cx, |this, window, cx| {
+                if this.chat_gen != my_chat {
+                    return;
+                }
+                if let Err(err) = result {
+                    if user_block_idx < this.blocks.len() {
+                        this.blocks.remove(user_block_idx);
+                    }
+                    if this.composer.read(cx).value().trim().is_empty() && !display_text.is_empty()
+                    {
+                        this.composer.update(cx, |s, cx| {
+                            s.set_value(display_text.clone(), window, cx);
+                        });
+                    }
+                    if this.pending_images.is_empty() && !images.is_empty() {
+                        this.pending_images = images;
+                    }
+                    this.blocks.push(ChatBlock::StatusNote {
+                        text: err,
+                        is_error: true,
+                    });
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn compact_current_chat(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.engine != ChatEngine::Builtin {
+            self.blocks.push(ChatBlock::StatusNote {
+                text: "Context compaction is available in the built-in Entropy harness.".into(),
+                is_error: false,
+            });
+            cx.notify();
+            return;
+        }
+        if self.busy {
+            self.blocks.push(ChatBlock::StatusNote {
+                text: "Wait for the current turn to finish before compacting.".into(),
+                is_error: false,
+            });
+            cx.notify();
+            return;
+        }
+        if self.compacting {
+            return;
+        }
+        let (Some(pid), Some(sid)) = (self.selected_project.clone(), self.active_session.clone())
+        else {
+            self.blocks.push(ChatBlock::StatusNote {
+                text: "Start a chat first before compacting.".into(),
+                is_error: false,
+            });
+            cx.notify();
+            return;
+        };
+        let Some(model_id) = self.selected_model.clone() else {
+            self.blocks.push(ChatBlock::StatusNote {
+                text: "Select and load a model first to compact this chat.".into(),
+                is_error: true,
+            });
+            cx.notify();
+            return;
+        };
+        if self.backend.app.loaded(&model_id).is_none() {
+            self.blocks.push(ChatBlock::StatusNote {
+                text: "Load the chat's model first to compact this chat.".into(),
+                is_error: true,
+            });
+            cx.notify();
+            return;
+        }
+
+        self.compacting = true;
+        let my_chat = self.chat_gen;
+        let app = self.backend.app.clone();
+        let pid_task = pid.clone();
+        let sid_task = sid.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.backend.tokio.spawn(async move {
+            let res = match superviser_backend::agent::compact(&app, &pid_task, &sid_task, &model_id)
+                .await
+            {
+                Ok(Some(_)) => match Chat::load_in(&app.paths.data, &pid_task, &sid_task) {
+                    Ok(chat) => Ok(Some(chat)),
+                    Err(e) => Err(format!("{e:#}")),
+                },
+                Ok(None) => Ok(None),
+                Err(e) => Err(format!("{e:#}")),
+            };
+            let _ = tx.send(res);
+        });
+
+        cx.notify();
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(result) = rx.await else {
+                return;
+            };
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.compacting = false;
+                if this.chat_gen != my_chat {
+                    cx.notify();
+                    return;
+                }
+                match result {
+                    Ok(Some(chat)) => {
+                        this.replay_builtin_chat(&chat);
+                        this.blocks.push(ChatBlock::StatusNote {
+                            text: "Compacted earlier turns into a summary checkpoint.".into(),
+                            is_error: false,
+                        });
+                        this.jump_to_bottom();
+                        this.focus_composer(window, cx);
+                    }
+                    Ok(None) => {
+                        this.blocks.push(ChatBlock::StatusNote {
+                            text: "This chat is too short to compact yet.".into(),
+                            is_error: false,
+                        });
+                        this.scroll_if_following();
+                    }
+                    Err(err) => {
+                        this.blocks.push(ChatBlock::StatusNote {
+                            text: err,
+                            is_error: true,
+                        });
+                        this.scroll_if_following();
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn fork_at(&mut self, keep_messages: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if self.engine != ChatEngine::Builtin {
+            self.blocks.push(ChatBlock::StatusNote {
+                text: "Chat branching is available in the built-in Entropy harness.".into(),
+                is_error: false,
+            });
+            cx.notify();
+            return;
+        }
+        if self.busy || self.compacting {
+            self.blocks.push(ChatBlock::StatusNote {
+                text: "Wait for the current turn to finish before branching.".into(),
+                is_error: false,
+            });
+            cx.notify();
+            return;
+        }
+        let (Some(pid), Some(sid)) = (self.selected_project.clone(), self.active_session.clone())
+        else {
+            self.blocks.push(ChatBlock::StatusNote {
+                text: "Start a chat first before branching.".into(),
+                is_error: false,
+            });
+            cx.notify();
+            return;
+        };
+
+        let inherited_model = self
+            .backend
+            .app
+            .chat_model(&pid, &sid)
+            .or_else(|| self.selected_model.clone());
+        match superviser_backend::agent::fork(&self.backend.app, &pid, &sid, keep_messages) {
+            Ok(forked) => {
+                self.backend
+                    .app
+                    .checkpoints
+                    .copy_for_fork(&pid, &sid, &forked.id, keep_messages);
+                if let Some(mid) = inherited_model {
+                    let _ = self.backend.app.set_chat_model(&pid, &forked.id, Some(mid));
+                }
+                let new_id = forked.id.clone();
+                self.refresh_sessions(cx);
+                self.show_chat(Some(new_id), window, cx);
+            }
+            Err(e) => {
+                self.blocks.push(ChatBlock::StatusNote {
+                    text: format!("Couldn't branch chat: {e:#}"),
+                    is_error: true,
+                });
+                cx.notify();
+            }
+        }
+    }
+
+    pub(super) fn stop_current(&mut self, cx: &mut Context<Self>) {
+        self.send_gen += 1;
+        if !self.queued_followups.is_empty() {
+            self.queue_paused = true;
+        }
+        if let (Some(pid), Some(sid)) = (self.selected_project.clone(), self.active_session.clone()) {
+            self.cancel_remote(&pid, &sid);
+        } else {
+            // Cancelled before session existed (e.g. while loading model).
+            self.busy = false;
+            self.working_since = None;
+            self.creating_session = false;
+            self.blocks.push(ChatBlock::StatusNote {
+                text: "Stopped.".into(),
+                is_error: false,
+            });
+            cx.notify();
+        }
+    }
+
+    pub(super) fn cancel_remote(&self, project_id: &str, session_id: &str) {
+        let app = self.backend.app.clone();
+        let pid = project_id.to_string();
+        let sid = session_id.to_string();
+        match self.engine {
+            ChatEngine::OpenCode => {
+                self.backend.tokio.spawn(async move {
+                    if let Some(eng) = app.engines.running(&pid).await {
+                        let _ = eng.cancel(&sid).await;
+                    }
+                });
+            }
+            ChatEngine::Builtin => {
+                app.chats.stop(&sid);
+            }
+        }
+    }
+
+    pub(super) fn record_pending_approval(
+        &mut self,
+        session_id: &str,
+        call_id: String,
+        approval: PendingApproval,
+    ) {
+        let list = self
+            .pending_approvals_by_session
+            .entry(session_id.to_string())
+            .or_default();
+        if let Some((_, existing)) = list.iter_mut().find(|(cid, _)| cid == &call_id) {
+            *existing = approval;
+        } else {
+            list.push((call_id, approval));
+        }
+    }
+
+    pub(super) fn clear_pending_approval(&mut self, session_id: &str, call_id: &str) {
+        if let Some(list) = self.pending_approvals_by_session.get_mut(session_id) {
+            list.retain(|(cid, _)| cid != call_id);
+            if list.is_empty() {
+                self.pending_approvals_by_session.remove(session_id);
+            }
+        }
+    }
+
+    pub(super) fn clear_session_approvals(&mut self, session_id: &str) {
+        self.pending_approvals_by_session.remove(session_id);
+    }
+
+    pub(super) fn reapply_pending_approvals(&mut self, session_id: &str) {
+        let Some(pending_list) = self.pending_approvals_by_session.get(session_id).cloned() else {
+            return;
+        };
+        for (call_id, pending) in pending_list {
+            for block in &mut self.blocks {
+                if let ChatBlock::ToolCall(tc) = block
+                    && tc.call_id == call_id
+                    && !matches!(tc.status.as_str(), "failed" | "declined")
+                {
+                    tc.open = true;
+                    tc.status = "waiting for you".into();
+                    tc.approval = Some(pending.clone());
+                }
+            }
+        }
+    }
+
+    pub(super) fn answer_permission(
+        &mut self,
+        block_id: usize,
+        request_id: String,
+        option: PermissionOption,
+        cx: &mut Context<Self>,
+    ) {
+        let allow = option.kind.starts_with("allow");
+        let mut answered_call_id: Option<String> = None;
+        for block in &mut self.blocks {
+            if let ChatBlock::ToolCall(tc) = block
+                && tc.id == block_id
+            {
+                answered_call_id = Some(tc.call_id.clone());
+                tc.approval = None;
+                tc.status = if allow {
+                    "running…".into()
+                } else {
+                    "declined".into()
+                };
+            }
+        }
+        if let Some(sid) = self.active_session.clone() {
+            if let Some(cid) = answered_call_id {
+                self.clear_pending_approval(&sid, &cid);
+            }
+            self.clear_pending_approval(&sid, &request_id);
+        }
+        cx.notify();
+
+        let app = self.backend.app.clone();
+        match self.engine {
+            ChatEngine::OpenCode => {
+                let Some(pid) = self.selected_project.clone() else {
+                    return;
+                };
+                let opt_id = option.option_id;
+                self.backend.tokio.spawn(async move {
+                    if let Some(eng) = app.engines.running(&pid).await {
+                        let _ = eng.answer(&request_id, Some(&opt_id)).await;
+                    }
+                });
+            }
+            ChatEngine::Builtin => {
+                if let Some(sid) = self.active_session.clone() {
+                    app.chats.answer(&sid, &request_id, allow);
+                }
+            }
+        }
+    }
+
+}
