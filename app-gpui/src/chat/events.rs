@@ -1,0 +1,860 @@
+//! Backend event routing (AppEvent, AcpEvent, ChatEvent) and live block updates.
+
+use super::*;
+
+impl ChatWindow {
+    pub(super) fn handle_app_event(
+        &mut self,
+        event: AppEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.creating_session
+            && matches!(event, AppEvent::Acp(_) | AppEvent::Chat(_) | AppEvent::Subagent(_))
+        {
+            self.buffered_events.push(event);
+            return;
+        }
+
+        match event {
+            AppEvent::Status(_) | AppEvent::Discovery | AppEvent::Judge => {
+                self.sync_selected_model();
+                cx.notify();
+            }
+            AppEvent::LoadProgress { .. } | AppEvent::Reasoning => {
+                cx.notify();
+            }
+            AppEvent::Projects => {
+                self.rebuild_project_select(window, cx);
+                self.refresh_sessions(cx);
+                cx.notify();
+            }
+            AppEvent::Acp(ev) => self.handle_acp_event(ev, window, cx),
+            AppEvent::Chat(ev) => self.handle_chat_event(ev, window, cx),
+            AppEvent::Subagent(rec) => self.handle_subagent_event(rec, cx),
+            AppEvent::Download(dl) if dl.finished => {
+                self.sync_selected_model();
+                cx.notify();
+            }
+            AppEvent::GuardCall(_) | AppEvent::Download(_) | AppEvent::Mode(_) => {}
+        }
+    }
+
+    pub(super) fn handle_acp_event(
+        &mut self,
+        event: AcpEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match event {
+            AcpEvent::Starting { project, text } => {
+                if self.selected_project.as_deref() == Some(project.as_str()) {
+                    self.starting_note = Some(text);
+                    cx.notify();
+                }
+            }
+            AcpEvent::Update {
+                project,
+                session,
+                update,
+            } => {
+                if let Some(phase) = acp_update_phase(&update) {
+                    self.working_phase_by_session.insert(session.clone(), phase);
+                    if self.active_session.as_deref() == Some(session.as_str()) {
+                        self.working_phase = phase;
+                    }
+                }
+                if self.selected_project.as_deref() != Some(project.as_str())
+                    || self.active_session.as_deref() != Some(session.as_str())
+                {
+                    return;
+                }
+                self.apply_acp_update(&update);
+                self.scroll_if_following();
+                cx.notify();
+            }
+            AcpEvent::Permission {
+                project,
+                session,
+                request,
+                tool_call,
+                options,
+            } => {
+                let call_id = tool_call["toolCallId"].as_str().unwrap_or("").to_string();
+                let parsed_opts = parse_permission_options(&options);
+                let pending = PendingApproval {
+                    request_id: request.clone(),
+                    options: parsed_opts,
+                };
+                self.record_pending_approval(&session, call_id.clone(), pending);
+                if self.selected_project.as_deref() != Some(project.as_str())
+                    || self.active_session.as_deref() != Some(session.as_str())
+                {
+                    cx.notify();
+                    return;
+                }
+                self.upsert_tool_call(&tool_call);
+                self.reapply_pending_approvals(&session);
+                self.scroll_if_following();
+                cx.notify();
+            }
+            AcpEvent::State {
+                project,
+                session,
+                busy,
+                stop_reason,
+                error,
+            } => {
+                if busy {
+                    self.done_sessions.remove(&session);
+                    let since = *self
+                        .working_since_by_session
+                        .entry(session.clone())
+                        .or_insert_with(Instant::now);
+                    let phase = *self
+                        .working_phase_by_session
+                        .entry(session.clone())
+                        .or_insert(WorkingPhase::ReadingPrompt);
+                    if self.selected_project.as_deref() == Some(project.as_str())
+                        && self.active_session.as_deref() == Some(session.as_str())
+                    {
+                        self.busy = true;
+                        if self.working_since.is_none() {
+                            self.working_since = Some(since);
+                        }
+                        self.working_phase = phase;
+                    }
+                    cx.notify();
+                } else {
+                    self.working_since_by_session.remove(&session);
+                    self.working_phase_by_session.remove(&session);
+                    self.clear_session_approvals(&session);
+                    if error.is_none() && stop_reason.as_deref() != Some("cancelled") {
+                        self.done_sessions.insert(session.clone());
+                    }
+                    if self.selected_project.as_deref() == Some(project.as_str())
+                        && self.active_session.as_deref() == Some(session.as_str())
+                    {
+                        self.finish_turn(error, stop_reason, window, cx);
+                        cx.notify();
+                    } else {
+                        self.refresh_sessions(cx);
+                    }
+                }
+            }
+        }
+    }
+
+    pub(super) fn handle_chat_event(
+        &mut self,
+        event: ChatEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match event {
+            ChatEvent::Message { chat, message } => {
+                if message["role"].as_str() == Some("assistant")
+                    && message["tool_calls"].as_array().is_some_and(|a| !a.is_empty())
+                {
+                    self.working_phase_by_session
+                        .insert(chat.clone(), WorkingPhase::RunningTool);
+                    if self.active_session.as_deref() == Some(chat.as_str()) {
+                        self.working_phase = WorkingPhase::RunningTool;
+                    }
+                } else if message["role"].as_str() == Some("tool") {
+                    if let Some(cid) = message["tool_call_id"].as_str() {
+                        self.clear_pending_approval(&chat, cid);
+                    }
+                    self.working_phase_by_session
+                        .insert(chat.clone(), WorkingPhase::ReadingPrompt);
+                    if self.active_session.as_deref() == Some(chat.as_str()) {
+                        self.working_phase = WorkingPhase::ReadingPrompt;
+                    }
+                }
+                if self.active_session.as_deref() != Some(chat.as_str()) {
+                    cx.notify();
+                    return;
+                }
+                let msg_idx = self.builtin_msg_count;
+                self.builtin_msg_count += 1;
+                if message["role"].as_str() == Some("user")
+                    && let (Some(pid), Some(sid)) = (&self.selected_project, &self.active_session)
+                {
+                    self.checkpoints = self
+                        .backend
+                        .app
+                        .checkpoints
+                        .list(pid, sid)
+                        .into_iter()
+                        .map(|c| c.msg_index)
+                        .collect();
+                }
+                self.apply_builtin_message(&message, None, false, Some(msg_idx));
+                self.scroll_if_following();
+                cx.notify();
+            }
+            ChatEvent::Delta {
+                chat,
+                content,
+                reasoning,
+            } => {
+                if !content.is_empty() {
+                    self.working_phase_by_session
+                        .insert(chat.clone(), WorkingPhase::Writing);
+                    if self.active_session.as_deref() == Some(chat.as_str()) {
+                        self.working_phase = WorkingPhase::Writing;
+                    }
+                } else if !reasoning.is_empty() {
+                    self.working_phase_by_session
+                        .insert(chat.clone(), WorkingPhase::Thinking);
+                    if self.active_session.as_deref() == Some(chat.as_str()) {
+                        self.working_phase = WorkingPhase::Thinking;
+                    }
+                }
+                if self.active_session.as_deref() != Some(chat.as_str()) {
+                    return;
+                }
+                if !reasoning.is_empty() {
+                    self.upsert_thought("live-thought", &reasoning, true);
+                }
+                if !content.is_empty() {
+                    self.upsert_assistant("live-text", &content, true);
+                }
+                self.scroll_if_following();
+                cx.notify();
+            }
+            ChatEvent::ToolOutput { chat, call, chunk } => {
+                if self.active_session.as_deref() != Some(chat.as_str()) || chunk.is_empty() {
+                    return;
+                }
+                self.append_tool_output(&call, &chunk);
+                self.scroll_if_following();
+                cx.notify();
+            }
+            ChatEvent::Approval { chat, call, .. } => {
+                self.record_pending_approval(
+                    &chat,
+                    call.clone(),
+                    builtin_pending_approval(call),
+                );
+                if self.active_session.as_deref() != Some(chat.as_str()) {
+                    cx.notify();
+                    return;
+                }
+                self.reapply_pending_approvals(&chat);
+                self.scroll_if_following();
+                cx.notify();
+            }
+            ChatEvent::Usage { chat, used, size } => {
+                if self.active_session.as_deref() == Some(chat.as_str()) && size > 0 {
+                    self.usage = Some((used, size));
+                    cx.notify();
+                }
+            }
+            ChatEvent::Notice { chat, text } => {
+                if self.active_session.as_deref() == Some(chat.as_str()) {
+                    self.blocks.push(ChatBlock::StatusNote {
+                        text,
+                        is_error: false,
+                    });
+                    self.scroll_if_following();
+                    cx.notify();
+                }
+            }
+            ChatEvent::State { chat, busy, error } => {
+                if busy {
+                    self.done_sessions.remove(&chat);
+                    let since = *self
+                        .working_since_by_session
+                        .entry(chat.clone())
+                        .or_insert_with(Instant::now);
+                    let phase = *self
+                        .working_phase_by_session
+                        .entry(chat.clone())
+                        .or_insert(WorkingPhase::ReadingPrompt);
+                    if self.active_session.as_deref() == Some(chat.as_str()) {
+                        self.busy = true;
+                        if self.working_since.is_none() {
+                            self.working_since = Some(since);
+                        }
+                        self.working_phase = phase;
+                    }
+                    cx.notify();
+                } else {
+                    self.working_since_by_session.remove(&chat);
+                    self.working_phase_by_session.remove(&chat);
+                    self.clear_session_approvals(&chat);
+                    if error.is_none() {
+                        self.done_sessions.insert(chat.clone());
+                    }
+                    if self.active_session.as_deref() != Some(chat.as_str()) {
+                        self.refresh_sessions(cx);
+                        return;
+                    }
+                    self.finish_turn(error, None, window, cx);
+                    cx.notify();
+                }
+            }
+        }
+    }
+
+    pub(super) fn finish_turn(
+        &mut self,
+        error: Option<String>,
+        stop_reason: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(sid) = &self.active_session {
+            self.working_since_by_session.remove(sid);
+            self.working_phase_by_session.remove(sid);
+        }
+        self.busy = false;
+        self.working_since = None;
+        self.working_phase = WorkingPhase::ReadingPrompt;
+        self.seal_live_blocks();
+        let cancelled = stop_reason.as_deref() == Some("cancelled");
+        if cancelled {
+            if !self.queued_followups.is_empty() {
+                self.queue_paused = true;
+            }
+            self.blocks.push(ChatBlock::StatusNote {
+                text: "Stopped.".into(),
+                is_error: false,
+            });
+        }
+        let had_error = error.is_some();
+        if let Some(err) = error {
+            if !self.queued_followups.is_empty() {
+                self.queue_paused = true;
+            }
+            self.blocks.push(ChatBlock::StatusNote {
+                text: err,
+                is_error: true,
+            });
+        }
+        self.refresh_sessions(cx);
+        self.refresh_git(false, cx);
+        if self.show_diff_drawer {
+            self.refresh_diff_drawer(cx);
+        }
+        self.scroll_if_following();
+
+        // Auto-dispatch the next queued follow-up when the turn finished cleanly and queue isn't paused.
+        if !cancelled && !had_error && !self.queue_paused && !self.queued_followups.is_empty() {
+            let next = self.queued_followups.remove(0);
+            self.dispatch_send(
+                next.display_text,
+                next.prompt_text,
+                next.images,
+                next.model_id,
+                Vec::new(),
+                window,
+                cx,
+            );
+        }
+    }
+
+    pub(super) fn seal_live_blocks(&mut self) {
+        for block in &mut self.blocks {
+            match block {
+                ChatBlock::Assistant { key, .. } if key == "current" || key == "live-text" => {
+                    *key = format!("sealed-{}", self.next_block_id);
+                    self.next_block_id += 1;
+                }
+                ChatBlock::Thinking { key, .. } if key == "current" || key == "live-thought" => {
+                    *key = format!("sealed-{}", self.next_block_id);
+                    self.next_block_id += 1;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    pub(super) fn apply_acp_update(&mut self, update: &Value) {
+        let kind = update["sessionUpdate"].as_str().unwrap_or("");
+        match kind {
+            "user_message_chunk" => {
+                let raw_text = content_text(&update["content"]);
+                let text = if raw_text.trim_start().starts_with(attachments::IMAGE_PATHS_HEADER) {
+                    String::new()
+                } else {
+                    raw_text
+                };
+                let image = if update["content"]["type"].as_str() == Some("image") {
+                    let mime = update["content"]["mimeType"]
+                        .as_str()
+                        .unwrap_or("image/png");
+                    let data = update["content"]["data"].as_str().unwrap_or("");
+                    if !data.is_empty() {
+                        let id = self.alloc_image_id();
+                        let att = ImageAttachment {
+                            name: format!("Image {id}"),
+                            mime_type: attachments::normalize_mime(mime)
+                                .unwrap_or("image/png")
+                                .to_string(),
+                            data_base64: data.to_string(),
+                            size_bytes: (data.len() * 3) / 4,
+                            source_path: None,
+                        };
+                        Some(AttachedImage::from_attachment(id, att))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                if text.is_empty() && image.is_none() {
+                    return;
+                }
+                self.seal_live_blocks();
+                let msg_id = update["messageId"].as_str().map(str::to_string);
+                if let Some(ref mid) = msg_id
+                    && let Some(ChatBlock::User {
+                        text: existing,
+                        images: existing_images,
+                        ..
+                    }) = self.blocks.iter_mut().find(
+                        |b| matches!(b, ChatBlock::User { key: Some(k), .. } if k == mid),
+                    )
+                {
+                    existing.push_str(&text);
+                    if let Some(img_att) = image {
+                        existing_images.push(img_att);
+                    }
+                    return;
+                }
+                let mut images = Vec::new();
+                if let Some(img_att) = image {
+                    images.push(img_att);
+                }
+                self.blocks.push(ChatBlock::User {
+                    key: msg_id,
+                    text,
+                    images,
+                    msg_index: None,
+                    steered: false,
+                });
+            }
+            "agent_message_chunk" => {
+                let text = content_text(&update["content"]);
+                let key = update["messageId"].as_str().unwrap_or("current");
+                self.upsert_assistant(key, &text, false);
+            }
+            "agent_thought_chunk" => {
+                let text = content_text(&update["content"]);
+                let key = update["messageId"].as_str().unwrap_or("current");
+                self.upsert_thought(key, &text, false);
+            }
+            "tool_call" | "tool_call_update" => {
+                self.upsert_tool_call(update);
+            }
+            "usage_update" => {
+                let used = update["used"].as_u64().unwrap_or(0);
+                let size = update["size"].as_u64().unwrap_or(0);
+                if size > 0 {
+                    self.usage = Some((used, size));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub(super) fn apply_builtin_message(
+        &mut self,
+        message: &Value,
+        replay_id: Option<String>,
+        replay: bool,
+        msg_index: Option<usize>,
+    ) {
+        let role = message["role"].as_str().unwrap_or("");
+        match role {
+            "user" => {
+                if replay {
+                    let (text, images) = match &message["content"] {
+                        Value::String(s) => (s.clone(), Vec::new()),
+                        Value::Array(parts) => {
+                            let mut text_parts = Vec::new();
+                            let mut images = Vec::new();
+                            for part in parts {
+                                match part["type"].as_str() {
+                                    Some("text" | "input_text") => {
+                                        let is_meta = part
+                                            .get("superviser_meta")
+                                            .and_then(Value::as_bool)
+                                            .unwrap_or(false);
+                                        if !is_meta
+                                            && let Some(t) = part["text"].as_str()
+                                        {
+                                            text_parts.push(t);
+                                        }
+                                    }
+                                    Some("image_url") => {
+                                        let url = part["image_url"]["url"]
+                                            .as_str()
+                                            .or_else(|| part["image_url"].as_str());
+                                        if let Some(url) = url {
+                                            let id = self.alloc_image_id();
+                                            if let Some(att) = ImageAttachment::from_data_url(
+                                                format!("Image {id}"),
+                                                url,
+                                            ) {
+                                                images.push(AttachedImage::from_attachment(
+                                                    id, att,
+                                                ));
+                                            }
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            (text_parts.join("\n"), images)
+                        }
+                        _ => (String::new(), Vec::new()),
+                    };
+                    self.blocks.push(ChatBlock::User {
+                        key: replay_id,
+                        text,
+                        images,
+                        msg_index,
+                        steered: false,
+                    });
+                } else if let Some(idx) = msg_index
+                    && let Some(ChatBlock::User { msg_index: slot, .. }) = self
+                        .blocks
+                        .iter_mut()
+                        .rev()
+                        .find(|b| matches!(b, ChatBlock::User { msg_index: None, .. }))
+                {
+                    *slot = Some(idx);
+                }
+            }
+            "assistant" => {
+                if let Some(reasoning) = message["reasoning"].as_str()
+                    && !reasoning.is_empty()
+                {
+                    let key = replay_id
+                        .as_deref()
+                        .unwrap_or("live-thought");
+                    self.upsert_thought(key, reasoning, true);
+                }
+                let content = message["content"].as_str().unwrap_or("");
+                if !content.is_empty() {
+                    let key = replay_id.as_deref().unwrap_or("live-text");
+                    self.upsert_assistant(key, content, true);
+                    if let Some(idx) = msg_index
+                        && let Some(ChatBlock::Assistant { msg_index: slot, .. }) = self
+                            .blocks
+                            .iter_mut()
+                            .rev()
+                            .find(|b| matches!(b, ChatBlock::Assistant { key: k, .. } if k == key))
+                    {
+                        *slot = Some(idx);
+                    }
+                }
+                if !replay {
+                    self.seal_live_blocks();
+                }
+                for call in message["tool_calls"].as_array().into_iter().flatten() {
+                    let cid = call["id"].as_str().unwrap_or("").to_string();
+                    let name = call["function"]["name"].as_str().unwrap_or("tool");
+                    let args_str = call["function"]["arguments"].as_str().unwrap_or("{}");
+                    let raw_input: Value =
+                        serde_json::from_str(args_str).unwrap_or_else(|_| Value::Object(Default::default()));
+                    let kind = match name {
+                        "read" => "read",
+                        "glob" | "grep" => "search",
+                        "write" | "edit" => "edit",
+                        "bash" => "execute",
+                        _ => "other",
+                    };
+                    let synth = serde_json::json!({
+                        "toolCallId": cid,
+                        "name": name,
+                        "title": name,
+                        "kind": kind,
+                        "status": "in_progress",
+                        "rawInput": raw_input,
+                    });
+                    self.upsert_tool_call(&synth);
+                }
+            }
+            "tool" => {
+                let cid = message["tool_call_id"].as_str().unwrap_or("");
+                let text = message["content"].as_str().unwrap_or("");
+                let failed = text.starts_with("Error:")
+                    || text.starts_with("The user declined")
+                    || text.starts_with("Not run:");
+                let synth = serde_json::json!({
+                    "toolCallId": cid,
+                    "status": if failed { "failed" } else { "completed" },
+                    "content": [{ "type": "content", "content": { "type": "text", "text": text } }],
+                });
+                self.upsert_tool_call(&synth);
+            }
+            _ => {}
+        }
+    }
+
+    pub(super) fn upsert_assistant(&mut self, key: &str, chunk: &str, replace: bool) {
+        if let Some(ChatBlock::Assistant {
+            raw_text,
+            text,
+            guard_notes,
+            ..
+        }) = self
+            .blocks
+            .iter_mut()
+            .rev()
+            .find(|b| matches!(b, ChatBlock::Assistant { key: k, .. } if k == key))
+        {
+            if replace {
+                *raw_text = chunk.to_string();
+            } else {
+                raw_text.push_str(chunk);
+            }
+            let (clean, notes) = split_guard_notes(raw_text);
+            *text = clean;
+            *guard_notes = notes;
+            return;
+        }
+        let (clean, notes) = split_guard_notes(chunk);
+        if clean.trim().is_empty() && notes.is_empty() {
+            return;
+        }
+        let id = self.next_id();
+        self.blocks.push(ChatBlock::Assistant {
+            id,
+            key: key.to_string(),
+            raw_text: chunk.to_string(),
+            text: clean,
+            guard_notes: notes,
+            msg_index: None,
+        });
+    }
+
+    pub(super) fn upsert_thought(&mut self, key: &str, chunk: &str, replace: bool) {
+        if let Some(ChatBlock::Thinking { text, .. }) = self
+            .blocks
+            .iter_mut()
+            .rev()
+            .find(|b| matches!(b, ChatBlock::Thinking { key: k, .. } if k == key))
+        {
+            if replace {
+                *text = chunk.to_string();
+            } else {
+                text.push_str(chunk);
+            }
+            return;
+        }
+        if chunk.is_empty() {
+            return;
+        }
+        let id = self.next_id();
+        self.blocks.push(ChatBlock::Thinking {
+            id,
+            key: key.to_string(),
+            text: chunk.to_string(),
+            open: false,
+        });
+    }
+
+    pub(super) fn upsert_tool_call(&mut self, update: &Value) {
+        let Some(call_id) = update["toolCallId"].as_str() else {
+            return;
+        };
+        let proj = self
+            .selected_project
+            .as_deref()
+            .and_then(|id| self.backend.app.project(id));
+        let main_path = proj.as_ref().map(|p| match p.isolation {
+            Isolation::LinuxVm => "/workspace".to_string(),
+            Isolation::MacosSandbox => p.main().display().to_string(),
+        });
+
+        let existing_idx = self.blocks.iter().position(
+            |b| matches!(b, ChatBlock::ToolCall(tc) if tc.call_id == call_id),
+        );
+
+        let block_idx = if let Some(idx) = existing_idx {
+            idx
+        } else {
+            let id = self.next_id();
+            self.blocks.push(ChatBlock::ToolCall(Box::new(ToolCallBlock {
+                id,
+                call_id: call_id.to_string(),
+                kind: String::new(),
+                verb: "Tool".into(),
+                subject: String::new(),
+                status: String::new(),
+                open: false,
+                diff: Vec::new(),
+                output: None,
+                approval: None,
+                raw: Value::Object(Default::default()),
+            })));
+            self.blocks.len() - 1
+        };
+
+        if let ChatBlock::ToolCall(tc) = &mut self.blocks[block_idx] {
+            let ToolCallBlock {
+                kind,
+                verb,
+                subject,
+                status,
+                open,
+                diff,
+                output,
+                approval,
+                raw,
+                ..
+            } = tc.as_mut();
+            // Merge non-null, non-empty fields from partial ACP updates.
+            if let (Some(dst), Some(src)) = (raw.as_object_mut(), update.as_object()) {
+                for (k, v) in src {
+                    if v.is_null() {
+                        continue;
+                    }
+                    if let Some(arr) = v.as_array()
+                        && arr.is_empty()
+                        && dst.get(k).and_then(Value::as_array).is_some_and(|a| !a.is_empty())
+                    {
+                        continue;
+                    }
+                    dst.insert(k.clone(), v.clone());
+                }
+            }
+
+            let call_kind = raw["kind"].as_str().unwrap_or("");
+            *kind = call_kind.to_string();
+            *verb = tool_verb(call_kind, raw);
+            *subject = tool_subject(call_kind, raw, main_path.as_deref());
+
+            let raw_status = raw["status"].as_str().unwrap_or("");
+            if raw_status == "completed" || raw_status == "failed" {
+                *approval = None;
+            } else if approval.is_none()
+                && let Some(sid) = self.active_session.as_deref()
+                && let Some(pending) = self
+                    .pending_approvals_by_session
+                    .get(sid)
+                    .and_then(|list| list.iter().find(|(cid, _)| cid == call_id))
+                    .map(|(_, p)| p.clone())
+            {
+                *open = true;
+                *status = "waiting for you".into();
+                *approval = Some(pending);
+            }
+            if approval.is_none() {
+                *status = match raw_status {
+                    "in_progress" => "running…".into(),
+                    "failed" => "failed".into(),
+                    _ => String::new(),
+                };
+            }
+
+            let mut new_diff = Vec::new();
+            let mut texts = Vec::new();
+            for item in raw["content"].as_array().into_iter().flatten() {
+                match item["type"].as_str().unwrap_or("") {
+                    "diff" => {
+                        let old_t = item["oldText"].as_str().unwrap_or("");
+                        let new_t = item["newText"].as_str().unwrap_or("");
+                        new_diff.extend(compute_diff(old_t, new_t));
+                    }
+                    "content" => {
+                        let t = content_text(&item["content"]);
+                        if !t.is_empty() {
+                            texts.push(t);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if new_diff.is_empty() && call_kind == "edit" {
+                let raw_in = &raw["rawInput"];
+                let old_s = raw_in["oldString"]
+                    .as_str()
+                    .or_else(|| raw_in["old_string"].as_str());
+                let new_s = raw_in["newString"]
+                    .as_str()
+                    .or_else(|| raw_in["new_string"].as_str());
+                if old_s.is_some() || new_s.is_some() {
+                    new_diff = compute_diff(old_s.unwrap_or(""), new_s.unwrap_or(""));
+                }
+            }
+            *diff = new_diff;
+            *output = (!texts.is_empty()).then(|| texts.join("\n"));
+        }
+    }
+
+    pub(super) fn append_tool_output(&mut self, call_id: &str, chunk: &str) {
+        const MAX_LIVE_BYTES: usize = 24 * 1024;
+        for block in self.blocks.iter_mut().rev() {
+            if let ChatBlock::ToolCall(tc) = block
+                && tc.call_id == call_id
+            {
+                let buf = tc.output.get_or_insert_with(String::new);
+                buf.push_str(chunk);
+                if buf.len() > MAX_LIVE_BYTES {
+                    let mut cut = buf.len() - MAX_LIVE_BYTES;
+                    while cut < buf.len() && !buf.is_char_boundary(cut) {
+                        cut += 1;
+                    }
+                    let tail = buf[cut..].to_string();
+                    *buf = format!("… (earlier output truncated while running) …\n{tail}");
+                }
+                break;
+            }
+        }
+    }
+
+    pub(super) fn toggle_block_open(&mut self, block_id: usize, cx: &mut Context<Self>) {
+        for block in &mut self.blocks {
+            match block {
+                ChatBlock::Thinking { id, open, .. } if *id == block_id => *open = !*open,
+                ChatBlock::ToolCall(tc) if tc.id == block_id => tc.open = !tc.open,
+                ChatBlock::Compaction { id, open, .. } if *id == block_id => *open = !*open,
+                _ => {}
+            }
+        }
+        cx.notify();
+    }
+
+    pub(super) fn toggle_work_group(&mut self, group_id: usize, cx: &mut Context<Self>) {
+        if !self.expanded_work_groups.remove(&group_id) {
+            self.expanded_work_groups.insert(group_id);
+            // If this group consists of a single Thinking block, open it immediately so
+            // clicking the hammer header reveals the thought in 1 click instead of 2.
+            if let Some(start) = self
+                .blocks
+                .iter()
+                .position(|b| work_group_id(b) == Some(group_id))
+            {
+                let next_is_work = self.blocks.get(start + 1).is_some_and(is_work_block);
+                if !next_is_work
+                    && let ChatBlock::Thinking { open, .. } = &mut self.blocks[start]
+                {
+                    *open = true;
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    pub(super) fn toggle_cli_group(&mut self, cli_group_id: usize, cx: &mut Context<Self>) {
+        if !self.expanded_cli_groups.remove(&cli_group_id) {
+            self.expanded_cli_groups.insert(cli_group_id);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn model_name(&self, id: &str) -> String {
+        self.backend
+            .app
+            .find_installed(id)
+            .map(|m| m.model.name)
+            .unwrap_or_else(|| id.to_string())
+    }
+
+}

@@ -1,0 +1,798 @@
+//! Pure formatting, diffing, timestamp, and work-group helpers for the Chat window.
+
+use super::*;
+
+pub(super) fn content_text(content: &Value) -> String {
+    if content["type"].as_str() == Some("text") {
+        content["text"].as_str().unwrap_or("").to_string()
+    } else {
+        String::new()
+    }
+}
+
+pub(super) fn split_guard_notes(text: &str) -> (String, Vec<String>) {
+    let mut clean = Vec::new();
+    let mut notes = Vec::new();
+    for line in text.split('\n') {
+        if line.starts_with("[guard]") {
+            notes.push(line.to_string());
+        } else {
+            clean.push(line);
+        }
+    }
+    (clean.join("\n"), notes)
+}
+
+pub(super) fn format_guard_note(line: &str) -> String {
+    if let Some(rest) = line.strip_prefix("[guard] blocked call to ") {
+        format!("The guard blocked a call to {rest}")
+    } else if let Some(rest) = line.strip_prefix("[guard]") {
+        format!("The guard: {}", rest.trim())
+    } else {
+        line.to_string()
+    }
+}
+
+pub(super) fn tool_verb(kind: &str, raw: &Value) -> String {
+    match kind {
+        "read" => "Read",
+        "edit" => "Edit",
+        "delete" => "Delete",
+        "move" => "Move",
+        "search" => "Search",
+        "execute" => "Run",
+        "fetch" => "Fetch",
+        "think" => "Think",
+        "switch_mode" => "Switch mode",
+        _ => raw["name"]
+            .as_str()
+            .or_else(|| raw["title"].as_str())
+            .unwrap_or("Tool"),
+    }
+    .to_string()
+}
+
+pub(super) fn tool_subject(kind: &str, raw: &Value, main: Option<&str>) -> String {
+    let input = &raw["rawInput"];
+    let title = raw["title"].as_str().unwrap_or("");
+    let where_path = raw["locations"]
+        .as_array()
+        .and_then(|a| a.first())
+        .and_then(|loc| loc["path"].as_str());
+    let relative = |path: &str| -> String {
+        if let Some(m) = main {
+            let prefix = format!("{m}/");
+            if let Some(rel) = path.strip_prefix(&prefix) {
+                return rel.to_string();
+            }
+        }
+        path.to_string()
+    };
+    match kind {
+        "execute" => input["command"].as_str().unwrap_or(title).to_string(),
+        "search" => input["pattern"]
+            .as_str()
+            .or_else(|| input["query"].as_str())
+            .unwrap_or(title)
+            .to_string(),
+        "fetch" => input["url"].as_str().unwrap_or(title).to_string(),
+        "read" | "edit" | "delete" | "move" => input["path"]
+            .as_str()
+            .or_else(|| input["filePath"].as_str())
+            .or(where_path)
+            .map(relative)
+            .unwrap_or_else(|| title.to_string()),
+        _ => {
+            if !title.is_empty() && raw["name"].as_str() != Some(title) {
+                title.to_string()
+            } else {
+                String::new()
+            }
+        }
+    }
+}
+
+pub(super) fn compute_diff(old_text: &str, new_text: &str) -> Vec<DiffLine> {
+    let a: Vec<&str> = old_text.split('\n').collect();
+    let b: Vec<&str> = new_text.split('\n').collect();
+    let mut start = 0;
+    while start < a.len() && start < b.len() && a[start] == b[start] {
+        start += 1;
+    }
+    let mut end_a = a.len();
+    let mut end_b = b.len();
+    while end_a > start && end_b > start && a[end_a - 1] == b[end_b - 1] {
+        end_a -= 1;
+        end_b -= 1;
+    }
+    let from = start.saturating_sub(2);
+    let mut out = Vec::new();
+    for line in &a[from..start] {
+        out.push(DiffLine {
+            kind: DiffKind::Same,
+            text: (*line).to_string(),
+        });
+    }
+    for line in &a[start..end_a] {
+        out.push(DiffLine {
+            kind: DiffKind::Del,
+            text: (*line).to_string(),
+        });
+    }
+    for line in &b[start..end_b] {
+        out.push(DiffLine {
+            kind: DiffKind::Add,
+            text: (*line).to_string(),
+        });
+    }
+    let tail_end = (end_b + 2).min(b.len());
+    for line in &b[end_b..tail_end] {
+        out.push(DiffLine {
+            kind: DiffKind::Same,
+            text: (*line).to_string(),
+        });
+    }
+    out
+}
+
+pub(super) fn builtin_pending_approval(call_id: String) -> PendingApproval {
+    PendingApproval {
+        request_id: call_id,
+        options: vec![
+            PermissionOption {
+                option_id: "allow".into(),
+                kind: "allow_once".into(),
+                label: "Allow".into(),
+            },
+            PermissionOption {
+                option_id: "deny".into(),
+                kind: "reject_once".into(),
+                label: "Deny".into(),
+            },
+        ],
+    }
+}
+
+pub(super) fn parse_permission_options(options: &Value) -> Vec<PermissionOption> {
+    let items: Vec<&Value> = options.as_array().into_iter().flatten().collect();
+    let has_reject_once = items
+        .iter()
+        .any(|o| o["kind"].as_str() == Some("reject_once"));
+    items
+        .into_iter()
+        .filter(|o| o["kind"].as_str() != Some("reject_always") || !has_reject_once)
+        .filter_map(|o| {
+            let option_id = o["optionId"].as_str()?.to_string();
+            let kind = o["kind"].as_str().unwrap_or("").to_string();
+            let label = match kind.as_str() {
+                "allow_once" => "Allow",
+                "allow_always" => "Allow for this chat",
+                "reject_once" => "Deny",
+                "reject_always" => "Never",
+                _ => o["name"].as_str().unwrap_or("Choose"),
+            }
+            .to_string();
+            Some(PermissionOption {
+                option_id,
+                kind,
+                label,
+            })
+        })
+        .collect()
+}
+
+pub(super) fn render_isolation_icon(
+    id: impl Into<gpui_kit::ElementId>,
+    isolation: Isolation,
+    p: crate::theme::Palette,
+) -> impl IntoElement {
+    let (icon, color, tip) = match isolation {
+        Isolation::MacosSandbox => (
+            IconName::ShieldCheck,
+            p.muted.opacity(0.85),
+            "macOS sandbox — commands run inside Apple Seatbelt isolation",
+        ),
+        Isolation::LinuxVm => (
+            IconName::Container,
+            p.accent,
+            "Linux VM — commands run inside an isolated Linux container",
+        ),
+    };
+    div()
+        .id(id)
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .tooltip(move |window, cx| Tooltip::new(tip).build(window, cx))
+        .child(Icon::new(icon).size(px(12.0)).text_color(color))
+}
+
+pub(super) fn est_str_tokens(text: &str) -> u64 {
+    if text.is_empty() {
+        0
+    } else {
+        (text.len() as u64).div_ceil(4).max(1)
+    }
+}
+
+pub(super) fn format_tokens(tokens: u64) -> String {
+    if tokens >= 100_000 {
+        format!("{}k", (tokens + 500) / 1_000)
+    } else if tokens >= 1_000 {
+        format!("{:.1}k", tokens as f64 / 1_000.0)
+    } else {
+        tokens.to_string()
+    }
+}
+
+/// Smoothly shifts ring color from green (low usage) → amber (~55%) → red (90%+).
+pub(super) fn context_ring_color(ratio: f64, is_dark: bool) -> Hsla {
+    let t = ratio.clamp(0.0, 1.0) as f32;
+    let hue = if t <= 0.55 {
+        let u = t / 0.55;
+        0.39 - u * (0.39 - 0.13)
+    } else {
+        let u = ((t - 0.55) / 0.40).min(1.0);
+        0.13 * (1.0 - u)
+    };
+    let sat = if is_dark { 0.72 } else { 0.74 };
+    let light = if is_dark { 0.56 } else { 0.44 };
+    hsla(hue, sat, light, 1.0)
+}
+
+pub(super) fn acp_update_phase(update: &Value) -> Option<WorkingPhase> {
+    match update["sessionUpdate"].as_str().unwrap_or("") {
+        "agent_thought_chunk" => Some(WorkingPhase::Thinking),
+        "agent_message_chunk" => Some(WorkingPhase::Writing),
+        "tool_call" | "tool_call_update" => match update["status"].as_str().unwrap_or("") {
+            "completed" | "failed" => Some(WorkingPhase::ReadingPrompt),
+            _ => Some(WorkingPhase::RunningTool),
+        },
+        _ => None,
+    }
+}
+
+pub(super) fn format_elapsed(secs: u64) -> String {
+    if secs < 60 {
+        format!("{secs}s")
+    } else {
+        format!("{}m {}s", secs / 60, secs % 60)
+    }
+}
+
+pub(super) fn format_working_compact(secs: u64) -> String {
+    if secs < 60 {
+        format!("{secs}s")
+    } else if secs < 3600 {
+        format!("{}m", secs / 60)
+    } else {
+        format!("{}h {}m", secs / 3600, (secs % 3600) / 60)
+    }
+}
+
+pub(super) fn project_monogram(name: &str) -> String {
+    let words: Vec<&str> = name
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .collect();
+    let chars: String = if words.len() >= 2 {
+        let first = words[0].chars().next();
+        let second = words[1].chars().next();
+        first.into_iter().chain(second).collect()
+    } else {
+        name.chars().filter(|c| c.is_alphanumeric()).take(2).collect()
+    };
+    if chars.is_empty() {
+        "PR".into()
+    } else {
+        chars.to_uppercase()
+    }
+}
+
+pub(super) fn project_badge_colors(id: &str, is_dark: bool) -> (Hsla, Hsla) {
+    let palette: &[(u32, u32)] = if is_dark {
+        &[
+            (0x2f3542, 0xcbd5e1), // slate
+            (0x3b2c5e, 0xd8b4fe), // purple
+            (0x164e63, 0x67e8f9), // cyan
+            (0x1e4633, 0x86efac), // emerald
+            (0x523718, 0xfcd34d), // amber
+            (0x522238, 0xfda4af), // rose
+            (0x1e3a5f, 0x93c5fd), // blue
+            (0x364420, 0xbef264), // lime
+        ]
+    } else {
+        &[
+            (0xe2e8f0, 0x334155), // slate
+            (0xf3e8ff, 0x6b21a8), // purple
+            (0xcffafe, 0x155e75), // cyan
+            (0xdcfce7, 0x166534), // emerald
+            (0xfef3c7, 0x92400e), // amber
+            (0xffe4e6, 0x9f1239), // rose
+            (0xdbeafe, 0x1e40af), // blue
+            (0xecfccb, 0x3f6212), // lime
+        ]
+    };
+    let mut hash: u64 = 14695981039346656037;
+    for b in id.as_bytes() {
+        hash ^= *b as u64;
+        hash = hash.wrapping_mul(1099511628211);
+    }
+    let (bg, fg) = palette[(hash as usize) % palette.len()];
+    (gpui_kit::rgb(bg).into(), gpui_kit::rgb(fg).into())
+}
+
+pub(super) fn parse_session_timestamp(val: &Value) -> Option<u64> {
+    for key in ["updatedAt", "updated_at", "updated", "createdAt", "created_at"] {
+        let v = &val[key];
+        if let Some(n) = v.as_u64() {
+            return Some(if n > 10_000_000_000 { n / 1000 } else { n });
+        }
+        if let Some(s) = v.as_str()
+            && let Some(ts) = parse_rfc3339_secs(s)
+        {
+            return Some(ts);
+        }
+    }
+    None
+}
+
+pub(super) fn parse_rfc3339_secs(s: &str) -> Option<u64> {
+    let bytes = s.as_bytes();
+    if bytes.len() < 19 || bytes[4] != b'-' || bytes[7] != b'-' || bytes[13] != b':' || bytes[16] != b':' {
+        return None;
+    }
+    let year: i64 = s[0..4].parse().ok()?;
+    let month: i64 = s[5..7].parse().ok()?;
+    let day: i64 = s[8..10].parse().ok()?;
+    let hour: i64 = s[11..13].parse().ok()?;
+    let min: i64 = s[14..16].parse().ok()?;
+    let sec: i64 = s[17..19].parse().ok()?;
+    // Howard Hinnant's civil-from-days inverse (UTC).
+    let y = year - i64::from(month <= 2);
+    let era = y.div_euclid(400);
+    let yoe = y.rem_euclid(400);
+    let doy = (153 * (month + if month > 2 { -3 } else { 9 }) + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    let secs = days * 86_400 + hour * 3600 + min * 60 + sec;
+    u64::try_from(secs).ok()
+}
+
+pub(super) fn format_relative_time(epoch_secs: u64) -> String {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let diff = now.saturating_sub(epoch_secs);
+    if diff < 60 {
+        "now".into()
+    } else if diff < 3600 {
+        format!("{}m", diff / 60)
+    } else if diff < 86_400 {
+        format!("{}h", diff / 3600)
+    } else if diff < 86_400 * 30 {
+        format!("{}d", diff / 86_400)
+    } else {
+        format!("{}mo", diff / (86_400 * 30))
+    }
+}
+
+/// Extracts a trailing `@path` token at the end of the composer input for workspace file autocomplete.
+/// Returns `(start_byte_of_at, "@query")` when `@` begins at start-of-input or after whitespace.
+pub(super) fn extract_at_token(input: &str) -> Option<(usize, String)> {
+    let trimmed_end = input.trim_end_matches('\r');
+    if trimmed_end.is_empty() || trimmed_end.ends_with(char::is_whitespace) {
+        return None;
+    }
+    let token_start = trimmed_end
+        .rfind(char::is_whitespace)
+        .map(|idx| idx + trimmed_end[idx..].chars().next().map_or(1, char::len_utf8))
+        .unwrap_or(0);
+    let token = &trimmed_end[token_start..];
+    if token.starts_with('@') {
+        Some((token_start, token.to_string()))
+    } else {
+        None
+    }
+}
+
+pub(super) fn is_work_block(block: &ChatBlock) -> bool {
+    matches!(block, ChatBlock::Thinking { .. } | ChatBlock::ToolCall(_))
+}
+
+pub(super) fn work_group_id(block: &ChatBlock) -> Option<usize> {
+    match block {
+        ChatBlock::Thinking { id, .. } => Some(*id),
+        ChatBlock::ToolCall(tc) => Some(tc.id),
+        _ => None,
+    }
+}
+
+pub(super) fn tool_kind_icon(kind: &str) -> IconName {
+    match kind {
+        "execute" => IconName::Terminal,
+        "read" => IconName::FileText,
+        "edit" => IconName::FilePen,
+        "delete" => IconName::FileX,
+        "search" => IconName::Search,
+        "fetch" => IconName::Globe,
+        _ => IconName::Wrench,
+    }
+}
+
+pub(super) fn thought_preview(text: &str) -> String {
+    let mut out = String::new();
+    let mut prev_ws = false;
+    for ch in text.trim().chars() {
+        if ch.is_whitespace() {
+            if !prev_ws {
+                out.push(' ');
+                prev_ws = true;
+            }
+        } else {
+            out.push(ch);
+            prev_ws = false;
+        }
+        if out.chars().count() >= 140 {
+            out.push('…');
+            break;
+        }
+    }
+    if out.is_empty() {
+        "Thought".into()
+    } else {
+        out
+    }
+}
+
+/// Extracts the leading CLI executable name from a shell command string (e.g. `"gh"`, `"git"`,
+/// `"cargo"`), skipping leading `KEY=VAL` environment assignments and `cd <dir> &&` prefixes.
+pub(super) fn extract_command_cli(command: &str) -> Option<String> {
+    let mut tokens = command.split_whitespace().peekable();
+    while let Some(tok) = tokens.peek().copied() {
+        if let Some((lhs, _)) = tok.split_once('=')
+            && !lhs.is_empty()
+            && lhs
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_')
+        {
+            tokens.next();
+            continue;
+        }
+        if matches!(tok, "env" | "time" | "nohup") {
+            tokens.next();
+            continue;
+        }
+        if tok == "cd" {
+            // Advance past `cd <dir> &&` or `cd <dir>;` so we identify the real command.
+            tokens.next();
+            for next in tokens.by_ref() {
+                if next == "&&" || next == ";" {
+                    break;
+                }
+                if next.ends_with(';') {
+                    break;
+                }
+            }
+            continue;
+        }
+        break;
+    }
+
+    let raw = tokens.next()?.trim_matches(|c| c == '"' || c == '\'');
+    let bin = raw.rsplit('/').next().unwrap_or(raw);
+    if bin.is_empty()
+        || matches!(
+            bin,
+            "if" | "for"
+                | "while"
+                | "until"
+                | "case"
+                | "export"
+                | "set"
+                | "unset"
+                | "{"
+                | "("
+                | "["
+                | "[["
+                | "!"
+        )
+        || !bin
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+    {
+        return None;
+    }
+    Some(bin.to_string())
+}
+
+/// Returns `Some(cli)` when `blocks` contains 2+ items and every item is an `execute` tool call
+/// running the same leading CLI binary.
+pub(super) fn all_same_cli(blocks: &[ChatBlock]) -> Option<String> {
+    if blocks.len() < 2 {
+        return None;
+    }
+    let mut common: Option<String> = None;
+    for block in blocks {
+        let ChatBlock::ToolCall(tc) = block else {
+            return None;
+        };
+        if tc.kind != "execute" {
+            return None;
+        }
+        let cli = extract_command_cli(&tc.subject)?;
+        match &common {
+            None => common = Some(cli),
+            Some(prev) if prev == &cli => {}
+            Some(_) => return None,
+        }
+    }
+    common
+}
+
+/// Finds maximal contiguous runs of 2+ `execute` commands sharing the same leading CLI binary.
+/// Each entry is `(first_block_id, start_idx, end_idx)` relative to `blocks`.
+pub(super) fn cli_sub_group_ranges(blocks: &[ChatBlock]) -> Vec<(usize, usize, usize)> {
+    let mut ranges = Vec::new();
+    let mut i = 0;
+    while i < blocks.len() {
+        let cli = match &blocks[i] {
+            ChatBlock::ToolCall(tc) if tc.kind == "execute" => extract_command_cli(&tc.subject),
+            _ => None,
+        };
+        if let Some(cli) = cli {
+            let start = i;
+            i += 1;
+            while i < blocks.len() {
+                let same = matches!(
+                    &blocks[i],
+                    ChatBlock::ToolCall(tc)
+                        if tc.kind == "execute"
+                            && extract_command_cli(&tc.subject).as_deref() == Some(cli.as_str())
+                );
+                if same {
+                    i += 1;
+                } else {
+                    break;
+                }
+            }
+            if i - start >= 2 {
+                let first_id = work_group_id(&blocks[start]).unwrap_or(start);
+                ranges.push((first_id, start, i));
+            }
+        } else {
+            i += 1;
+        }
+    }
+    ranges
+}
+
+pub(super) fn format_work_group_summary(blocks: &[ChatBlock], subagents: &[SubagentRecord]) -> String {
+    let mut thoughts = 0usize;
+    let mut commands = 0usize;
+    let mut subagent_calls = 0usize;
+    let mut other_tools = 0usize;
+
+    for block in blocks {
+        match block {
+            ChatBlock::Thinking { .. } => thoughts += 1,
+            ChatBlock::ToolCall(tc) => {
+                if subagents.iter().any(|s| s.id == tc.call_id) {
+                    subagent_calls += 1;
+                } else if tc.kind == "execute" {
+                    commands += 1;
+                } else {
+                    other_tools += 1;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut parts: Vec<String> = Vec::new();
+    if commands > 0 {
+        parts.push(format!(
+            "ran {commands} command{}",
+            if commands == 1 { "" } else { "s" }
+        ));
+    }
+    if other_tools > 0 {
+        parts.push(format!(
+            "used {other_tools} tool{}",
+            if other_tools == 1 { "" } else { "s" }
+        ));
+    }
+    if subagent_calls > 0 {
+        parts.push(format!(
+            "ran {subagent_calls} sub-agent{}",
+            if subagent_calls == 1 { "" } else { "s" }
+        ));
+    }
+
+    if !parts.is_empty() {
+        let joined = match parts.len() {
+            1 => parts[0].clone(),
+            2 => format!("{} and {}", parts[0], parts[1]),
+            _ => {
+                let last = parts.pop().unwrap();
+                format!("{}, and {last}", parts.join(", "))
+            }
+        };
+        let mut chars = joined.chars();
+        return match chars.next() {
+            Some(first) => format!("{}{}", first.to_uppercase(), chars.as_str()),
+            None => "Worked".into(),
+        };
+    }
+
+    if thoughts == 1 {
+        "Thought".into()
+    } else if thoughts > 1 {
+        format!("{thoughts} thoughts")
+    } else {
+        "Worked".into()
+    }
+}
+
+pub(super) fn work_group_live_hint(blocks: &[ChatBlock], subagents: &[SubagentRecord]) -> Option<String> {
+    let last = blocks.last()?;
+    match last {
+        ChatBlock::Thinking { .. } => Some("Thinking…".into()),
+        ChatBlock::ToolCall(tc) => {
+            if let Some(sub) = subagents.iter().find(|s| s.id == tc.call_id) {
+                return Some(format!("Sub-agent: {}", sub.title));
+            }
+            if tc.subject.is_empty() {
+                Some(format!("{}…", tc.verb))
+            } else if tc.kind == "execute" {
+                Some(thought_preview(&tc.subject))
+            } else {
+                Some(format!("{} {}", tc.verb, thought_preview(&tc.subject)))
+            }
+        }
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod work_group_tests {
+    use super::*;
+
+    fn mk_cmd(id: usize, cmd: &str) -> ChatBlock {
+        ChatBlock::ToolCall(Box::new(ToolCallBlock {
+            id,
+            call_id: format!("c{id}"),
+            kind: "execute".into(),
+            verb: "Run".into(),
+            subject: cmd.into(),
+            status: String::new(),
+            open: false,
+            diff: Vec::new(),
+            output: None,
+            approval: None,
+            raw: Value::Null,
+        }))
+    }
+
+    fn mk_tool(id: usize, kind: &str, subject: &str) -> ChatBlock {
+        ChatBlock::ToolCall(Box::new(ToolCallBlock {
+            id,
+            call_id: format!("c{id}"),
+            kind: kind.into(),
+            verb: "Read".into(),
+            subject: subject.into(),
+            status: String::new(),
+            open: false,
+            diff: Vec::new(),
+            output: None,
+            approval: None,
+            raw: Value::Null,
+        }))
+    }
+
+    fn mk_thought(id: usize, text: &str) -> ChatBlock {
+        ChatBlock::Thinking {
+            id,
+            key: format!("t{id}"),
+            text: text.into(),
+            open: false,
+        }
+    }
+
+    #[test]
+    fn extracts_leading_cli_past_env_and_cd() {
+        assert_eq!(
+            extract_command_cli("gh release list --limit 5").as_deref(),
+            Some("gh")
+        );
+        assert_eq!(
+            extract_command_cli("RUST_LOG=info /usr/bin/cargo test --lib").as_deref(),
+            Some("cargo")
+        );
+        assert_eq!(
+            extract_command_cli("cd crates/core && git status -s").as_deref(),
+            Some("git")
+        );
+        assert_eq!(extract_command_cli("if true; then echo hi; fi"), None);
+    }
+
+    #[test]
+    fn groups_consecutive_same_cli_commands_and_summarizes() {
+        let pure_gh = vec![
+            mk_cmd(1, "gh run list --limit 2"),
+            mk_cmd(2, "gh run view 12345"),
+        ];
+        assert_eq!(all_same_cli(&pure_gh).as_deref(), Some("gh"));
+
+        let mixed = vec![
+            mk_thought(10, "Checking release status"),
+            mk_cmd(11, "git fetch origin"),
+            mk_cmd(12, "gh release list --limit 5"),
+            mk_cmd(13, "gh release view v0.1.0"),
+            mk_tool(14, "read", "Cargo.toml"),
+        ];
+        assert_eq!(all_same_cli(&mixed), None);
+        assert_eq!(cli_sub_group_ranges(&mixed), vec![(12, 2, 4)]);
+        assert_eq!(
+            format_work_group_summary(&mixed, &[]),
+            "Ran 3 commands and used 1 tool"
+        );
+        assert_eq!(
+            format_work_group_summary(&[mk_thought(1, "hello")], &[]),
+            "Thought"
+        );
+    }
+
+    #[test]
+    fn splits_and_formats_guard_notes() {
+        let (clean, notes) = split_guard_notes(
+            "Trying to inspect.\n[guard] blocked call to `bash`: ssh is blocked\nDone.",
+        );
+        assert_eq!(clean, "Trying to inspect.\nDone.");
+        assert_eq!(notes.len(), 1);
+        assert_eq!(
+            format_guard_note(&notes[0]),
+            "The guard blocked a call to `bash`: ssh is blocked"
+        );
+    }
+
+    #[test]
+    fn computes_line_diffs() {
+        let lines = compute_diff("alpha\nbeta\ngamma\n", "alpha\nbeta2\ngamma\ndelta\n");
+        assert!(lines.iter().any(|l| l.kind == DiffKind::Del && l.text == "beta"));
+        assert!(lines.iter().any(|l| l.kind == DiffKind::Add && l.text == "beta2"));
+        assert!(lines.iter().any(|l| l.kind == DiffKind::Add && l.text == "delta"));
+        assert!(lines.iter().any(|l| l.kind == DiffKind::Same && l.text == "alpha"));
+    }
+
+    #[test]
+    fn extracts_trailing_at_file_tokens() {
+        assert_eq!(extract_at_token("@src/main.rs"), Some((0, "@src/main.rs".into())));
+        assert_eq!(extract_at_token("inspect @Cargo.toml"), Some((8, "@Cargo.toml".into())));
+        assert_eq!(extract_at_token("email@example.com"), None);
+        assert_eq!(extract_at_token("@src/main.rs "), None);
+        assert_eq!(extract_at_token(""), None);
+    }
+
+    #[test]
+    fn parses_timestamps_and_formats_tokens_and_monograms() {
+        assert_eq!(parse_rfc3339_secs("1970-01-01T00:00:00Z"), Some(0));
+        assert_eq!(parse_rfc3339_secs("2026-01-01T00:00:00Z"), Some(1_767_225_600));
+        assert_eq!(parse_rfc3339_secs("not-a-date"), None);
+
+        let ms_json = serde_json::json!({ "updatedAt": 1_700_000_000_000u64 });
+        assert_eq!(parse_session_timestamp(&ms_json), Some(1_700_000_000));
+
+        assert_eq!(format_tokens(512), "512");
+        assert_eq!(format_tokens(2_400), "2.4k");
+        assert_eq!(format_tokens(128_000), "128k");
+
+        assert_eq!(format_elapsed(45), "45s");
+        assert_eq!(format_elapsed(125), "2m 5s");
+        assert_eq!(format_working_compact(3_660), "1h 1m");
+
+        assert_eq!(project_monogram("Agent Superviser"), "AS");
+        assert_eq!(project_monogram("entropy"), "EN");
+        assert_eq!(project_monogram("..."), "PR");
+    }
+}

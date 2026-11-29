@@ -1,0 +1,880 @@
+//! First-class sub-agent event tracking, keyboard navigation, strip, and inspector.
+
+use super::*;
+
+impl ChatWindow {
+    // --- First-class Sub-Agent tracking UI (T3 Code-style strip + inspector drawer) ---
+
+    pub(super) fn handle_subagent_event(&mut self, rec: SubagentRecord, cx: &mut Context<Self>) {
+        if self.selected_project.as_deref() != Some(rec.project.as_str())
+            || self.active_session.as_deref() != Some(rec.parent_session.as_str())
+        {
+            return;
+        }
+        if let Some(existing) = self.subagents.iter_mut().find(|s| s.id == rec.id) {
+            *existing = rec;
+        } else {
+            self.subagents.push(rec);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn toggle_inspect_subagent(&mut self, id: String, cx: &mut Context<Self>) {
+        if self.inspected_subagent.as_deref() == Some(id.as_str()) {
+            self.inspected_subagent = None;
+            self.subagent_full_view = false;
+        } else {
+            self.inspected_subagent = Some(id);
+            self.show_diff_drawer = false;
+            self.subagent_followup_error = None;
+        }
+        cx.notify();
+    }
+
+    pub(super) fn open_or_focus_subagent(&mut self, cx: &mut Context<Self>) {
+        if self.inspected_subagent.is_some() {
+            // Second ⌘⌥↓ steps into Level 3 Full Transcript view.
+            self.subagent_full_view = true;
+            cx.notify();
+            return;
+        }
+        let target = self
+            .subagents
+            .iter()
+            .rev()
+            .find(|s| s.state.is_active())
+            .or_else(|| self.subagents.last())
+            .map(|s| s.id.clone());
+        if let Some(id) = target {
+            self.inspected_subagent = Some(id);
+            self.show_diff_drawer = false;
+            self.subagent_followup_error = None;
+            cx.notify();
+        }
+    }
+
+    pub(super) fn cycle_subagent(&mut self, delta: isize, cx: &mut Context<Self>) {
+        if self.subagents.is_empty() {
+            return;
+        }
+        let len = self.subagents.len() as isize;
+        let next_idx = match self
+            .inspected_subagent
+            .as_deref()
+            .and_then(|id| self.subagents.iter().position(|s| s.id == id))
+        {
+            Some(cur) => ((cur as isize + delta).rem_euclid(len)) as usize,
+            None => if delta >= 0 { 0 } else { self.subagents.len() - 1 },
+        };
+        self.inspected_subagent = Some(self.subagents[next_idx].id.clone());
+        self.show_diff_drawer = false;
+        self.subagent_followup_error = None;
+        cx.notify();
+    }
+
+    pub(super) fn step_back_subagent(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.subagent_full_view {
+            self.subagent_full_view = false;
+            cx.notify();
+        } else if self.inspected_subagent.is_some() {
+            self.inspected_subagent = None;
+            self.focus_composer(window, cx);
+            cx.notify();
+        }
+    }
+
+    pub(super) fn toggle_subagent_step_output(
+        &mut self,
+        subagent_id: String,
+        step_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        let key = (subagent_id, step_id);
+        if !self.expanded_subagent_steps.remove(&key) {
+            self.expanded_subagent_steps.insert(key);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn submit_subagent_followup(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(sub_id) = self.inspected_subagent.clone() else {
+            return;
+        };
+        let question = self
+            .subagent_followup_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        if question.is_empty() {
+            return;
+        }
+        let app = self.backend.app.clone();
+        let _guard = self.backend.tokio.enter();
+        match superviser_backend::agent::followup_subagent(app, &sub_id, &question) {
+            Ok(()) => {
+                self.subagent_followup_error = None;
+                self.subagent_followup_input
+                    .update(cx, |s, cx| s.set_value("", window, cx));
+            }
+            Err(e) => {
+                self.subagent_followup_error = Some(format!("{e:#}"));
+            }
+        }
+        cx.notify();
+    }
+
+    pub(super) fn cancel_subagent(&mut self, id: String, cx: &mut Context<Self>) {
+        let app = self.backend.app.clone();
+        app.subagents.cancel(&id, &app.bus);
+        cx.notify();
+    }
+
+    pub(super) fn format_tokens_short(tokens: u64) -> String {
+        if tokens >= 1000 {
+            format!("{:.1}k tok", tokens as f64 / 1000.0)
+        } else {
+            format!("{tokens} tok")
+        }
+    }
+
+    pub(super) fn subagent_elapsed(rec: &SubagentRecord) -> String {
+        let end = rec.finished_ms.unwrap_or_else(subagents::now_ms);
+        let secs = end.saturating_sub(rec.started_ms) / 1000;
+        format_elapsed(secs)
+    }
+
+    pub(super) fn subagent_status_visual(
+        state: SubagentState,
+        p: crate::theme::Palette,
+    ) -> (&'static str, Hsla) {
+        match state {
+            SubagentState::Running => ("●", p.accent),
+            SubagentState::Completed => ("✓", p.good),
+            SubagentState::Failed => ("✕", p.bad),
+            SubagentState::Cancelled => ("○", p.muted),
+        }
+    }
+
+    pub(super) fn render_subagent_strip(
+        &self,
+        p: crate::theme::Palette,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let running = self.subagents.iter().filter(|s| s.state.is_active()).count();
+        let total = self.subagents.len();
+        let heading = if running > 0 {
+            format!("Sub-agents ({running}/{total} active)")
+        } else {
+            format!("Sub-agents ({total})")
+        };
+
+        h_flex()
+            .flex_shrink_0()
+            .px_4()
+            .py(px(5.0))
+            .gap_2()
+            .items_center()
+            .flex_wrap()
+            .bg(p.panel)
+            .border_b_1()
+            .border_color(p.line)
+            .child(
+                div()
+                    .text_xs()
+                    .font_weight(gpui_kit::FontWeight::MEDIUM)
+                    .text_color(p.muted)
+                    .child(heading),
+            )
+            .children(self.subagents.iter().enumerate().map(|(i, rec)| {
+                let (glyph, color) = Self::subagent_status_visual(rec.state, p);
+                let elapsed = Self::subagent_elapsed(rec);
+                let active = self.inspected_subagent.as_deref() == Some(rec.id.as_str());
+                let id_click = rec.id.clone();
+                let id_key = rec.id.clone();
+                let pill_focus = window
+                    .use_keyed_state(("subagent-pill-focus", i), cx, |_, cx| cx.focus_handle())
+                    .read(cx)
+                    .clone();
+                let is_focused = pill_focus.is_focused(window);
+                let steps_label = if rec.steps.is_empty() {
+                    String::new()
+                } else {
+                    format!(" · {} steps", rec.steps.len())
+                };
+                h_flex()
+                    .id(("subagent-pill", i))
+                    .track_focus(&pill_focus)
+                    .tab_stop(true)
+                    .tab_index(0)
+                    .cursor_pointer()
+                    .px_2()
+                    .py(px(2.0))
+                    .gap_1()
+                    .items_center()
+                    .rounded(px(6.0))
+                    .border_1()
+                    .border_color(if active || is_focused { p.accent } else { p.line })
+                    .bg(if active { p.accent.opacity(0.14) } else { p.chip })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.toggle_inspect_subagent(id_click.clone(), cx);
+                    }))
+                    .on_key_down(cx.listener(move |this, ev: &KeyDownEvent, _, cx| {
+                        let mods = &ev.keystroke.modifiers;
+                        if !mods.platform
+                            && !mods.control
+                            && !mods.alt
+                            && matches!(ev.keystroke.key.as_str(), "enter" | "space")
+                        {
+                            cx.stop_propagation();
+                            this.toggle_inspect_subagent(id_key.clone(), cx);
+                        }
+                    }))
+                    .child(div().text_xs().text_color(color).child(glyph))
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                            .child(rec.role.clone()),
+                    )
+                    .child(
+                        div()
+                            .max_w(px(180.0))
+                            .text_xs()
+                            .text_color(p.muted)
+                            .truncate()
+                            .child(rec.title.clone()),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(p.muted)
+                            .child(format!("{elapsed}{steps_label}")),
+                    )
+            }))
+    }
+
+    /// Right-hand split inspector drawer (Level 2) or full-width transcript drill-down (Level 3)
+    /// for navigating sub-agent work without squeezing vertical chat space.
+    pub(super) fn render_subagent_inspector(
+        &self,
+        rec: &SubagentRecord,
+        full_view: bool,
+        p: crate::theme::Palette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let (glyph, color) = Self::subagent_status_visual(rec.state, p);
+        let elapsed = Self::subagent_elapsed(rec);
+        let sub_id_stop = rec.id.clone();
+        let sub_id_for_steps = rec.id.clone();
+        let child_sid = rec.child_session.clone();
+        let output_body = rec.result.clone().or_else(|| rec.live_text.clone());
+        let total = self.subagents.len();
+        let cur_idx = self
+            .subagents
+            .iter()
+            .position(|s| s.id == rec.id)
+            .unwrap_or(0);
+        let parent_title = self
+            .active_session
+            .as_deref()
+            .and_then(|id| self.sessions.iter().find(|s| s.id == id))
+            .map(|s| s.title.clone())
+            .unwrap_or_else(|| "Parent chat".into());
+        let is_opencode_child = self.engine == ChatEngine::OpenCode
+            && child_sid
+                .as_deref()
+                .is_some_and(|s| !s.starts_with("subagent:"));
+
+        let root = if full_view {
+            v_flex().flex_1().min_w_0().min_h_0().bg(p.bg)
+        } else {
+            v_flex()
+                .w(px(420.0))
+                .flex_shrink_0()
+                .min_h_0()
+                .h_full()
+                .bg(p.bg)
+                .border_l_1()
+                .border_color(p.accent.opacity(0.45))
+        };
+
+        root
+            // Level 3 Breadcrumb bar when drilled into Full Transcript view
+            .when(full_view, |panel| {
+                panel.child(
+                    h_flex()
+                        .flex_shrink_0()
+                        .px_4()
+                        .py_2()
+                        .gap_2()
+                        .items_center()
+                        .justify_between()
+                        .bg(p.chip)
+                        .border_b_1()
+                        .border_color(p.line)
+                        .child(
+                            h_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .gap_2()
+                                .items_center()
+                                .child(
+                                    Button::new("subagent-back-parent")
+                                        .xsmall()
+                                        .primary()
+                                        .label("← Back to Parent")
+                                        .tooltip("Return to split view or parent chat (⌘⌥↑)")
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.step_back_subagent(window, cx);
+                                        })),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(p.muted)
+                                        .truncate()
+                                        .child(format!(
+                                            "{parent_title}  ›  {}: {}",
+                                            rec.role, rec.title
+                                        )),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(p.muted)
+                                .child("⌘⌥[ / ⌘⌥] siblings · ⌘⌥↑ back"),
+                        ),
+                )
+            })
+            // Inspector header with sibling stepper, model/token/status badges, Full view toggle, Stop & Close
+            .child(
+                v_flex()
+                    .flex_shrink_0()
+                    .px_3()
+                    .py_2()
+                    .gap_1p5()
+                    .bg(p.panel)
+                    .border_b_1()
+                    .border_color(p.line)
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                h_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .gap_1p5()
+                                    .items_center()
+                                    .child(div().text_xs().text_color(color).child(glyph))
+                                    .child(Tag::secondary().small().child(rec.role.clone()))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .text_sm()
+                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                            .truncate()
+                                            .child(rec.title.clone()),
+                                    ),
+                            )
+                            .child(
+                                h_flex()
+                                    .flex_shrink_0()
+                                    .gap_1()
+                                    .items_center()
+                                    .when(total > 1, |row| {
+                                        row.child(
+                                            Button::new("subagent-prev")
+                                                .xsmall()
+                                                .ghost()
+                                                .label("◀")
+                                                .tooltip("Previous sub-agent (⌘⌥[)")
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.cycle_subagent(-1, cx);
+                                                })),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(p.muted)
+                                                .child(format!("{}/{total}", cur_idx + 1)),
+                                        )
+                                        .child(
+                                            Button::new("subagent-next")
+                                                .xsmall()
+                                                .ghost()
+                                                .label("▶")
+                                                .tooltip("Next sub-agent (⌘⌥])")
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.cycle_subagent(1, cx);
+                                                })),
+                                        )
+                                    })
+                                    .child(
+                                        Button::new("subagent-toggle-full")
+                                            .xsmall()
+                                            .ghost()
+                                            .label(if full_view { "Split" } else { "Full" })
+                                            .tooltip(if full_view {
+                                                "Return to side-by-side split inspector"
+                                            } else {
+                                                "Expand to full transcript view (⌘⌥↓)"
+                                            })
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.subagent_full_view = !this.subagent_full_view;
+                                                cx.notify();
+                                            })),
+                                    )
+                                    .when(rec.state.is_active() && rec.cancellable, |row| {
+                                        row.child(
+                                            Button::new("subagent-inspector-stop")
+                                                .xsmall()
+                                                .danger()
+                                                .label("Stop")
+                                                .tooltip("Stop running sub-agent (⌘⇧K)")
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.cancel_subagent(sub_id_stop.clone(), cx);
+                                                })),
+                                        )
+                                    })
+                                    .child(
+                                        Button::new("subagent-inspector-close")
+                                            .xsmall()
+                                            .ghost()
+                                            .label("×")
+                                            .tooltip("Close sub-agent inspector (Esc)")
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.inspected_subagent = None;
+                                                this.subagent_full_view = false;
+                                                this.focus_composer(window, cx);
+                                                cx.notify();
+                                            })),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(color)
+                                    .child(format!("{} · {elapsed}", rec.state.label())),
+                            )
+                            .when_some(rec.model.clone(), |row, m| {
+                                row.child(Tag::secondary().small().child(m))
+                            })
+                            .when_some(rec.tokens, |row, tok| {
+                                row.child(
+                                    Tag::secondary()
+                                        .small()
+                                        .child(Self::format_tokens_short(tok)),
+                                )
+                            })
+                            .when(is_opencode_child, |row| {
+                                let sid = child_sid.clone().unwrap_or_default();
+                                row.child(
+                                    Button::new("subagent-open-session")
+                                        .xsmall()
+                                        .label("Open OpenCode session")
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.show_chat(Some(sid.clone()), window, cx);
+                                        })),
+                                )
+                            }),
+                    ),
+            )
+            // Scrollable body: Task, expandable Steps with `step.output`, Error, Result/Live output, Follow-ups
+            .child(
+                div()
+                    .id("subagent-inspector-body")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .px_3()
+                    .py_3()
+                    .child(
+                        v_flex()
+                            .w_full()
+                            .gap_3()
+                            .when(!rec.prompt.is_empty(), |col| {
+                                col.child(
+                                    v_flex()
+                                        .gap_1()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                                .text_color(p.muted)
+                                                .child("Task"),
+                                        )
+                                        .child(
+                                            div()
+                                                .px_2p5()
+                                                .py_2()
+                                                .rounded(px(6.0))
+                                                .bg(p.chip)
+                                                .text_xs()
+                                                .child(rec.prompt.clone()),
+                                        ),
+                                )
+                            })
+                            .when(!rec.steps.is_empty(), |col| {
+                                col.child(
+                                    v_flex()
+                                        .gap_1()
+                                        .child(
+                                            h_flex()
+                                                .justify_between()
+                                                .items_center()
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                                        .text_color(p.muted)
+                                                        .child(format!(
+                                                            "Steps ({}) — click to inspect output",
+                                                            rec.steps.len()
+                                                        )),
+                                                ),
+                                        )
+                                        .children(rec.steps.iter().enumerate().map(|(si, step)| {
+                                            let st_color = match step.status.as_str() {
+                                                "failed" => p.bad,
+                                                "in_progress" => p.accent,
+                                                _ => p.good,
+                                            };
+                                            let has_output = step
+                                                .output
+                                                .as_deref()
+                                                .is_some_and(|o| !o.trim().is_empty());
+                                            let is_open = self.expanded_subagent_steps.contains(&(
+                                                sub_id_for_steps.clone(),
+                                                step.id.clone(),
+                                            ));
+                                            let sub_click = sub_id_for_steps.clone();
+                                            let step_click = step.id.clone();
+                                            let step_out_copy = step.output.clone();
+
+                                            v_flex()
+                                                .rounded(px(6.0))
+                                                .bg(p.panel)
+                                                .border_1()
+                                                .border_color(if is_open { p.accent } else { p.line })
+                                                .child(
+                                                    h_flex()
+                                                        .id(("subagent-step-row", si))
+                                                        .px_2()
+                                                        .py(px(4.0))
+                                                        .gap_1p5()
+                                                        .items_center()
+                                                        .when(has_output, |row| {
+                                                            row.cursor_pointer().on_click(
+                                                                cx.listener(move |this, _, _, cx| {
+                                                                    this.toggle_subagent_step_output(
+                                                                        sub_click.clone(),
+                                                                        step_click.clone(),
+                                                                        cx,
+                                                                    );
+                                                                }),
+                                                            )
+                                                        })
+                                                        .child(
+                                                            div()
+                                                                .text_xs()
+                                                                .text_color(p.muted)
+                                                                .child(if !has_output {
+                                                                    "·"
+                                                                } else if is_open {
+                                                                    "▾"
+                                                                } else {
+                                                                    "▸"
+                                                                }),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .text_xs()
+                                                                .font_weight(
+                                                                    gpui_kit::FontWeight::SEMIBOLD,
+                                                                )
+                                                                .child(step.verb.clone()),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .flex_1()
+                                                                .min_w_0()
+                                                                .text_xs()
+                                                                .font_family("Menlo")
+                                                                .text_color(p.muted)
+                                                                .truncate()
+                                                                .child(step.subject.clone()),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .text_xs()
+                                                                .text_color(st_color)
+                                                                .child(step.status.clone()),
+                                                        ),
+                                                )
+                                                .when(is_open && has_output, |card| {
+                                                    let out_text =
+                                                        step_out_copy.clone().unwrap_or_default();
+                                                    let out_for_clip = out_text.clone();
+                                                    let step_file = self
+                                                        .selected_project
+                                                        .as_deref()
+                                                        .and_then(|pid| {
+                                                            let clean = step.subject.trim();
+                                                            (!clean.is_empty())
+                                                                .then(|| files::project_file(&self.backend.app, pid, clean))
+                                                                .flatten()
+                                                        })
+                                                        .filter(|info| !info.is_dir);
+                                                    let ed_lbl = step_file
+                                                        .as_ref()
+                                                        .and_then(|_| self.effective_editor_label());
+                                                    let sf_open = step.subject.clone();
+                                                    let sf_ed = step.subject.clone();
+                                                    card.child(
+                                                        v_flex()
+                                                            .px_2()
+                                                            .pb_2()
+                                                            .pt_1()
+                                                            .gap_1()
+                                                            .border_t_1()
+                                                            .border_color(p.line)
+                                                            .bg(p.bg)
+                                                            .child(
+                                                                div()
+                                                                    .max_h(px(220.0))
+                                                                    .id(("subagent-step-out", si))
+                                                                    .overflow_y_scroll()
+                                                                    .text_xs()
+                                                                    .font_family("Menlo")
+                                                                    .text_color(p.text)
+                                                                    .child(out_text),
+                                                            )
+                                                            .child(
+                                                                h_flex()
+                                                                    .justify_end()
+                                                                    .gap_1()
+                                                                    .when(step_file.is_some(), |row| {
+                                                                        row.child(
+                                                                            Button::new(("sub-step-open", si))
+                                                                                .xsmall()
+                                                                                .ghost()
+                                                                                .label("Open")
+                                                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                                                    this.open_project_file(sf_open.clone(), "default", cx);
+                                                                                })),
+                                                                        )
+                                                                        .when_some(ed_lbl.clone(), |r, ed| {
+                                                                            r.child(
+                                                                                Button::new(("sub-step-ed", si))
+                                                                                    .xsmall()
+                                                                                    .ghost()
+                                                                                    .label(ed)
+                                                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                                                        this.open_project_file(sf_ed.clone(), "editor", cx);
+                                                                                    })),
+                                                                            )
+                                                                        })
+                                                                    })
+                                                                    .child(
+                                                                        Button::new((
+                                                                            "sub-step-copy",
+                                                                            si,
+                                                                        ))
+                                                                        .xsmall()
+                                                                        .ghost()
+                                                                        .label("Copy output")
+                                                                        .on_click(cx.listener(
+                                                                            move |_, _, _, cx| {
+                                                                                cx.write_to_clipboard(
+                                                                                    ClipboardItem::new_string(
+                                                                                        out_for_clip.clone(),
+                                                                                    ),
+                                                                                );
+                                                                            },
+                                                                        )),
+                                                                    ),
+                                                            ),
+                                                    )
+                                                })
+                                        })),
+                                )
+                            })
+                            .when_some(rec.error.clone(), |col, err| {
+                                col.child(
+                                    div()
+                                        .px_2p5()
+                                        .py_2()
+                                        .rounded(px(6.0))
+                                        .bg(p.bad.opacity(0.14))
+                                        .text_xs()
+                                        .text_color(p.bad)
+                                        .child(err),
+                                )
+                            })
+                            .when_some(output_body, |col, text| {
+                                col.child(
+                                    v_flex()
+                                        .gap_1()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                                .text_color(p.muted)
+                                                .child(if rec.result.is_some() {
+                                                    "Summary"
+                                                } else {
+                                                    "Live output"
+                                                }),
+                                        )
+                                        .child(
+                                            div()
+                                                .px_3()
+                                                .py_2()
+                                                .rounded(px(6.0))
+                                                .bg(p.panel)
+                                                .border_1()
+                                                .border_color(p.line)
+                                                .text_xs()
+                                                .child(
+                                                    TextView::markdown(
+                                                        ("subagent-md", rec.started_ms as usize),
+                                                        text,
+                                                    )
+                                                    .selectable(true),
+                                                ),
+                                        ),
+                                )
+                            })
+                            // Follow-up Q&A thread inside this sub-agent's own context
+                            .when(!rec.follow_ups.is_empty(), |col| {
+                                col.child(
+                                    v_flex()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                                .text_color(p.muted)
+                                                .child(format!(
+                                                    "Follow-ups ({})",
+                                                    rec.follow_ups.len()
+                                                )),
+                                        )
+                                        .children(rec.follow_ups.iter().enumerate().map(
+                                            |(fi, fu)| {
+                                                v_flex()
+                                                    .gap_1()
+                                                    .child(
+                                                        div()
+                                                            .px_2p5()
+                                                            .py_1p5()
+                                                            .rounded(px(6.0))
+                                                            .bg(p.accent.opacity(0.14))
+                                                            .text_xs()
+                                                            .child(format!("You: {}", fu.question)),
+                                                    )
+                                                    .when_some(fu.error.clone(), |b, err| {
+                                                        b.child(
+                                                            div()
+                                                                .px_2p5()
+                                                                .py_1p5()
+                                                                .rounded(px(6.0))
+                                                                .bg(p.bad.opacity(0.14))
+                                                                .text_xs()
+                                                                .text_color(p.bad)
+                                                                .child(err),
+                                                        )
+                                                    })
+                                                    .when_some(fu.answer.clone(), |b, ans| {
+                                                        b.child(
+                                                            div()
+                                                                .px_2p5()
+                                                                .py_2()
+                                                                .rounded(px(6.0))
+                                                                .bg(p.panel)
+                                                                .border_1()
+                                                                .border_color(p.line)
+                                                                .text_xs()
+                                                                .child(
+                                                                    TextView::markdown(
+                                                                        (
+                                                                            "subagent-fu-md",
+                                                                            fi + (rec.started_ms
+                                                                                as usize
+                                                                                & 0xffff),
+                                                                        ),
+                                                                        ans,
+                                                                    )
+                                                                    .selectable(true),
+                                                                ),
+                                                        )
+                                                    })
+                                                    .when(
+                                                        fu.answer.is_none() && fu.error.is_none(),
+                                                        |b| {
+                                                            b.child(
+                                                                div()
+                                                                    .text_xs()
+                                                                    .text_color(p.muted)
+                                                                    .child("Thinking…"),
+                                                            )
+                                                        },
+                                                    )
+                                            },
+                                        )),
+                                )
+                            }),
+                    ),
+            )
+            // Follow-up composer footer for completed sub-agents (queries sub-agent context without bloating parent chat)
+            .when(!rec.state.is_active(), |panel| {
+                panel.child(
+                    v_flex()
+                        .flex_shrink_0()
+                        .px_3()
+                        .py_2()
+                        .gap_1()
+                        .bg(p.panel)
+                        .border_t_1()
+                        .border_color(p.line)
+                        .when_some(self.subagent_followup_error.clone(), |col, err| {
+                            col.child(div().text_xs().text_color(p.bad).child(err))
+                        })
+                        .child(
+                            h_flex()
+                                .gap_1p5()
+                                .items_center()
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .child(Input::new(&self.subagent_followup_input).small()),
+                                )
+                                .child(
+                                    Button::new("subagent-followup-send")
+                                        .primary()
+                                        .xsmall()
+                                        .label("Ask")
+                                        .tooltip("Ask a follow-up in this sub-agent's context without adding tokens to the parent chat")
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.submit_subagent_followup(window, cx);
+                                        })),
+                                ),
+                        ),
+                )
+            })
+    }
+
+}

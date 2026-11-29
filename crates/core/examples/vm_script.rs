@@ -5,7 +5,7 @@
 use superviser_core::opencode::SetupModel;
 use superviser_core::paths::Paths;
 use superviser_core::project::Folder;
-use superviser_core::sandbox::{Backend, Network, Request, container::LinuxVm, launch_script};
+use superviser_core::sandbox::{Backend, ExternalHarness, Network, Request, container::LinuxVm, launch_script};
 
 fn main() -> anyhow::Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -27,6 +27,7 @@ fn main() -> anyhow::Result<()> {
         guard_path: "/projects/smoke",
         opencode: &opencode,
         blocked_programs: &[],
+        harness: ExternalHarness::OpenCode,
     };
     let prepared = LinuxVm.prepare(&request, "smoke")?;
     eprintln!("guard socket {}", socket.display());

@@ -1,0 +1,874 @@
+//! Keyboard navigation, focus handling, slash-command routing, and modal/popout state.
+
+use super::*;
+
+impl ChatWindow {
+    pub fn focus_composer(&self, window: &mut Window, cx: &mut Context<Self>) {
+        self.composer.update(cx, |s, cx| s.focus(window, cx));
+    }
+
+    pub(super) fn sync_session_focus_handles(&mut self, cx: &mut Context<Self>) {
+        let valid: HashSet<&str> = self.sessions.iter().map(|s| s.id.as_str()).collect();
+        self.session_focus_handles
+            .retain(|id, _| valid.contains(id.as_str()));
+        for s in &self.sessions {
+            self.session_focus_handles
+                .entry(s.id.clone())
+                .or_insert_with(|| cx.focus_handle());
+        }
+    }
+
+    pub(super) fn is_archived(&self, project_id: &str, session_id: &str) -> bool {
+        self.archived
+            .contains(&(project_id.to_string(), session_id.to_string()))
+    }
+
+    pub(super) fn filtered_sessions(&self, cx: &App) -> (Vec<SessionMeta>, Vec<SessionMeta>) {
+        let query = self
+            .sidebar_search
+            .read(cx)
+            .value()
+            .trim()
+            .to_ascii_lowercase();
+        let mut active = Vec::new();
+        let mut archived = Vec::new();
+        for s in &self.sessions {
+            if let Some(filter_pid) = self.filter_project.as_deref()
+                && s.project_id != filter_pid
+            {
+                continue;
+            }
+            if !query.is_empty() {
+                let matches = s.title.to_ascii_lowercase().contains(&query)
+                    || s.project_name.to_ascii_lowercase().contains(&query)
+                    || s.model_name
+                        .as_deref()
+                        .is_some_and(|m| m.to_ascii_lowercase().contains(&query));
+                if !matches {
+                    continue;
+                }
+            }
+            if self.is_archived(&s.project_id, &s.id) {
+                archived.push(s.clone());
+            } else {
+                active.push(s.clone());
+            }
+        }
+        (active, archived)
+    }
+
+    pub(super) fn visible_sessions(&self, cx: &App) -> Vec<SessionMeta> {
+        let (mut active, archived) = self.filtered_sessions(cx);
+        let archived_expanded = self.show_archived
+            || archived
+                .iter()
+                .any(|s| self.active_session.as_deref() == Some(s.id.as_str()));
+        if archived_expanded {
+            active.extend(archived);
+        }
+        active
+    }
+
+    pub(super) fn switch_adjacent_chat(&mut self, delta: isize, window: &mut Window, cx: &mut Context<Self>) {
+        let visible = self.visible_sessions(cx);
+        if visible.is_empty() {
+            return;
+        }
+        let next_idx = match self
+            .active_session
+            .as_deref()
+            .and_then(|id| visible.iter().position(|x| x.id == id))
+        {
+            Some(cur) => {
+                let len = visible.len() as isize;
+                ((cur as isize + delta).rem_euclid(len)) as usize
+            }
+            None => {
+                if delta >= 0 {
+                    0
+                } else {
+                    visible.len() - 1
+                }
+            }
+        };
+        if let Some(target) = visible.get(next_idx).cloned() {
+            self.open_session(target.project_id, target.id, window, cx);
+        }
+    }
+
+    pub(super) fn focus_adjacent_session_row(
+        &self,
+        current_id: &str,
+        delta: isize,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let visible = self.visible_sessions(cx);
+        if visible.is_empty() {
+            return;
+        }
+        let Some(cur) = visible.iter().position(|s| s.id == current_id) else {
+            return;
+        };
+        let len = visible.len() as isize;
+        let next = ((cur as isize + delta).rem_euclid(len)) as usize;
+        if let Some(fh) = self.session_focus_handles.get(&visible[next].id) {
+            fh.focus(window, cx);
+        }
+    }
+
+    pub(super) fn focus_edge_session_row(&self, first: bool, window: &mut Window, cx: &mut App) {
+        let visible = self.visible_sessions(cx);
+        let target = if first { visible.first() } else { visible.last() };
+        if let Some(s) = target
+            && let Some(fh) = self.session_focus_handles.get(&s.id)
+        {
+            fh.focus(window, cx);
+        }
+    }
+
+    pub(super) fn active_slash_query(&self, cx: &App) -> Option<String> {
+        if self.skill_editor.is_some() || self.show_skills_panel {
+            return None;
+        }
+        let composer_text = self.composer.read(cx).value().to_string();
+        let trimmed = composer_text.trim_start();
+        if trimmed.starts_with('/') && !trimmed.contains(char::is_whitespace) {
+            if self.slash_dismissed_query.as_deref() == Some(trimmed) {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        } else if self.show_slash_menu {
+            Some("/".to_string())
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn slash_menu_items(&self, query: &str) -> Vec<SlashMenuItem> {
+        let q = query.trim_start_matches('/').to_ascii_lowercase();
+        let mut items: Vec<SlashMenuItem> = self
+            .skills
+            .iter()
+            .filter(|s| {
+                q.is_empty()
+                    || s.name.contains(&q)
+                    || s.description.to_ascii_lowercase().contains(&q)
+            })
+            .cloned()
+            .map(SlashMenuItem::Skill)
+            .collect();
+        if self.engine == ChatEngine::Builtin && self.active_session.is_some() {
+            if q.is_empty() || "compact".contains(&q) || "summarize".contains(&q) {
+                items.push(SlashMenuItem::Compact);
+            }
+            if q.is_empty() || "fork".contains(&q) || "branch".contains(&q) {
+                items.push(SlashMenuItem::Fork);
+            }
+        }
+        if q.is_empty() || "new-skill".contains(&q) || "create-skill".contains(&q) {
+            items.push(SlashMenuItem::NewSkill);
+        }
+        if q.is_empty() || "skills".contains(&q) {
+            items.push(SlashMenuItem::ListSkills);
+        }
+        items
+    }
+
+    pub(super) fn activate_slash_item(
+        &mut self,
+        item: SlashMenuItem,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.composer.read(cx).value().trim_start().starts_with('/') {
+            self.composer
+                .update(cx, |s, cx| s.set_value("", window, cx));
+        }
+        self.show_slash_menu = false;
+        self.slash_selected = 0;
+        self.slash_dismissed_query = None;
+        match item {
+            SlashMenuItem::Skill(skill) => {
+                self.active_skill = Some(skill);
+                self.focus_composer(window, cx);
+                cx.notify();
+            }
+            SlashMenuItem::Compact => {
+                self.compact_current_chat(window, cx);
+            }
+            SlashMenuItem::Fork => {
+                self.fork_at(usize::MAX, window, cx);
+            }
+            SlashMenuItem::NewSkill => {
+                self.open_skill_editor(None, "", "", window, cx);
+            }
+            SlashMenuItem::ListSkills => {
+                self.refresh_skills();
+                self.show_skills_panel = true;
+                self.skill_editor = None;
+                cx.notify();
+            }
+        }
+    }
+
+    pub(super) fn is_any_text_input_focused(&self, window: &Window, cx: &App) -> bool {
+        if self.composer.read(cx).focus_handle(cx).is_focused(window)
+            || self
+                .subagent_followup_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+            || self
+                .transcript_find_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+            || self
+                .sidebar_search
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+            || self
+                .projects_popout_search
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+            || self
+                .new_chat_search
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+        {
+            return true;
+        }
+        if let Some(ed) = &self.skill_editor
+            && (ed.name_input.read(cx).focus_handle(cx).is_focused(window)
+                || ed.desc_input.read(cx).focus_handle(cx).is_focused(window)
+                || ed.body_input.read(cx).focus_handle(cx).is_focused(window))
+        {
+            return true;
+        }
+        match &self.git_panel {
+            Some(GitPanel::Commit { message_input, .. }) => {
+                message_input.read(cx).focus_handle(cx).is_focused(window)
+            }
+            Some(GitPanel::Pr {
+                title_input,
+                body_input,
+                ..
+            }) => {
+                title_input.read(cx).focus_handle(cx).is_focused(window)
+                    || body_input.read(cx).focus_handle(cx).is_focused(window)
+            }
+            None => false,
+        }
+    }
+
+    pub(super) fn scroll_messages_by_pages(&mut self, delta_pages: f32) {
+        let bounds = self.scroll_handle.bounds();
+        let step = (bounds.size.height * 0.8).max(px(160.0)) * delta_pages;
+        let cur = self.scroll_handle.offset();
+        let max = self.scroll_handle.max_offset();
+        let next_y = (cur.y - step).clamp(-max.y, px(0.0));
+        self.scroll_handle.set_offset(point(cur.x, next_y));
+        self.auto_scroll = (max.y + next_y) <= px(16.0);
+        self.last_offset_y = next_y;
+    }
+
+    pub(super) fn scroll_messages_to_top(&mut self) {
+        let cur = self.scroll_handle.offset();
+        self.scroll_handle.set_offset(point(cur.x, px(0.0)));
+        self.auto_scroll = self.scroll_handle.max_offset().y <= px(0.0);
+        self.last_offset_y = px(0.0);
+    }
+
+    pub(super) fn respond_pending_permission(&mut self, allow: bool, cx: &mut Context<Self>) -> bool {
+        let found = self.blocks.iter().find_map(|b| match b {
+            ChatBlock::ToolCall(tc) => {
+                let pending = tc.approval.as_ref()?;
+                let opt = if allow {
+                    pending
+                        .options
+                        .iter()
+                        .find(|o| o.kind == "allow_once")
+                        .or_else(|| pending.options.first())
+                } else {
+                    pending
+                        .options
+                        .iter()
+                        .find(|o| o.kind == "reject_once" || o.kind == "reject_always")
+                        .or_else(|| pending.options.last())
+                }?;
+                Some((tc.id, pending.request_id.clone(), opt.clone()))
+            }
+            _ => None,
+        });
+        if let Some((block_id, req_id, opt)) = found {
+            self.answer_permission(block_id, req_id, opt, cx);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(super) fn handle_capture_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let key = event.keystroke.key.as_str();
+        let mods = &event.keystroke.modifiers;
+
+        // -2. New Chat project-picker modal navigation.
+        if self.show_new_chat_modal {
+            let query = self.new_chat_search.read(cx).value().to_string();
+            let projects = self.ordered_projects(&query);
+            let total = projects.len() + 1; // +1 for "+ Add new project…"
+            if (mods.platform || mods.control)
+                && !mods.shift
+                && !mods.alt
+                && let Some(digit) = key.chars().next().filter(|c| key.len() == 1 && ('1'..='9').contains(c))
+            {
+                let idx = (digit as usize) - ('1' as usize);
+                if let Some(proj) = projects.get(idx) {
+                    cx.stop_propagation();
+                    self.start_new_chat_in_project(proj.id.clone(), window, cx);
+                    return;
+                }
+            }
+            if !mods.platform && !mods.control && !mods.alt {
+                match key {
+                    "down" if total > 0 => {
+                        self.new_chat_selected = (self.new_chat_selected + 1) % total;
+                        cx.stop_propagation();
+                        cx.notify();
+                        return;
+                    }
+                    "up" if total > 0 => {
+                        self.new_chat_selected = if self.new_chat_selected == 0 {
+                            total - 1
+                        } else {
+                            self.new_chat_selected - 1
+                        };
+                        cx.stop_propagation();
+                        cx.notify();
+                        return;
+                    }
+                    "enter" => {
+                        cx.stop_propagation();
+                        self.confirm_new_chat_selection(window, cx);
+                        return;
+                    }
+                    "escape" => {
+                        cx.stop_propagation();
+                        self.close_new_chat_modal(window, cx);
+                        return;
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        // -1. Projects filter popout navigation.
+        if self.show_projects_popout {
+            let query = self.projects_popout_search.read(cx).value().to_string();
+            let projects = self.ordered_projects(&query);
+            let total = projects.len() + 2; // 0: + Add project, 1: All projects, 2..: projects
+            if !mods.platform && !mods.control && !mods.alt {
+                match key {
+                    "down" if total > 0 => {
+                        self.projects_popout_selected =
+                            (self.projects_popout_selected + 1) % total;
+                        cx.stop_propagation();
+                        cx.notify();
+                        return;
+                    }
+                    "up" if total > 0 => {
+                        self.projects_popout_selected = if self.projects_popout_selected == 0 {
+                            total - 1
+                        } else {
+                            self.projects_popout_selected - 1
+                        };
+                        cx.stop_propagation();
+                        cx.notify();
+                        return;
+                    }
+                    "enter" => {
+                        cx.stop_propagation();
+                        self.confirm_projects_popout_selection(window, cx);
+                        return;
+                    }
+                    "escape" => {
+                        cx.stop_propagation();
+                        self.close_projects_popout(window, cx);
+                        return;
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        // 0. Arrow-down from sidebar search moves focus directly to the first matching chat card.
+        if key == "down"
+            && !mods.platform
+            && !mods.control
+            && !mods.alt
+            && self
+                .sidebar_search
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+        {
+            self.focus_edge_session_row(true, window, cx);
+            cx.stop_propagation();
+            return;
+        }
+
+        // 1. Slash command autocomplete navigation while menu is open.
+        if let Some(query) = self.active_slash_query(cx) {
+            let items = self.slash_menu_items(&query);
+            if !mods.platform && !mods.control && !mods.alt {
+                match key {
+                    "down" if !items.is_empty() => {
+                        self.slash_selected = (self.slash_selected + 1) % items.len();
+                        cx.stop_propagation();
+                        cx.notify();
+                        return;
+                    }
+                    "up" if !items.is_empty() => {
+                        self.slash_selected = if self.slash_selected == 0 {
+                            items.len() - 1
+                        } else {
+                            self.slash_selected - 1
+                        };
+                        cx.stop_propagation();
+                        cx.notify();
+                        return;
+                    }
+                    "tab" | "enter" if !mods.shift && !items.is_empty() => {
+                        let idx = self.slash_selected.min(items.len() - 1);
+                        let chosen = items.into_iter().nth(idx).unwrap();
+                        cx.stop_propagation();
+                        self.activate_slash_item(chosen, window, cx);
+                        return;
+                    }
+                    "escape" => {
+                        self.show_slash_menu = false;
+                        self.slash_dismissed_query = Some(query);
+                        cx.stop_propagation();
+                        cx.notify();
+                        return;
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        // 1b. @file fuzzy path autocomplete while composer has an active @token.
+        if let Some((start_byte, token)) = self.active_at_query(cx) {
+            let matches = self.at_file_matches(&token);
+            if !mods.platform && !mods.control && !mods.alt {
+                match key {
+                    "down" if !matches.is_empty() => {
+                        self.at_file_selected = (self.at_file_selected + 1) % matches.len();
+                        cx.stop_propagation();
+                        cx.notify();
+                        return;
+                    }
+                    "up" if !matches.is_empty() => {
+                        self.at_file_selected = if self.at_file_selected == 0 {
+                            matches.len() - 1
+                        } else {
+                            self.at_file_selected - 1
+                        };
+                        cx.stop_propagation();
+                        cx.notify();
+                        return;
+                    }
+                    "tab" | "enter" if !mods.shift && !matches.is_empty() => {
+                        let idx = self.at_file_selected.min(matches.len() - 1);
+                        let chosen = matches[idx].clone();
+                        cx.stop_propagation();
+                        self.apply_at_file(start_byte, &chosen, window, cx);
+                        return;
+                    }
+                    "escape" => {
+                        self.at_file_dismissed_token = Some(token);
+                        cx.stop_propagation();
+                        cx.notify();
+                        return;
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        // 1c. Follow-up queue while busy: Alt+Enter or Tab (with text in composer) queues
+        // for after this turn finishes, keeping Enter as immediate Pi-style mid-turn steer.
+        let composer_focused = self.composer.read(cx).focus_handle(cx).is_focused(window);
+        if composer_focused
+            && self.busy
+            && !self.composer.read(cx).value().trim().is_empty()
+            && ((mods.alt && !mods.platform && !mods.control && key == "enter")
+                || (!mods.platform && !mods.control && !mods.alt && !mods.shift && key == "tab"))
+        {
+            cx.stop_propagation();
+            self.queue_followup_current(window, cx);
+            return;
+        }
+
+        // 1d. Sub-agent directional keyboard navigation (OpenCode / Codex ergonomics):
+        // ⌘⌥↓ open/focus active sub-agent, ⌘⌥[/] cycle siblings, ⌘⌥↑ step back to parent, ⌘⇧K stop.
+        if (mods.platform || mods.control) && mods.alt && !mods.shift {
+            match key {
+                "down" if !self.subagents.is_empty() => {
+                    cx.stop_propagation();
+                    self.open_or_focus_subagent(cx);
+                    return;
+                }
+                "[" if !self.subagents.is_empty() => {
+                    cx.stop_propagation();
+                    self.cycle_subagent(-1, cx);
+                    return;
+                }
+                "]" if !self.subagents.is_empty() => {
+                    cx.stop_propagation();
+                    self.cycle_subagent(1, cx);
+                    return;
+                }
+                "up" if self.inspected_subagent.is_some() => {
+                    cx.stop_propagation();
+                    self.step_back_subagent(window, cx);
+                    return;
+                }
+                "f" => {
+                    cx.stop_propagation();
+                    self.toggle_transcript_find(window, cx);
+                    return;
+                }
+                _ => {}
+            }
+        }
+
+        // 1e. Power-user chat shortcuts: ⌘⇧D diff drawer, ⌘⇧E toggle all tools, ⌘⇧T toggle thinking, ⌘⇧K stop sub-agent.
+        if (mods.platform || mods.control) && mods.shift && !mods.alt {
+            match key {
+                "d" => {
+                    cx.stop_propagation();
+                    self.toggle_diff_drawer(None, cx);
+                    return;
+                }
+                "e" => {
+                    cx.stop_propagation();
+                    self.toggle_all_tools(cx);
+                    return;
+                }
+                "t" => {
+                    cx.stop_propagation();
+                    self.toggle_all_thinking(cx);
+                    return;
+                }
+                "k" => {
+                    if let Some(id) = self
+                        .inspected_subagent
+                        .clone()
+                        .filter(|id| self.subagents.iter().any(|s| &s.id == id && s.state.is_active() && s.cancellable))
+                    {
+                        cx.stop_propagation();
+                        self.cancel_subagent(id, cx);
+                        return;
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        // 2. Cmd+Enter / Ctrl+Enter panel & confirmation submission shortcuts.
+        if (mods.platform || mods.control) && key == "enter" {
+            if self.skill_editor.is_some() {
+                cx.stop_propagation();
+                self.save_skill_editor(window, cx);
+                return;
+            }
+            if matches!(self.git_panel, Some(GitPanel::Commit { .. })) {
+                let can_push = self
+                    .git_status
+                    .as_ref()
+                    .is_some_and(|s| s.has_remote && !s.detached);
+                cx.stop_propagation();
+                self.submit_commit(can_push, cx);
+                return;
+            }
+            if matches!(self.git_panel, Some(GitPanel::Pr { .. })) {
+                cx.stop_propagation();
+                self.submit_pr(cx);
+                return;
+            }
+            if let Some(pending) = self.pending_send.take() {
+                cx.stop_propagation();
+                self.composer.update(cx, |s, cx| s.set_value("", window, cx));
+                self.pending_images.clear();
+                self.attach_notice = None;
+                self.dispatch_send(
+                    pending.display_text,
+                    pending.prompt_text,
+                    pending.images,
+                    pending.model_id,
+                    pending.unload_ids,
+                    window,
+                    cx,
+                );
+                return;
+            }
+            if self.skill_editor.is_none()
+                && self.git_panel.is_none()
+                && self.composer.read(cx).value().trim().is_empty()
+                && self.respond_pending_permission(true, cx)
+            {
+                cx.stop_propagation();
+                return;
+            }
+        }
+
+        // 3. Cmd+Backspace denies a pending permission prompt when composer is empty.
+        if (mods.platform || mods.control)
+            && key == "backspace"
+            && self.skill_editor.is_none()
+            && self.git_panel.is_none()
+            && self.composer.read(cx).value().trim().is_empty()
+            && self.respond_pending_permission(false, cx)
+        {
+            cx.stop_propagation();
+        }
+    }
+
+    pub(super) fn handle_dismiss(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.show_new_chat_modal {
+            self.close_new_chat_modal(window, cx);
+        } else if self.show_projects_popout {
+            self.close_projects_popout(window, cx);
+        } else if self.show_model_popover || self.show_context_popover {
+            self.show_model_popover = false;
+            self.show_context_popover = false;
+            self.focus_composer(window, cx);
+            cx.notify();
+        } else if self.show_shortcuts_help {
+            self.show_shortcuts_help = false;
+            self.focus_composer(window, cx);
+            cx.notify();
+        } else if self
+            .sidebar_search
+            .read(cx)
+            .focus_handle(cx)
+            .is_focused(window)
+            || !self.sidebar_search.read(cx).value().trim().is_empty()
+        {
+            self.sidebar_search
+                .update(cx, |s, cx| s.set_value("", window, cx));
+            self.focus_composer(window, cx);
+            cx.notify();
+        } else if self.skill_editor.is_some() {
+            self.skill_editor = None;
+            self.skill_notice = None;
+            self.focus_composer(window, cx);
+            cx.notify();
+        } else if self.show_skills_panel {
+            self.show_skills_panel = false;
+            self.focus_composer(window, cx);
+            cx.notify();
+        } else if self.show_transcript_find {
+            self.show_transcript_find = false;
+            self.transcript_find_input
+                .update(cx, |s, cx| s.set_value("", window, cx));
+            self.focus_composer(window, cx);
+            cx.notify();
+        } else if self.confirm_open_file.take().is_some()
+            || self.file_open_error.take().is_some()
+            || self.rewind_menu_msg.take().is_some()
+        {
+            cx.notify();
+        } else if self.git_panel.is_some() {
+            self.git_panel = None;
+            self.focus_composer(window, cx);
+            cx.notify();
+        } else if self.show_diff_drawer {
+            self.show_diff_drawer = false;
+            self.focus_composer(window, cx);
+            cx.notify();
+        } else if self.subagent_full_view {
+            self.subagent_full_view = false;
+            cx.notify();
+        } else if self.inspected_subagent.is_some() {
+            self.inspected_subagent = None;
+            self.subagent_full_view = false;
+            self.focus_composer(window, cx);
+            cx.notify();
+        } else if self.confirm_delete_chat.take().is_some() || self.pending_send.take().is_some() {
+            self.focus_composer(window, cx);
+            cx.notify();
+        } else if self.attach_notice.take().is_some() {
+            cx.notify();
+        } else if self.active_skill.is_some() && self.composer.read(cx).value().trim().is_empty() {
+            self.active_skill = None;
+            cx.notify();
+        } else if self.busy && self.composer.read(cx).value().trim().is_empty() {
+            self.stop_current(cx);
+        }
+    }
+
+    pub(super) fn handle_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let key = event.keystroke.key.as_str();
+        let mods = &event.keystroke.modifiers;
+
+        // Scroll message stream via PageUp/PageDown (and Home/End when not editing text).
+        let text_focused = self.is_any_text_input_focused(window, cx);
+        if !text_focused
+            && (mods.platform || mods.control)
+            && !mods.alt
+            && key == "v"
+            && let Some(item) = cx.read_from_clipboard()
+            && self.attach_clipboard_item(&item, window, cx)
+        {
+            cx.stop_propagation();
+            return;
+        }
+        if !mods.platform && !mods.control {
+            match key {
+                "pageup" if !text_focused || mods.alt => {
+                    self.scroll_messages_by_pages(-1.0);
+                    cx.stop_propagation();
+                    cx.notify();
+                }
+                "pagedown" if !text_focused || mods.alt => {
+                    self.scroll_messages_by_pages(1.0);
+                    cx.stop_propagation();
+                    cx.notify();
+                }
+                "home" if !text_focused && !mods.alt => {
+                    self.scroll_messages_to_top();
+                    cx.stop_propagation();
+                    cx.notify();
+                }
+                "end" if !text_focused && !mods.alt => {
+                    self.jump_to_bottom();
+                    cx.stop_propagation();
+                    cx.notify();
+                }
+                _ => {}
+            }
+        }
+    }
+
+    pub(super) fn ordered_projects(&self, query: &str) -> Vec<superviser_core::project::Project> {
+        let mut projects = self.backend.app.settings.lock().unwrap().projects.clone();
+        if let Some(cur) = self.selected_project.as_deref()
+            && let Some(pos) = projects.iter().position(|p| p.id == cur)
+        {
+            let current = projects.remove(pos);
+            projects.insert(0, current);
+        }
+        let q = query.trim().to_ascii_lowercase();
+        if q.is_empty() {
+            return projects;
+        }
+        projects
+            .into_iter()
+            .filter(|p| {
+                p.name.to_ascii_lowercase().contains(&q)
+                    || p.main().display().to_string().to_ascii_lowercase().contains(&q)
+            })
+            .collect()
+    }
+
+    pub(super) fn open_projects_popout(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.show_new_chat_modal = false;
+        self.show_projects_popout = true;
+        self.projects_popout_selected = 1; // highlight "All projects" by default
+        self.projects_popout_search.update(cx, |s, cx| {
+            s.set_value("", window, cx);
+            s.focus(window, cx);
+        });
+        cx.notify();
+    }
+
+    pub(super) fn close_projects_popout(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.show_projects_popout = false;
+        self.focus_composer(window, cx);
+        cx.notify();
+    }
+
+    pub(super) fn confirm_projects_popout_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let query = self.projects_popout_search.read(cx).value().to_string();
+        let projects = self.ordered_projects(&query);
+        let idx = self.projects_popout_selected;
+        if idx == 0 {
+            self.show_projects_popout = false;
+            cx.notify();
+            choose_project_folder("Add a project folder", true, cx);
+        } else if idx == 1 {
+            self.filter_project = None;
+            self.close_projects_popout(window, cx);
+        } else if let Some(proj) = projects.get(idx - 2) {
+            self.filter_project = Some(proj.id.clone());
+            self.close_projects_popout(window, cx);
+        }
+    }
+
+    pub(super) fn open_new_chat_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let has_projects = !self.backend.app.settings.lock().unwrap().projects.is_empty();
+        if !has_projects {
+            choose_project_folder("Add a project folder", true, cx);
+            return;
+        }
+        self.show_projects_popout = false;
+        self.show_new_chat_modal = true;
+        self.new_chat_selected = 0;
+        self.new_chat_search.update(cx, |s, cx| {
+            s.set_value("", window, cx);
+            s.focus(window, cx);
+        });
+        cx.notify();
+    }
+
+    pub(super) fn close_new_chat_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.show_new_chat_modal = false;
+        self.focus_composer(window, cx);
+        cx.notify();
+    }
+
+    pub(super) fn confirm_new_chat_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let query = self.new_chat_search.read(cx).value().to_string();
+        let projects = self.ordered_projects(&query);
+        if let Some(proj) = projects.get(self.new_chat_selected) {
+            self.start_new_chat_in_project(proj.id.clone(), window, cx);
+        } else {
+            self.show_new_chat_modal = false;
+            cx.notify();
+            choose_project_folder("Add a project folder", true, cx);
+        }
+    }
+
+    pub(super) fn start_new_chat_in_project(
+        &mut self,
+        project_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.show_new_chat_modal = false;
+        if self.selected_project.as_deref() != Some(project_id.as_str()) {
+            self.select_project(project_id, window, cx);
+        } else {
+            self.show_chat(None, window, cx);
+        }
+        self.focus_composer(window, cx);
+    }
+
+}

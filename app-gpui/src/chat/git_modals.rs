@@ -1,0 +1,1463 @@
+//! Host-side Git/PR status & panels, projects popout, new-chat modal, and shortcuts help.
+
+use super::*;
+
+impl ChatWindow {
+    // --- Host-side Git & GitHub PR actions (outside the agent's sandbox) ---
+
+    pub(super) fn project_root(&self) -> Option<std::path::PathBuf> {
+        let pid = self.selected_project.as_deref()?;
+        Some(self.backend.app.project(pid)?.main().to_path_buf())
+    }
+
+    pub(super) fn refresh_git(&mut self, check_pr: bool, cx: &mut Context<Self>) {
+        let Some(root) = self.project_root() else {
+            self.git_status = None;
+            cx.notify();
+            return;
+        };
+        self.git_gen += 1;
+        let mine = self.git_gen;
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let root_task = root.clone();
+        self.backend.tokio.spawn(async move {
+            let st = git::status(&root_task).await;
+            let _ = tx.send(st);
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(mut st) = rx.await else {
+                return;
+            };
+            let should_check_pr =
+                check_pr && st.is_repo && st.has_remote && st.gh_available && !st.detached;
+            let _ = this.update(cx, |this, cx| {
+                if this.git_gen != mine {
+                    return;
+                }
+                // Preserve known PR info on the same branch during fast local refreshes.
+                if !should_check_pr
+                    && let Some(prev) = &this.git_status
+                    && prev.branch == st.branch
+                {
+                    st.open_pr = prev.open_pr.clone();
+                }
+                this.git_status = if st.is_repo { Some(st) } else { None };
+                cx.notify();
+            });
+            if should_check_pr {
+                let (pr_tx, pr_rx) = tokio::sync::oneshot::channel();
+                let tokio_handle = this
+                    .update(cx, |this, _| this.backend.tokio.handle().clone())
+                    .ok();
+                if let Some(handle) = tokio_handle {
+                    handle.spawn(async move {
+                        let pr = git::current_pr(&root).await;
+                        let _ = pr_tx.send(pr);
+                    });
+                    if let Ok(pr) = pr_rx.await {
+                        let _ = this.update(cx, |this, cx| {
+                            if this.git_gen != mine {
+                                return;
+                            }
+                            if let Some(gs) = &mut this.git_status {
+                                gs.open_pr = pr;
+                            }
+                            cx.notify();
+                        });
+                    }
+                }
+            }
+        })
+        .detach();
+    }
+
+    pub(super) fn toggle_commit_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if matches!(self.git_panel, Some(GitPanel::Commit { .. })) {
+            self.git_panel = None;
+            self.focus_composer(window, cx);
+            cx.notify();
+            return;
+        }
+        self.git_notice = None;
+        let message_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("Commit message (e.g. Fix login redirect)")
+        });
+        let sub = cx.subscribe_in(
+            &message_input,
+            window,
+            |this, _, event: &InputEvent, _window, cx| {
+                if let InputEvent::PressEnter { .. } = event {
+                    this.submit_commit(false, cx);
+                }
+            },
+        );
+        message_input.update(cx, |s, cx| s.focus(window, cx));
+        self.git_panel = Some(GitPanel::Commit {
+            message_input,
+            _sub: sub,
+        });
+        cx.notify();
+    }
+
+    pub(super) fn toggle_pr_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if matches!(self.git_panel, Some(GitPanel::Pr { .. })) {
+            self.git_panel = None;
+            self.focus_composer(window, cx);
+            cx.notify();
+            return;
+        }
+        self.git_notice = None;
+        let title_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("Pull request title")
+        });
+        let body_input = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .placeholder("Short summary of what changed (optional)")
+                .rows(3)
+                .auto_grow(2, 6)
+        });
+        let body_for_title = body_input.clone();
+        let sub = cx.subscribe_in(
+            &title_input,
+            window,
+            move |_this, _, event: &InputEvent, window, cx| {
+                if let InputEvent::PressEnter { .. } = event {
+                    body_for_title.update(cx, |s, cx| s.focus(window, cx));
+                }
+            },
+        );
+        title_input.update(cx, |s, cx| s.focus(window, cx));
+        self.git_panel = Some(GitPanel::Pr {
+            title_input,
+            body_input,
+            draft: false,
+            _sub: sub,
+        });
+        cx.notify();
+        // Automatically pre-fill title & summary from branch commits (uses model if loaded).
+        self.draft_pr_with_ai(window, cx);
+    }
+
+    pub(super) fn draft_commit_with_ai(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.git_drafting {
+            return;
+        }
+        let Some(root) = self.project_root() else {
+            return;
+        };
+        let Some(GitPanel::Commit { message_input, .. }) = &self.git_panel else {
+            return;
+        };
+        let message_input = message_input.clone();
+        self.git_drafting = true;
+        self.git_notice = None;
+        cx.notify();
+
+        let app = self.backend.app.clone();
+        let preferred = self.selected_model.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.backend.tokio.spawn(async move {
+            let res = git::generate_commit_message(&app, &root, preferred.as_deref())
+                .await
+                .map_err(|e| format!("{e:#}"));
+            let _ = tx.send(res);
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(res) = rx.await else {
+                return;
+            };
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.git_drafting = false;
+                match res {
+                    Ok(msg) => {
+                        message_input.update(cx, |state, cx| {
+                            state.set_value(msg, window, cx);
+                        });
+                    }
+                    Err(err) => {
+                        this.git_notice = Some(GitNotice {
+                            text: err,
+                            url: None,
+                            is_error: true,
+                        });
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn draft_pr_with_ai(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.git_drafting {
+            return;
+        }
+        let Some(root) = self.project_root() else {
+            return;
+        };
+        let Some(GitPanel::Pr {
+            title_input,
+            body_input,
+            ..
+        }) = &self.git_panel
+        else {
+            return;
+        };
+        let title_input = title_input.clone();
+        let body_input = body_input.clone();
+        self.git_drafting = true;
+        cx.notify();
+
+        let app = self.backend.app.clone();
+        let preferred = self.selected_model.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.backend.tokio.spawn(async move {
+            let res = git::generate_pr_draft(&app, &root, preferred.as_deref())
+                .await
+                .map_err(|e| format!("{e:#}"));
+            let _ = tx.send(res);
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(res) = rx.await else {
+                return;
+            };
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.git_drafting = false;
+                match res {
+                    Ok(draft) => {
+                        title_input.update(cx, |state, cx| {
+                            state.set_value(draft.title, window, cx);
+                        });
+                        body_input.update(cx, |state, cx| {
+                            state.set_value(draft.body, window, cx);
+                        });
+                    }
+                    Err(err) => {
+                        this.git_notice = Some(GitNotice {
+                            text: err,
+                            url: None,
+                            is_error: true,
+                        });
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn submit_commit(&mut self, also_push: bool, cx: &mut Context<Self>) {
+        if self.git_busy.is_some() {
+            return;
+        }
+        let Some(root) = self.project_root() else {
+            return;
+        };
+        let message = match &self.git_panel {
+            Some(GitPanel::Commit { message_input, .. }) => {
+                message_input.read(cx).value().trim().to_string()
+            }
+            _ => return,
+        };
+        if message.is_empty() {
+            self.git_notice = Some(GitNotice {
+                text: "Enter a commit message first.".into(),
+                url: None,
+                is_error: true,
+            });
+            cx.notify();
+            return;
+        }
+        self.git_busy = Some(if also_push {
+            "Committing & pushing…".into()
+        } else {
+            "Committing…".into()
+        });
+        self.git_notice = None;
+        cx.notify();
+
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.backend.tokio.spawn(async move {
+            let res: Result<String, String> = async {
+                let c = git::commit(&root, &message, true)
+                    .await
+                    .map_err(|e| format!("{e:#}"))?;
+                if also_push {
+                    let p = git::push(&root).await.map_err(|e| format!("{e:#}"))?;
+                    Ok(format!("Committed {} and pushed to {}/{}", c.hash, p.remote, p.branch))
+                } else {
+                    Ok(format!("Committed {} — {}", c.hash, c.summary))
+                }
+            }
+            .await;
+            let _ = tx.send(res);
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(res) = rx.await else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                this.git_busy = None;
+                match res {
+                    Ok(text) => {
+                        this.git_panel = None;
+                        this.git_notice = Some(GitNotice {
+                            text,
+                            url: None,
+                            is_error: false,
+                        });
+                        this.refresh_git(also_push, cx);
+                    }
+                    Err(err) => {
+                        this.git_notice = Some(GitNotice {
+                            text: err,
+                            url: None,
+                            is_error: true,
+                        });
+                        this.refresh_git(false, cx);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn run_git_push(&mut self, cx: &mut Context<Self>) {
+        if self.git_busy.is_some() {
+            return;
+        }
+        let Some(root) = self.project_root() else {
+            return;
+        };
+        self.git_busy = Some("Pushing…".into());
+        self.git_notice = None;
+        cx.notify();
+
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.backend.tokio.spawn(async move {
+            let res = git::push(&root).await.map_err(|e| format!("{e:#}"));
+            let _ = tx.send(res);
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(res) = rx.await else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                this.git_busy = None;
+                match res {
+                    Ok(p) => {
+                        let suffix = if p.set_upstream { " (upstream set)" } else { "" };
+                        this.git_notice = Some(GitNotice {
+                            text: format!("Pushed {} to {}{suffix}", p.branch, p.remote),
+                            url: None,
+                            is_error: false,
+                        });
+                        this.refresh_git(true, cx);
+                    }
+                    Err(err) => {
+                        this.git_notice = Some(GitNotice {
+                            text: err,
+                            url: None,
+                            is_error: true,
+                        });
+                        this.refresh_git(false, cx);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn submit_pr(&mut self, cx: &mut Context<Self>) {
+        if self.git_busy.is_some() {
+            return;
+        }
+        let Some(root) = self.project_root() else {
+            return;
+        };
+        let (title, body, draft) = match &self.git_panel {
+            Some(GitPanel::Pr {
+                title_input,
+                body_input,
+                draft,
+                ..
+            }) => (
+                title_input.read(cx).value().trim().to_string(),
+                body_input.read(cx).value().trim().to_string(),
+                *draft,
+            ),
+            _ => return,
+        };
+        if title.is_empty() {
+            self.git_notice = Some(GitNotice {
+                text: "Enter a pull request title first.".into(),
+                url: None,
+                is_error: true,
+            });
+            cx.notify();
+            return;
+        }
+        self.git_busy = Some("Creating PR…".into());
+        self.git_notice = None;
+        cx.notify();
+
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.backend.tokio.spawn(async move {
+            let res = git::create_pr(&root, &title, &body, draft)
+                .await
+                .map_err(|e| format!("{e:#}"));
+            let _ = tx.send(res);
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(res) = rx.await else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                this.git_busy = None;
+                match res {
+                    Ok(pr) => {
+                        this.git_panel = None;
+                        let label = if pr.number > 0 {
+                            format!("Created PR #{}: {}", pr.number, pr.title)
+                        } else {
+                            format!("Created PR: {}", pr.title)
+                        };
+                        let url = (!pr.url.is_empty()).then_some(pr.url.clone());
+                        if let Some(gs) = &mut this.git_status {
+                            gs.open_pr = Some(pr);
+                        }
+                        this.git_notice = Some(GitNotice {
+                            text: label,
+                            url,
+                            is_error: false,
+                        });
+                        this.refresh_git(true, cx);
+                    }
+                    Err(err) => {
+                        this.git_notice = Some(GitNotice {
+                            text: err,
+                            url: None,
+                            is_error: true,
+                        });
+                        this.refresh_git(false, cx);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn render_git_bar(
+        &self,
+        st: &GitStatus,
+        p: crate::theme::Palette,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let dirty = st.dirty_count();
+        let branch_label = if st.detached {
+            "detached HEAD".to_string()
+        } else {
+            st.branch.clone().unwrap_or_else(|| "HEAD".into())
+        };
+        let git_busy = self.git_busy.is_some();
+        let can_commit = dirty > 0 && !git_busy;
+        let can_push = st.has_remote && !st.detached && !git_busy;
+        let push_highlighted = dirty == 0 && (st.ahead > 0 || st.upstream.is_none()) && can_push;
+
+        let commit_label = if dirty > 0 {
+            format!("Commit ({dirty})")
+        } else {
+            "Commit".into()
+        };
+        let push_label = if st.ahead > 0 {
+            format!("Push ↑{}", st.ahead)
+        } else if st.upstream.is_none() && st.has_remote {
+            "Push branch".into()
+        } else {
+            "Push".into()
+        };
+        let open_pr = st.open_pr.clone();
+        let can_pr = st.has_remote && !st.detached && !git_busy;
+        let branch_focus = window
+            .use_keyed_state("git-branch-focus", cx, |_, cx| cx.focus_handle())
+            .read(cx)
+            .clone();
+        let branch_focused = branch_focus.is_focused(window);
+
+        h_flex()
+            .flex_shrink_0()
+            .px_4()
+            .py(px(5.0))
+            .gap_2()
+            .items_center()
+            .justify_between()
+            .bg(p.bg)
+            .border_b_1()
+            .border_color(p.line)
+            .child(
+                h_flex()
+                    .gap_2()
+                    .items_center()
+                    .min_w_0()
+                    .child(
+                        div()
+                            .id("git-branch-pill")
+                            .track_focus(&branch_focus)
+                            .tab_stop(true)
+                            .tab_index(0)
+                            .cursor_pointer()
+                            .px_2()
+                            .py(px(2.0))
+                            .rounded(px(5.0))
+                            .border_1()
+                            .border_color(if branch_focused { p.accent } else { p.chip })
+                            .bg(p.chip)
+                            .text_xs()
+                            .font_family("Menlo")
+                            .text_color(p.text)
+                            .child(format!("⎇ {branch_label}"))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.refresh_git(true, cx);
+                            }))
+                            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
+                                let mods = &ev.keystroke.modifiers;
+                                if !mods.platform
+                                    && !mods.control
+                                    && !mods.alt
+                                    && matches!(ev.keystroke.key.as_str(), "enter" | "space")
+                                {
+                                    cx.stop_propagation();
+                                    this.refresh_git(true, cx);
+                                }
+                            })),
+                    )
+                    .when(dirty > 0, |row| {
+                        row.child(
+                            Button::new("git-open-diff-dirty")
+                                .ghost()
+                                .xsmall()
+                                .label(format!("{dirty} changed ▸"))
+                                .tooltip("Review working-tree and per-chat diffs (⌘⇧D)")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.toggle_diff_drawer(Some(DiffScope::WorkingTree), cx);
+                                })),
+                        )
+                    })
+                    .when(dirty == 0 && st.ahead == 0 && st.behind == 0, |row| {
+                        row.child(div().text_xs().text_color(p.muted).child("Clean"))
+                            .child(
+                                Button::new("git-open-diff-clean")
+                                    .ghost()
+                                    .xsmall()
+                                    .label("Diff")
+                                    .tooltip("Open Diff Review Drawer (⌘⇧D)")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.toggle_diff_drawer(None, cx);
+                                    })),
+                            )
+                    })
+                    .when(st.ahead > 0, |row| {
+                        row.child(
+                            div()
+                                .text_xs()
+                                .text_color(p.good)
+                                .child(format!("↑{}", st.ahead)),
+                        )
+                    })
+                    .when(st.behind > 0, |row| {
+                        row.child(
+                            div()
+                                .text_xs()
+                                .text_color(p.muted)
+                                .child(format!("↓{}", st.behind)),
+                        )
+                    })
+                    .when_some(self.git_busy.clone(), |row, msg| {
+                        row.child(div().text_xs().text_color(p.accent).child(msg))
+                    }),
+            )
+            .child(
+                h_flex()
+                    .flex_shrink_0()
+                    .gap_1()
+                    .items_center()
+                    .child(
+                        Button::new("git-commit-btn")
+                            .xsmall()
+                            .when(dirty > 0, |b| b.primary())
+                            .disabled(!can_commit)
+                            .label(commit_label)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.toggle_commit_panel(window, cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("git-push-btn")
+                            .xsmall()
+                            .when(push_highlighted, |b| b.primary())
+                            .disabled(!can_push)
+                            .label(push_label)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.run_git_push(cx);
+                            })),
+                    )
+                    .child(match open_pr {
+                        Some(pr) => {
+                            let url = pr.url.clone();
+                            let label = if pr.number > 0 {
+                                format!("PR #{} ↗", pr.number)
+                            } else {
+                                "Open PR ↗".into()
+                            };
+                            Button::new("git-pr-btn")
+                                .xsmall()
+                                .label(label)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if let Err(e) = files::open_url(&url) {
+                                        this.git_notice = Some(GitNotice {
+                                            text: format!("Couldn't open PR link: {e}"),
+                                            url: None,
+                                            is_error: true,
+                                        });
+                                        cx.notify();
+                                    }
+                                }))
+                        }
+                        None => Button::new("git-pr-btn")
+                            .xsmall()
+                            .disabled(!can_pr)
+                            .label("PR")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.toggle_pr_panel(window, cx);
+                            })),
+                    }),
+            )
+    }
+
+    pub(super) fn render_git_panel(
+        &self,
+        panel: &GitPanel,
+        st: Option<&GitStatus>,
+        p: crate::theme::Palette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let has_model = self.loaded_explain_model().is_some();
+        let busy = self.git_busy.is_some();
+
+        match panel {
+            GitPanel::Commit { message_input, .. } => {
+                let files_list = st.map(|s| s.dirty_files.as_slice()).unwrap_or(&[]);
+                let shown: Vec<_> = files_list.iter().take(8).cloned().collect();
+                let extra = files_list.len().saturating_sub(shown.len());
+                let can_push = st.is_some_and(|s| s.has_remote && !s.detached);
+
+                v_flex()
+                    .flex_shrink_0()
+                    .px_4()
+                    .py_3()
+                    .gap_2()
+                    .bg(p.panel)
+                    .border_b_1()
+                    .border_color(p.line)
+                    .child(
+                        h_flex()
+                            .justify_between()
+                            .items_center()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                    .child(format!(
+                                        "Commit {} changed file{}",
+                                        files_list.len(),
+                                        if files_list.len() == 1 { "" } else { "s" }
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(p.muted)
+                                    .child("Stages all project changes and commits on host"),
+                            ),
+                    )
+                    .when(!shown.is_empty(), |col| {
+                        col.child(
+                            h_flex()
+                                .flex_wrap()
+                                .gap_1()
+                                .children(shown.into_iter().map(|f| {
+                                    div()
+                                        .px_2()
+                                        .py(px(1.0))
+                                        .rounded(px(4.0))
+                                        .bg(p.chip)
+                                        .text_xs()
+                                        .font_family("Menlo")
+                                        .text_color(p.muted)
+                                        .child(format!("{} {}", f.status, f.path))
+                                }))
+                                .when(extra > 0, |row| {
+                                    row.child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(p.muted)
+                                            .child(format!("+{extra} more")),
+                                    )
+                                }),
+                        )
+                    })
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .child(div().flex_1().child(Input::new(message_input).small()))
+                            .when(has_model, |row| {
+                                row.child(
+                                    Button::new("git-ai-commit")
+                                        .small()
+                                        .disabled(self.git_drafting || busy)
+                                        .label(if self.git_drafting {
+                                            "Drafting…"
+                                        } else {
+                                            "Draft message"
+                                        })
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.draft_commit_with_ai(window, cx);
+                                        })),
+                                )
+                            }),
+                    )
+                    .child(
+                        h_flex()
+                            .justify_end()
+                            .gap_2()
+                            .child(
+                                Button::new("git-commit-cancel")
+                                    .small()
+                                    .ghost()
+                                    .label("Cancel")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.git_panel = None;
+                                        this.focus_composer(window, cx);
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                Button::new("git-commit-only")
+                                    .small()
+                                    .disabled(busy)
+                                    .label("Commit")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.submit_commit(false, cx);
+                                    })),
+                            )
+                            .when(can_push, |row| {
+                                row.child(
+                                    Button::new("git-commit-push")
+                                        .small()
+                                        .primary()
+                                        .disabled(busy)
+                                        .label("Commit & Push")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.submit_commit(true, cx);
+                                        })),
+                                )
+                            }),
+                    )
+            }
+            GitPanel::Pr {
+                title_input,
+                body_input,
+                draft,
+                ..
+            } => {
+                let is_draft = *draft;
+                let will_push = st.is_some_and(|s| s.upstream.is_none() || s.ahead > 0);
+                let gh_ok = st.is_some_and(|s| s.gh_available);
+
+                v_flex()
+                    .flex_shrink_0()
+                    .px_4()
+                    .py_3()
+                    .gap_2()
+                    .bg(p.panel)
+                    .border_b_1()
+                    .border_color(p.line)
+                    .child(
+                        h_flex()
+                            .justify_between()
+                            .items_center()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                    .child("Create Pull Request"),
+                            )
+                            .child(
+                                h_flex()
+                                    .gap_1()
+                                    .items_center()
+                                    .when(has_model, |row| {
+                                        row.child(
+                                            Button::new("git-ai-pr")
+                                                .xsmall()
+                                                .disabled(self.git_drafting || busy)
+                                                .label(if self.git_drafting {
+                                                    "Drafting…"
+                                                } else {
+                                                    "Draft with AI"
+                                                })
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.draft_pr_with_ai(window, cx);
+                                                })),
+                                        )
+                                    })
+                                    .child(
+                                        Button::new("git-pr-draft-toggle")
+                                            .xsmall()
+                                            .when(is_draft, |b| b.primary())
+                                            .label(if is_draft {
+                                                "Draft PR: On"
+                                            } else {
+                                                "Draft PR: Off"
+                                            })
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                if let Some(GitPanel::Pr { draft, .. }) =
+                                                    &mut this.git_panel
+                                                {
+                                                    *draft = !*draft;
+                                                    cx.notify();
+                                                }
+                                            })),
+                                    ),
+                            ),
+                    )
+                    .when(!gh_ok, |col| {
+                        col.child(
+                            div()
+                                .text_xs()
+                                .text_color(p.warn)
+                                .child("GitHub CLI (`gh`) not found on PATH. Install it with `brew install gh` and run `gh auth login`."),
+                        )
+                    })
+                    .child(Input::new(title_input).small())
+                    .child(Textarea::new(body_input))
+                    .child(
+                        h_flex()
+                            .justify_between()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(p.muted)
+                                    .child(if will_push {
+                                        "Pushes this branch first, then opens the PR via gh."
+                                    } else {
+                                        "Opens a pull request on GitHub via gh."
+                                    }),
+                            )
+                            .child(
+                                h_flex()
+                                    .gap_2()
+                                    .child(
+                                        Button::new("git-pr-cancel")
+                                            .small()
+                                            .ghost()
+                                            .label("Cancel")
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.git_panel = None;
+                                                this.focus_composer(window, cx);
+                                                cx.notify();
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("git-pr-submit")
+                                            .small()
+                                            .primary()
+                                            .disabled(busy || !gh_ok)
+                                            .label(if is_draft {
+                                                "Create Draft PR"
+                                            } else {
+                                                "Create PR"
+                                            })
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.submit_pr(cx);
+                                            })),
+                                    ),
+                            ),
+                    )
+            }
+        }
+    }
+
+    pub(super) fn render_projects_popout(
+        &self,
+        p: crate::theme::Palette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let is_dark = cx.theme().mode == ThemeMode::Dark;
+        let query = self.projects_popout_search.read(cx).value().to_string();
+        let projects = self.ordered_projects(&query);
+        let selected = self.projects_popout_selected;
+        let all_active = self.filter_project.is_none();
+
+        div()
+            .id("projects-popout-backdrop")
+            .absolute()
+            .inset_0()
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.close_projects_popout(window, cx);
+            }))
+            .child(
+                v_flex()
+                    .id("projects-popout-card")
+                    .absolute()
+                    .top(px(76.0))
+                    .left(px(12.0))
+                    .w(px(264.0))
+                    .max_h(px(420.0))
+                    .p_2()
+                    .gap_1()
+                    .rounded(px(10.0))
+                    .bg(p.panel)
+                    .border_1()
+                    .border_color(p.line)
+                    .shadow_lg()
+                    .on_click(|_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    .child(Input::new(&self.projects_popout_search).small())
+                    .child(
+                        div()
+                            .id("popout-add-project")
+                            .w_full()
+                            .px_2()
+                            .py_1p5()
+                            .rounded(px(6.0))
+                            .cursor_pointer()
+                            .when(selected == 0, |d| d.bg(p.chip))
+                            .hover(|d| d.bg(p.chip))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.show_projects_popout = false;
+                                cx.notify();
+                                choose_project_folder("Add a project folder", true, cx);
+                            }))
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        h_flex()
+                                            .size(px(20.0))
+                                            .rounded(px(4.0))
+                                            .items_center()
+                                            .justify_center()
+                                            .bg(p.chip)
+                                            .text_xs()
+                                            .font_weight(gpui_kit::FontWeight::BOLD)
+                                            .child("+"),
+                                    )
+                                    .child(div().text_sm().child("Add project")),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("popout-all-projects")
+                            .w_full()
+                            .px_2()
+                            .py_1p5()
+                            .rounded(px(6.0))
+                            .cursor_pointer()
+                            .when(selected == 1 || all_active, |d| d.bg(p.chip))
+                            .hover(|d| d.bg(p.chip))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.filter_project = None;
+                                this.close_projects_popout(window, cx);
+                            }))
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
+                                    .child(
+                                        h_flex()
+                                            .items_center()
+                                            .gap_2()
+                                            .child(
+                                                h_flex()
+                                                    .size(px(20.0))
+                                                    .rounded(px(4.0))
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .bg(p.chip)
+                                                    .text_xs()
+                                                    .child("▤"),
+                                            )
+                                            .child(div().text_sm().child("All projects")),
+                                    )
+                                    .when(all_active, |row| {
+                                        row.child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(gpui_kit::FontWeight::BOLD)
+                                                .text_color(p.accent)
+                                                .child("✓"),
+                                        )
+                                    }),
+                            ),
+                    )
+                    .child(div().w_full().h(px(1.0)).bg(p.line).my(px(2.0)))
+                    .child(
+                        div()
+                            .id("popout-projects-scroll")
+                            .flex_1()
+                            .min_h_0()
+                            .max_h(px(280.0))
+                            .overflow_y_scroll()
+                            .child(
+                                v_flex()
+                                    .w_full()
+                                    .gap_0p5()
+                                    .when(projects.is_empty(), |col| {
+                                        col.child(
+                                            div()
+                                                .px_2()
+                                                .py_2()
+                                                .text_xs()
+                                                .text_color(p.muted)
+                                                .child("No matching projects"),
+                                        )
+                                    })
+                                    .children(projects.into_iter().enumerate().map(
+                                        |(i, proj)| {
+                                            let row_idx = i + 2;
+                                            let pid = proj.id.clone();
+                                            let is_filtered = self.filter_project.as_deref()
+                                                == Some(proj.id.as_str());
+                                            let (bg, fg) = project_badge_colors(&proj.id, is_dark);
+                                            let mono = project_monogram(&proj.name);
+                                            div()
+                                                .id(("popout-proj", i))
+                                                .w_full()
+                                                .px_2()
+                                                .py_1p5()
+                                                .rounded(px(6.0))
+                                                .cursor_pointer()
+                                                .when(selected == row_idx || is_filtered, |d| {
+                                                    d.bg(p.chip)
+                                                })
+                                                .hover(|d| d.bg(p.chip))
+                                                .on_click(cx.listener(
+                                                    move |this, _, window, cx| {
+                                                        this.filter_project = Some(pid.clone());
+                                                        this.close_projects_popout(window, cx);
+                                                    },
+                                                ))
+                                                .child(
+                                                    h_flex()
+                                                        .w_full()
+                                                        .items_center()
+                                                        .justify_between()
+                                                        .gap_2()
+                                                        .child(
+                                                            h_flex()
+                                                                .flex_1()
+                                                                .min_w_0()
+                                                                .items_center()
+                                                                .gap_2()
+                                                                .child(
+                                                                    h_flex()
+                                                                        .size(px(20.0))
+                                                                        .flex_shrink_0()
+                                                                        .rounded(px(4.0))
+                                                                        .items_center()
+                                                                        .justify_center()
+                                                                        .bg(bg)
+                                                                        .text_color(fg)
+                                                                        .text_size(px(9.5))
+                                                                        .font_weight(
+                                                                            gpui_kit::FontWeight::BOLD,
+                                                                        )
+                                                                        .child(mono),
+                                                                )
+                                                                .child(
+                                                                    div()
+                                                                        .flex_1()
+                                                                        .min_w_0()
+                                                                        .text_sm()
+                                                                        .truncate()
+                                                                        .child(proj.name),
+                                                                ),
+                                                        )
+                                                        .when(is_filtered, |row| {
+                                                            row.child(
+                                                                div()
+                                                                    .text_xs()
+                                                                    .font_weight(
+                                                                        gpui_kit::FontWeight::BOLD,
+                                                                    )
+                                                                    .text_color(p.accent)
+                                                                    .child("✓"),
+                                                            )
+                                                        }),
+                                                )
+                                        },
+                                    )),
+                            ),
+                    ),
+            )
+    }
+
+    pub(super) fn render_new_chat_modal(
+        &self,
+        p: crate::theme::Palette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let is_dark = cx.theme().mode == ThemeMode::Dark;
+        let query = self.new_chat_search.read(cx).value().to_string();
+        let projects = self.ordered_projects(&query);
+        let selected = self.new_chat_selected;
+        let add_idx = projects.len();
+
+        h_flex()
+            .id("new-chat-modal-backdrop")
+            .absolute()
+            .inset_0()
+            .bg(gpui_kit::hsla(0.0, 0.0, 0.0, 0.5))
+            .items_start()
+            .justify_center()
+            .pt(px(72.0))
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.close_new_chat_modal(window, cx);
+            }))
+            .child(
+                v_flex()
+                    .id("new-chat-modal-card")
+                    .w(px(520.0))
+                    .max_h(px(460.0))
+                    .rounded(px(12.0))
+                    .bg(p.panel)
+                    .border_1()
+                    .border_color(p.line)
+                    .shadow_lg()
+                    .overflow_hidden()
+                    .on_click(|_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    // Search header
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .px_3()
+                            .py_2p5()
+                            .gap_2()
+                            .items_center()
+                            .border_b_1()
+                            .border_color(p.line)
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                    .text_color(p.muted)
+                                    .child("New chat"),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(Input::new(&self.new_chat_search).small()),
+                            ),
+                    )
+                    // Section label + project rows
+                    .child(
+                        div()
+                            .px_3()
+                            .pt_2()
+                            .pb_1()
+                            .text_xs()
+                            .text_color(p.muted)
+                            .child("Choose a project for this new chat"),
+                    )
+                    .child(
+                        div()
+                            .id("new-chat-modal-list")
+                            .flex_1()
+                            .min_h_0()
+                            .max_h(px(320.0))
+                            .overflow_y_scroll()
+                            .px_2()
+                            .pb_2()
+                            .child(
+                                v_flex()
+                                    .w_full()
+                                    .gap_0p5()
+                                    .children(projects.into_iter().enumerate().map(|(i, proj)| {
+                                        let pid = proj.id.clone();
+                                        let is_current = self.selected_project.as_deref()
+                                            == Some(proj.id.as_str());
+                                        let (bg, fg) = project_badge_colors(&proj.id, is_dark);
+                                        let mono = project_monogram(&proj.name);
+                                        let env_label = match proj.isolation {
+                                            Isolation::MacosSandbox => "macOS sandbox",
+                                            Isolation::LinuxVm => "Linux VM",
+                                        };
+                                        let path_str = proj.main().display().to_string();
+                                        let subtitle = if is_current {
+                                            format!("Current · {env_label} · {path_str}")
+                                        } else {
+                                            format!("{env_label} · {path_str}")
+                                        };
+                                        let shortcut = (i < 9).then(|| format!("⌘{}", i + 1));
+
+                                        div()
+                                            .id(("new-chat-proj", i))
+                                            .w_full()
+                                            .px_2p5()
+                                            .py_2()
+                                            .rounded(px(8.0))
+                                            .cursor_pointer()
+                                            .when(selected == i, |d| d.bg(p.chip))
+                                            .hover(|d| d.bg(p.chip))
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.start_new_chat_in_project(
+                                                    pid.clone(),
+                                                    window,
+                                                    cx,
+                                                );
+                                            }))
+                                            .child(
+                                                h_flex()
+                                                    .w_full()
+                                                    .items_center()
+                                                    .justify_between()
+                                                    .gap_3()
+                                                    .child(
+                                                        h_flex()
+                                                            .flex_1()
+                                                            .min_w_0()
+                                                            .items_center()
+                                                            .gap_2p5()
+                                                            .child(
+                                                                h_flex()
+                                                                    .size(px(24.0))
+                                                                    .flex_shrink_0()
+                                                                    .rounded(px(5.0))
+                                                                    .items_center()
+                                                                    .justify_center()
+                                                                    .bg(bg)
+                                                                    .text_color(fg)
+                                                                    .text_size(px(10.5))
+                                                                    .font_weight(
+                                                                        gpui_kit::FontWeight::BOLD,
+                                                                    )
+                                                                    .child(mono),
+                                                            )
+                                                            .child(
+                                                                v_flex()
+                                                                    .flex_1()
+                                                                    .min_w_0()
+                                                                    .child(
+                                                                        div()
+                                                                            .text_sm()
+                                                                            .font_weight(
+                                                                                gpui_kit::FontWeight::MEDIUM,
+                                                                            )
+                                                                            .truncate()
+                                                                            .child(proj.name),
+                                                                    )
+                                                                    .child(
+                                                                        div()
+                                                                            .text_xs()
+                                                                            .text_color(p.muted)
+                                                                            .truncate()
+                                                                            .child(subtitle),
+                                                                    ),
+                                                            ),
+                                                    )
+                                                    .when_some(shortcut, |row, sc| {
+                                                        row.child(
+                                                            div()
+                                                                .flex_shrink_0()
+                                                                .text_xs()
+                                                                .font_family("Menlo")
+                                                                .text_color(p.muted)
+                                                                .child(sc),
+                                                        )
+                                                    }),
+                                            )
+                                    }))
+                                    .child(
+                                        div()
+                                            .id("new-chat-add-project")
+                                            .w_full()
+                                            .px_2p5()
+                                            .py_2()
+                                            .mt_1()
+                                            .rounded(px(8.0))
+                                            .cursor_pointer()
+                                            .border_t_1()
+                                            .border_color(p.line)
+                                            .when(selected == add_idx, |d| d.bg(p.chip))
+                                            .hover(|d| d.bg(p.chip))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.show_new_chat_modal = false;
+                                                cx.notify();
+                                                choose_project_folder(
+                                                    "Add a project folder",
+                                                    true,
+                                                    cx,
+                                                );
+                                            }))
+                                            .child(
+                                                h_flex()
+                                                    .items_center()
+                                                    .justify_between()
+                                                    .child(
+                                                        h_flex()
+                                                            .items_center()
+                                                            .gap_2p5()
+                                                            .child(
+                                                                h_flex()
+                                                                    .size(px(24.0))
+                                                                    .rounded(px(5.0))
+                                                                    .items_center()
+                                                                    .justify_center()
+                                                                    .bg(p.chip)
+                                                                    .text_xs()
+                                                                    .font_weight(
+                                                                        gpui_kit::FontWeight::BOLD,
+                                                                    )
+                                                                    .child("+"),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .text_sm()
+                                                                    .child("Add new project…"),
+                                                            ),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .font_family("Menlo")
+                                                            .text_color(p.muted)
+                                                            .child("⌘⇧O"),
+                                                    ),
+                                            ),
+                                    ),
+                            ),
+                    )
+                    // Keyboard hints footer
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .px_3()
+                            .py_2()
+                            .gap_4()
+                            .items_center()
+                            .bg(p.bg)
+                            .border_t_1()
+                            .border_color(p.line)
+                            .text_xs()
+                            .text_color(p.muted)
+                            .child("↑ ↓ Navigate")
+                            .child("Enter Select")
+                            .child("⌘1–9 Quick pick")
+                            .child("Esc Close"),
+                    ),
+            )
+    }
+
+    pub(super) fn render_shortcuts_help(
+        &self,
+        p: crate::theme::Palette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let rows: &[(&str, &str)] = &[
+            ("⌘N", "New chat (choose project)"),
+            ("⌘⇧O", "Add project folder…"),
+            ("⌘V / Drop / ⌘⇧I", "Paste, drag & drop, or attach screenshots/images"),
+            ("⌘F", "Search chats"),
+            ("⌘L / ⌘K", "Focus composer"),
+            ("⌘[ / ⌘]  or  ⌘⌥↑ / ⌘⌥↓", "Previous / next chat"),
+            ("↑ / ↓  (in chat list)", "Move between chats (Enter opens)"),
+            ("↑ / ↓ / Tab / Enter", "Navigate / commands & @file workspace autocomplete"),
+            ("Enter  (while busy)", "Steer the running agent mid-turn"),
+            ("⌥↵  or  Tab  (while busy)", "Queue follow-up message for after this turn"),
+            ("⌘⌥↓ / ⌘⌥↑", "Inspect sub-agent (full view on 2nd ⌘⌥↓) / step back"),
+            ("⌘⌥[ / ⌘⌥] / ⌘⇧K", "Cycle sibling sub-agents / stop inspected sub-agent"),
+            ("⌘⇧D", "Toggle multi-scope Diff Review Drawer"),
+            ("⌘⇧E / ⌘⇧T", "Expand/collapse all tool cards / thinking blocks"),
+            ("⌘⌥F", "Find in current chat transcript"),
+            ("⌘⇧P / ⌘⇧M", "Projects filter popout / model & thinking settings"),
+            ("⌘⇧G", "Toggle Git commit panel"),
+            ("⌘⇧A", "Archive current chat"),
+            ("⌘↵  (in panels)", "Save skill / Commit & Push / Create PR"),
+            ("⌘↵ / ⌘⌫  (on prompt)", "Allow / Deny pending tool approval"),
+            ("⌘.  or  Esc", "Dismiss panel / stop generation"),
+            ("PgUp / PgDn / Home / End", "Scroll message history"),
+            ("Tab / ⇧Tab", "Move keyboard focus between controls"),
+            ("⌘,", "Open Settings"),
+        ];
+        v_flex()
+            .flex_shrink_0()
+            .mx_4()
+            .mb_2()
+            .p_3()
+            .gap_2()
+            .rounded(px(8.0))
+            .border_1()
+            .border_color(p.accent.opacity(0.7))
+            .bg(p.panel)
+            .child(
+                h_flex()
+                    .justify_between()
+                    .items_center()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                            .child("Keyboard shortcuts (⌘/)"),
+                    )
+                    .child(
+                        Button::new("shortcuts-help-close")
+                            .ghost()
+                            .xsmall()
+                            .label("Close (Esc)")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.show_shortcuts_help = false;
+                                this.focus_composer(window, cx);
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .flex_wrap()
+                    .gap_x_4()
+                    .gap_y_1()
+                    .children(rows.iter().map(|(keys, desc)| {
+                        h_flex()
+                            .w(px(320.0))
+                            .gap_2()
+                            .items_center()
+                            .child(
+                                div()
+                                    .px(px(5.0))
+                                    .py(px(1.0))
+                                    .rounded(px(4.0))
+                                    .bg(p.chip)
+                                    .text_xs()
+                                    .font_family("Menlo")
+                                    .text_color(p.text)
+                                    .child(*keys),
+                            )
+                            .child(div().text_xs().text_color(p.muted).child(*desc))
+                    })),
+            )
+    }
+}

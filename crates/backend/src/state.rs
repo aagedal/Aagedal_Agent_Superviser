@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail};
@@ -37,6 +37,8 @@ const LOAD_TIMEOUT: Duration = Duration::from_secs(600);
 /// How long the Mac stays awake after a model call through the guard: long enough for an agent
 /// in Terminal to run a command and call again.
 const AWAKE_AFTER_CALL: Duration = Duration::from_secs(5 * 60);
+/// How often the background supervisor checks child server health and idle-unload timers.
+const SUPERVISOR_INTERVAL: Duration = Duration::from_secs(5);
 
 /// Keeps the Mac awake for [`AWAKE_AFTER_CALL`] after it's dropped.
 struct AwakeAfter(Option<Awake>);
@@ -49,6 +51,29 @@ impl Drop for AwakeAfter {
                 tokio::time::sleep(AWAKE_AFTER_CALL).await;
                 drop(awake);
             });
+        }
+    }
+}
+
+/// Held for the duration of an in-flight guard request: keeps the Mac awake and tracks per-model
+/// active call counts + last-activity timestamps so idle auto-unload never interrupts a request.
+struct ActiveCallGuard {
+    app: Weak<App>,
+    model_id: Option<String>,
+    _awake: AwakeAfter,
+}
+
+impl Drop for ActiveCallGuard {
+    fn drop(&mut self) {
+        if let (Some(app), Some(id)) = (self.app.upgrade(), self.model_id.as_deref()) {
+            let mut active = app.active_calls.lock().unwrap();
+            if let Some(count) = active.get_mut(id) {
+                *count = count.saturating_sub(1);
+                if *count == 0 {
+                    active.remove(id);
+                }
+            }
+            app.last_activity.lock().unwrap().insert(id.to_string(), Instant::now());
         }
     }
 }
@@ -164,6 +189,10 @@ pub struct Settings {
     /// Save each model's last conversation to disk when it's unloaded, and load it back when
     /// the model starts again.
     pub save_conversations: bool,
+    /// Optional idle timeout (in minutes) after which an unused model is automatically unloaded
+    /// (saving its conversation first when `save_conversations` is enabled). `None` disables it.
+    #[serde(default)]
+    pub idle_unload_minutes: Option<u32>,
     /// Include local file paths alongside dragged & dropped images so the agent can inspect
     /// metadata or run local image tools on them inside the sandbox.
     #[serde(default = "default_true")]
@@ -199,6 +228,7 @@ impl Default for Settings {
             projects: Vec::new(),
             setup_done: false,
             save_conversations: true,
+            idle_unload_minutes: None,
             include_image_paths: true,
             model_reasoning: HashMap::new(),
             default_editor: None,
@@ -316,6 +346,10 @@ pub struct App {
     running: tokio::sync::Mutex<HashMap<String, Running>>,
     /// Loaded, loading and failed models, most recently used first.
     models: Mutex<Vec<LoadedModel>>,
+    /// Last activity timestamp per running model id (for idle auto-unload).
+    last_activity: Mutex<HashMap<String, Instant>>,
+    /// Active in-flight guard requests per running model id.
+    active_calls: Mutex<HashMap<String, usize>>,
     next_load_id: AtomicU64,
     /// PIDs of model servers currently starting (`wait_ready`), so quit can stop them too.
     loading_pids: Mutex<HashMap<u64, u32>>,
@@ -374,6 +408,8 @@ impl App {
             bus: EventBus::new(),
             running: tokio::sync::Mutex::new(HashMap::new()),
             models: Mutex::new(Vec::new()),
+            last_activity: Mutex::new(HashMap::new()),
+            active_calls: Mutex::new(HashMap::new()),
             next_load_id: AtomicU64::new(1),
             loading_pids: Mutex::new(HashMap::new()),
             judge_server: tokio::sync::Mutex::new(None),
@@ -689,14 +725,23 @@ impl App {
             on_event: Some(on_event),
             ..Default::default()
         };
+        let call_app = Arc::downgrade(self);
         let options = ProxyOptions {
             api_key: Some(secrets::local_api_key(&self.paths)?),
             upstream_api_key: Some(secrets::upstream_api_key(&self.paths)?),
             cors_origins,
             // Set once the judge's server runs (`sync_judge`).
             judge: None,
-            // Agents run tools between model calls, so the Mac stays awake a while after each.
-            on_model_call: Some(Arc::new(|| Box::new(AwakeAfter(Some(Awake::hold()))))),
+            // Agents run tools between model calls, so the Mac stays awake a while after each,
+            // and we track per-model activity so idle auto-unload never interrupts a request.
+            on_model_call: Some(Arc::new(move |requested_model| {
+                let model_id = call_app.upgrade().and_then(|app| app.record_call_start(requested_model));
+                Box::new(ActiveCallGuard {
+                    app: call_app.clone(),
+                    model_id,
+                    _awake: AwakeAfter(Some(Awake::hold())),
+                })
+            })),
         };
         let server = GuardServer::start(listener, config, options).await?;
         tracing::info!("guard listening on {}", server.addr);
@@ -1002,6 +1047,166 @@ impl App {
             let model = models.remove(index);
             models.insert(0, model);
         }
+        drop(models);
+        self.last_activity.lock().unwrap().insert(id.to_string(), Instant::now());
+    }
+
+    /// Resolves `requested_model` (alias, id, or default running model), increments its in-flight
+    /// call count, and updates its last-activity timestamp.
+    fn record_call_start(&self, requested_model: Option<&str>) -> Option<String> {
+        let model_id = {
+            let models = self.models.lock().unwrap();
+            let running = |m: &&LoadedModel| matches!(m.state, LoadState::Running { .. });
+            requested_model
+                .and_then(|req| {
+                    models
+                        .iter()
+                        .filter(running)
+                        .find(|m| m.alias == req || m.id == req)
+                        .map(|m| m.id.clone())
+                })
+                .or_else(|| models.iter().find(running).map(|m| m.id.clone()))
+        };
+        if let Some(id) = &model_id {
+            self.last_activity.lock().unwrap().insert(id.clone(), Instant::now());
+            *self.active_calls.lock().unwrap().entry(id.clone()).or_insert(0) += 1;
+        }
+        model_id
+    }
+
+    /// Whether any built-in or OpenCode ACP chat currently has an active turn.
+    pub fn any_chat_busy(&self) -> bool {
+        self.chats.any_busy() || !self.engines.all_busy().is_empty()
+    }
+
+    /// Configured idle auto-unload timeout in minutes (`None` = never auto-unload).
+    pub fn idle_unload_minutes(&self) -> Option<u32> {
+        self.settings.lock().unwrap().idle_unload_minutes
+    }
+
+    /// Updates the idle auto-unload timeout (`None` or `Some(0)` disables it).
+    pub fn set_idle_unload_minutes(&self, minutes: Option<u32>) -> anyhow::Result<()> {
+        let normalized = minutes.filter(|&m| m > 0);
+        self.settings.lock().unwrap().idle_unload_minutes = normalized;
+        self.save_settings()
+    }
+
+    /// Runs one supervision pass: detects crashed model/judge child processes and unloads models
+    /// that have been idle past `idle_unload_minutes`.
+    pub async fn check_health_and_idle(&self) {
+        // 1. Crash watchdog for running model servers.
+        let mut crashed: Vec<(String, String, bool)> = Vec::new();
+        {
+            let mut running = self.running.lock().await;
+            let dead_ids: Vec<String> = running
+                .iter_mut()
+                .filter_map(|(id, r)| (!r.server.is_running()).then_some(id.clone()))
+                .collect();
+            for id in dead_ids {
+                if let Some(dead) = running.remove(&id) {
+                    self.remember_pid(&Self::model_file_key(&id), None);
+                    self.last_activity.lock().unwrap().remove(&id);
+                    self.active_calls.lock().unwrap().remove(&id);
+                    crashed.push((id, dead.model.name, dead.model.format.is_mlx()));
+                }
+            }
+        }
+        if !crashed.is_empty() {
+            {
+                let mut models = self.models.lock().unwrap();
+                for (id, name, is_mlx) in &crashed {
+                    tracing::warn!("watchdog: model server for {name} ({id}) exited unexpectedly");
+                    let log_file = self.paths.logs().join(format!(
+                        "{}-{}.log",
+                        if *is_mlx { "mlx-server" } else { "llama-server" },
+                        Self::model_file_key(id)
+                    ));
+                    if let Some(m) = models.iter_mut().find(|m| m.id == *id) {
+                        m.state = LoadState::Failed {
+                            error: format!(
+                                "{name} stopped unexpectedly (see {})",
+                                log_file.display()
+                            ),
+                        };
+                    }
+                }
+            }
+            self.sync_upstreams().await;
+            self.sync_judge().await;
+            self.emit_status();
+        }
+
+        // 2. Crash watchdog for the safety judge server.
+        let judge_died = {
+            let mut judge = self.judge_server.lock().await;
+            if let Some(server) = judge.as_mut()
+                && !server.is_running()
+            {
+                *judge = None;
+                true
+            } else {
+                false
+            }
+        };
+        if judge_died {
+            tracing::warn!("watchdog: safety judge server exited unexpectedly");
+            self.remember_pid("judge", None);
+            if let Some(guard) = self.guard.lock().unwrap().as_ref() {
+                guard.set_judge(None);
+            }
+            *self.judge_status.lock().unwrap() = JudgeStatus::Failed {
+                error: format!(
+                    "Safety check model exited unexpectedly (see {})",
+                    self.paths.logs().join("judge-server.log").display()
+                ),
+            };
+            self.bus.emit(AppEvent::Judge);
+        }
+
+        // 3. Idle auto-unload (only when no active guard call or chat turn is running).
+        let Some(mins) = self.idle_unload_minutes().filter(|&m| m > 0) else {
+            return;
+        };
+        if self.any_chat_busy() {
+            return;
+        }
+        let timeout = Duration::from_secs(u64::from(mins) * 60);
+        let now = Instant::now();
+        let running_ids: Vec<String> = self
+            .models
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|m| matches!(m.state, LoadState::Running { .. }))
+            .map(|m| m.id.clone())
+            .collect();
+        let to_unload = {
+            let activity = self.last_activity.lock().unwrap();
+            let active = self.active_calls.lock().unwrap();
+            idle_models_to_unload(&running_ids, &activity, &active, now, timeout)
+        };
+        for id in to_unload {
+            tracing::info!("auto-unloading idle model {id} after {mins}m of inactivity");
+            self.unload_model(Some(&id)).await;
+        }
+    }
+
+    /// Spawns the background health-watchdog and idle auto-unload loop on the current Tokio runtime.
+    pub fn start_supervisor(self: &Arc<Self>) -> tokio::task::JoinHandle<()> {
+        let app = Arc::downgrade(self);
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(SUPERVISOR_INTERVAL);
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            // Skip immediate first tick at startup.
+            interval.tick().await;
+            loop {
+                interval.tick().await;
+                let Some(app) = app.upgrade() else {
+                    break;
+                };
+                app.check_health_and_idle().await;
+            }
+        })
     }
 
     /// Memory the loaded and loading models take besides `except`: (model budget, RAM).
@@ -1463,6 +1668,7 @@ impl App {
                     }
                     running.insert(id.to_string(), Running { server, model: model.model.clone(), key });
                     self.loading_pids.lock().unwrap().remove(&load_id);
+                    self.last_activity.lock().unwrap().insert(id.to_string(), Instant::now());
                     set_state(LoadState::Running { context: fit.context });
                 }
                 self.sync_upstreams().await;
@@ -1512,6 +1718,8 @@ impl App {
             }
         }
         self.models.lock().unwrap().retain(|m| id.is_some_and(|id| id != m.id));
+        self.last_activity.lock().unwrap().retain(|k, _| id.is_some_and(|id| id != k));
+        self.active_calls.lock().unwrap().retain(|k, _| id.is_some_and(|id| id != k));
         for (model_id, mut running) in stopping {
             self.save_conversation(&model_id, &running).await;
             self.remember_pid(&Self::model_file_key(&model_id), None);
@@ -1761,9 +1969,27 @@ impl App {
         Ok(project)
     }
 
-    /// Setup guides & copyable config snippets for external harnesses (Pi, OpenCode, Codex, etc.).
+    /// Guarded OpenAI-compatible base URL, optionally scoped to a project's `/projects/<id>/v1`
+    /// ruleset.
+    pub fn connect_base_url(&self, project_id: Option<&str>) -> Option<String> {
+        let global = self.guard_url()?;
+        if let Some(pid) = project_id
+            && let Some(project) = self.project(pid)
+        {
+            return Some(format!("{}{}/v1", global.trim_end_matches("/v1"), project.guard_path()));
+        }
+        Some(global)
+    }
+
+    /// Setup guides & copyable config snippets for external harnesses (Pi, OpenCode, Codex, Claude Code).
     pub fn connect_guides(&self) -> Vec<superviser_core::connect::HarnessGuide> {
-        let base_url = self.guard_url().unwrap_or_default();
+        self.connect_guides_for(None)
+    }
+
+    /// Setup guides scoped either globally (`None`) or to a specific project's guard rules (`Some(id)`).
+    pub fn connect_guides_for(&self, project_id: Option<&str>) -> Vec<superviser_core::connect::HarnessGuide> {
+        let project = project_id.and_then(|id| self.project(id));
+        let base_url = self.connect_base_url(project_id).unwrap_or_default();
         let api_key = secrets::local_api_key(&self.paths).unwrap_or_default();
         let latest = self.latest_model();
         let (alias, name, ctx) = match latest {
@@ -1776,6 +2002,7 @@ impl App {
             model_alias: &alias,
             model_name: &name,
             context_window: ctx,
+            project_name: project.as_ref().map(|p| p.name.as_str()),
         })
     }
 
@@ -1816,22 +2043,41 @@ impl App {
     /// Opens a project in OpenCode, in a new Terminal window, isolated and limited as it says.
     /// OpenCode's config is refreshed first so it talks to the guard about the running model.
     pub fn open_project(&self, id: &str) -> anyhow::Result<sandbox::Launched> {
+        self.open_project_with(id, sandbox::ExternalHarness::OpenCode)
+    }
+
+    /// Opens a project in a specific external harness (OpenCode, Pi, Codex CLI, Claude Code, or a
+    /// sandboxed shell) inside a new Terminal window, isolated by the project's sandbox backend
+    /// and pointed at `/projects/<id>/v1`.
+    pub fn open_project_with(
+        &self,
+        id: &str,
+        harness: sandbox::ExternalHarness,
+    ) -> anyhow::Result<sandbox::Launched> {
         let project = self.project(id).context("that project no longer exists")?;
-        if self.latest_model().is_none() {
-            bail!("Load a model first: OpenCode would have nothing to talk to.");
+        if harness.requires_model() && self.latest_model().is_none() {
+            bail!("Load a model first: {} needs a running model to talk to.", harness.label());
         }
-        self.setup_opencode()?;
+        if harness == sandbox::ExternalHarness::OpenCode {
+            self.setup_opencode()?;
+        }
         let guard_url = self.guard_url().context("the guard is not running")?;
         let model = self.latest_model().map(|(m, context)| opencode::SetupModel {
             alias: m.alias,
             name: m.model.name,
             context,
         });
+        let opencode = if harness == sandbox::ExternalHarness::OpenCode {
+            project.opencode_config(&opencode::mcp_servers())
+        } else {
+            serde_json::json!({})
+        };
         let launch = sandbox::Launch {
             project: &project,
             model,
             guard_url: guard_url.trim_end_matches("/v1").to_string(),
-            opencode: project.opencode_config(&opencode::mcp_servers()),
+            opencode,
+            harness,
         };
         let launched = sandbox::launch(&self.paths, &launch)?;
         // Most recently opened first.
@@ -1881,9 +2127,60 @@ impl App {
     }
 }
 
+/// Pure selector for idle auto-unload: returns running model ids that have no active in-flight
+/// requests and whose last activity is older than `timeout`.
+fn idle_models_to_unload(
+    running_ids: &[String],
+    last_activity: &HashMap<String, Instant>,
+    active_calls: &HashMap<String, usize>,
+    now: Instant,
+    timeout: Duration,
+) -> Vec<String> {
+    running_ids
+        .iter()
+        .filter(|id| active_calls.get(*id).copied().unwrap_or(0) == 0)
+        .filter(|id| {
+            last_activity
+                .get(*id)
+                .is_some_and(|last| now.saturating_duration_since(*last) >= timeout)
+        })
+        .cloned()
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn settings_idle_unload_defaults_to_none_and_round_trips() {
+        let parsed: Settings = serde_json::from_str(r#"{"guard_port": 8787}"#).unwrap();
+        assert_eq!(parsed.idle_unload_minutes, None);
+
+        let settings = Settings {
+            idle_unload_minutes: Some(30),
+            ..Default::default()
+        };
+        let json = serde_json::to_string(&settings).unwrap();
+        let back: Settings = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.idle_unload_minutes, Some(30));
+    }
+
+    #[test]
+    fn idle_models_to_unload_respects_timeout_and_active_calls() {
+        let now = Instant::now();
+        let timeout = Duration::from_secs(30 * 60);
+        let ids = vec!["stale".to_string(), "fresh".to_string(), "busy".to_string(), "unknown".to_string()];
+        let last_activity = HashMap::from([
+            ("stale".to_string(), now - Duration::from_secs(31 * 60)),
+            ("fresh".to_string(), now - Duration::from_secs(5 * 60)),
+            ("busy".to_string(), now - Duration::from_secs(60 * 60)),
+        ]);
+        let active_calls = HashMap::from([("busy".to_string(), 1usize)]);
+
+        let unload = idle_models_to_unload(&ids, &last_activity, &active_calls, now, timeout);
+        assert_eq!(unload, vec!["stale".to_string()]);
+    }
 
     #[test]
     fn settings_mode_defaults_to_chat_when_missing() {

@@ -1,0 +1,449 @@
+//! Data types, constants, and custom trigger widgets for the Chat window.
+
+use super::*;
+
+/// Share of context window from which we suggest archiving and starting a new chat.
+pub(super) const LONG_CHAT_RATIO: f64 = 0.6;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ChatEngine {
+    OpenCode,
+    Builtin,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum DiffScope {
+    WorkingTree,
+    ThisChat,
+}
+
+#[derive(Clone)]
+pub(super) struct QueuedFollowup {
+    pub(super) display_text: String,
+    pub(super) prompt_text: String,
+    pub(super) images: Vec<AttachedImage>,
+    pub(super) model_id: String,
+}
+
+#[derive(Clone)]
+pub(super) struct ContextSlice {
+    pub(super) label: &'static str,
+    pub(super) detail: &'static str,
+    pub(super) tokens: u64,
+    pub(super) color: Hsla,
+}
+
+#[derive(Clone)]
+pub(super) struct ContextBreakdown {
+    pub(super) used: u64,
+    pub(super) size: u64,
+    pub(super) input_tokens: u64,
+    pub(super) output_tokens: u64,
+    pub(super) thinking_tokens: u64,
+}
+
+pub(super) struct ContextRingTrigger {
+    pub(super) pct: f64,
+    pub(super) ring_color: Hsla,
+    pub(super) track_color: Hsla,
+    pub(super) text_color: Hsla,
+    pub(super) hover_bg: Hsla,
+    pub(super) tooltip: SharedString,
+    pub(super) selected: bool,
+}
+
+impl Selectable for ContextRingTrigger {
+    fn selected(mut self, selected: bool) -> Self {
+        self.selected = selected;
+        self
+    }
+
+    fn is_selected(&self) -> bool {
+        self.selected
+    }
+}
+
+impl IntoElement for ContextRingTrigger {
+    type Element = Stateful<Div>;
+
+    fn into_element(self) -> Self::Element {
+        let ratio = (self.pct / 100.0).clamp(0.0, 1.0) as f32;
+        let ring_color = self.ring_color;
+        let track_color = self.track_color;
+        let hover_bg = self.hover_bg;
+        let pct_label = format!("{}%", self.pct.round().clamp(0.0, 100.0) as u64);
+        let tip = self.tooltip;
+
+        div()
+            .id("header-context-ring")
+            .relative()
+            .size(px(30.0))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded_full()
+            .cursor_pointer()
+            .when(self.selected, move |d| d.bg(hover_bg))
+            .hover(move |d| d.bg(hover_bg))
+            .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+            .child(
+                canvas(
+                    move |bounds: Bounds<Pixels>, _window: &mut Window, _cx: &mut App| bounds,
+                    move |_bounds, bounds, window: &mut Window, _cx: &mut App| {
+                        let size_px = bounds.size.width.min(bounds.size.height).as_f32();
+                        let outer = (size_px / 2.0 - 1.0).max(4.0);
+                        let inner = (outer - 2.4).max(2.0);
+                        let arc = PlotArc::new().inner_radius(inner).outer_radius(outer);
+                        arc.paint(
+                            &ArcData::new(&(), 0, 100.0, 0.0, std::f32::consts::TAU),
+                            track_color,
+                            &bounds,
+                            window,
+                        );
+                        if ratio > 0.0 {
+                            let sweep = ratio.max(0.025) * std::f32::consts::TAU;
+                            arc.paint(
+                                &ArcData::new(&(), 1, ratio * 100.0, 0.0, sweep),
+                                ring_color,
+                                &bounds,
+                                window,
+                            );
+                        }
+                    },
+                )
+                .absolute()
+                .size_full(),
+            )
+            .child(
+                div()
+                    .text_size(px(8.5))
+                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                    .text_color(self.text_color)
+                    .child(pct_label),
+            )
+    }
+}
+
+pub(super) struct ModelThinkingTrigger {
+    pub(super) label: SharedString,
+    pub(super) thinking_suffix: Option<SharedString>,
+    pub(super) dot_color: Hsla,
+    pub(super) text_color: Hsla,
+    pub(super) muted_color: Hsla,
+    pub(super) bg_color: Hsla,
+    pub(super) border_color: Hsla,
+    pub(super) hover_bg: Hsla,
+    pub(super) tooltip: SharedString,
+    pub(super) selected: bool,
+}
+
+impl Selectable for ModelThinkingTrigger {
+    fn selected(mut self, selected: bool) -> Self {
+        self.selected = selected;
+        self
+    }
+
+    fn is_selected(&self) -> bool {
+        self.selected
+    }
+}
+
+impl IntoElement for ModelThinkingTrigger {
+    type Element = Stateful<Div>;
+
+    fn into_element(self) -> Self::Element {
+        let hover_bg = self.hover_bg;
+        let tip = self.tooltip;
+        div()
+            .id("header-model-thinking-trigger")
+            .h(px(28.0))
+            .px_2p5()
+            .flex()
+            .items_center()
+            .gap_1p5()
+            .rounded(px(6.0))
+            .cursor_pointer()
+            .bg(if self.selected { hover_bg } else { self.bg_color })
+            .border_1()
+            .border_color(self.border_color)
+            .hover(move |d| d.bg(hover_bg))
+            .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+            .child(
+                div()
+                    .size(px(7.0))
+                    .flex_shrink_0()
+                    .rounded_full()
+                    .bg(self.dot_color),
+            )
+            .child(
+                div()
+                    .max_w(px(164.0))
+                    .text_xs()
+                    .font_weight(gpui_kit::FontWeight::MEDIUM)
+                    .text_color(self.text_color)
+                    .truncate()
+                    .child(self.label),
+            )
+            .when_some(self.thinking_suffix, |row, suffix| {
+                row.child(
+                    div()
+                        .flex_shrink_0()
+                        .text_xs()
+                        .text_color(self.muted_color)
+                        .child(suffix),
+                )
+            })
+            .child(
+                Icon::new(IconName::ChevronDown)
+                    .size(px(12.0))
+                    .text_color(self.muted_color),
+            )
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct SessionMeta {
+    pub(super) id: String,
+    pub(super) project_id: String,
+    pub(super) project_name: String,
+    pub(super) isolation: Isolation,
+    pub(super) title: String,
+    pub(super) updated_at: Option<u64>,
+    pub(super) model_name: Option<String>,
+    pub(super) parent_id: Option<String>,
+}
+
+#[derive(Clone)]
+pub(super) struct DiffLine {
+    pub(super) kind: DiffKind,
+    pub(super) text: String,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum DiffKind {
+    Same,
+    Del,
+    Add,
+}
+
+#[derive(Clone)]
+pub(super) struct PermissionOption {
+    pub(super) option_id: String,
+    pub(super) kind: String,
+    pub(super) label: String,
+}
+
+#[derive(Clone)]
+pub(super) struct PendingApproval {
+    pub(super) request_id: String,
+    pub(super) options: Vec<PermissionOption>,
+}
+
+#[derive(Clone)]
+pub(super) struct ToolCallBlock {
+    pub(super) id: usize,
+    pub(super) call_id: String,
+    pub(super) kind: String,
+    pub(super) verb: String,
+    pub(super) subject: String,
+    pub(super) status: String,
+    pub(super) open: bool,
+    pub(super) diff: Vec<DiffLine>,
+    pub(super) output: Option<String>,
+    pub(super) approval: Option<PendingApproval>,
+    pub(super) raw: Value,
+}
+
+#[derive(Clone)]
+pub(super) struct AttachedImage {
+    pub(super) id: usize,
+    pub(super) attachment: ImageAttachment,
+    pub(super) preview: Option<Arc<Image>>,
+}
+
+impl AttachedImage {
+    pub(super) fn from_attachment(id: usize, attachment: ImageAttachment) -> Self {
+        let preview = ImageFormat::from_mime_type(&attachment.mime_type).and_then(|format| {
+            let bytes = attachment.decode_bytes().ok()?;
+            Some(Arc::new(Image::from_bytes(format, bytes)))
+        });
+        Self {
+            id,
+            attachment,
+            preview,
+        }
+    }
+
+    pub(super) fn from_gpui_image(id: usize, image: &Image, name: String) -> anyhow::Result<Self> {
+        let attachment =
+            ImageAttachment::from_bytes(name, image.format.mime_type(), &image.bytes)?;
+        Ok(Self {
+            id,
+            attachment,
+            preview: Some(Arc::new(image.clone())),
+        })
+    }
+}
+
+#[derive(Clone)]
+pub(super) enum ChatBlock {
+    User {
+        key: Option<String>,
+        text: String,
+        images: Vec<AttachedImage>,
+        msg_index: Option<usize>,
+        steered: bool,
+    },
+    Thinking {
+        id: usize,
+        key: String,
+        text: String,
+        open: bool,
+    },
+    Assistant {
+        id: usize,
+        key: String,
+        raw_text: String,
+        text: String,
+        guard_notes: Vec<String>,
+        msg_index: Option<usize>,
+    },
+    ToolCall(Box<ToolCallBlock>),
+    Compaction {
+        id: usize,
+        before_index: usize,
+        summary: String,
+        open: bool,
+    },
+    StatusNote {
+        text: String,
+        is_error: bool,
+    },
+}
+
+pub(super) struct PendingSend {
+    pub(super) display_text: String,
+    pub(super) prompt_text: String,
+    pub(super) images: Vec<AttachedImage>,
+    pub(super) model_id: String,
+    pub(super) model_name: String,
+    pub(super) unload_ids: Vec<String>,
+    pub(super) unload_names: Vec<String>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum WorkingPhase {
+    StartingAgent,
+    ReadingPrompt,
+    Thinking,
+    Writing,
+    RunningTool,
+}
+
+pub(super) struct SkillEditor {
+    pub(super) scope: SkillScope,
+    pub(super) name_input: Entity<InputState>,
+    pub(super) desc_input: Entity<InputState>,
+    pub(super) body_input: Entity<TextareaState>,
+    pub(super) editing_original: Option<Skill>,
+    pub(super) _subs: Vec<Subscription>,
+}
+
+pub(super) enum SlashMenuItem {
+    Skill(Skill),
+    Compact,
+    Fork,
+    NewSkill,
+    ListSkills,
+}
+
+pub(super) enum GitPanel {
+    Commit {
+        message_input: Entity<InputState>,
+        _sub: Subscription,
+    },
+    Pr {
+        title_input: Entity<InputState>,
+        body_input: Entity<TextareaState>,
+        draft: bool,
+        _sub: Subscription,
+    },
+}
+
+#[derive(Clone)]
+pub(super) struct GitNotice {
+    pub(super) text: String,
+    pub(super) url: Option<String>,
+    pub(super) is_error: bool,
+}
+
+#[derive(Clone)]
+pub(super) enum ModelExplainState {
+    Loading { model_name: String },
+    Ready { model_name: String, text: String },
+    Error(String),
+}
+
+pub(super) struct CommandTokenTrigger {
+    pub(super) id: usize,
+    pub(super) text: String,
+    pub(super) space_left: Pixels,
+    pub(super) text_color: Hsla,
+    pub(super) underline_color: Hsla,
+    pub(super) hover_bg: Hsla,
+    pub(super) selected: bool,
+}
+
+impl Selectable for CommandTokenTrigger {
+    fn selected(mut self, selected: bool) -> Self {
+        self.selected = selected;
+        self
+    }
+
+    fn is_selected(&self) -> bool {
+        self.selected
+    }
+}
+
+impl IntoElement for CommandTokenTrigger {
+    type Element = Stateful<Div>;
+
+    fn into_element(self) -> Self::Element {
+        let hover_bg = self.hover_bg;
+        div()
+            .id(("cmd-tok-trig", self.id))
+            .ml(self.space_left)
+            .px(px(2.0))
+            .pb(px(1.0))
+            .rounded(px(3.0))
+            .cursor_pointer()
+            .border_b_1()
+            .border_dashed()
+            .border_color(self.underline_color)
+            .when(self.selected, move |d| d.bg(hover_bg))
+            .hover(move |d| d.bg(hover_bg))
+            .text_xs()
+            .text_color(self.text_color)
+            .child(self.text)
+    }
+}
+
+pub(super) const STARTERS: &[(&str, &str)] = &[
+    (
+        "Explain this project",
+        "Explain what this project does and how its main files fit together. Don't change anything.",
+    ),
+    (
+        "Look for bugs",
+        "Look through this project for bugs. Tell me what you find and how you'd fix each one before changing anything.",
+    ),
+    (
+        "Write a README",
+        "Write a README.md that explains what this project is, how to set it up and how to run it.",
+    ),
+    (
+        "Start something new",
+        "If this folder is empty, make a simple web page in index.html with a title, a short introduction and a contact link, in plain HTML and CSS. If it already has files, tell me what's here first and don't change anything.",
+    ),
+];
+

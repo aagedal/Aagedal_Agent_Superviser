@@ -1,7 +1,7 @@
 //! Bridges the standalone [`entropy`] coding harness crate into Agent Superviser's runtime (`App`),
 //! macOS Seatbelt sandbox, Apple `container` Linux VM, guard proxy, and live sub-agent tracker.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -43,11 +43,16 @@ type ApprovalMap = Arc<Mutex<HashMap<(String, String), PendingToolApproval>>>;
 pub struct Chats {
     sessions: SessionManager,
     pending_approvals: ApprovalMap,
+    active_turns: Mutex<HashSet<String>>,
 }
 
 impl Chats {
     pub fn busy(&self, chat: &str) -> bool {
         self.sessions.busy(chat)
+    }
+
+    pub fn any_busy(&self) -> bool {
+        !self.active_turns.lock().unwrap().is_empty()
     }
 
     pub fn busy_since(&self, chat: &str) -> Option<Instant> {
@@ -110,6 +115,7 @@ impl Chats {
     /// Stops every active turn (when the app quits).
     pub fn stop_all(&self) {
         self.pending_approvals.lock().unwrap().clear();
+        self.active_turns.lock().unwrap().clear();
         self.sessions.stop_all();
     }
 
@@ -196,6 +202,7 @@ pub fn send(
         None => Chat::new(&project.id),
     };
     let (stopped, steer_rx, follow_up_rx) = app.chats.sessions.begin_turn(&chat.id, &project.id)?;
+    app.chats.active_turns.lock().unwrap().insert(chat.id.clone());
 
     // Capture a lightweight Git tree snapshot before this turn so `/rewind` can restore code + chat
     // and the Diff Review Drawer can show changes made during this chat.
@@ -210,6 +217,7 @@ pub fn send(
     chat.messages.push(message.clone());
     if let Err(e) = store.save(&mut chat) {
         app.chats.clear_approvals_for_chat(&chat.id);
+        app.chats.active_turns.lock().unwrap().remove(&chat.id);
         app.chats.sessions.end_turn(&chat.id);
         return Err(e);
     }
@@ -243,6 +251,7 @@ pub fn send(
         )
         .await;
         app.chats.clear_approvals_for_chat(&chat.id);
+        app.chats.active_turns.lock().unwrap().remove(&chat.id);
         app.chats.sessions.end_turn(&chat.id);
         app.bus.emit(AppEvent::Chat(ChatEvent::State {
             chat: chat.id.clone(),

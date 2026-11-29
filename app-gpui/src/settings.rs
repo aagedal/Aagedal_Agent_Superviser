@@ -117,6 +117,7 @@ struct ConnectInfo {
     llama_ver: String,
     api_key: String,
     hf_token_set: bool,
+    harnesses: Vec<(sandbox::ExternalHarness, bool)>,
 }
 
 impl Default for ConnectInfo {
@@ -125,6 +126,10 @@ impl Default for ConnectInfo {
             llama_ver: "Checking llama-server…".into(),
             api_key: "(loading…)".into(),
             hf_token_set: false,
+            harnesses: sandbox::ExternalHarness::ALL
+                .iter()
+                .map(|&h| (h, h == sandbox::ExternalHarness::Shell))
+                .collect(),
         }
     }
 }
@@ -150,6 +155,7 @@ pub struct SettingsWindow {
     confirm_delete_project: Option<String>,
     editing_project: Option<ProjectEditor>,
     connect_info: ConnectInfo,
+    connect_project: Option<String>,
     notice: Option<(String, bool)>, // (message, is_error)
     rescanning: bool,
     reveal_key: bool,
@@ -266,6 +272,7 @@ impl SettingsWindow {
             confirm_delete_project: None,
             editing_project: None,
             connect_info: ConnectInfo::default(),
+            connect_project: None,
             notice: None,
             rescanning: false,
             reveal_key: false,
@@ -289,6 +296,10 @@ impl SettingsWindow {
                 api_key: secrets::local_api_key(&paths)
                     .unwrap_or_else(|_| "(not generated yet)".into()),
                 hf_token_set: secrets::hf_token().is_some(),
+                harnesses: sandbox::ExternalHarness::ALL
+                    .iter()
+                    .map(|&h| (h, h.installed()))
+                    .collect(),
             })
             .await;
             if let Ok(info) = info {
@@ -300,6 +311,39 @@ impl SettingsWindow {
                 let _ = this.update(cx, |this, cx| {
                     this.connect_info = info;
                     cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn launch_project_harness(
+        &mut self,
+        project_id: String,
+        harness: sandbox::ExternalHarness,
+        cx: &mut Context<Self>,
+    ) {
+        let app = self.backend.app.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.backend.tokio.spawn(async move {
+            let res = tokio::task::spawn_blocking(move || {
+                app.open_project_with(&project_id, harness)
+                    .map(|_| harness.label())
+                    .map_err(|e| format!("{e:#}"))
+            })
+            .await
+            .unwrap_or_else(|e| Err(format!("launch task failed: {e}")));
+            let _ = tx.send(res);
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(res) = rx.await {
+                let _ = this.update(cx, |this, cx| match res {
+                    Ok(label) => {
+                        this.set_notice(format!("Opened {label} in a sandboxed Terminal window."), false, cx);
+                    }
+                    Err(e) => {
+                        this.set_notice(e, true, cx);
+                    }
                 });
             }
         })
@@ -1570,9 +1614,9 @@ impl SettingsWindow {
                 let found_mlx = discovery.models.iter().filter(|m| m.model.format.is_mlx()).count();
                 drop(discovery);
                 let mlx_status = self.backend.app.mlx_runtime_status();
-                let (use_other, save_convs) = {
+                let (use_other, save_convs, idle_unload) = {
                     let s = self.backend.app.settings.lock().unwrap();
-                    (s.use_other_apps, s.save_conversations)
+                    (s.use_other_apps, s.save_conversations, s.idle_unload_minutes)
                 };
                 let conv_summary = self.backend.app.conversations.summary();
 
@@ -1945,6 +1989,67 @@ impl SettingsWindow {
                         } else {
                             "No saved model conversations on disk yet.".into()
                         })),
+                )
+                // Idle auto-unload card
+                .child(
+                    v_flex()
+                        .p_3()
+                        .gap_2()
+                        .rounded(px(10.0))
+                        .bg(p.panel)
+                        .border_1()
+                        .border_color(p.line)
+                        .child(
+                            h_flex()
+                                .justify_between()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                        .child("Auto-unload idle models"),
+                                )
+                                .child(
+                                    h_flex().gap_1().children(
+                                        [
+                                            (None, "Never"),
+                                            (Some(15u32), "15m"),
+                                            (Some(30), "30m"),
+                                            (Some(60), "1h"),
+                                            (Some(120), "2h"),
+                                        ]
+                                        .into_iter()
+                                        .enumerate()
+                                        .map(|(ix, (mins, label))| {
+                                            let selected = idle_unload == mins;
+                                            let mut btn = Button::new(("idle-unload", ix))
+                                                .small()
+                                                .label(label);
+                                            if selected {
+                                                btn = btn.primary();
+                                            }
+                                            btn.on_click(cx.listener(move |this, _, _, cx| {
+                                                if let Err(e) =
+                                                    this.backend.app.set_idle_unload_minutes(mins)
+                                                {
+                                                    this.set_notice(format!("{e:#}"), true, cx);
+                                                } else {
+                                                    cx.notify();
+                                                }
+                                            }))
+                                        }),
+                                    ),
+                                ),
+                        )
+                        .child(
+                            div().text_xs().text_color(p.muted).child(match idle_unload {
+                                Some(m) => format!(
+                                    "Unloads any model with no active requests or running chats after {m} minutes to free memory (conversations are saved first when enabled above)."
+                                ),
+                                None => "Models stay loaded in memory until you unload them manually or load another model that needs room.".into(),
+                            }),
+                        ),
                 )
             })
             .child(self.render_hf_token_card(cx))
@@ -2395,6 +2500,7 @@ impl SettingsWindow {
             .children(projects.iter().enumerate().map(|(i, proj)| {
                 let pid = proj.id.clone();
                 let pid_chat = pid.clone();
+                let pid_shell = pid.clone();
                 let pid_del = pid.clone();
                 let proj_clone = proj.clone();
                 let is_editing = self
@@ -2467,6 +2573,18 @@ impl SettingsWindow {
                                             .on_click(move |_, _, cx| {
                                                 open_chat(Some(pid_chat.clone()), cx);
                                             }),
+                                    )
+                                    .child(
+                                        Button::new(("proj-shell", i))
+                                            .small()
+                                            .label("Shell")
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.launch_project_harness(
+                                                    pid_shell.clone(),
+                                                    sandbox::ExternalHarness::Shell,
+                                                    cx,
+                                                );
+                                            })),
                                     )
                                     .child(
                                         Button::new(("proj-edit", i))
@@ -2885,10 +3003,18 @@ impl SettingsWindow {
     fn render_connect_tab(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let is_dark = cx.theme().mode == ThemeMode::Dark;
         let p = palette(is_dark);
+        let projects = self.backend.app.settings.lock().unwrap().projects.clone();
+        let selected_project = self
+            .connect_project
+            .as_deref()
+            .and_then(|id| projects.iter().find(|proj| proj.id == id))
+            .cloned();
+        let selected_pid = selected_project.as_ref().map(|proj| proj.id.as_str());
+
         let base_url = self
             .backend
             .app
-            .guard_url()
+            .connect_base_url(selected_pid)
             .unwrap_or_else(|| "(guard not running)".into());
         let api_key = self.connect_info.api_key.clone();
         let display_key = if self.reveal_key {
@@ -2897,17 +3023,114 @@ impl SettingsWindow {
             "•".repeat(api_key.len().clamp(12, 32))
         };
         let llama_ver = self.connect_info.llama_ver.clone();
-        let guides = self.backend.app.connect_guides();
+        let guides = self.backend.app.connect_guides_for(selected_pid);
         let model_alias = self
             .backend
             .app
             .latest_model()
             .map(|(m, _)| m.alias)
             .unwrap_or_else(|| "(load a model first)".into());
+        let has_model = self.backend.app.latest_model().is_some();
 
         let base_url_copy = base_url.clone();
         let api_key_copy = api_key.clone();
         let model_alias_copy = model_alias.clone();
+
+        let scope_summary = match &selected_project {
+            Some(proj) => {
+                let mut parts = Vec::new();
+                if !proj.tools_off.is_empty() {
+                    parts.push(format!("tools off: {}", proj.tools_off.join(", ")));
+                }
+                if !proj.blocked_programs.is_empty() {
+                    parts.push(format!("blocked: {}", proj.blocked_programs.join(", ")));
+                }
+                if !proj.allowed_hosts.is_empty() {
+                    parts.push(format!("allowed hosts: {}", proj.allowed_hosts.join(", ")));
+                }
+                if parts.is_empty() {
+                    format!(
+                        "Requests to /projects/{}/v1 are tagged with “{}” in the guard log and inherit any rules you add to it.",
+                        proj.id, proj.name
+                    )
+                } else {
+                    format!("Enforces “{}” rules: {}.", proj.name, parts.join(" · "))
+                }
+            }
+            None => "Global endpoint: runs the guard scanner and self-protection without project-specific tool or program blocks.".into(),
+        };
+
+        let launch_card = selected_project.as_ref().map(|proj| {
+            let pid = proj.id.clone();
+            let proj_name = proj.name.clone();
+            let is_vm = proj.isolation == Isolation::LinuxVm;
+            let iso_label = if is_vm { "Linux VM" } else { "macOS sandbox" };
+            let harness_buttons: Vec<_> = self
+                .connect_info
+                .harnesses
+                .iter()
+                .enumerate()
+                .map(|(ix, &(harness, installed))| {
+                    let pid = pid.clone();
+                    let supported = !is_vm
+                        || matches!(
+                            harness,
+                            sandbox::ExternalHarness::Shell | sandbox::ExternalHarness::OpenCode
+                        );
+                    let needs_model = harness.requires_model() && !has_model;
+                    let enabled = installed && supported && !needs_model;
+                    let label = if !installed {
+                        format!("{} (not found)", harness.short_label())
+                    } else {
+                        harness.label().to_string()
+                    };
+                    let mut btn = Button::new(("launch-harness", ix))
+                        .small()
+                        .label(label)
+                        .disabled(!enabled);
+                    if harness == sandbox::ExternalHarness::Shell && enabled {
+                        btn = btn.primary();
+                    }
+                    btn.on_click(cx.listener(move |this, _, _, cx| {
+                        this.launch_project_harness(pid.clone(), harness, cx);
+                    }))
+                })
+                .collect();
+
+            v_flex()
+                .p_3()
+                .gap_2()
+                .rounded(px(10.0))
+                .bg(p.panel)
+                .border_1()
+                .border_color(p.line)
+                .child(
+                    h_flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                .child(format!("Launch in “{proj_name}” sandbox")),
+                        )
+                        .child(Tag::secondary().small().child(iso_label)),
+                )
+                .child(
+                    div().text_xs().text_color(p.muted).child(
+                        "Starts the harness inside this project's sandbox with an isolated config dir and /projects/<id>/v1 pre-wired—no manual config copy needed.",
+                    ),
+                )
+                .child(h_flex().flex_wrap().gap_2().children(harness_buttons))
+                .when(!has_model, |card| {
+                    card.child(
+                        div().text_xs().text_color(p.muted).child(
+                            "Load a model to launch Pi, Codex, Claude Code, or OpenCode. Sandboxed Shell can open anytime.",
+                        ),
+                    )
+                })
+        });
 
         let guide_cards: Vec<_> = guides
             .into_iter()
@@ -2980,8 +3203,60 @@ impl SettingsWindow {
                 div()
                     .text_xs()
                     .text_color(p.muted)
-                    .child("Connect Pi, OpenCode, Codex CLI, or any OpenAI-compatible client to your locally running models through the guarded API below."),
+                    .child("Connect Pi, OpenCode, Codex CLI, Claude Code, or any OpenAI/Anthropic-compatible client to your locally running models through the guarded API below."),
             )
+            // Project scope selector card (only shown when projects exist)
+            .when(!projects.is_empty(), |col| {
+                col.child(
+                    v_flex()
+                        .p_3()
+                        .gap_2()
+                        .rounded(px(10.0))
+                        .bg(p.panel)
+                        .border_1()
+                        .border_color(p.line)
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                .child("Guard scope"),
+                        )
+                        .child(
+                            h_flex()
+                                .flex_wrap()
+                                .gap_1()
+                                .child({
+                                    let mut btn = Button::new("connect-scope-global")
+                                        .small()
+                                        .label("Global (/v1)");
+                                    if selected_project.is_none() {
+                                        btn = btn.primary();
+                                    }
+                                    btn.on_click(cx.listener(|this, _, _, cx| {
+                                        this.connect_project = None;
+                                        cx.notify();
+                                    }))
+                                })
+                                .children(projects.iter().enumerate().map(|(ix, proj)| {
+                                    let pid = proj.id.clone();
+                                    let is_selected = selected_pid == Some(proj.id.as_str());
+                                    let mut btn = Button::new(("connect-scope-proj", ix))
+                                        .small()
+                                        .label(proj.name.clone());
+                                    if is_selected {
+                                        btn = btn.primary();
+                                    }
+                                    btn.on_click(cx.listener(move |this, _, _, cx| {
+                                        this.connect_project = Some(pid.clone());
+                                        cx.notify();
+                                    }))
+                                })),
+                        )
+                        .child(div().text_xs().text_color(p.muted).child(scope_summary)),
+                )
+            })
+            // One-click sandboxed external harness launcher (when scoped to a project)
+            .when_some(launch_card, |col, card| col.child(card))
             // OpenAI-compatible endpoint card
             .child(
                 v_flex()

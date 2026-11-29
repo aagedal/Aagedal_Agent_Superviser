@@ -13,6 +13,7 @@ use superviser_core::mlx::MlxRuntimeStatus;
 pub struct Backend {
     pub tokio: tokio::runtime::Runtime,
     pub app: Arc<App>,
+    supervisor: tokio::task::AbortHandle,
     shutting_down: AtomicBool,
 }
 
@@ -33,6 +34,12 @@ impl Backend {
             }
         });
 
+        // Start the background watchdog (crash detection + idle auto-unload).
+        let supervisor = {
+            let _enter = tokio.enter();
+            app.start_supervisor().abort_handle()
+        };
+
         // Scan other apps' model caches off the startup path.
         let scan_app = app.clone();
         std::thread::spawn(move || {
@@ -42,6 +49,7 @@ impl Backend {
         Ok(Arc::new(Self {
             tokio,
             app,
+            supervisor,
             shutting_down: AtomicBool::new(false),
         }))
     }
@@ -52,6 +60,7 @@ impl Backend {
         if self.shutting_down.swap(true, Ordering::SeqCst) {
             return;
         }
+        self.supervisor.abort();
         self.app.shutdown(self.tokio.handle());
     }
 

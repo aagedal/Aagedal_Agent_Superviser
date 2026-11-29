@@ -1,0 +1,2109 @@
+//! Command explainer, work groups, tool calls, message blocks, and session rows.
+
+use super::*;
+
+impl ChatWindow {
+    pub(super) fn loaded_explain_model(&self) -> Option<(String, String)> {
+        let loaded = self.backend.app.models();
+        if let Some(sel) = self.selected_model.as_deref()
+            && let Some(m) = loaded
+                .iter()
+                .find(|m| m.id == sel && matches!(m.state, LoadState::Running { .. }))
+        {
+            return Some((m.id.clone(), m.name.clone()));
+        }
+        loaded
+            .into_iter()
+            .find(|m| matches!(m.state, LoadState::Running { .. }))
+            .map(|m| (m.id, m.name))
+    }
+
+    pub(super) fn ask_model_explain(
+        &mut self,
+        cache_key: String,
+        command: String,
+        focus_token: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if matches!(
+            self.model_explanations.get(&cache_key),
+            Some(ModelExplainState::Loading { .. })
+        ) {
+            return;
+        }
+        let Some((model_id, model_name)) = self.loaded_explain_model() else {
+            self.model_explanations.insert(
+                cache_key,
+                ModelExplainState::Error(
+                    "Load a model first to ask what this command means.".into(),
+                ),
+            );
+            cx.notify();
+            return;
+        };
+
+        self.model_explanations.insert(
+            cache_key.clone(),
+            ModelExplainState::Loading {
+                model_name: model_name.clone(),
+            },
+        );
+        cx.notify();
+
+        let app = self.backend.app.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.backend.tokio.spawn(async move {
+            let res = explain::ask_model_to_explain(
+                &app,
+                &command,
+                focus_token.as_deref(),
+                Some(&model_id),
+            )
+            .await
+            .map_err(|e| format!("{e:#}"));
+            let _ = tx.send(res);
+        });
+
+        cx.spawn(async move |this, cx| {
+            let Ok(result) = rx.await else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                let state = match result {
+                    Ok(text) => ModelExplainState::Ready { model_name, text },
+                    Err(err) => ModelExplainState::Error(err),
+                };
+                this.model_explanations.insert(cache_key, state);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn render_explained_command(
+        &self,
+        block_id: usize,
+        command: &str,
+        p: crate::theme::Palette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let tokens = explain::parse_command(command);
+        let full_command = command.to_string();
+        let chat_entity = cx.entity().clone();
+        let loaded_model_name = self.loaded_explain_model().map(|(_, name)| name);
+
+        h_flex()
+            .flex_1()
+            .min_w_0()
+            .flex_wrap()
+            .items_center()
+            .gap_y(px(2.0))
+            .children(tokens.into_iter().enumerate().map(move |(tok_idx, tok)| {
+                let space_left = if tok.space_before { px(5.0) } else { px(0.0) };
+                let is_interactive =
+                    tok.explanation.is_some() || tok.kind == TokenKind::Command;
+
+                if !is_interactive {
+                    return div()
+                        .ml(space_left)
+                        .text_xs()
+                        .text_color(p.accent)
+                        .child(tok.text)
+                        .into_any_element();
+                }
+
+                let is_known = tok.explanation.is_some();
+                let is_operator = tok.kind == TokenKind::Operator;
+                let text_color = if is_operator {
+                    p.warn
+                } else if is_known {
+                    p.accent
+                } else {
+                    p.text
+                };
+                let underline_color = if is_operator {
+                    p.warn.opacity(0.75)
+                } else if is_known {
+                    p.accent.opacity(0.75)
+                } else {
+                    p.muted.opacity(0.85)
+                };
+
+                let tok_text = tok.text.clone();
+                let tok_kind = tok.kind;
+                let explanation = tok.explanation.clone();
+                let full_cmd = full_command.clone();
+                let entity = chat_entity.clone();
+                let model_label = loaded_model_name.clone();
+                let focus_for_model = (!is_known).then(|| tok_text.clone());
+                let cache_key = match &focus_for_model {
+                    Some(f) => format!("{full_cmd}\n{f}"),
+                    None => full_cmd.clone(),
+                };
+                let popover_uid = block_id.saturating_mul(1024).saturating_add(tok_idx);
+
+                let trigger = CommandTokenTrigger {
+                    id: popover_uid,
+                    text: tok_text.clone(),
+                    space_left,
+                    text_color,
+                    underline_color,
+                    hover_bg: p.chip,
+                    selected: false,
+                };
+
+                Popover::new(("cmd-tok-pop", popover_uid))
+                    .anchor(Anchor::BottomLeft)
+                    .arrow(true)
+                    .trigger(trigger)
+                    .content(move |_, _, cx| {
+                        let model_state = entity
+                            .read(cx)
+                            .model_explanations
+                            .get(&cache_key)
+                            .cloned();
+
+                        let title = explanation
+                            .as_ref()
+                            .map(|e| e.title.clone())
+                            .unwrap_or_else(|| tok_text.clone());
+                        let badge = if is_known {
+                            tok_kind.label()
+                        } else {
+                            "Unknown command"
+                        };
+
+                        let entity_for_btn = entity.clone();
+                        let cache_key_btn = cache_key.clone();
+                        let full_cmd_btn = full_cmd.clone();
+                        let focus_btn = focus_for_model.clone();
+                        let ask_label = match (&model_label, &focus_for_model) {
+                            (Some(m), Some(f)) => format!("Ask {m} what `{f}` means"),
+                            (Some(m), None) => format!("Ask {m} to explain full command"),
+                            (None, _) => "Load a model to ask AI".into(),
+                        };
+
+                        v_flex()
+                            .w(px(320.0))
+                            .gap_2()
+                            .child(
+                                h_flex()
+                                    .justify_between()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                            .child(title),
+                                    )
+                                    .child(Tag::secondary().small().child(badge)),
+                            )
+                            .when_some(explanation.clone(), |col, exp| {
+                                col.child(
+                                    div().text_xs().text_color(p.text).child(exp.summary),
+                                )
+                                .when(!exp.details.is_empty(), |col| {
+                                    col.child(
+                                        v_flex()
+                                            .gap_1()
+                                            .pl_2()
+                                            .border_l_2()
+                                            .border_color(p.line)
+                                            .children(exp.details.into_iter().map(|d| {
+                                                div().text_xs().text_color(p.muted).child(d)
+                                            })),
+                                    )
+                                })
+                                .when_some(exp.note, |col, note| {
+                                    col.child(
+                                        div()
+                                            .px_2()
+                                            .py_1()
+                                            .rounded(px(4.0))
+                                            .bg(p.warn.opacity(0.14))
+                                            .text_xs()
+                                            .text_color(p.warn)
+                                            .child(note),
+                                    )
+                                })
+                            })
+                            .when(!is_known, |col| {
+                                col.child(
+                                    div().text_xs().text_color(p.muted).child(
+                                        "Not in the built-in command guide yet. You can ask your local model in a separate side request without interrupting this chat.",
+                                    ),
+                                )
+                            })
+                            .child(
+                                v_flex()
+                                    .pt_2()
+                                    .gap_1()
+                                    .border_t_1()
+                                    .border_color(p.line)
+                                    .map(|col| match model_state {
+                                        Some(ModelExplainState::Loading { model_name }) => col
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(p.muted)
+                                                    .child(format!(
+                                                        "Asking {model_name} in a separate request…"
+                                                    )),
+                                            ),
+                                        Some(ModelExplainState::Ready { model_name, text }) => col
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                                    .text_color(p.muted)
+                                                    .child(format!("Explained by {model_name}")),
+                                            )
+                                            .child(
+                                                div()
+                                                    .p_2()
+                                                    .rounded(px(6.0))
+                                                    .bg(p.chip)
+                                                    .text_xs()
+                                                    .text_color(p.text)
+                                                    .child(text),
+                                            ),
+                                        Some(ModelExplainState::Error(err)) => {
+                                            let ent = entity_for_btn.clone();
+                                            let ck = cache_key_btn.clone();
+                                            let cmd = full_cmd_btn.clone();
+                                            let foc = focus_btn.clone();
+                                            col.child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(p.bad)
+                                                    .child(err),
+                                            )
+                                            .child(
+                                                Button::new(("cmd-ask-retry", popover_uid))
+                                                    .xsmall()
+                                                    .label("Try again")
+                                                    .on_click(move |_, _, cx| {
+                                                        ent.update(cx, |this, cx| {
+                                                            this.ask_model_explain(
+                                                                ck.clone(),
+                                                                cmd.clone(),
+                                                                foc.clone(),
+                                                                cx,
+                                                            );
+                                                        });
+                                                    }),
+                                            )
+                                        }
+                                        None => {
+                                            let ent = entity_for_btn.clone();
+                                            let ck = cache_key_btn.clone();
+                                            let cmd = full_cmd_btn.clone();
+                                            let foc = focus_btn.clone();
+                                            let has_loaded = model_label.is_some();
+                                            col.child(
+                                                Button::new(("cmd-ask-ai", popover_uid))
+                                                    .when(!is_known && has_loaded, |b| b.primary())
+                                                    .when(is_known || !has_loaded, |b| b.ghost())
+                                                    .xsmall()
+                                                    .disabled(!has_loaded)
+                                                    .label(ask_label)
+                                                    .on_click(move |_, _, cx| {
+                                                        ent.update(cx, |this, cx| {
+                                                            this.ask_model_explain(
+                                                                ck.clone(),
+                                                                cmd.clone(),
+                                                                foc.clone(),
+                                                                cx,
+                                                            );
+                                                        });
+                                                    }),
+                                            )
+                                        }
+                                    }),
+                            )
+                    })
+                    .into_any_element()
+            }))
+    }
+
+    pub(super) fn render_empty_state(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let is_dark = cx.theme().mode == ThemeMode::Dark;
+        let p = palette(is_dark);
+        let proj = self
+            .selected_project
+            .as_deref()
+            .and_then(|id| self.backend.app.project(id));
+
+        let title = proj
+            .as_ref()
+            .map(|pr| format!("What should the agent do in {}?", pr.name))
+            .unwrap_or_else(|| "Pick a project to get started".into());
+        let subtitle = match &proj {
+            Some(pr) => {
+                let asks = match pr.approvals {
+                    Approvals::Commands => "You'll be asked before commands run.",
+                    Approvals::Everything => "You'll be asked before commands run and files change.",
+                    Approvals::Never => {
+                        "It won't ask before acting; the guard and sandbox still check everything."
+                    }
+                };
+                format!(
+                    "It can read and change files in {} and run commands in a sandbox. It can't see your passwords, keys, or other folders. {asks}",
+                    pr.name
+                )
+            }
+            None => "Choose a project folder so the agent knows where it may work.".into(),
+        };
+
+        v_flex()
+            .mt(px(64.0))
+            .mx_auto()
+            .max_w(px(500.0))
+            .items_center()
+            .gap_3()
+            .child(
+                div()
+                    .text_base()
+                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                    .child(title),
+            )
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(p.muted)
+                    .text_center()
+                    .child(subtitle),
+            )
+            .when(proj.is_some(), |box_| {
+                box_.child(
+                    h_flex()
+                        .flex_wrap()
+                        .justify_center()
+                        .gap_2()
+                        .mt_2()
+                        .children(STARTERS.iter().enumerate().map(|(i, (label, prompt))| {
+                            let prompt = (*prompt).to_string();
+                            Button::new(("starter", i))
+                                .label(*label)
+                                .small()
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.composer.update(cx, |state, cx| {
+                                        state.set_value(prompt.clone(), window, cx);
+                                        state.focus(window, cx);
+                                    });
+                                }))
+                        })),
+                )
+            })
+            .when(proj.is_none(), |box_| {
+                box_.child(
+                    Button::new("empty-new-proj")
+                        .primary()
+                        .small()
+                        .label("Choose project folder…")
+                        .on_click(|_, _, cx| {
+                            choose_project_folder(
+                                "Choose a folder for the agent to work in",
+                                true,
+                                cx,
+                            );
+                        }),
+                )
+            })
+    }
+
+    pub(super) fn render_work_group(
+        &self,
+        group_id: usize,
+        blocks: &[ChatBlock],
+        is_live: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let is_dark = cx.theme().mode == ThemeMode::Dark;
+        let p = palette(is_dark);
+
+        let has_pending_approval = blocks
+            .iter()
+            .any(|b| matches!(b, ChatBlock::ToolCall(tc) if tc.approval.is_some()));
+        let failed_count = blocks
+            .iter()
+            .filter(|b| matches!(b, ChatBlock::ToolCall(tc) if tc.status == "failed"))
+            .count();
+        let active_subagents = blocks
+            .iter()
+            .filter(|b| {
+                matches!(b, ChatBlock::ToolCall(tc)
+                    if self.subagents.iter().any(|s| s.id == tc.call_id && s.state.is_active()))
+            })
+            .count();
+        let group_open = self.expanded_work_groups.contains(&group_id) || has_pending_approval;
+
+        let pure_cli = all_same_cli(blocks);
+        let any_running = blocks
+            .iter()
+            .any(|b| matches!(b, ChatBlock::ToolCall(tc) if tc.status == "running…"));
+
+        let header_icon = if pure_cli.is_some() {
+            IconName::Terminal
+        } else {
+            IconName::Hammer
+        };
+        let summary = if let Some(cli) = &pure_cli {
+            if is_live || any_running {
+                format!("Running {cli}")
+            } else {
+                format!("Ran {} {cli} commands", blocks.len())
+            }
+        } else {
+            format_work_group_summary(blocks, &self.subagents)
+        };
+
+        let live_hint = if is_live && !group_open && !has_pending_approval {
+            work_group_live_hint(blocks, &self.subagents)
+        } else {
+            None
+        };
+
+        let focus_handle = window
+            .use_keyed_state(("work-group-focus", group_id), cx, |_, cx| cx.focus_handle())
+            .read(cx)
+            .clone();
+        let is_focused = focus_handle.is_focused(window);
+        let icon_color = if has_pending_approval {
+            p.warn
+        } else if failed_count > 0 {
+            p.bad
+        } else if is_live {
+            p.accent
+        } else {
+            p.muted
+        };
+
+        let header = h_flex()
+            .id(("work-group-head", group_id))
+            .track_focus(&focus_handle)
+            .tab_stop(true)
+            .tab_index(0)
+            .w_full()
+            .cursor_pointer()
+            .px_1p5()
+            .py_1()
+            .gap_2()
+            .items_center()
+            .rounded(px(6.0))
+            .border_1()
+            .border_color(if is_focused {
+                p.accent
+            } else if has_pending_approval {
+                p.warn.opacity(0.6)
+            } else {
+                p.bg
+            })
+            .hover(|s| s.bg(p.panel.opacity(0.65)))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.toggle_work_group(group_id, cx);
+            }))
+            .on_key_down(cx.listener(move |this, ev: &KeyDownEvent, _, cx| {
+                let mods = &ev.keystroke.modifiers;
+                if !mods.platform
+                    && !mods.control
+                    && !mods.alt
+                    && matches!(ev.keystroke.key.as_str(), "enter" | "space")
+                {
+                    cx.stop_propagation();
+                    this.toggle_work_group(group_id, cx);
+                }
+            }))
+            .child(
+                Icon::new(header_icon)
+                    .size(px(13.0))
+                    .flex_shrink_0()
+                    .text_color(icon_color),
+            )
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .text_xs()
+                    .font_weight(if group_open {
+                        gpui_kit::FontWeight::MEDIUM
+                    } else {
+                        gpui_kit::FontWeight::NORMAL
+                    })
+                    .text_color(if group_open {
+                        p.text.opacity(0.88)
+                    } else {
+                        p.muted
+                    })
+                    .child(summary),
+            )
+            .when_some(live_hint, |row, hint| {
+                row.child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_xs()
+                        .text_color(p.muted.opacity(0.85))
+                        .truncate()
+                        .child(format!("· {hint}")),
+                )
+            })
+            .when(!is_live || group_open || has_pending_approval, |row| {
+                row.child(div().flex_1())
+            })
+            .when(active_subagents > 0 && !group_open, |row| {
+                row.child(
+                    div()
+                        .flex_shrink_0()
+                        .text_xs()
+                        .text_color(p.accent)
+                        .child(format!(
+                            "● {active_subagents} agent{}",
+                            if active_subagents == 1 { "" } else { "s" }
+                        )),
+                )
+            })
+            .when(has_pending_approval, |row| {
+                row.child(
+                    div()
+                        .flex_shrink_0()
+                        .text_xs()
+                        .text_color(p.warn)
+                        .child("waiting for you"),
+                )
+            })
+            .when(failed_count > 0, |row| {
+                row.child(
+                    div()
+                        .flex_shrink_0()
+                        .text_xs()
+                        .text_color(p.bad)
+                        .child(format!("{failed_count} failed")),
+                )
+            })
+            .child(
+                Icon::new(if group_open {
+                    IconName::ChevronDown
+                } else {
+                    IconName::ChevronRight
+                })
+                .size(px(12.0))
+                .flex_shrink_0()
+                .text_color(p.muted.opacity(0.75)),
+            );
+
+        let mut items: Vec<gpui_kit::AnyElement> = Vec::new();
+        if group_open {
+            if pure_cli.is_some() {
+                for block in blocks {
+                    items.push(
+                        self.render_work_item(block, p, window, cx)
+                            .into_any_element(),
+                    );
+                }
+            } else {
+                let sub_ranges = cli_sub_group_ranges(blocks);
+                let mut idx = 0;
+                while idx < blocks.len() {
+                    if let Some((cid, cstart, cend)) =
+                        sub_ranges.iter().find(|(_, s, _)| *s == idx).copied()
+                    {
+                        let cli_name = match &blocks[cstart] {
+                            ChatBlock::ToolCall(tc) => {
+                                extract_command_cli(&tc.subject).unwrap_or_else(|| "shell".into())
+                            }
+                            _ => "shell".into(),
+                        };
+                        items.push(
+                            self.render_cli_sub_group(
+                                cid,
+                                &cli_name,
+                                &blocks[cstart..cend],
+                                is_live && cend == blocks.len(),
+                                window,
+                                cx,
+                            )
+                            .into_any_element(),
+                        );
+                        idx = cend;
+                    } else {
+                        items.push(
+                            self.render_work_item(&blocks[idx], p, window, cx)
+                                .into_any_element(),
+                        );
+                        idx += 1;
+                    }
+                }
+            }
+        }
+
+        v_flex()
+            .w_full()
+            .flex_shrink_0()
+            .gap(px(2.0))
+            .child(header)
+            .when(group_open, |col| {
+                col.child(
+                    v_flex()
+                        .w_full()
+                        .ml(px(7.0))
+                        .pl(px(12.0))
+                        .pt(px(2.0))
+                        .gap(px(2.0))
+                        .border_l_1()
+                        .border_color(p.line.opacity(0.65))
+                        .children(items),
+                )
+            })
+    }
+
+    pub(super) fn render_cli_sub_group(
+        &self,
+        cli_group_id: usize,
+        cli: &str,
+        blocks: &[ChatBlock],
+        is_live: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let p = palette(cx.theme().mode == ThemeMode::Dark);
+        let has_pending_approval = blocks
+            .iter()
+            .any(|b| matches!(b, ChatBlock::ToolCall(tc) if tc.approval.is_some()));
+        let failed_count = blocks
+            .iter()
+            .filter(|b| matches!(b, ChatBlock::ToolCall(tc) if tc.status == "failed"))
+            .count();
+        let any_running = blocks
+            .iter()
+            .any(|b| matches!(b, ChatBlock::ToolCall(tc) if tc.status == "running…"));
+        let open = self.expanded_cli_groups.contains(&cli_group_id) || has_pending_approval;
+
+        let label = if is_live || any_running {
+            format!("Running {cli}")
+        } else {
+            format!("Ran {} {cli} commands", blocks.len())
+        };
+
+        let focus_handle = window
+            .use_keyed_state(("cli-group-focus", cli_group_id), cx, |_, cx| {
+                cx.focus_handle()
+            })
+            .read(cx)
+            .clone();
+        let is_focused = focus_handle.is_focused(window);
+
+        let header = h_flex()
+            .id(("cli-group-head", cli_group_id))
+            .track_focus(&focus_handle)
+            .tab_stop(true)
+            .tab_index(0)
+            .w_full()
+            .cursor_pointer()
+            .px_1p5()
+            .py_1()
+            .gap_2()
+            .items_center()
+            .rounded(px(6.0))
+            .border_1()
+            .border_color(if is_focused {
+                p.accent
+            } else if has_pending_approval {
+                p.warn.opacity(0.6)
+            } else {
+                p.bg
+            })
+            .hover(|s| s.bg(p.panel.opacity(0.65)))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.toggle_cli_group(cli_group_id, cx);
+            }))
+            .on_key_down(cx.listener(move |this, ev: &KeyDownEvent, _, cx| {
+                let mods = &ev.keystroke.modifiers;
+                if !mods.platform
+                    && !mods.control
+                    && !mods.alt
+                    && matches!(ev.keystroke.key.as_str(), "enter" | "space")
+                {
+                    cx.stop_propagation();
+                    this.toggle_cli_group(cli_group_id, cx);
+                }
+            }))
+            .child(
+                Icon::new(IconName::Terminal)
+                    .size(px(13.0))
+                    .flex_shrink_0()
+                    .text_color(if failed_count > 0 {
+                        p.bad
+                    } else if has_pending_approval {
+                        p.warn
+                    } else if is_live || any_running {
+                        p.accent
+                    } else {
+                        p.muted
+                    }),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .text_xs()
+                    .text_color(if open {
+                        p.text.opacity(0.88)
+                    } else {
+                        p.muted
+                    })
+                    .truncate()
+                    .child(label),
+            )
+            .when(has_pending_approval, |row| {
+                row.child(
+                    div()
+                        .flex_shrink_0()
+                        .text_xs()
+                        .text_color(p.warn)
+                        .child("waiting for you"),
+                )
+            })
+            .when(failed_count > 0, |row| {
+                row.child(
+                    div()
+                        .flex_shrink_0()
+                        .text_xs()
+                        .text_color(p.bad)
+                        .child(format!("{failed_count} failed")),
+                )
+            })
+            .child(
+                Icon::new(if open {
+                    IconName::ChevronDown
+                } else {
+                    IconName::ChevronRight
+                })
+                .size(px(12.0))
+                .flex_shrink_0()
+                .text_color(p.muted.opacity(0.75)),
+            );
+
+        v_flex()
+            .w_full()
+            .flex_shrink_0()
+            .gap(px(2.0))
+            .child(header)
+            .when(open, |col| {
+                col.child(
+                    v_flex()
+                        .w_full()
+                        .ml(px(7.0))
+                        .pl(px(12.0))
+                        .pt(px(2.0))
+                        .gap(px(2.0))
+                        .border_l_1()
+                        .border_color(p.line.opacity(0.55))
+                        .children(
+                            blocks
+                                .iter()
+                                .map(|b| self.render_work_item(b, p, window, cx).into_any_element()),
+                        ),
+                )
+            })
+    }
+
+    pub(super) fn render_work_item(
+        &self,
+        block: &ChatBlock,
+        p: crate::theme::Palette,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        match block {
+            ChatBlock::Thinking { id, text, open, .. } => {
+                self.render_work_thinking(*id, text, *open, p, window, cx)
+            }
+            ChatBlock::ToolCall(tc) => self.render_work_tool_call(tc, p, window, cx),
+            _ => div(),
+        }
+    }
+
+    pub(super) fn render_work_thinking(
+        &self,
+        block_id: usize,
+        text: &str,
+        open: bool,
+        p: crate::theme::Palette,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let focus_handle = window
+            .use_keyed_state(("thinking-focus", block_id), cx, |_, cx| cx.focus_handle())
+            .read(cx)
+            .clone();
+        let is_focused = focus_handle.is_focused(window);
+        let row_label = if open {
+            "Thought".to_string()
+        } else {
+            thought_preview(text)
+        };
+        let body_text = text.to_string();
+
+        v_flex()
+            .w_full()
+            .flex_shrink_0()
+            .gap(px(2.0))
+            .child(
+                h_flex()
+                    .id(("thinking-toggle", block_id))
+                    .track_focus(&focus_handle)
+                    .tab_stop(true)
+                    .tab_index(0)
+                    .w_full()
+                    .cursor_pointer()
+                    .px_1p5()
+                    .py_1()
+                    .gap_2()
+                    .items_center()
+                    .rounded(px(6.0))
+                    .border_1()
+                    .border_color(if is_focused { p.accent } else { p.bg })
+                    .hover(|s| s.bg(p.panel.opacity(0.65)))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.toggle_block_open(block_id, cx);
+                    }))
+                    .on_key_down(cx.listener(move |this, ev: &KeyDownEvent, _, cx| {
+                        let mods = &ev.keystroke.modifiers;
+                        if !mods.platform
+                            && !mods.control
+                            && !mods.alt
+                            && matches!(ev.keystroke.key.as_str(), "enter" | "space")
+                        {
+                            cx.stop_propagation();
+                            this.toggle_block_open(block_id, cx);
+                        }
+                    }))
+                    .child(
+                        Icon::new(IconName::Brain)
+                            .size(px(13.0))
+                            .flex_shrink_0()
+                            .text_color(p.muted),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_xs()
+                            .text_color(if open { p.text.opacity(0.88) } else { p.muted })
+                            .truncate()
+                            .child(row_label),
+                    )
+                    .child(
+                        Icon::new(if open {
+                            IconName::ChevronDown
+                        } else {
+                            IconName::ChevronRight
+                        })
+                        .size(px(12.0))
+                        .flex_shrink_0()
+                        .text_color(p.muted.opacity(0.7)),
+                    ),
+            )
+            .when(open, |col| {
+                col.child(
+                    div()
+                        .w_full()
+                        .pl(px(22.0))
+                        .pr_2()
+                        .py_1()
+                        .text_xs()
+                        .text_color(p.text.opacity(0.88))
+                        .child(
+                            TextView::markdown(("md-thought", block_id), body_text)
+                                .selectable(true),
+                        ),
+                )
+            })
+    }
+
+    pub(super) fn render_work_subagent_row(
+        &self,
+        block_id: usize,
+        rec: &SubagentRecord,
+        p: crate::theme::Palette,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let (_, color) = Self::subagent_status_visual(rec.state, p);
+        let elapsed = Self::subagent_elapsed(rec);
+        let inspected = self.inspected_subagent.as_deref() == Some(rec.id.as_str());
+        let step_count = rec.steps.len();
+        let sub_id_row = rec.id.clone();
+        let sub_id_inspect = rec.id.clone();
+        let sub_id_stop = rec.id.clone();
+
+        let step_meta = if let Some(err) = &rec.error {
+            Some((err.lines().next().unwrap_or(err).to_string(), true))
+        } else if step_count > 0 {
+            Some((
+                format!(
+                    "{step_count} step{}",
+                    if step_count == 1 { "" } else { "s" }
+                ),
+                false,
+            ))
+        } else {
+            None
+        };
+
+        div().w_full().flex_shrink_0().child(
+            h_flex()
+                .id(("work-subagent", block_id))
+                .w_full()
+                .flex_shrink_0()
+                .cursor_pointer()
+                .px_1p5()
+                .py_1()
+                .gap_2()
+                .items_center()
+                .rounded(px(6.0))
+                .border_1()
+                .border_color(if inspected { p.accent } else { p.bg })
+                .when(inspected, |d| d.bg(p.panel.opacity(0.6)))
+                .hover(|s| s.bg(p.panel.opacity(0.65)))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.toggle_inspect_subagent(sub_id_row.clone(), cx);
+                }))
+                .child(
+                    Icon::new(IconName::Bot)
+                        .size(px(13.0))
+                        .flex_shrink_0()
+                        .text_color(color),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .text_xs()
+                        .font_weight(gpui_kit::FontWeight::MEDIUM)
+                        .text_color(p.text.opacity(0.88))
+                        .child(format!("Sub-agent · {}", rec.role)),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_xs()
+                        .text_color(p.muted)
+                        .truncate()
+                        .child(rec.title.clone()),
+                )
+                .when_some(step_meta, |row, (note, is_err)| {
+                    row.child(
+                        div()
+                            .flex_shrink_0()
+                            .text_xs()
+                            .text_color(if is_err { p.bad } else { p.muted.opacity(0.85) })
+                            .child(note),
+                    )
+                })
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .text_xs()
+                        .text_color(color)
+                        .child(format!("{} · {elapsed}", rec.state.label())),
+                )
+                .when(rec.state.is_active() && rec.cancellable, |row| {
+                    row.child(
+                        Button::new(("inline-sub-stop", block_id))
+                            .xsmall()
+                            .danger()
+                            .label("Stop")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.cancel_subagent(sub_id_stop.clone(), cx);
+                            })),
+                    )
+                })
+                .child(
+                    Button::new(("inline-sub-inspect", block_id))
+                        .ghost()
+                        .xsmall()
+                        .when(inspected, |b| b.primary())
+                        .label(if inspected { "Inspecting" } else { "Inspect" })
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.toggle_inspect_subagent(sub_id_inspect.clone(), cx);
+                        })),
+                ),
+        )
+    }
+
+    pub(super) fn render_work_tool_call(
+        &self,
+        tc: &ToolCallBlock,
+        p: crate::theme::Palette,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        if let Some(sub) = self.subagents.iter().find(|s| s.id == tc.call_id).cloned() {
+            return self.render_work_subagent_row(tc.id, &sub, p, cx);
+        }
+        let ToolCallBlock {
+            id,
+            kind,
+            verb,
+            subject,
+            status,
+            open,
+            diff,
+            output,
+            approval,
+            ..
+        } = tc;
+        let block_id = *id;
+        let is_open = *open;
+        let is_execute = kind == "execute" && !subject.is_empty();
+        let state_color = match status.as_str() {
+            "failed" => p.bad,
+            "declined" | "waiting for you" => p.warn,
+            "running…" => p.accent,
+            _ => p.muted,
+        };
+        let icon_color = match status.as_str() {
+            "failed" => p.bad,
+            "declined" | "waiting for you" => p.warn,
+            "running…" => p.accent,
+            _ => p.muted,
+        };
+
+        let project_name = self
+            .selected_project
+            .as_deref()
+            .and_then(|pid| self.backend.app.project(pid))
+            .map(|pr| pr.name)
+            .unwrap_or_else(|| "the project".into());
+        let question = match kind.as_str() {
+            "execute" => "Run this command?",
+            "edit" => "Make this change?",
+            "delete" => "Delete this?",
+            "fetch" => "Fetch this page?",
+            _ => "Allow this?",
+        };
+        let why = match kind.as_str() {
+            "execute" => Some(format!(
+                "It runs in the sandbox: it can change files only in {project_name}, and the guard has checked it."
+            )),
+            "edit" => Some(format!("Only files in {project_name} can change.")),
+            "delete" => Some(format!("Only files in {project_name} can be deleted.")),
+            "fetch" => Some("The guard has checked the address.".into()),
+            _ => None,
+        };
+
+        let tool_focus = window
+            .use_keyed_state(("tool-focus", block_id), cx, |_, cx| cx.focus_handle())
+            .read(cx)
+            .clone();
+        let tool_focused = tool_focus.is_focused(window);
+
+        let resolved_file = (!is_execute)
+            .then(|| {
+                self.selected_project.as_deref().and_then(|pid| {
+                    let clean = subject.trim();
+                    (!clean.is_empty())
+                        .then(|| files::project_file(&self.backend.app, pid, clean))
+                        .flatten()
+                })
+            })
+            .flatten()
+            .filter(|info| !info.is_dir);
+        let ed_label = resolved_file
+            .as_ref()
+            .and_then(|_| self.effective_editor_label());
+        let file_path_open = subject.clone();
+        let file_path_ed = subject.clone();
+        let file_path_finder = subject.clone();
+
+        let row_border = if tool_focused {
+            p.accent
+        } else if status == "failed" {
+            p.bad.opacity(0.75)
+        } else if approval.is_some() {
+            p.warn.opacity(0.75)
+        } else if is_open {
+            p.line
+        } else {
+            p.bg
+        };
+
+        let header = h_flex()
+            .w_full()
+            .px_1p5()
+            .py_1()
+            .gap_2()
+            .items_center()
+            .rounded(px(6.0))
+            .border_1()
+            .border_color(row_border)
+            .when(is_open, |d| d.bg(p.panel.opacity(0.45)))
+            .hover(|s| s.bg(p.panel.opacity(0.65)))
+            .child(
+                h_flex()
+                    .id(("tool-head", block_id))
+                    .track_focus(&tool_focus)
+                    .tab_stop(true)
+                    .tab_index(0)
+                    .flex_1()
+                    .min_w_0()
+                    .cursor_pointer()
+                    .gap_2()
+                    .items_center()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.toggle_block_open(block_id, cx);
+                    }))
+                    .on_key_down(cx.listener(move |this, ev: &KeyDownEvent, _, cx| {
+                        let mods = &ev.keystroke.modifiers;
+                        if !mods.platform
+                            && !mods.control
+                            && !mods.alt
+                            && matches!(ev.keystroke.key.as_str(), "enter" | "space")
+                        {
+                            cx.stop_propagation();
+                            this.toggle_block_open(block_id, cx);
+                        }
+                    }))
+                    .child(
+                        Icon::new(tool_kind_icon(kind))
+                            .size(px(13.0))
+                            .flex_shrink_0()
+                            .text_color(icon_color),
+                    )
+                    .when(is_execute, |row| {
+                        row.child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .font_family("Menlo")
+                                .text_xs()
+                                .text_color(if is_open { p.text } else { p.muted })
+                                .truncate()
+                                .child(thought_preview(subject)),
+                        )
+                    })
+                    .when(!is_execute, |row| {
+                        row.child(
+                            div()
+                                .flex_shrink_0()
+                                .text_xs()
+                                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                .text_color(if is_open { p.text } else { p.muted })
+                                .child(verb.clone()),
+                        )
+                        .when(!subject.is_empty(), |row| {
+                            row.child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .font_family("Menlo")
+                                    .text_xs()
+                                    .text_color(p.accent.opacity(if is_open { 1.0 } else { 0.85 }))
+                                    .truncate()
+                                    .child(subject.clone()),
+                            )
+                        })
+                    }),
+            )
+            .when(resolved_file.is_some(), |row| {
+                row.child(
+                    h_flex()
+                        .flex_shrink_0()
+                        .gap_1()
+                        .items_center()
+                        .child(
+                            Button::new(("tool-open-default", block_id))
+                                .ghost()
+                                .xsmall()
+                                .label("Open")
+                                .tooltip("Open in default system app")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.open_project_file(
+                                        file_path_open.clone(),
+                                        "default",
+                                        cx,
+                                    );
+                                })),
+                        )
+                        .when_some(ed_label.clone(), |btns, ed| {
+                            btns.child(
+                                Button::new(("tool-open-editor", block_id))
+                                    .ghost()
+                                    .xsmall()
+                                    .label(ed.clone())
+                                    .tooltip(format!(
+                                        "Open in default code editor ({ed}) — change in Settings → Projects"
+                                    ))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.open_project_file(
+                                            file_path_ed.clone(),
+                                            "editor",
+                                            cx,
+                                        );
+                                    })),
+                            )
+                        })
+                        .child(
+                            Button::new(("tool-open-finder", block_id))
+                                .ghost()
+                                .xsmall()
+                                .icon(IconName::FolderOpen)
+                                .tooltip("Reveal in Finder")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.open_project_file(
+                                        file_path_finder.clone(),
+                                        "finder",
+                                        cx,
+                                    );
+                                })),
+                        ),
+                )
+            })
+            .when(!status.is_empty(), |row| {
+                row.child(
+                    div()
+                        .flex_shrink_0()
+                        .text_xs()
+                        .text_color(state_color)
+                        .child(status.clone()),
+                )
+            })
+            .child(
+                div()
+                    .id(("tool-chev", block_id))
+                    .flex_shrink_0()
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.toggle_block_open(block_id, cx);
+                    }))
+                    .child(
+                        Icon::new(if is_open {
+                            IconName::ChevronDown
+                        } else {
+                            IconName::ChevronRight
+                        })
+                        .size(px(12.0))
+                        .text_color(p.muted.opacity(0.7)),
+                    ),
+            );
+
+        v_flex()
+            .w_full()
+            .flex_shrink_0()
+            .gap(px(2.0))
+            .child(header)
+            .when(is_open, |card| {
+                card.child(
+                    v_flex()
+                        .w_full()
+                        .pl(px(22.0))
+                        .pr_1()
+                        .pt_1()
+                        .pb_1p5()
+                        .gap_2()
+                        .when(is_execute, |body| {
+                            body.child(
+                                div()
+                                    .w_full()
+                                    .px_2()
+                                    .py_1p5()
+                                    .rounded(px(6.0))
+                                    .bg(p.panel)
+                                    .border_1()
+                                    .border_color(p.line)
+                                    .font_family("Menlo")
+                                    .child(self.render_explained_command(block_id, subject, p, cx)),
+                            )
+                        })
+                        .when(!diff.is_empty(), |body| {
+                            body.child(
+                                div()
+                                    .id(("tool-diff", block_id))
+                                    .max_h(px(320.0))
+                                    .overflow_y_scroll()
+                                    .rounded(px(6.0))
+                                    .border_1()
+                                    .border_color(p.line)
+                                    .bg(p.bg)
+                                    .font_family("Menlo")
+                                    .child(v_flex().w_full().children(diff.iter().map(|line| {
+                                        let (prefix, bg, fg) = match line.kind {
+                                            DiffKind::Same => (" ", p.bg, p.muted),
+                                            DiffKind::Del => ("-", p.bad.opacity(0.14), p.text),
+                                            DiffKind::Add => ("+", p.good.opacity(0.14), p.text),
+                                        };
+                                        div()
+                                            .flex_shrink_0()
+                                            .px_2()
+                                            .py(px(2.0))
+                                            .bg(bg)
+                                            .text_color(fg)
+                                            .text_xs()
+                                            .child(format!("{prefix} {}", line.text))
+                                    }))),
+                            )
+                        })
+                        .when_some(output.clone(), |body, out| {
+                            body.child(
+                                div()
+                                    .id(("tool-out", block_id))
+                                    .max_h(px(260.0))
+                                    .overflow_y_scroll()
+                                    .px_2()
+                                    .py_1p5()
+                                    .rounded(px(6.0))
+                                    .bg(p.chip)
+                                    .font_family("Menlo")
+                                    .text_xs()
+                                    .text_color(p.muted)
+                                    .child(out),
+                            )
+                        })
+                        .when_some(approval.clone(), |body, pending| {
+                            let req_id = pending.request_id.clone();
+                            body.child(
+                                h_flex()
+                                    .px_3()
+                                    .py_2()
+                                    .rounded(px(6.0))
+                                    .bg(p.chip)
+                                    .border_1()
+                                    .border_color(p.warn.opacity(0.6))
+                                    .gap_2()
+                                    .items_center()
+                                    .child(
+                                        v_flex()
+                                            .flex_1()
+                                            .child(
+                                                div()
+                                                    .text_sm()
+                                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                    .child(question),
+                                            )
+                                            .when_some(why.clone(), |col, w| {
+                                                col.child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(p.muted)
+                                                        .child(w),
+                                                )
+                                            }),
+                                    )
+                                    .children(pending.options.into_iter().enumerate().map(
+                                        |(i, opt)| {
+                                            let is_primary = opt.kind == "allow_once";
+                                            let req = req_id.clone();
+                                            let opt_clone = opt.clone();
+                                            Button::new(("perm-opt", block_id * 16 + i))
+                                                .when(is_primary, |b| b.primary())
+                                                .small()
+                                                .label(opt.label)
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.answer_permission(
+                                                        block_id,
+                                                        req.clone(),
+                                                        opt_clone.clone(),
+                                                        cx,
+                                                    );
+                                                }))
+                                        },
+                                    )),
+                            )
+                        }),
+                )
+            })
+    }
+
+    pub(super) fn render_block(
+        &self,
+        block: &ChatBlock,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let is_dark = cx.theme().mode == ThemeMode::Dark;
+        let p = palette(is_dark);
+
+        match block {
+            ChatBlock::User {
+                text,
+                images,
+                msg_index,
+                steered,
+                ..
+            } => {
+                let cp_idx = (*msg_index).filter(|idx| {
+                    self.engine == ChatEngine::Builtin
+                        && !self.busy
+                        && !self.compacting
+                        && self.checkpoints.contains(idx)
+                });
+                let rewind_open = cp_idx.is_some() && self.rewind_menu_msg == cp_idx;
+                v_flex()
+                    .w_full()
+                    .flex_shrink_0()
+                    .items_end()
+                    .gap_1()
+                    .child(
+                        v_flex()
+                            .max_w(px(560.0))
+                            .px_3()
+                            .py_2()
+                            .gap_2()
+                            .rounded(px(10.0))
+                            .bg(p.accent)
+                            .text_color(p.accent_text)
+                            .text_sm()
+                            .when(*steered, |bubble| {
+                                bubble.child(
+                                    div()
+                                        .text_size(px(10.0))
+                                        .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                        .text_color(p.accent_text.opacity(0.8))
+                                        .child("↳ Steered mid-turn"),
+                                )
+                            })
+                            .when(!images.is_empty(), |bubble| {
+                                bubble.child(
+                                    h_flex()
+                                        .flex_wrap()
+                                        .gap_2()
+                                        .children(images.iter().map(|attached| {
+                                            v_flex()
+                                                .gap_1()
+                                                .max_w(px(220.0))
+                                                .when_some(attached.preview.clone(), |card, preview| {
+                                                    card.child(
+                                                        img(preview)
+                                                            .max_w(px(220.0))
+                                                            .max_h(px(160.0))
+                                                            .object_fit(ObjectFit::Contain)
+                                                            .rounded(px(6.0))
+                                                            .border_1()
+                                                            .border_color(p.accent_text.opacity(0.25)),
+                                                    )
+                                                })
+                                                .child(
+                                                    div()
+                                                        .text_size(px(10.0))
+                                                        .text_color(p.accent_text.opacity(0.85))
+                                                        .truncate()
+                                                        .child(attached.attachment.name.clone()),
+                                                )
+                                        })),
+                                )
+                            })
+                            .when(!text.is_empty(), |bubble| bubble.child(text.clone())),
+                    )
+                    .when_some(cp_idx, |col, idx| {
+                        col.child(
+                            h_flex()
+                                .gap_1()
+                                .items_center()
+                                .child(
+                                    Button::new(("rewind-toggle", idx))
+                                        .ghost()
+                                        .xsmall()
+                                        .label(if rewind_open { "Rewind ▾" } else { "↺ Rewind" })
+                                        .tooltip("Restore workspace files and/or chat to before this message")
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.rewind_menu_msg = if this.rewind_menu_msg == Some(idx) {
+                                                None
+                                            } else {
+                                                Some(idx)
+                                            };
+                                            cx.notify();
+                                        })),
+                                ),
+                        )
+                        .when(rewind_open, |col| {
+                            col.child(
+                                h_flex()
+                                    .px_2()
+                                    .py_1p5()
+                                    .gap_1p5()
+                                    .items_center()
+                                    .rounded(px(8.0))
+                                    .bg(p.panel)
+                                    .border_1()
+                                    .border_color(p.accent.opacity(0.5))
+                                    .child(
+                                        Button::new(("rewind-both", idx))
+                                            .primary()
+                                            .xsmall()
+                                            .label("Restore code & chat")
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.rewind_to_checkpoint(idx, true, true, window, cx);
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new(("rewind-code", idx))
+                                            .xsmall()
+                                            .label("Restore code only")
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.rewind_to_checkpoint(idx, true, false, window, cx);
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new(("rewind-chat", idx))
+                                            .xsmall()
+                                            .ghost()
+                                            .label("Branch chat only")
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.rewind_to_checkpoint(idx, false, true, window, cx);
+                                            })),
+                                    ),
+                            )
+                        })
+                    })
+            }
+            ChatBlock::Thinking { id, text, open, .. } => {
+                self.render_work_thinking(*id, text, *open, p, window, cx)
+            }
+            ChatBlock::Assistant {
+                id,
+                key,
+                text,
+                guard_notes,
+                msg_index,
+                ..
+            } => {
+                let block_id = *id;
+                let has_text = !text.trim().is_empty();
+                let is_live = key == "live-text" || key == "current";
+                let show_actions = has_text && !is_live;
+                let copied = self.copied_block == Some(block_id);
+                let copy_text = text.clone();
+                let fork_keep = (self.engine == ChatEngine::Builtin
+                    && self.active_session.is_some()
+                    && !self.busy
+                    && !self.compacting)
+                    .then(|| msg_index.map(|i| i + 1))
+                    .flatten();
+                v_flex()
+                    .w_full()
+                    .flex_shrink_0()
+                    .gap_2()
+                    .when(has_text, |col| {
+                        col.child(
+                            div()
+                                .w_full()
+                                .text_sm()
+                                .child(
+                                    TextView::markdown(("md-msg", block_id), text.clone())
+                                        .selectable(true),
+                                ),
+                        )
+                    })
+                    .when(show_actions, |col| {
+                        let mentioned = self
+                            .selected_project
+                            .as_deref()
+                            .map(|pid| files::extract_project_files(&self.backend.app, pid, text, 6))
+                            .unwrap_or_default();
+                        col.when(!mentioned.is_empty(), |col| {
+                            let ed_label = self.effective_editor_label();
+                            col.child(
+                                h_flex()
+                                    .flex_wrap()
+                                    .gap_1p5()
+                                    .items_center()
+                                    .children(mentioned.into_iter().enumerate().map(|(fi, (label, _info))| {
+                                        let id_base = block_id.saturating_mul(16).saturating_add(fi);
+                                        let p_default = label.clone();
+                                        let p_editor = label.clone();
+                                        let p_finder = label.clone();
+                                        h_flex()
+                                            .px_2()
+                                            .py(px(2.0))
+                                            .gap_1()
+                                            .items_center()
+                                            .rounded(px(6.0))
+                                            .bg(p.panel)
+                                            .border_1()
+                                            .border_color(p.line)
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_family("Menlo")
+                                                    .text_color(p.accent)
+                                                    .child(label),
+                                            )
+                                            .child(
+                                                Button::new(("msg-file-open", id_base))
+                                                    .ghost()
+                                                    .xsmall()
+                                                    .label("Open")
+                                                    .tooltip("Open in default system app")
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.open_project_file(p_default.clone(), "default", cx);
+                                                    })),
+                                            )
+                                            .when_some(ed_label.clone(), |chip, ed| {
+                                                chip.child(
+                                                    Button::new(("msg-file-ed", id_base))
+                                                        .ghost()
+                                                        .xsmall()
+                                                        .label(ed.clone())
+                                                        .tooltip(format!("Open in default code editor ({ed})"))
+                                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                                            this.open_project_file(p_editor.clone(), "editor", cx);
+                                                        })),
+                                                )
+                                            })
+                                            .child(
+                                                Button::new(("msg-file-finder", id_base))
+                                                    .ghost()
+                                                    .xsmall()
+                                                    .icon(IconName::FolderOpen)
+                                                    .tooltip("Reveal in Finder")
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.open_project_file(p_finder.clone(), "finder", cx);
+                                                    })),
+                                            )
+                                    })),
+                            )
+                        })
+                    })
+                    .children(guard_notes.iter().map(|note| {
+                        div()
+                            .w_full()
+                            .px_3()
+                            .py_2()
+                            .rounded(px(6.0))
+                            .bg(p.warn.opacity(0.14))
+                            .text_color(p.warn)
+                            .text_xs()
+                            .child(format_guard_note(note))
+                    }))
+                    .when(show_actions, |col| {
+                        col.child(
+                            h_flex()
+                                .gap_1()
+                                .items_center()
+                                .child(
+                                    Button::new(("copy-msg", block_id))
+                                        .ghost()
+                                        .xsmall()
+                                        .label(if copied { "Copied" } else { "Copy" })
+                                        .tooltip("Copy reply markdown")
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            cx.write_to_clipboard(ClipboardItem::new_string(
+                                                copy_text.clone(),
+                                            ));
+                                            this.copied_block = Some(block_id);
+                                            cx.notify();
+                                        })),
+                                )
+                                .when_some(fork_keep, |row, keep| {
+                                    row.child(
+                                        Button::new(("fork-msg", block_id))
+                                            .ghost()
+                                            .xsmall()
+                                            .label("Branch")
+                                            .tooltip("Fork a new chat starting from this reply")
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.fork_at(keep, window, cx);
+                                            })),
+                                    )
+                                }),
+                        )
+                    })
+            }
+            ChatBlock::ToolCall(tc) => self.render_work_tool_call(tc, p, window, cx),
+            ChatBlock::Compaction {
+                id,
+                before_index,
+                summary,
+                open,
+            } => {
+                let block_id = *id;
+                let arrow = if *open { "▾" } else { "▸" };
+                let label = if *before_index == 1 {
+                    "1 earlier message compacted".to_string()
+                } else {
+                    format!("{before_index} earlier messages compacted")
+                };
+                v_flex()
+                    .w_full()
+                    .flex_shrink_0()
+                    .rounded(px(8.0))
+                    .border_1()
+                    .border_color(p.line)
+                    .bg(p.panel)
+                    .child(
+                        h_flex()
+                            .id(("compaction-head", block_id))
+                            .cursor_pointer()
+                            .px_3()
+                            .py_1p5()
+                            .gap_2()
+                            .items_center()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.toggle_block_open(block_id, cx);
+                            }))
+                            .child(div().text_xs().text_color(p.muted).child(arrow))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                    .text_color(p.muted)
+                                    .child(label),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .text_xs()
+                                    .text_color(p.muted.opacity(0.75))
+                                    .child("Click to view summary"),
+                            ),
+                    )
+                    .when(*open, |card| {
+                        card.child(
+                            div()
+                                .px_3()
+                                .pb_2()
+                                .pt_1()
+                                .border_t_1()
+                                .border_color(p.line)
+                                .text_xs()
+                                .text_color(p.muted)
+                                .child(summary.clone()),
+                        )
+                    })
+            }
+            ChatBlock::StatusNote { text, is_error } => div()
+                .w_full()
+                .flex_shrink_0()
+                .px_3()
+                .py_2()
+                .rounded(px(6.0))
+                .bg(if *is_error {
+                    p.bad.opacity(0.14)
+                } else {
+                    p.chip
+                })
+                .text_color(if *is_error { p.bad } else { p.muted })
+                .text_xs()
+                .child(text.clone()),
+        }
+    }
+
+    pub(super) fn render_session_row(
+        &self,
+        idx: usize,
+        s: &SessionMeta,
+        is_archived: bool,
+        p: crate::theme::Palette,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let is_dark = cx.theme().mode == ThemeMode::Dark;
+        let pid_open = s.project_id.clone();
+        let pid_key = s.project_id.clone();
+        let pid_arch = s.project_id.clone();
+        let pid_del = s.project_id.clone();
+        let sid_open = s.id.clone();
+        let sid_key = s.id.clone();
+        let sid_arch = s.id.clone();
+        let sid_del = s.id.clone();
+        let title_del = s.title.clone();
+        let active = self.active_session.as_deref() == Some(s.id.as_str())
+            && self.selected_project.as_deref() == Some(s.project_id.as_str());
+        let focus_handle = self
+            .session_focus_handles
+            .get(&s.id)
+            .cloned()
+            .unwrap_or_else(|| {
+                window
+                    .use_keyed_state(("session-focus", idx), cx, |_, cx| cx.focus_handle())
+                    .read(cx)
+                    .clone()
+            });
+        let is_focused = focus_handle.is_focused(window);
+        let awaiting_approval = self
+            .pending_approvals_by_session
+            .get(&s.id)
+            .is_some_and(|list| !list.is_empty());
+        let active_subagent_count = self
+            .backend
+            .app
+            .subagents
+            .active_count_by_session()
+            .get(&(s.project_id.clone(), s.id.clone()))
+            .copied()
+            .unwrap_or(0);
+        let working_elapsed = self
+            .working_since_by_session
+            .get(&s.id)
+            .map(|since| format_working_compact(since.elapsed().as_secs()));
+        let is_done = self.done_sessions.contains(&s.id);
+        let rel_time = s.updated_at.map(format_relative_time);
+        let monogram = project_monogram(&s.project_name);
+        let (badge_bg, badge_fg) = project_badge_colors(&s.project_id, is_dark);
+        let mut footer_meta = s.model_name.clone().unwrap_or_default();
+        if s.parent_id.is_some() {
+            if !footer_meta.is_empty() {
+                footer_meta.push_str(" · ");
+            }
+            footer_meta.push_str("↳ branch");
+        }
+        if active_subagent_count > 0 {
+            if !footer_meta.is_empty() {
+                footer_meta.push_str(" · ");
+            }
+            footer_meta.push_str(&format!(
+                "● {active_subagent_count} agent{}",
+                if active_subagent_count == 1 { "" } else { "s" }
+            ));
+        }
+
+        v_flex()
+            .id(("session-row", idx))
+            .track_focus(&focus_handle)
+            .tab_stop(true)
+            .tab_index(0)
+            .flex_shrink_0()
+            .w_full()
+            .cursor_pointer()
+            .px_2p5()
+            .py_2()
+            .gap_1()
+            .rounded(px(8.0))
+            .border_1()
+            .border_color(if is_focused {
+                p.accent
+            } else if active {
+                p.line
+            } else {
+                p.panel
+            })
+            .when(active || is_focused, |d| d.bg(p.chip))
+            .hover(|d| d.bg(p.chip.opacity(0.75)))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.open_session(pid_open.clone(), sid_open.clone(), window, cx);
+            }))
+            .on_key_down(cx.listener(move |this, ev: &KeyDownEvent, window, cx| {
+                let mods = &ev.keystroke.modifiers;
+                if mods.platform || mods.control || mods.alt {
+                    return;
+                }
+                match ev.keystroke.key.as_str() {
+                    "enter" | "space" => {
+                        cx.stop_propagation();
+                        this.open_session(pid_key.clone(), sid_key.clone(), window, cx);
+                    }
+                    "up" => {
+                        cx.stop_propagation();
+                        this.focus_adjacent_session_row(&sid_key, -1, window, cx);
+                    }
+                    "down" => {
+                        cx.stop_propagation();
+                        this.focus_adjacent_session_row(&sid_key, 1, window, cx);
+                    }
+                    "home" => {
+                        cx.stop_propagation();
+                        this.focus_edge_session_row(true, window, cx);
+                    }
+                    "end" => {
+                        cx.stop_propagation();
+                        this.focus_edge_session_row(false, window, cx);
+                    }
+                    _ => {}
+                }
+            }))
+            // Row 1: Project monogram + project name on left, live Working / relative time on right
+            .child(
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        h_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .items_center()
+                            .gap_1p5()
+                            .child(
+                                h_flex()
+                                    .size(px(18.0))
+                                    .flex_shrink_0()
+                                    .rounded(px(4.0))
+                                    .items_center()
+                                    .justify_center()
+                                    .bg(badge_bg)
+                                    .text_color(badge_fg)
+                                    .text_size(px(9.0))
+                                    .font_weight(gpui_kit::FontWeight::BOLD)
+                                    .child(monogram),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_xs()
+                                    .text_color(p.muted)
+                                    .truncate()
+                                    .child(s.project_name.clone()),
+                            ),
+                    )
+                    .when(awaiting_approval, |row| {
+                        row.child(
+                            h_flex()
+                                .flex_shrink_0()
+                                .items_center()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                        .text_color(p.warn)
+                                        .child("⚠ Approval"),
+                                ),
+                        )
+                    })
+                    .when(!awaiting_approval, |row| {
+                        row.when_some(working_elapsed, |row, elapsed| {
+                            row.child(
+                                h_flex()
+                                    .flex_shrink_0()
+                                    .items_center()
+                                    .gap_1()
+                                    .child(div().size(px(6.0)).rounded_full().bg(p.accent))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                            .text_color(p.accent)
+                                            .child(format!("Working {elapsed}")),
+                                    ),
+                            )
+                        })
+                        .when(
+                            !self.working_since_by_session.contains_key(&s.id) && is_done,
+                            |row| {
+                                row.child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .text_xs()
+                                        .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                        .text_color(p.good)
+                                        .child("✓ Done"),
+                                )
+                            },
+                        )
+                        .when(
+                            !self.working_since_by_session.contains_key(&s.id) && !is_done,
+                            |row| {
+                                row.when_some(rel_time, |row, t| {
+                                    row.child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .text_xs()
+                                            .text_color(p.muted)
+                                            .child(t),
+                                    )
+                                })
+                            },
+                        )
+                    }),
+            )
+            // Row 2: Multi-line auto-named chat title
+            .child(
+                div()
+                    .w_full()
+                    .text_sm()
+                    .line_height(px(18.0))
+                    .max_h(px(38.0))
+                    .overflow_hidden()
+                    .text_color(if active { p.text } else { p.text.opacity(0.92) })
+                    .font_weight(if active {
+                        gpui_kit::FontWeight::SEMIBOLD
+                    } else {
+                        gpui_kit::FontWeight::MEDIUM
+                    })
+                    .child(s.title.clone()),
+            )
+            // Row 3: Isolation icon + model metadata + Archive / Delete actions
+            .child(
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .justify_between()
+                    .gap_1()
+                    .child(
+                        h_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .items_center()
+                            .gap_1p5()
+                            .child(render_isolation_icon(("session-iso", idx), s.isolation, p))
+                            .when(!footer_meta.is_empty(), |row| {
+                                row.child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .text_xs()
+                                        .text_color(p.muted)
+                                        .truncate()
+                                        .child(footer_meta),
+                                )
+                            }),
+                    )
+                    .child(
+                        h_flex()
+                            .flex_shrink_0()
+                            .gap_0p5()
+                            .items_center()
+                            .child(
+                                Button::new(("session-arch", idx))
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(if is_archived {
+                                        IconName::ArchiveRestore
+                                    } else {
+                                        IconName::Archive
+                                    })
+                                    .tooltip(if is_archived {
+                                        "Restore chat to active list"
+                                    } else {
+                                        "Archive chat"
+                                    })
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        cx.stop_propagation();
+                                        this.archive_chat(
+                                            pid_arch.clone(),
+                                            sid_arch.clone(),
+                                            !is_archived,
+                                            window,
+                                            cx,
+                                        );
+                                    })),
+                            )
+                            .child(
+                                Button::new(("session-del", idx))
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(IconName::Trash)
+                                    .tooltip("Delete chat")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.confirm_delete_chat = Some((
+                                            pid_del.clone(),
+                                            sid_del.clone(),
+                                            title_del.clone(),
+                                        ));
+                                        cx.notify();
+                                    })),
+                            ),
+                    ),
+            )
+    }
+}
