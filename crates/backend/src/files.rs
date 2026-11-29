@@ -117,8 +117,7 @@ pub fn extract_project_files(
     while let Some(start) = rest.find('`') {
         let after = &rest[start + 1..];
         // Skip fenced code blocks (```...```).
-        if after.starts_with("``") {
-            let body = &after[2..];
+        if let Some(body) = after.strip_prefix("``") {
             if let Some(end) = body.find("```") {
                 rest = &body[end + 3..];
                 continue;

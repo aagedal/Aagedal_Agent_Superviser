@@ -599,6 +599,9 @@ pub struct ChatWindow {
     // Opening highlighted files (confirmation when default app may execute code, e.g. .html/.sh)
     confirm_open_file: Option<(String, String)>,
     file_open_error: Option<String>,
+    // Collapsible work sections (hammer groups + consecutive same-CLI command sub-groups)
+    expanded_work_groups: HashSet<usize>,
+    expanded_cli_groups: HashSet<usize>,
     show_shortcuts_help: bool,
     _composer_sub: Subscription,
 }
@@ -887,6 +890,8 @@ impl ChatWindow {
             transcript_find_idx: 0,
             confirm_open_file: None,
             file_open_error: None,
+            expanded_work_groups: HashSet::new(),
+            expanded_cli_groups: HashSet::new(),
             show_shortcuts_help: false,
             _composer_sub: composer_sub,
         };
@@ -1582,9 +1587,10 @@ impl ChatWindow {
                 .update(cx, |s, cx| s.set_value("", window, cx));
             self.focus_composer(window, cx);
             cx.notify();
-        } else if self.confirm_open_file.take().is_some() || self.file_open_error.take().is_some() {
-            cx.notify();
-        } else if self.rewind_menu_msg.take().is_some() {
+        } else if self.confirm_open_file.take().is_some()
+            || self.file_open_error.take().is_some()
+            || self.rewind_menu_msg.take().is_some()
+        {
             cx.notify();
         } else if self.git_panel.is_some() {
             self.git_panel = None;
@@ -2830,6 +2836,8 @@ impl ChatWindow {
         self.confirm_delete_chat = None;
         self.confirm_open_file = None;
         self.file_open_error = None;
+        self.expanded_work_groups.clear();
+        self.expanded_cli_groups.clear();
         self.inspected_subagent = None;
         self.subagent_full_view = false;
         self.subagent_followup_error = None;
@@ -2992,6 +3000,8 @@ impl ChatWindow {
 
     fn replay_builtin_chat(&mut self, chat: &Chat) {
         self.blocks.clear();
+        self.expanded_work_groups.clear();
+        self.expanded_cli_groups.clear();
         self.active_parent_id = chat.parent_id.clone();
         self.builtin_msg_count = chat.messages.len();
         let comp = chat.compaction.as_ref();
@@ -4832,9 +4842,6 @@ impl ChatWindow {
             }
             *diff = new_diff;
             *output = (!texts.is_empty()).then(|| texts.join("\n"));
-            if call_kind == "edit" && (!diff.is_empty() || output.is_some()) {
-                *open = true;
-            }
         }
     }
 
@@ -4844,7 +4851,6 @@ impl ChatWindow {
             if let ChatBlock::ToolCall(tc) = block
                 && tc.call_id == call_id
             {
-                let was_empty = tc.output.as_ref().is_none_or(|s| s.is_empty());
                 let buf = tc.output.get_or_insert_with(String::new);
                 buf.push_str(chunk);
                 if buf.len() > MAX_LIVE_BYTES {
@@ -4854,9 +4860,6 @@ impl ChatWindow {
                     }
                     let tail = buf[cut..].to_string();
                     *buf = format!("… (earlier output truncated while running) …\n{tail}");
-                }
-                if was_empty && tc.kind == "execute" {
-                    tc.open = true;
                 }
                 break;
             }
@@ -4871,6 +4874,34 @@ impl ChatWindow {
                 ChatBlock::Compaction { id, open, .. } if *id == block_id => *open = !*open,
                 _ => {}
             }
+        }
+        cx.notify();
+    }
+
+    fn toggle_work_group(&mut self, group_id: usize, cx: &mut Context<Self>) {
+        if !self.expanded_work_groups.remove(&group_id) {
+            self.expanded_work_groups.insert(group_id);
+            // If this group consists of a single Thinking block, open it immediately so
+            // clicking the hammer header reveals the thought in 1 click instead of 2.
+            if let Some(start) = self
+                .blocks
+                .iter()
+                .position(|b| work_group_id(b) == Some(group_id))
+            {
+                let next_is_work = self.blocks.get(start + 1).is_some_and(is_work_block);
+                if !next_is_work
+                    && let ChatBlock::Thinking { open, .. } = &mut self.blocks[start]
+                {
+                    *open = true;
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    fn toggle_cli_group(&mut self, cli_group_id: usize, cx: &mut Context<Self>) {
+        if !self.expanded_cli_groups.remove(&cli_group_id) {
+            self.expanded_cli_groups.insert(cli_group_id);
         }
         cx.notify();
     }
@@ -6062,6 +6093,1014 @@ impl ChatWindow {
             })
     }
 
+    fn render_work_group(
+        &self,
+        group_id: usize,
+        blocks: &[ChatBlock],
+        is_live: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let is_dark = cx.theme().mode == ThemeMode::Dark;
+        let p = palette(is_dark);
+
+        let has_pending_approval = blocks
+            .iter()
+            .any(|b| matches!(b, ChatBlock::ToolCall(tc) if tc.approval.is_some()));
+        let failed_count = blocks
+            .iter()
+            .filter(|b| matches!(b, ChatBlock::ToolCall(tc) if tc.status == "failed"))
+            .count();
+        let active_subagents = blocks
+            .iter()
+            .filter(|b| {
+                matches!(b, ChatBlock::ToolCall(tc)
+                    if self.subagents.iter().any(|s| s.id == tc.call_id && s.state.is_active()))
+            })
+            .count();
+        let group_open = self.expanded_work_groups.contains(&group_id) || has_pending_approval;
+
+        let pure_cli = all_same_cli(blocks);
+        let any_running = blocks
+            .iter()
+            .any(|b| matches!(b, ChatBlock::ToolCall(tc) if tc.status == "running…"));
+
+        let header_icon = if pure_cli.is_some() {
+            IconName::Terminal
+        } else {
+            IconName::Hammer
+        };
+        let summary = if let Some(cli) = &pure_cli {
+            if is_live || any_running {
+                format!("Running {cli}")
+            } else {
+                format!("Ran {} {cli} commands", blocks.len())
+            }
+        } else {
+            format_work_group_summary(blocks, &self.subagents)
+        };
+
+        let live_hint = if is_live && !group_open && !has_pending_approval {
+            work_group_live_hint(blocks, &self.subagents)
+        } else {
+            None
+        };
+
+        let focus_handle = window
+            .use_keyed_state(("work-group-focus", group_id), cx, |_, cx| cx.focus_handle())
+            .read(cx)
+            .clone();
+        let is_focused = focus_handle.is_focused(window);
+        let icon_color = if has_pending_approval {
+            p.warn
+        } else if failed_count > 0 {
+            p.bad
+        } else if is_live {
+            p.accent
+        } else {
+            p.muted
+        };
+
+        let header = h_flex()
+            .id(("work-group-head", group_id))
+            .track_focus(&focus_handle)
+            .tab_stop(true)
+            .tab_index(0)
+            .w_full()
+            .cursor_pointer()
+            .px_1p5()
+            .py_1()
+            .gap_2()
+            .items_center()
+            .rounded(px(6.0))
+            .border_1()
+            .border_color(if is_focused {
+                p.accent
+            } else if has_pending_approval {
+                p.warn.opacity(0.6)
+            } else {
+                p.bg
+            })
+            .hover(|s| s.bg(p.panel.opacity(0.65)))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.toggle_work_group(group_id, cx);
+            }))
+            .on_key_down(cx.listener(move |this, ev: &KeyDownEvent, _, cx| {
+                let mods = &ev.keystroke.modifiers;
+                if !mods.platform
+                    && !mods.control
+                    && !mods.alt
+                    && matches!(ev.keystroke.key.as_str(), "enter" | "space")
+                {
+                    cx.stop_propagation();
+                    this.toggle_work_group(group_id, cx);
+                }
+            }))
+            .child(
+                Icon::new(header_icon)
+                    .size(px(13.0))
+                    .flex_shrink_0()
+                    .text_color(icon_color),
+            )
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .text_xs()
+                    .font_weight(if group_open {
+                        gpui_kit::FontWeight::MEDIUM
+                    } else {
+                        gpui_kit::FontWeight::NORMAL
+                    })
+                    .text_color(if group_open {
+                        p.text.opacity(0.88)
+                    } else {
+                        p.muted
+                    })
+                    .child(summary),
+            )
+            .when_some(live_hint, |row, hint| {
+                row.child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_xs()
+                        .text_color(p.muted.opacity(0.85))
+                        .truncate()
+                        .child(format!("· {hint}")),
+                )
+            })
+            .when(!is_live || group_open || has_pending_approval, |row| {
+                row.child(div().flex_1())
+            })
+            .when(active_subagents > 0 && !group_open, |row| {
+                row.child(
+                    div()
+                        .flex_shrink_0()
+                        .text_xs()
+                        .text_color(p.accent)
+                        .child(format!(
+                            "● {active_subagents} agent{}",
+                            if active_subagents == 1 { "" } else { "s" }
+                        )),
+                )
+            })
+            .when(has_pending_approval, |row| {
+                row.child(
+                    div()
+                        .flex_shrink_0()
+                        .text_xs()
+                        .text_color(p.warn)
+                        .child("waiting for you"),
+                )
+            })
+            .when(failed_count > 0, |row| {
+                row.child(
+                    div()
+                        .flex_shrink_0()
+                        .text_xs()
+                        .text_color(p.bad)
+                        .child(format!("{failed_count} failed")),
+                )
+            })
+            .child(
+                Icon::new(if group_open {
+                    IconName::ChevronDown
+                } else {
+                    IconName::ChevronRight
+                })
+                .size(px(12.0))
+                .flex_shrink_0()
+                .text_color(p.muted.opacity(0.75)),
+            );
+
+        let mut items: Vec<gpui_kit::AnyElement> = Vec::new();
+        if group_open {
+            if pure_cli.is_some() {
+                for block in blocks {
+                    items.push(
+                        self.render_work_item(block, p, window, cx)
+                            .into_any_element(),
+                    );
+                }
+            } else {
+                let sub_ranges = cli_sub_group_ranges(blocks);
+                let mut idx = 0;
+                while idx < blocks.len() {
+                    if let Some((cid, cstart, cend)) =
+                        sub_ranges.iter().find(|(_, s, _)| *s == idx).copied()
+                    {
+                        let cli_name = match &blocks[cstart] {
+                            ChatBlock::ToolCall(tc) => {
+                                extract_command_cli(&tc.subject).unwrap_or_else(|| "shell".into())
+                            }
+                            _ => "shell".into(),
+                        };
+                        items.push(
+                            self.render_cli_sub_group(
+                                cid,
+                                &cli_name,
+                                &blocks[cstart..cend],
+                                is_live && cend == blocks.len(),
+                                window,
+                                cx,
+                            )
+                            .into_any_element(),
+                        );
+                        idx = cend;
+                    } else {
+                        items.push(
+                            self.render_work_item(&blocks[idx], p, window, cx)
+                                .into_any_element(),
+                        );
+                        idx += 1;
+                    }
+                }
+            }
+        }
+
+        v_flex()
+            .w_full()
+            .flex_shrink_0()
+            .gap(px(2.0))
+            .child(header)
+            .when(group_open, |col| {
+                col.child(
+                    v_flex()
+                        .w_full()
+                        .ml(px(7.0))
+                        .pl(px(12.0))
+                        .pt(px(2.0))
+                        .gap(px(2.0))
+                        .border_l_1()
+                        .border_color(p.line.opacity(0.65))
+                        .children(items),
+                )
+            })
+    }
+
+    fn render_cli_sub_group(
+        &self,
+        cli_group_id: usize,
+        cli: &str,
+        blocks: &[ChatBlock],
+        is_live: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let p = palette(cx.theme().mode == ThemeMode::Dark);
+        let has_pending_approval = blocks
+            .iter()
+            .any(|b| matches!(b, ChatBlock::ToolCall(tc) if tc.approval.is_some()));
+        let failed_count = blocks
+            .iter()
+            .filter(|b| matches!(b, ChatBlock::ToolCall(tc) if tc.status == "failed"))
+            .count();
+        let any_running = blocks
+            .iter()
+            .any(|b| matches!(b, ChatBlock::ToolCall(tc) if tc.status == "running…"));
+        let open = self.expanded_cli_groups.contains(&cli_group_id) || has_pending_approval;
+
+        let label = if is_live || any_running {
+            format!("Running {cli}")
+        } else {
+            format!("Ran {} {cli} commands", blocks.len())
+        };
+
+        let focus_handle = window
+            .use_keyed_state(("cli-group-focus", cli_group_id), cx, |_, cx| {
+                cx.focus_handle()
+            })
+            .read(cx)
+            .clone();
+        let is_focused = focus_handle.is_focused(window);
+
+        let header = h_flex()
+            .id(("cli-group-head", cli_group_id))
+            .track_focus(&focus_handle)
+            .tab_stop(true)
+            .tab_index(0)
+            .w_full()
+            .cursor_pointer()
+            .px_1p5()
+            .py_1()
+            .gap_2()
+            .items_center()
+            .rounded(px(6.0))
+            .border_1()
+            .border_color(if is_focused {
+                p.accent
+            } else if has_pending_approval {
+                p.warn.opacity(0.6)
+            } else {
+                p.bg
+            })
+            .hover(|s| s.bg(p.panel.opacity(0.65)))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.toggle_cli_group(cli_group_id, cx);
+            }))
+            .on_key_down(cx.listener(move |this, ev: &KeyDownEvent, _, cx| {
+                let mods = &ev.keystroke.modifiers;
+                if !mods.platform
+                    && !mods.control
+                    && !mods.alt
+                    && matches!(ev.keystroke.key.as_str(), "enter" | "space")
+                {
+                    cx.stop_propagation();
+                    this.toggle_cli_group(cli_group_id, cx);
+                }
+            }))
+            .child(
+                Icon::new(IconName::Terminal)
+                    .size(px(13.0))
+                    .flex_shrink_0()
+                    .text_color(if failed_count > 0 {
+                        p.bad
+                    } else if has_pending_approval {
+                        p.warn
+                    } else if is_live || any_running {
+                        p.accent
+                    } else {
+                        p.muted
+                    }),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .text_xs()
+                    .text_color(if open {
+                        p.text.opacity(0.88)
+                    } else {
+                        p.muted
+                    })
+                    .truncate()
+                    .child(label),
+            )
+            .when(has_pending_approval, |row| {
+                row.child(
+                    div()
+                        .flex_shrink_0()
+                        .text_xs()
+                        .text_color(p.warn)
+                        .child("waiting for you"),
+                )
+            })
+            .when(failed_count > 0, |row| {
+                row.child(
+                    div()
+                        .flex_shrink_0()
+                        .text_xs()
+                        .text_color(p.bad)
+                        .child(format!("{failed_count} failed")),
+                )
+            })
+            .child(
+                Icon::new(if open {
+                    IconName::ChevronDown
+                } else {
+                    IconName::ChevronRight
+                })
+                .size(px(12.0))
+                .flex_shrink_0()
+                .text_color(p.muted.opacity(0.75)),
+            );
+
+        v_flex()
+            .w_full()
+            .flex_shrink_0()
+            .gap(px(2.0))
+            .child(header)
+            .when(open, |col| {
+                col.child(
+                    v_flex()
+                        .w_full()
+                        .ml(px(7.0))
+                        .pl(px(12.0))
+                        .pt(px(2.0))
+                        .gap(px(2.0))
+                        .border_l_1()
+                        .border_color(p.line.opacity(0.55))
+                        .children(
+                            blocks
+                                .iter()
+                                .map(|b| self.render_work_item(b, p, window, cx).into_any_element()),
+                        ),
+                )
+            })
+    }
+
+    fn render_work_item(
+        &self,
+        block: &ChatBlock,
+        p: crate::theme::Palette,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        match block {
+            ChatBlock::Thinking { id, text, open, .. } => {
+                self.render_work_thinking(*id, text, *open, p, window, cx)
+            }
+            ChatBlock::ToolCall(tc) => self.render_work_tool_call(tc, p, window, cx),
+            _ => div(),
+        }
+    }
+
+    fn render_work_thinking(
+        &self,
+        block_id: usize,
+        text: &str,
+        open: bool,
+        p: crate::theme::Palette,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let focus_handle = window
+            .use_keyed_state(("thinking-focus", block_id), cx, |_, cx| cx.focus_handle())
+            .read(cx)
+            .clone();
+        let is_focused = focus_handle.is_focused(window);
+        let row_label = if open {
+            "Thought".to_string()
+        } else {
+            thought_preview(text)
+        };
+        let body_text = text.to_string();
+
+        v_flex()
+            .w_full()
+            .flex_shrink_0()
+            .gap(px(2.0))
+            .child(
+                h_flex()
+                    .id(("thinking-toggle", block_id))
+                    .track_focus(&focus_handle)
+                    .tab_stop(true)
+                    .tab_index(0)
+                    .w_full()
+                    .cursor_pointer()
+                    .px_1p5()
+                    .py_1()
+                    .gap_2()
+                    .items_center()
+                    .rounded(px(6.0))
+                    .border_1()
+                    .border_color(if is_focused { p.accent } else { p.bg })
+                    .hover(|s| s.bg(p.panel.opacity(0.65)))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.toggle_block_open(block_id, cx);
+                    }))
+                    .on_key_down(cx.listener(move |this, ev: &KeyDownEvent, _, cx| {
+                        let mods = &ev.keystroke.modifiers;
+                        if !mods.platform
+                            && !mods.control
+                            && !mods.alt
+                            && matches!(ev.keystroke.key.as_str(), "enter" | "space")
+                        {
+                            cx.stop_propagation();
+                            this.toggle_block_open(block_id, cx);
+                        }
+                    }))
+                    .child(
+                        Icon::new(IconName::Brain)
+                            .size(px(13.0))
+                            .flex_shrink_0()
+                            .text_color(p.muted),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_xs()
+                            .text_color(if open { p.text.opacity(0.88) } else { p.muted })
+                            .truncate()
+                            .child(row_label),
+                    )
+                    .child(
+                        Icon::new(if open {
+                            IconName::ChevronDown
+                        } else {
+                            IconName::ChevronRight
+                        })
+                        .size(px(12.0))
+                        .flex_shrink_0()
+                        .text_color(p.muted.opacity(0.7)),
+                    ),
+            )
+            .when(open, |col| {
+                col.child(
+                    div()
+                        .w_full()
+                        .pl(px(22.0))
+                        .pr_2()
+                        .py_1()
+                        .text_xs()
+                        .text_color(p.text.opacity(0.88))
+                        .child(
+                            TextView::markdown(("md-thought", block_id), body_text)
+                                .selectable(true),
+                        ),
+                )
+            })
+    }
+
+    fn render_work_subagent_row(
+        &self,
+        block_id: usize,
+        rec: &SubagentRecord,
+        p: crate::theme::Palette,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let (_, color) = Self::subagent_status_visual(rec.state, p);
+        let elapsed = Self::subagent_elapsed(rec);
+        let inspected = self.inspected_subagent.as_deref() == Some(rec.id.as_str());
+        let step_count = rec.steps.len();
+        let sub_id_row = rec.id.clone();
+        let sub_id_inspect = rec.id.clone();
+        let sub_id_stop = rec.id.clone();
+
+        let step_meta = if let Some(err) = &rec.error {
+            Some((err.lines().next().unwrap_or(err).to_string(), true))
+        } else if step_count > 0 {
+            Some((
+                format!(
+                    "{step_count} step{}",
+                    if step_count == 1 { "" } else { "s" }
+                ),
+                false,
+            ))
+        } else {
+            None
+        };
+
+        div().w_full().flex_shrink_0().child(
+            h_flex()
+                .id(("work-subagent", block_id))
+                .w_full()
+                .flex_shrink_0()
+                .cursor_pointer()
+                .px_1p5()
+                .py_1()
+                .gap_2()
+                .items_center()
+                .rounded(px(6.0))
+                .border_1()
+                .border_color(if inspected { p.accent } else { p.bg })
+                .when(inspected, |d| d.bg(p.panel.opacity(0.6)))
+                .hover(|s| s.bg(p.panel.opacity(0.65)))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.toggle_inspect_subagent(sub_id_row.clone(), cx);
+                }))
+                .child(
+                    Icon::new(IconName::Bot)
+                        .size(px(13.0))
+                        .flex_shrink_0()
+                        .text_color(color),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .text_xs()
+                        .font_weight(gpui_kit::FontWeight::MEDIUM)
+                        .text_color(p.text.opacity(0.88))
+                        .child(format!("Sub-agent · {}", rec.role)),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_xs()
+                        .text_color(p.muted)
+                        .truncate()
+                        .child(rec.title.clone()),
+                )
+                .when_some(step_meta, |row, (note, is_err)| {
+                    row.child(
+                        div()
+                            .flex_shrink_0()
+                            .text_xs()
+                            .text_color(if is_err { p.bad } else { p.muted.opacity(0.85) })
+                            .child(note),
+                    )
+                })
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .text_xs()
+                        .text_color(color)
+                        .child(format!("{} · {elapsed}", rec.state.label())),
+                )
+                .when(rec.state.is_active() && rec.cancellable, |row| {
+                    row.child(
+                        Button::new(("inline-sub-stop", block_id))
+                            .xsmall()
+                            .danger()
+                            .label("Stop")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.cancel_subagent(sub_id_stop.clone(), cx);
+                            })),
+                    )
+                })
+                .child(
+                    Button::new(("inline-sub-inspect", block_id))
+                        .ghost()
+                        .xsmall()
+                        .when(inspected, |b| b.primary())
+                        .label(if inspected { "Inspecting" } else { "Inspect" })
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.toggle_inspect_subagent(sub_id_inspect.clone(), cx);
+                        })),
+                ),
+        )
+    }
+
+    fn render_work_tool_call(
+        &self,
+        tc: &ToolCallBlock,
+        p: crate::theme::Palette,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        if let Some(sub) = self.subagents.iter().find(|s| s.id == tc.call_id).cloned() {
+            return self.render_work_subagent_row(tc.id, &sub, p, cx);
+        }
+        let ToolCallBlock {
+            id,
+            kind,
+            verb,
+            subject,
+            status,
+            open,
+            diff,
+            output,
+            approval,
+            ..
+        } = tc;
+        let block_id = *id;
+        let is_open = *open;
+        let is_execute = kind == "execute" && !subject.is_empty();
+        let state_color = match status.as_str() {
+            "failed" => p.bad,
+            "declined" | "waiting for you" => p.warn,
+            "running…" => p.accent,
+            _ => p.muted,
+        };
+        let icon_color = match status.as_str() {
+            "failed" => p.bad,
+            "declined" | "waiting for you" => p.warn,
+            "running…" => p.accent,
+            _ => p.muted,
+        };
+
+        let project_name = self
+            .selected_project
+            .as_deref()
+            .and_then(|pid| self.backend.app.project(pid))
+            .map(|pr| pr.name)
+            .unwrap_or_else(|| "the project".into());
+        let question = match kind.as_str() {
+            "execute" => "Run this command?",
+            "edit" => "Make this change?",
+            "delete" => "Delete this?",
+            "fetch" => "Fetch this page?",
+            _ => "Allow this?",
+        };
+        let why = match kind.as_str() {
+            "execute" => Some(format!(
+                "It runs in the sandbox: it can change files only in {project_name}, and the guard has checked it."
+            )),
+            "edit" => Some(format!("Only files in {project_name} can change.")),
+            "delete" => Some(format!("Only files in {project_name} can be deleted.")),
+            "fetch" => Some("The guard has checked the address.".into()),
+            _ => None,
+        };
+
+        let tool_focus = window
+            .use_keyed_state(("tool-focus", block_id), cx, |_, cx| cx.focus_handle())
+            .read(cx)
+            .clone();
+        let tool_focused = tool_focus.is_focused(window);
+
+        let resolved_file = (!is_execute)
+            .then(|| {
+                self.selected_project.as_deref().and_then(|pid| {
+                    let clean = subject.trim();
+                    (!clean.is_empty())
+                        .then(|| files::project_file(&self.backend.app, pid, clean))
+                        .flatten()
+                })
+            })
+            .flatten()
+            .filter(|info| !info.is_dir);
+        let ed_label = resolved_file
+            .as_ref()
+            .and_then(|_| self.effective_editor_label());
+        let file_path_open = subject.clone();
+        let file_path_ed = subject.clone();
+        let file_path_finder = subject.clone();
+
+        let row_border = if tool_focused {
+            p.accent
+        } else if status == "failed" {
+            p.bad.opacity(0.75)
+        } else if approval.is_some() {
+            p.warn.opacity(0.75)
+        } else if is_open {
+            p.line
+        } else {
+            p.bg
+        };
+
+        let header = h_flex()
+            .w_full()
+            .px_1p5()
+            .py_1()
+            .gap_2()
+            .items_center()
+            .rounded(px(6.0))
+            .border_1()
+            .border_color(row_border)
+            .when(is_open, |d| d.bg(p.panel.opacity(0.45)))
+            .hover(|s| s.bg(p.panel.opacity(0.65)))
+            .child(
+                h_flex()
+                    .id(("tool-head", block_id))
+                    .track_focus(&tool_focus)
+                    .tab_stop(true)
+                    .tab_index(0)
+                    .flex_1()
+                    .min_w_0()
+                    .cursor_pointer()
+                    .gap_2()
+                    .items_center()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.toggle_block_open(block_id, cx);
+                    }))
+                    .on_key_down(cx.listener(move |this, ev: &KeyDownEvent, _, cx| {
+                        let mods = &ev.keystroke.modifiers;
+                        if !mods.platform
+                            && !mods.control
+                            && !mods.alt
+                            && matches!(ev.keystroke.key.as_str(), "enter" | "space")
+                        {
+                            cx.stop_propagation();
+                            this.toggle_block_open(block_id, cx);
+                        }
+                    }))
+                    .child(
+                        Icon::new(tool_kind_icon(kind))
+                            .size(px(13.0))
+                            .flex_shrink_0()
+                            .text_color(icon_color),
+                    )
+                    .when(is_execute, |row| {
+                        row.child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .font_family("Menlo")
+                                .text_xs()
+                                .text_color(if is_open { p.text } else { p.muted })
+                                .truncate()
+                                .child(thought_preview(subject)),
+                        )
+                    })
+                    .when(!is_execute, |row| {
+                        row.child(
+                            div()
+                                .flex_shrink_0()
+                                .text_xs()
+                                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                .text_color(if is_open { p.text } else { p.muted })
+                                .child(verb.clone()),
+                        )
+                        .when(!subject.is_empty(), |row| {
+                            row.child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .font_family("Menlo")
+                                    .text_xs()
+                                    .text_color(p.accent.opacity(if is_open { 1.0 } else { 0.85 }))
+                                    .truncate()
+                                    .child(subject.clone()),
+                            )
+                        })
+                    }),
+            )
+            .when(resolved_file.is_some(), |row| {
+                row.child(
+                    h_flex()
+                        .flex_shrink_0()
+                        .gap_1()
+                        .items_center()
+                        .child(
+                            Button::new(("tool-open-default", block_id))
+                                .ghost()
+                                .xsmall()
+                                .label("Open")
+                                .tooltip("Open in default system app")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.open_project_file(
+                                        file_path_open.clone(),
+                                        "default",
+                                        cx,
+                                    );
+                                })),
+                        )
+                        .when_some(ed_label.clone(), |btns, ed| {
+                            btns.child(
+                                Button::new(("tool-open-editor", block_id))
+                                    .ghost()
+                                    .xsmall()
+                                    .label(ed.clone())
+                                    .tooltip(format!(
+                                        "Open in default code editor ({ed}) — change in Settings → Projects"
+                                    ))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.open_project_file(
+                                            file_path_ed.clone(),
+                                            "editor",
+                                            cx,
+                                        );
+                                    })),
+                            )
+                        })
+                        .child(
+                            Button::new(("tool-open-finder", block_id))
+                                .ghost()
+                                .xsmall()
+                                .icon(IconName::FolderOpen)
+                                .tooltip("Reveal in Finder")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.open_project_file(
+                                        file_path_finder.clone(),
+                                        "finder",
+                                        cx,
+                                    );
+                                })),
+                        ),
+                )
+            })
+            .when(!status.is_empty(), |row| {
+                row.child(
+                    div()
+                        .flex_shrink_0()
+                        .text_xs()
+                        .text_color(state_color)
+                        .child(status.clone()),
+                )
+            })
+            .child(
+                div()
+                    .id(("tool-chev", block_id))
+                    .flex_shrink_0()
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.toggle_block_open(block_id, cx);
+                    }))
+                    .child(
+                        Icon::new(if is_open {
+                            IconName::ChevronDown
+                        } else {
+                            IconName::ChevronRight
+                        })
+                        .size(px(12.0))
+                        .text_color(p.muted.opacity(0.7)),
+                    ),
+            );
+
+        v_flex()
+            .w_full()
+            .flex_shrink_0()
+            .gap(px(2.0))
+            .child(header)
+            .when(is_open, |card| {
+                card.child(
+                    v_flex()
+                        .w_full()
+                        .pl(px(22.0))
+                        .pr_1()
+                        .pt_1()
+                        .pb_1p5()
+                        .gap_2()
+                        .when(is_execute, |body| {
+                            body.child(
+                                div()
+                                    .w_full()
+                                    .px_2()
+                                    .py_1p5()
+                                    .rounded(px(6.0))
+                                    .bg(p.panel)
+                                    .border_1()
+                                    .border_color(p.line)
+                                    .font_family("Menlo")
+                                    .child(self.render_explained_command(block_id, subject, p, cx)),
+                            )
+                        })
+                        .when(!diff.is_empty(), |body| {
+                            body.child(
+                                div()
+                                    .id(("tool-diff", block_id))
+                                    .max_h(px(320.0))
+                                    .overflow_y_scroll()
+                                    .rounded(px(6.0))
+                                    .border_1()
+                                    .border_color(p.line)
+                                    .bg(p.bg)
+                                    .font_family("Menlo")
+                                    .child(v_flex().w_full().children(diff.iter().map(|line| {
+                                        let (prefix, bg, fg) = match line.kind {
+                                            DiffKind::Same => (" ", p.bg, p.muted),
+                                            DiffKind::Del => ("-", p.bad.opacity(0.14), p.text),
+                                            DiffKind::Add => ("+", p.good.opacity(0.14), p.text),
+                                        };
+                                        div()
+                                            .flex_shrink_0()
+                                            .px_2()
+                                            .py(px(2.0))
+                                            .bg(bg)
+                                            .text_color(fg)
+                                            .text_xs()
+                                            .child(format!("{prefix} {}", line.text))
+                                    }))),
+                            )
+                        })
+                        .when_some(output.clone(), |body, out| {
+                            body.child(
+                                div()
+                                    .id(("tool-out", block_id))
+                                    .max_h(px(260.0))
+                                    .overflow_y_scroll()
+                                    .px_2()
+                                    .py_1p5()
+                                    .rounded(px(6.0))
+                                    .bg(p.chip)
+                                    .font_family("Menlo")
+                                    .text_xs()
+                                    .text_color(p.muted)
+                                    .child(out),
+                            )
+                        })
+                        .when_some(approval.clone(), |body, pending| {
+                            let req_id = pending.request_id.clone();
+                            body.child(
+                                h_flex()
+                                    .px_3()
+                                    .py_2()
+                                    .rounded(px(6.0))
+                                    .bg(p.chip)
+                                    .border_1()
+                                    .border_color(p.warn.opacity(0.6))
+                                    .gap_2()
+                                    .items_center()
+                                    .child(
+                                        v_flex()
+                                            .flex_1()
+                                            .child(
+                                                div()
+                                                    .text_sm()
+                                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                    .child(question),
+                                            )
+                                            .when_some(why.clone(), |col, w| {
+                                                col.child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(p.muted)
+                                                        .child(w),
+                                                )
+                                            }),
+                                    )
+                                    .children(pending.options.into_iter().enumerate().map(
+                                        |(i, opt)| {
+                                            let is_primary = opt.kind == "allow_once";
+                                            let req = req_id.clone();
+                                            let opt_clone = opt.clone();
+                                            Button::new(("perm-opt", block_id * 16 + i))
+                                                .when(is_primary, |b| b.primary())
+                                                .small()
+                                                .label(opt.label)
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.answer_permission(
+                                                        block_id,
+                                                        req.clone(),
+                                                        opt_clone.clone(),
+                                                        cx,
+                                                    );
+                                                }))
+                                        },
+                                    )),
+                            )
+                        }),
+                )
+            })
+    }
+
     fn render_block(
         &self,
         block: &ChatBlock,
@@ -6205,58 +7244,7 @@ impl ChatWindow {
                     })
             }
             ChatBlock::Thinking { id, text, open, .. } => {
-                let block_id = *id;
-                let arrow = if *open { "▾" } else { "▸" };
-                let focus_handle = window
-                    .use_keyed_state(("thinking-focus", block_id), cx, |_, cx| cx.focus_handle())
-                    .read(cx)
-                    .clone();
-                let is_focused = focus_handle.is_focused(window);
-                v_flex()
-                    .w_full()
-                    .flex_shrink_0()
-                    .gap_1()
-                    .child(
-                        div()
-                            .id(("thinking-toggle", block_id))
-                            .track_focus(&focus_handle)
-                            .tab_stop(true)
-                            .tab_index(0)
-                            .cursor_pointer()
-                            .px_1()
-                            .rounded(px(4.0))
-                            .border_1()
-                            .border_color(if is_focused { p.accent } else { p.bg })
-                            .text_xs()
-                            .text_color(p.muted)
-                            .child(format!("{arrow} Thinking"))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.toggle_block_open(block_id, cx);
-                            }))
-                            .on_key_down(cx.listener(move |this, ev: &KeyDownEvent, _, cx| {
-                                let mods = &ev.keystroke.modifiers;
-                                if !mods.platform
-                                    && !mods.control
-                                    && !mods.alt
-                                    && matches!(ev.keystroke.key.as_str(), "enter" | "space")
-                                {
-                                    cx.stop_propagation();
-                                    this.toggle_block_open(block_id, cx);
-                                }
-                            })),
-                    )
-                    .when(*open, |this| {
-                        this.child(
-                            div()
-                                .pl_3()
-                                .py_1()
-                                .border_l_2()
-                                .border_color(p.line)
-                                .text_xs()
-                                .text_color(p.muted)
-                                .child(text.clone()),
-                        )
-                    })
+                self.render_work_thinking(*id, text, *open, p, window, cx)
             }
             ChatBlock::Assistant {
                 id,
@@ -6408,366 +7396,7 @@ impl ChatWindow {
                         )
                     })
             }
-            ChatBlock::ToolCall(tc) => {
-                if let Some(sub) = self.subagents.iter().find(|s| s.id == tc.call_id).cloned() {
-                    return self.render_inline_subagent_card(tc.id, &sub, p, cx);
-                }
-                let ToolCallBlock {
-                    id,
-                    kind,
-                    verb,
-                    subject,
-                    status,
-                    open,
-                    diff,
-                    output,
-                    approval,
-                    ..
-                } = tc.as_ref();
-                let block_id = *id;
-                let arrow = if *open { "▾" } else { "▸" };
-                let state_color = match status.as_str() {
-                    "failed" => p.bad,
-                    "declined" | "waiting for you" => p.warn,
-                    _ => p.muted,
-                };
-                let project_name = self
-                    .selected_project
-                    .as_deref()
-                    .and_then(|pid| self.backend.app.project(pid))
-                    .map(|pr| pr.name)
-                    .unwrap_or_else(|| "the project".into());
-                let question = match kind.as_str() {
-                    "execute" => "Run this command?",
-                    "edit" => "Make this change?",
-                    "delete" => "Delete this?",
-                    "fetch" => "Fetch this page?",
-                    _ => "Allow this?",
-                };
-                let why = match kind.as_str() {
-                    "execute" => Some(format!(
-                        "It runs in the sandbox: it can change files only in {project_name}, and the guard has checked it."
-                    )),
-                    "edit" => Some(format!("Only files in {project_name} can change.")),
-                    "delete" => Some(format!("Only files in {project_name} can be deleted.")),
-                    "fetch" => Some("The guard has checked the address.".into()),
-                    _ => None,
-                };
-
-                let is_execute = kind == "execute" && !subject.is_empty();
-                let tool_focus = window
-                    .use_keyed_state(("tool-focus", block_id), cx, |_, cx| cx.focus_handle())
-                    .read(cx)
-                    .clone();
-                let tool_focused = tool_focus.is_focused(window);
-                let header = if is_execute {
-                    h_flex()
-                        .px_3()
-                        .py_2()
-                        .gap_2()
-                        .items_center()
-                        .child(
-                            h_flex()
-                                .id(("tool-head-left", block_id))
-                                .track_focus(&tool_focus)
-                                .tab_stop(true)
-                                .tab_index(0)
-                                .flex_shrink_0()
-                                .cursor_pointer()
-                                .px_1()
-                                .rounded(px(4.0))
-                                .border_1()
-                                .border_color(if tool_focused { p.accent } else { p.panel })
-                                .gap_2()
-                                .items_center()
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.toggle_block_open(block_id, cx);
-                                }))
-                                .on_key_down(cx.listener(move |this, ev: &KeyDownEvent, _, cx| {
-                                    let mods = &ev.keystroke.modifiers;
-                                    if !mods.platform
-                                        && !mods.control
-                                        && !mods.alt
-                                        && matches!(ev.keystroke.key.as_str(), "enter" | "space")
-                                    {
-                                        cx.stop_propagation();
-                                        this.toggle_block_open(block_id, cx);
-                                    }
-                                }))
-                                .child(div().text_xs().text_color(p.muted).child(arrow))
-                                .child(
-                                    div()
-                                        .text_sm()
-                                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                        .child(verb.clone()),
-                                ),
-                        )
-                        .child(self.render_explained_command(block_id, subject, p, cx))
-                        .child(
-                            div()
-                                .id(("tool-head-right", block_id))
-                                .flex_shrink_0()
-                                .cursor_pointer()
-                                .text_xs()
-                                .text_color(state_color)
-                                .child(status.clone())
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.toggle_block_open(block_id, cx);
-                                })),
-                        )
-                        .into_any_element()
-                } else {
-                    let resolved_file = self
-                        .selected_project
-                        .as_deref()
-                        .and_then(|pid| {
-                            let clean = subject.trim();
-                            (!clean.is_empty())
-                                .then(|| files::project_file(&self.backend.app, pid, clean))
-                                .flatten()
-                        })
-                        .filter(|info| !info.is_dir);
-                    let ed_label = resolved_file
-                        .as_ref()
-                        .and_then(|_| self.effective_editor_label());
-                    let file_path_open = subject.clone();
-                    let file_path_ed = subject.clone();
-                    let file_path_finder = subject.clone();
-                    h_flex()
-                        .px_3()
-                        .py_2()
-                        .gap_2()
-                        .items_center()
-                        .rounded(px(7.0))
-                        .border_1()
-                        .border_color(if tool_focused { p.accent } else { p.panel })
-                        .child(
-                            h_flex()
-                                .id(("tool-head", block_id))
-                                .track_focus(&tool_focus)
-                                .tab_stop(true)
-                                .tab_index(0)
-                                .flex_1()
-                                .min_w_0()
-                                .cursor_pointer()
-                                .gap_2()
-                                .items_center()
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.toggle_block_open(block_id, cx);
-                                }))
-                                .on_key_down(cx.listener(move |this, ev: &KeyDownEvent, _, cx| {
-                                    let mods = &ev.keystroke.modifiers;
-                                    if !mods.platform
-                                        && !mods.control
-                                        && !mods.alt
-                                        && matches!(ev.keystroke.key.as_str(), "enter" | "space")
-                                    {
-                                        cx.stop_propagation();
-                                        this.toggle_block_open(block_id, cx);
-                                    }
-                                }))
-                                .child(div().text_xs().text_color(p.muted).child(arrow))
-                                .child(
-                                    div()
-                                        .text_sm()
-                                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                        .child(verb.clone()),
-                                )
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .text_xs()
-                                        .text_color(p.accent)
-                                        .truncate()
-                                        .child(subject.clone()),
-                                ),
-                        )
-                        .when(resolved_file.is_some(), |row| {
-                            row.child(
-                                h_flex()
-                                    .flex_shrink_0()
-                                    .gap_1()
-                                    .items_center()
-                                    .child(
-                                        Button::new(("tool-open-default", block_id))
-                                            .ghost()
-                                            .xsmall()
-                                            .label("Open")
-                                            .tooltip("Open in default system app")
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                cx.stop_propagation();
-                                                this.open_project_file(
-                                                    file_path_open.clone(),
-                                                    "default",
-                                                    cx,
-                                                );
-                                            })),
-                                    )
-                                    .when_some(ed_label.clone(), |btns, ed| {
-                                        btns.child(
-                                            Button::new(("tool-open-editor", block_id))
-                                                .ghost()
-                                                .xsmall()
-                                                .label(ed.clone())
-                                                .tooltip(format!(
-                                                    "Open in default code editor ({ed}) — change in Settings → Projects"
-                                                ))
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    cx.stop_propagation();
-                                                    this.open_project_file(
-                                                        file_path_ed.clone(),
-                                                        "editor",
-                                                        cx,
-                                                    );
-                                                })),
-                                        )
-                                    })
-                                    .child(
-                                        Button::new(("tool-open-finder", block_id))
-                                            .ghost()
-                                            .xsmall()
-                                            .icon(IconName::FolderOpen)
-                                            .tooltip("Reveal in Finder")
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                cx.stop_propagation();
-                                                this.open_project_file(
-                                                    file_path_finder.clone(),
-                                                    "finder",
-                                                    cx,
-                                                );
-                                            })),
-                                    ),
-                            )
-                        })
-                        .child(
-                            div()
-                                .flex_shrink_0()
-                                .text_xs()
-                                .text_color(state_color)
-                                .child(status.clone()),
-                        )
-                        .into_any_element()
-                };
-
-                v_flex()
-                    .w_full()
-                    .flex_shrink_0()
-                    .rounded(px(8.0))
-                    .border_1()
-                    .border_color(if status == "failed" { p.bad } else { p.line })
-                    .bg(p.panel)
-                    .child(header)
-                    .when(*open, |card| {
-                        card.child(
-                            v_flex()
-                                .px_3()
-                                .pb_2()
-                                .gap_2()
-                                .when(!diff.is_empty(), |body| {
-                                    body.child(
-                                        div()
-                                            .id(("tool-diff", block_id))
-                                            .max_h(px(320.0))
-                                            .overflow_y_scroll()
-                                            .rounded(px(6.0))
-                                            .border_1()
-                                            .border_color(p.line)
-                                            .bg(p.bg)
-                                            .child(v_flex().w_full().children(diff.iter().map(
-                                                |line| {
-                                                    let (prefix, bg, fg) = match line.kind {
-                                                        DiffKind::Same => (" ", p.bg, p.muted),
-                                                        DiffKind::Del => {
-                                                            ("-", p.bad.opacity(0.14), p.text)
-                                                        }
-                                                        DiffKind::Add => {
-                                                            ("+", p.good.opacity(0.14), p.text)
-                                                        }
-                                                    };
-                                                    div()
-                                                        .flex_shrink_0()
-                                                        .px_2()
-                                                        .py(px(2.0))
-                                                        .bg(bg)
-                                                        .text_color(fg)
-                                                        .text_xs()
-                                                        .child(format!("{prefix} {}", line.text))
-                                                },
-                                            ))),
-                                    )
-                                })
-                                .when_some(output.clone(), |body, out| {
-                                    body.child(
-                                        div()
-                                            .id(("tool-out", block_id))
-                                            .max_h(px(260.0))
-                                            .overflow_y_scroll()
-                                            .px_2()
-                                            .py_1()
-                                            .rounded(px(6.0))
-                                            .bg(p.chip)
-                                            .text_xs()
-                                            .text_color(p.muted)
-                                            .child(out),
-                                    )
-                                })
-                                .when_some(approval.clone(), |body, pending| {
-                                    let req_id = pending.request_id.clone();
-                                    body.child(
-                                        h_flex()
-                                            .px_3()
-                                            .py_2()
-                                            .rounded(px(6.0))
-                                            .bg(p.chip)
-                                            .gap_2()
-                                            .items_center()
-                                            .child(
-                                                v_flex()
-                                                    .flex_1()
-                                                    .child(
-                                                        div()
-                                                            .text_sm()
-                                                            .font_weight(
-                                                                gpui_kit::FontWeight::SEMIBOLD,
-                                                            )
-                                                            .child(question),
-                                                    )
-                                                    .when_some(why.clone(), |col, w| {
-                                                        col.child(
-                                                            div()
-                                                                .text_xs()
-                                                                .text_color(p.muted)
-                                                                .child(w),
-                                                        )
-                                                    }),
-                                            )
-                                            .children(pending.options.into_iter().enumerate().map(
-                                                |(i, opt)| {
-                                                    let is_primary = opt.kind == "allow_once";
-                                                    let req = req_id.clone();
-                                                    let opt_clone = opt.clone();
-                                                    Button::new(("perm-opt", block_id * 16 + i))
-                                                        .when(is_primary, |b| b.primary())
-                                                        .small()
-                                                        .label(opt.label)
-                                                        .on_click(cx.listener(
-                                                            move |this, _, _, cx| {
-                                                                this.answer_permission(
-                                                                    block_id,
-                                                                    req.clone(),
-                                                                    opt_clone.clone(),
-                                                                    cx,
-                                                                );
-                                                            },
-                                                        ))
-                                                },
-                                            )),
-                                    )
-                                }),
-                        )
-                    })
-            }
+            ChatBlock::ToolCall(tc) => self.render_work_tool_call(tc, p, window, cx),
             ChatBlock::Compaction {
                 id,
                 before_index,
@@ -7308,124 +7937,6 @@ impl ChatWindow {
             SubagentState::Failed => ("✕", p.bad),
             SubagentState::Cancelled => ("○", p.muted),
         }
-    }
-
-    fn render_inline_subagent_card(
-        &self,
-        block_id: usize,
-        rec: &SubagentRecord,
-        p: crate::theme::Palette,
-        cx: &mut Context<Self>,
-    ) -> Div {
-        let (glyph, color) = Self::subagent_status_visual(rec.state, p);
-        let elapsed = Self::subagent_elapsed(rec);
-        let inspected = self.inspected_subagent.as_deref() == Some(rec.id.as_str());
-        let step_count = rec.steps.len();
-        let latest_step = rec.steps.last().map(|s| {
-            if s.subject.is_empty() {
-                s.verb.clone()
-            } else {
-                format!("{} {}", s.verb, s.subject)
-            }
-        });
-        let sub_id_inspect = rec.id.clone();
-        let sub_id_stop = rec.id.clone();
-
-        v_flex()
-            .w_full()
-            .flex_shrink_0()
-            .rounded(px(8.0))
-            .border_1()
-            .border_color(if inspected { p.accent } else { p.line })
-            .bg(p.panel)
-            .px_3()
-            .py_2()
-            .gap_1()
-            .child(
-                h_flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .child(
-                        h_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .items_center()
-                            .gap_2()
-                            .child(div().text_xs().text_color(color).child(glyph))
-                            .child(
-                                Tag::secondary()
-                                    .small()
-                                    .child(format!("Sub-agent · {}", rec.role)),
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .text_sm()
-                                    .font_weight(gpui_kit::FontWeight::MEDIUM)
-                                    .truncate()
-                                    .child(rec.title.clone()),
-                            ),
-                    )
-                    .child(
-                        h_flex()
-                            .flex_shrink_0()
-                            .items_center()
-                            .gap_2()
-                            .when_some(rec.model.clone(), |row, m| {
-                                row.child(div().text_xs().text_color(p.muted).child(m))
-                            })
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(color)
-                                    .child(format!("{} · {elapsed}", rec.state.label())),
-                            )
-                            .when(rec.state.is_active() && rec.cancellable, |row| {
-                                row.child(
-                                    Button::new(("inline-sub-stop", block_id))
-                                        .xsmall()
-                                        .danger()
-                                        .label("Stop")
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.cancel_subagent(sub_id_stop.clone(), cx);
-                                        })),
-                                )
-                            })
-                            .child(
-                                Button::new(("inline-sub-inspect", block_id))
-                                    .xsmall()
-                                    .when(inspected, |b| b.primary())
-                                    .label(if inspected { "Inspecting" } else { "Inspect" })
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.toggle_inspect_subagent(sub_id_inspect.clone(), cx);
-                                    })),
-                            ),
-                    ),
-            )
-            .when(step_count > 0 || rec.error.is_some(), |col| {
-                let note = if let Some(err) = &rec.error {
-                    err.lines().next().unwrap_or(err).to_string()
-                } else if let Some(last) = latest_step {
-                    format!(
-                        "{step_count} step{} · {last}",
-                        if step_count == 1 { "" } else { "s" }
-                    )
-                } else {
-                    format!(
-                        "{step_count} step{}",
-                        if step_count == 1 { "" } else { "s" }
-                    )
-                };
-                col.child(
-                    div()
-                        .text_xs()
-                        .text_color(if rec.error.is_some() { p.bad } else { p.muted })
-                        .truncate()
-                        .child(note),
-                )
-            })
     }
 
     fn render_subagent_strip(
@@ -8922,27 +9433,122 @@ impl ChatWindow {
 
     // --- Global Expand/Collapse & In-Chat Transcript Find ---
 
+    fn work_group_ranges(&self) -> Vec<(usize, usize, usize)> {
+        let mut ranges = Vec::new();
+        let mut i = 0;
+        while i < self.blocks.len() {
+            if is_work_block(&self.blocks[i]) {
+                let start = i;
+                while i < self.blocks.len() && is_work_block(&self.blocks[i]) {
+                    i += 1;
+                }
+                let group_id = work_group_id(&self.blocks[start]).unwrap_or(start);
+                ranges.push((group_id, start, i));
+            } else {
+                i += 1;
+            }
+        }
+        ranges
+    }
+
     fn toggle_all_tools(&mut self, cx: &mut Context<Self>) {
-        let any_closed = self
-            .blocks
+        let ranges = self.work_group_ranges();
+        let mut tool_groups = Vec::new();
+        let mut cli_groups = Vec::new();
+        for (gid, start, end) in &ranges {
+            let slice = &self.blocks[*start..*end];
+            if slice.iter().any(|b| matches!(b, ChatBlock::ToolCall(_))) {
+                tool_groups.push(*gid);
+                for (cid, _, _) in cli_sub_group_ranges(slice) {
+                    cli_groups.push(cid);
+                }
+            }
+        }
+        let any_closed = tool_groups
             .iter()
-            .any(|b| matches!(b, ChatBlock::ToolCall(tc) if !tc.open));
-        for block in &mut self.blocks {
-            if let ChatBlock::ToolCall(tc) = block {
-                tc.open = any_closed;
+            .any(|gid| !self.expanded_work_groups.contains(gid))
+            || cli_groups
+                .iter()
+                .any(|cid| !self.expanded_cli_groups.contains(cid))
+            || self
+                .blocks
+                .iter()
+                .any(|b| matches!(b, ChatBlock::ToolCall(tc) if !tc.open));
+
+        if any_closed {
+            for gid in tool_groups {
+                self.expanded_work_groups.insert(gid);
+            }
+            for cid in cli_groups {
+                self.expanded_cli_groups.insert(cid);
+            }
+            for block in &mut self.blocks {
+                if let ChatBlock::ToolCall(tc) = block {
+                    tc.open = true;
+                }
+            }
+        } else {
+            for block in &mut self.blocks {
+                if let ChatBlock::ToolCall(tc) = block {
+                    tc.open = false;
+                }
+            }
+            for cid in cli_groups {
+                self.expanded_cli_groups.remove(&cid);
+            }
+            for (gid, start, end) in ranges {
+                let has_open_thought = self.blocks[start..end]
+                    .iter()
+                    .any(|b| matches!(b, ChatBlock::Thinking { open: true, .. }));
+                if !has_open_thought {
+                    self.expanded_work_groups.remove(&gid);
+                }
             }
         }
         cx.notify();
     }
 
     fn toggle_all_thinking(&mut self, cx: &mut Context<Self>) {
-        let any_closed = self
-            .blocks
+        let ranges = self.work_group_ranges();
+        let mut thought_groups = Vec::new();
+        for (gid, start, end) in &ranges {
+            if self.blocks[*start..*end]
+                .iter()
+                .any(|b| matches!(b, ChatBlock::Thinking { .. }))
+            {
+                thought_groups.push(*gid);
+            }
+        }
+        let any_closed = thought_groups
             .iter()
-            .any(|b| matches!(b, ChatBlock::Thinking { open, .. } if !*open));
-        for block in &mut self.blocks {
-            if let ChatBlock::Thinking { open, .. } = block {
-                *open = any_closed;
+            .any(|gid| !self.expanded_work_groups.contains(gid))
+            || self
+                .blocks
+                .iter()
+                .any(|b| matches!(b, ChatBlock::Thinking { open, .. } if !*open));
+
+        if any_closed {
+            for gid in thought_groups {
+                self.expanded_work_groups.insert(gid);
+            }
+            for block in &mut self.blocks {
+                if let ChatBlock::Thinking { open, .. } = block {
+                    *open = true;
+                }
+            }
+        } else {
+            for block in &mut self.blocks {
+                if let ChatBlock::Thinking { open, .. } = block {
+                    *open = false;
+                }
+            }
+            for (gid, start, end) in ranges {
+                let has_open_tool = self.blocks[start..end]
+                    .iter()
+                    .any(|b| matches!(b, ChatBlock::ToolCall(tc) if tc.open));
+                if !has_open_tool {
+                    self.expanded_work_groups.remove(&gid);
+                }
             }
         }
         cx.notify();
@@ -8999,6 +9605,23 @@ impl ChatWindow {
             self.transcript_find_idx - 1
         };
         let block_idx = matches[self.transcript_find_idx];
+        for (gid, start, end) in self.work_group_ranges() {
+            if block_idx >= start && block_idx < end {
+                self.expanded_work_groups.insert(gid);
+                let rel = block_idx - start;
+                for (cid, cstart, cend) in cli_sub_group_ranges(&self.blocks[start..end]) {
+                    if rel >= cstart && rel < cend {
+                        self.expanded_cli_groups.insert(cid);
+                    }
+                }
+                match &mut self.blocks[block_idx] {
+                    ChatBlock::Thinking { open, .. } => *open = true,
+                    ChatBlock::ToolCall(tc) => tc.open = true,
+                    _ => {}
+                }
+                break;
+            }
+        }
         let max_y = self.scroll_handle.max_offset().y.as_f32();
         if max_y > 0.0 && !self.blocks.is_empty() {
             let ratio = (block_idx as f32) / (self.blocks.len() as f32);
@@ -10678,11 +11301,39 @@ impl Render for ChatWindow {
         };
 
         let is_empty = self.blocks.is_empty();
-        let rendered_blocks: Vec<gpui_kit::AnyElement> = self
-            .blocks
-            .iter()
-            .map(|block| self.render_block(block, window, cx).into_any_element())
-            .collect();
+        let mut rendered_blocks: Vec<gpui_kit::AnyElement> = Vec::new();
+        let mut bi = 0;
+        while bi < self.blocks.len() {
+            if is_work_block(&self.blocks[bi]) {
+                let start = bi;
+                while bi < self.blocks.len() && is_work_block(&self.blocks[bi]) {
+                    bi += 1;
+                }
+                let slice = &self.blocks[start..bi];
+                let group_id = work_group_id(&slice[0]).unwrap_or(start);
+                let is_live = self.busy && bi == self.blocks.len();
+                rendered_blocks.push(
+                    self.render_work_group(group_id, slice, is_live, window, cx)
+                        .into_any_element(),
+                );
+            } else {
+                let empty_assistant = matches!(
+                    &self.blocks[bi],
+                    ChatBlock::Assistant {
+                        text,
+                        guard_notes,
+                        ..
+                    } if text.trim().is_empty() && guard_notes.is_empty()
+                );
+                if !empty_assistant {
+                    rendered_blocks.push(
+                        self.render_block(&self.blocks[bi], window, cx)
+                            .into_any_element(),
+                    );
+                }
+                bi += 1;
+            }
+        }
 
         let archived_toggle_focus = window
             .use_keyed_state("toggle-archived-focus", cx, |_, cx| cx.focus_handle())
@@ -12701,7 +13352,7 @@ fn format_relative_time(epoch_secs: u64) -> String {
 /// Extracts a trailing `@path` token at the end of the composer input for workspace file autocomplete.
 /// Returns `(start_byte_of_at, "@query")` when `@` begins at start-of-input or after whitespace.
 fn extract_at_token(input: &str) -> Option<(usize, String)> {
-    let trimmed_end = input.trim_end_matches(|c| c == '\r');
+    let trimmed_end = input.trim_end_matches('\r');
     if trimmed_end.is_empty() || trimmed_end.ends_with(char::is_whitespace) {
         return None;
     }
@@ -12714,5 +13365,353 @@ fn extract_at_token(input: &str) -> Option<(usize, String)> {
         Some((token_start, token.to_string()))
     } else {
         None
+    }
+}
+
+fn is_work_block(block: &ChatBlock) -> bool {
+    matches!(block, ChatBlock::Thinking { .. } | ChatBlock::ToolCall(_))
+}
+
+fn work_group_id(block: &ChatBlock) -> Option<usize> {
+    match block {
+        ChatBlock::Thinking { id, .. } => Some(*id),
+        ChatBlock::ToolCall(tc) => Some(tc.id),
+        _ => None,
+    }
+}
+
+fn tool_kind_icon(kind: &str) -> IconName {
+    match kind {
+        "execute" => IconName::Terminal,
+        "read" => IconName::FileText,
+        "edit" => IconName::FilePen,
+        "delete" => IconName::FileX,
+        "search" => IconName::Search,
+        "fetch" => IconName::Globe,
+        _ => IconName::Wrench,
+    }
+}
+
+fn thought_preview(text: &str) -> String {
+    let mut out = String::new();
+    let mut prev_ws = false;
+    for ch in text.trim().chars() {
+        if ch.is_whitespace() {
+            if !prev_ws {
+                out.push(' ');
+                prev_ws = true;
+            }
+        } else {
+            out.push(ch);
+            prev_ws = false;
+        }
+        if out.chars().count() >= 140 {
+            out.push('…');
+            break;
+        }
+    }
+    if out.is_empty() {
+        "Thought".into()
+    } else {
+        out
+    }
+}
+
+/// Extracts the leading CLI executable name from a shell command string (e.g. `"gh"`, `"git"`,
+/// `"cargo"`), skipping leading `KEY=VAL` environment assignments and `cd <dir> &&` prefixes.
+fn extract_command_cli(command: &str) -> Option<String> {
+    let mut tokens = command.split_whitespace().peekable();
+    while let Some(tok) = tokens.peek().copied() {
+        if let Some((lhs, _)) = tok.split_once('=')
+            && !lhs.is_empty()
+            && lhs
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_')
+        {
+            tokens.next();
+            continue;
+        }
+        if matches!(tok, "env" | "time" | "nohup") {
+            tokens.next();
+            continue;
+        }
+        if tok == "cd" {
+            // Advance past `cd <dir> &&` or `cd <dir>;` so we identify the real command.
+            tokens.next();
+            for next in tokens.by_ref() {
+                if next == "&&" || next == ";" {
+                    break;
+                }
+                if next.ends_with(';') {
+                    break;
+                }
+            }
+            continue;
+        }
+        break;
+    }
+
+    let raw = tokens.next()?.trim_matches(|c| c == '"' || c == '\'');
+    let bin = raw.rsplit('/').next().unwrap_or(raw);
+    if bin.is_empty()
+        || matches!(
+            bin,
+            "if" | "for"
+                | "while"
+                | "until"
+                | "case"
+                | "export"
+                | "set"
+                | "unset"
+                | "{"
+                | "("
+                | "["
+                | "[["
+                | "!"
+        )
+        || !bin
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+    {
+        return None;
+    }
+    Some(bin.to_string())
+}
+
+/// Returns `Some(cli)` when `blocks` contains 2+ items and every item is an `execute` tool call
+/// running the same leading CLI binary.
+fn all_same_cli(blocks: &[ChatBlock]) -> Option<String> {
+    if blocks.len() < 2 {
+        return None;
+    }
+    let mut common: Option<String> = None;
+    for block in blocks {
+        let ChatBlock::ToolCall(tc) = block else {
+            return None;
+        };
+        if tc.kind != "execute" {
+            return None;
+        }
+        let cli = extract_command_cli(&tc.subject)?;
+        match &common {
+            None => common = Some(cli),
+            Some(prev) if prev == &cli => {}
+            Some(_) => return None,
+        }
+    }
+    common
+}
+
+/// Finds maximal contiguous runs of 2+ `execute` commands sharing the same leading CLI binary.
+/// Each entry is `(first_block_id, start_idx, end_idx)` relative to `blocks`.
+fn cli_sub_group_ranges(blocks: &[ChatBlock]) -> Vec<(usize, usize, usize)> {
+    let mut ranges = Vec::new();
+    let mut i = 0;
+    while i < blocks.len() {
+        let cli = match &blocks[i] {
+            ChatBlock::ToolCall(tc) if tc.kind == "execute" => extract_command_cli(&tc.subject),
+            _ => None,
+        };
+        if let Some(cli) = cli {
+            let start = i;
+            i += 1;
+            while i < blocks.len() {
+                let same = matches!(
+                    &blocks[i],
+                    ChatBlock::ToolCall(tc)
+                        if tc.kind == "execute"
+                            && extract_command_cli(&tc.subject).as_deref() == Some(cli.as_str())
+                );
+                if same {
+                    i += 1;
+                } else {
+                    break;
+                }
+            }
+            if i - start >= 2 {
+                let first_id = work_group_id(&blocks[start]).unwrap_or(start);
+                ranges.push((first_id, start, i));
+            }
+        } else {
+            i += 1;
+        }
+    }
+    ranges
+}
+
+fn format_work_group_summary(blocks: &[ChatBlock], subagents: &[SubagentRecord]) -> String {
+    let mut thoughts = 0usize;
+    let mut commands = 0usize;
+    let mut subagent_calls = 0usize;
+    let mut other_tools = 0usize;
+
+    for block in blocks {
+        match block {
+            ChatBlock::Thinking { .. } => thoughts += 1,
+            ChatBlock::ToolCall(tc) => {
+                if subagents.iter().any(|s| s.id == tc.call_id) {
+                    subagent_calls += 1;
+                } else if tc.kind == "execute" {
+                    commands += 1;
+                } else {
+                    other_tools += 1;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut parts: Vec<String> = Vec::new();
+    if commands > 0 {
+        parts.push(format!(
+            "ran {commands} command{}",
+            if commands == 1 { "" } else { "s" }
+        ));
+    }
+    if other_tools > 0 {
+        parts.push(format!(
+            "used {other_tools} tool{}",
+            if other_tools == 1 { "" } else { "s" }
+        ));
+    }
+    if subagent_calls > 0 {
+        parts.push(format!(
+            "ran {subagent_calls} sub-agent{}",
+            if subagent_calls == 1 { "" } else { "s" }
+        ));
+    }
+
+    if !parts.is_empty() {
+        let joined = match parts.len() {
+            1 => parts[0].clone(),
+            2 => format!("{} and {}", parts[0], parts[1]),
+            _ => {
+                let last = parts.pop().unwrap();
+                format!("{}, and {last}", parts.join(", "))
+            }
+        };
+        let mut chars = joined.chars();
+        return match chars.next() {
+            Some(first) => format!("{}{}", first.to_uppercase(), chars.as_str()),
+            None => "Worked".into(),
+        };
+    }
+
+    if thoughts == 1 {
+        "Thought".into()
+    } else if thoughts > 1 {
+        format!("{thoughts} thoughts")
+    } else {
+        "Worked".into()
+    }
+}
+
+fn work_group_live_hint(blocks: &[ChatBlock], subagents: &[SubagentRecord]) -> Option<String> {
+    let last = blocks.last()?;
+    match last {
+        ChatBlock::Thinking { .. } => Some("Thinking…".into()),
+        ChatBlock::ToolCall(tc) => {
+            if let Some(sub) = subagents.iter().find(|s| s.id == tc.call_id) {
+                return Some(format!("Sub-agent: {}", sub.title));
+            }
+            if tc.subject.is_empty() {
+                Some(format!("{}…", tc.verb))
+            } else if tc.kind == "execute" {
+                Some(thought_preview(&tc.subject))
+            } else {
+                Some(format!("{} {}", tc.verb, thought_preview(&tc.subject)))
+            }
+        }
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod work_group_tests {
+    use super::*;
+
+    fn mk_cmd(id: usize, cmd: &str) -> ChatBlock {
+        ChatBlock::ToolCall(Box::new(ToolCallBlock {
+            id,
+            call_id: format!("c{id}"),
+            kind: "execute".into(),
+            verb: "Run".into(),
+            subject: cmd.into(),
+            status: String::new(),
+            open: false,
+            diff: Vec::new(),
+            output: None,
+            approval: None,
+            raw: Value::Null,
+        }))
+    }
+
+    fn mk_tool(id: usize, kind: &str, subject: &str) -> ChatBlock {
+        ChatBlock::ToolCall(Box::new(ToolCallBlock {
+            id,
+            call_id: format!("c{id}"),
+            kind: kind.into(),
+            verb: "Read".into(),
+            subject: subject.into(),
+            status: String::new(),
+            open: false,
+            diff: Vec::new(),
+            output: None,
+            approval: None,
+            raw: Value::Null,
+        }))
+    }
+
+    fn mk_thought(id: usize, text: &str) -> ChatBlock {
+        ChatBlock::Thinking {
+            id,
+            key: format!("t{id}"),
+            text: text.into(),
+            open: false,
+        }
+    }
+
+    #[test]
+    fn extracts_leading_cli_past_env_and_cd() {
+        assert_eq!(
+            extract_command_cli("gh release list --limit 5").as_deref(),
+            Some("gh")
+        );
+        assert_eq!(
+            extract_command_cli("RUST_LOG=info /usr/bin/cargo test --lib").as_deref(),
+            Some("cargo")
+        );
+        assert_eq!(
+            extract_command_cli("cd crates/core && git status -s").as_deref(),
+            Some("git")
+        );
+        assert_eq!(extract_command_cli("if true; then echo hi; fi"), None);
+    }
+
+    #[test]
+    fn groups_consecutive_same_cli_commands_and_summarizes() {
+        let pure_gh = vec![
+            mk_cmd(1, "gh run list --limit 2"),
+            mk_cmd(2, "gh run view 12345"),
+        ];
+        assert_eq!(all_same_cli(&pure_gh).as_deref(), Some("gh"));
+
+        let mixed = vec![
+            mk_thought(10, "Checking release status"),
+            mk_cmd(11, "git fetch origin"),
+            mk_cmd(12, "gh release list --limit 5"),
+            mk_cmd(13, "gh release view v0.1.0"),
+            mk_tool(14, "read", "Cargo.toml"),
+        ];
+        assert_eq!(all_same_cli(&mixed), None);
+        assert_eq!(cli_sub_group_ranges(&mixed), vec![(12, 2, 4)]);
+        assert_eq!(
+            format_work_group_summary(&mixed, &[]),
+            "Ran 3 commands and used 1 tool"
+        );
+        assert_eq!(
+            format_work_group_summary(&[mk_thought(1, "hello")], &[]),
+            "Thought"
+        );
     }
 }

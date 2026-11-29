@@ -1343,7 +1343,7 @@ impl App {
                 }
                 let key = server
                     .as_llama()
-                    .and_then(|_| slot_dir.as_ref())
+                    .and(slot_dir.as_ref())
                     .and_then(|_| conversations::Key::of(&model.entry_path()?, fit.kv, fit.context));
                 if let (Some(llama), Some(key)) = (server.as_llama(), &key) {
                     let stage = "Restoring saved conversation…".to_string();
