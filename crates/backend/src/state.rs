@@ -1895,9 +1895,11 @@ mod tests {
     #[test]
     fn settings_mode_round_trips_server_and_chat() {
         for mode in [AppMode::Chat, AppMode::Server] {
-            let mut settings = Settings::default();
-            settings.mode = mode;
-            settings.mode_chosen = true;
+            let settings = Settings {
+                mode,
+                mode_chosen: true,
+                ..Default::default()
+            };
             let json = serde_json::to_string(&settings).unwrap();
             let parsed: Settings = serde_json::from_str(&json).unwrap();
             assert_eq!(parsed.mode, mode);

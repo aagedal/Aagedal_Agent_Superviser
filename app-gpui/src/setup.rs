@@ -63,6 +63,19 @@ enum FinishTarget {
     Settings,
 }
 
+struct ModeCardSpec {
+    id: &'static str,
+    btn_id: &'static str,
+    icon: IconName,
+    mode: AppMode,
+    selected: bool,
+    first_launch: bool,
+    cta_label: &'static str,
+    title: &'static str,
+    subtitle: &'static str,
+    bullets: &'static [&'static str],
+}
+
 pub struct SetupWindow {
     backend: Arc<Backend>,
     focus_handle: FocusHandle,
@@ -420,21 +433,15 @@ impl SetupWindow {
 
     fn mode_card(
         &self,
-        id: &'static str,
-        btn_id: &'static str,
-        icon: IconName,
-        mode: AppMode,
-        selected: bool,
-        first_launch: bool,
-        cta_label: &'static str,
-        title: &'static str,
-        subtitle: &'static str,
-        bullets: &[&'static str],
+        spec: ModeCardSpec,
         p: crate::theme::Palette,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let mode = spec.mode;
+        let selected = spec.selected;
+        let first_launch = spec.first_launch;
         v_flex()
-            .id(id)
+            .id(spec.id)
             .flex_1()
             .min_w_0()
             .cursor_pointer()
@@ -483,22 +490,22 @@ impl SetupWindow {
                                                 p.chip
                                             })
                                             .text_color(if selected { p.accent } else { p.text })
-                                            .child(Icon::new(icon)),
+                                            .child(Icon::new(spec.icon)),
                                     )
                                     .child(
                                         div()
                                             .text_base()
                                             .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                            .child(title),
+                                            .child(spec.title),
                                     ),
                             )
                             .when(selected, |row| {
                                 row.child(Tag::primary().small().child("Active"))
                             }),
                     )
-                    .child(div().text_sm().text_color(p.muted).child(subtitle))
+                    .child(div().text_sm().text_color(p.muted).child(spec.subtitle))
                     .child(
-                        v_flex().gap_2().children(bullets.iter().map(|line| {
+                        v_flex().gap_2().children(spec.bullets.iter().map(|line| {
                             h_flex()
                                 .gap_2()
                                 .items_start()
@@ -515,10 +522,10 @@ impl SetupWindow {
             .when(first_launch, |card| {
                 card.child(
                     h_flex().pt_2().child(
-                        Button::new(btn_id)
+                        Button::new(spec.btn_id)
                             .primary()
                             .w_full()
-                            .label(cta_label)
+                            .label(spec.cta_label)
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.choose_initial_mode(mode, window, cx);
                             })),
@@ -597,46 +604,50 @@ impl Render for SetupWindow {
                                             .gap_4()
                                             .items_stretch()
                                             .child(self.mode_card(
-                                                "welcome-mode-chat",
-                                                "welcome-btn-chat",
-                                                IconName::Bot,
-                                                AppMode::Chat,
-                                                false,
-                                                true,
-                                                if chat_already_ready {
-                                                    "Open Chat Mode →"
-                                                } else {
-                                                    "Continue in Chat Mode →"
+                                                ModeCardSpec {
+                                                    id: "welcome-mode-chat",
+                                                    btn_id: "welcome-btn-chat",
+                                                    icon: IconName::Bot,
+                                                    mode: AppMode::Chat,
+                                                    selected: false,
+                                                    first_launch: true,
+                                                    cta_label: if chat_already_ready {
+                                                        "Open Chat Mode →"
+                                                    } else {
+                                                        "Continue in Chat Mode →"
+                                                    },
+                                                    title: "Chat Mode",
+                                                    subtitle: "Everything integrated into one app.",
+                                                    bullets: &[
+                                                        "Built-in Entropy coding agent and chat window",
+                                                        "Sandboxed projects with per-folder permissions",
+                                                        "Local models managed automatically behind the guard",
+                                                    ],
                                                 },
-                                                "Chat Mode",
-                                                "Everything integrated into one app.",
-                                                &[
-                                                    "Built-in Entropy coding agent and chat window",
-                                                    "Sandboxed projects with per-folder permissions",
-                                                    "Local models managed automatically behind the guard",
-                                                ],
                                                 p,
                                                 cx,
                                             ))
                                             .child(self.mode_card(
-                                                "welcome-mode-server",
-                                                "welcome-btn-server",
-                                                IconName::Globe,
-                                                AppMode::Server,
-                                                false,
-                                                true,
-                                                if server_already_ready {
-                                                    "Open Server Mode →"
-                                                } else {
-                                                    "Continue in Server Mode →"
+                                                ModeCardSpec {
+                                                    id: "welcome-mode-server",
+                                                    btn_id: "welcome-btn-server",
+                                                    icon: IconName::Globe,
+                                                    mode: AppMode::Server,
+                                                    selected: false,
+                                                    first_launch: true,
+                                                    cta_label: if server_already_ready {
+                                                        "Open Server Mode →"
+                                                    } else {
+                                                        "Continue in Server Mode →"
+                                                    },
+                                                    title: "Server Mode",
+                                                    subtitle: "Use your own harness or Chat UI.",
+                                                    bullets: &[
+                                                        "Guarded OpenAI-compatible local API",
+                                                        "Copyable configs for Pi, OpenCode, Codex CLI & more",
+                                                        "Focused server UI without chat or project management",
+                                                    ],
                                                 },
-                                                "Server Mode",
-                                                "Use your own harness or Chat UI.",
-                                                &[
-                                                    "Guarded OpenAI-compatible local API",
-                                                    "Copyable configs for Pi, OpenCode, Codex CLI & more",
-                                                    "Focused server UI without chat or project management",
-                                                ],
                                                 p,
                                                 cx,
                                             )),
@@ -969,38 +980,42 @@ impl Render for SetupWindow {
                                                 .gap_3()
                                                 .items_stretch()
                                                 .child(self.mode_card(
-                                                    "setup-mode-chat",
-                                                    "setup-btn-chat",
-                                                    IconName::Bot,
-                                                    AppMode::Chat,
-                                                    mode == AppMode::Chat,
-                                                    false,
-                                                    "Chat Mode",
-                                                    "Chat Mode",
-                                                    "Everything integrated into one app.",
-                                                    &[
-                                                        "Built-in Entropy coding agent and chat window",
-                                                        "Sandboxed projects with per-folder permissions",
-                                                        "Local models managed automatically behind the guard",
-                                                    ],
+                                                    ModeCardSpec {
+                                                        id: "setup-mode-chat",
+                                                        btn_id: "setup-btn-chat",
+                                                        icon: IconName::Bot,
+                                                        mode: AppMode::Chat,
+                                                        selected: mode == AppMode::Chat,
+                                                        first_launch: false,
+                                                        cta_label: "Chat Mode",
+                                                        title: "Chat Mode",
+                                                        subtitle: "Everything integrated into one app.",
+                                                        bullets: &[
+                                                            "Built-in Entropy coding agent and chat window",
+                                                            "Sandboxed projects with per-folder permissions",
+                                                            "Local models managed automatically behind the guard",
+                                                        ],
+                                                    },
                                                     p,
                                                     cx,
                                                 ))
                                                 .child(self.mode_card(
-                                                    "setup-mode-server",
-                                                    "setup-btn-server",
-                                                    IconName::Globe,
-                                                    AppMode::Server,
-                                                    mode == AppMode::Server,
-                                                    false,
-                                                    "Server Mode",
-                                                    "Server Mode",
-                                                    "Use your own harness or Chat UI.",
-                                                    &[
-                                                        "Guarded OpenAI-compatible local API",
-                                                        "Copyable configs for Pi, OpenCode, Codex CLI & more",
-                                                        "Clean server UI focused on models, guard & connection details",
-                                                    ],
+                                                    ModeCardSpec {
+                                                        id: "setup-mode-server",
+                                                        btn_id: "setup-btn-server",
+                                                        icon: IconName::Globe,
+                                                        mode: AppMode::Server,
+                                                        selected: mode == AppMode::Server,
+                                                        first_launch: false,
+                                                        cta_label: "Server Mode",
+                                                        title: "Server Mode",
+                                                        subtitle: "Use your own harness or Chat UI.",
+                                                        bullets: &[
+                                                            "Guarded OpenAI-compatible local API",
+                                                            "Copyable configs for Pi, OpenCode, Codex CLI & more",
+                                                            "Clean server UI focused on models, guard & connection details",
+                                                        ],
+                                                    },
                                                     p,
                                                     cx,
                                                 )),

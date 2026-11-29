@@ -315,16 +315,12 @@ fn main() {
             let mut event_rx = backend.app.bus.subscribe();
             cx.spawn(async move |cx| {
                 while let Some(event) = event_rx.recv().await {
-                    match &event {
-                        AppEvent::Mode(mode) => {
-                            let mode = *mode;
-                            cx.update(|cx| {
-                                apply_app_menus(mode, cx);
-                                cx.global::<AppGlobals>().refresh_tray();
-                            });
-                            continue;
-                        }
-                        _ => {}
+                    if let AppEvent::Mode(mode) = event {
+                        cx.update(|cx| {
+                            apply_app_menus(mode, cx);
+                            cx.global::<AppGlobals>().refresh_tray();
+                        });
+                        continue;
                     }
                     let refresh = match &event {
                         AppEvent::Status(_)
