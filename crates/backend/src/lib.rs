@@ -6,6 +6,7 @@
 pub mod acp;
 pub mod agent;
 pub mod attachments;
+pub mod checkpoints;
 pub mod events;
 pub mod explain;
 pub mod files;
@@ -15,10 +16,11 @@ pub mod state;
 pub mod subagents;
 
 pub use attachments::ImageAttachment;
+pub use checkpoints::{CheckpointStore, TurnCheckpoint};
 pub use events::{AcpEvent, AppEvent, ChatEvent, DownloadEvent, EventBus};
 pub use state::{
     App, DEFAULT_GUARD_PORT, JUDGE_DOWNLOAD, JUDGE_NAME, JudgeStatus, LoadState, LoadedModel,
     ReasoningLevel, Room, ServerStatus, Settings,
 };
-pub use subagents::{SubagentRecord, SubagentState, SubagentStep};
+pub use subagents::{SubagentFollowUp, SubagentRecord, SubagentState, SubagentStep};
 pub use entropy::{Chat, ChatStore, ChatSummary, Compaction};

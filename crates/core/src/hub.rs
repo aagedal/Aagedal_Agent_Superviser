@@ -11,7 +11,9 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+use crate::catalog::ModelFormat;
 use crate::gguf::{self, GgufError, GgufInfo};
+use crate::mlx;
 use crate::quant;
 
 pub const ENDPOINT: &str = "https://huggingface.co";
@@ -50,6 +52,16 @@ impl QuantGroup {
     }
 }
 
+/// Filter passed to [`Hub::search_models`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SearchFormat {
+    #[default]
+    All,
+    Gguf,
+    Mlx,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SearchHit {
     pub id: String,
@@ -59,6 +71,9 @@ pub struct SearchHit {
     pub likes: u64,
     #[serde(default, rename = "createdAt")]
     pub created_at: Option<String>,
+    /// Weight format detected for this result (`gguf` or `mlx`).
+    #[serde(default)]
+    pub format: ModelFormat,
 }
 
 #[derive(Debug, Deserialize)]
@@ -112,11 +127,62 @@ impl Hub {
 
     /// GGUF repos matching `query`, most downloaded first.
     pub async fn search(&self, query: &str, limit: usize) -> anyhow::Result<Vec<SearchHit>> {
+        self.search_filtered(query, "gguf", ModelFormat::Gguf, limit).await
+    }
+
+    /// MLX repos matching `query`, most downloaded first.
+    pub async fn search_mlx(&self, query: &str, limit: usize) -> anyhow::Result<Vec<SearchHit>> {
+        self.search_filtered(query, "mlx", ModelFormat::Mlx, limit).await
+    }
+
+    /// Searches Hugging Face for GGUF, MLX, or both (merged and sorted by downloads).
+    pub async fn search_models(&self, query: &str, format: SearchFormat, limit: usize) -> anyhow::Result<Vec<SearchHit>> {
+        match format {
+            SearchFormat::Gguf => self.search(query, limit).await,
+            SearchFormat::Mlx => self.search_mlx(query, limit).await,
+            SearchFormat::All => {
+                if !mlx::is_supported_platform() {
+                    return self.search(query, limit).await;
+                }
+                let per = limit.max(10);
+                let (gguf_res, mlx_res) = tokio::join!(self.search(query, per), self.search_mlx(query, per));
+                let mut combined = Vec::new();
+                let mut seen = std::collections::HashSet::new();
+                match (gguf_res, mlx_res) {
+                    (Ok(gguf), Ok(mlx_hits)) => {
+                        for hit in gguf.into_iter().chain(mlx_hits) {
+                            if seen.insert(hit.id.clone()) {
+                                combined.push(hit);
+                            }
+                        }
+                    }
+                    (Ok(gguf), Err(e)) => {
+                        tracing::warn!("MLX search failed: {e:#}");
+                        combined = gguf;
+                    }
+                    (Err(e), Ok(mlx_hits)) => {
+                        tracing::warn!("GGUF search failed: {e:#}");
+                        combined = mlx_hits;
+                    }
+                    (Err(e), Err(_)) => return Err(e),
+                }
+                combined.sort_by_key(|h| std::cmp::Reverse(h.downloads));
+                combined.truncate(limit);
+                Ok(combined)
+            }
+        }
+    }
+
+    async fn search_filtered(&self, query: &str, filter: &str, format: ModelFormat, limit: usize) -> anyhow::Result<Vec<SearchHit>> {
         let url = format!("{}/api/models", self.endpoint);
         let limit = limit.to_string();
-        let params = [("search", query), ("filter", "gguf"), ("sort", "downloads"), ("limit", &limit)];
+        let params = [("search", query), ("filter", filter), ("sort", "downloads"), ("limit", &limit)];
         let response = self.get(&url).query(&params).send().await?.error_for_status()?;
-        Ok(response.json().await?)
+        let mut hits: Vec<SearchHit> = response.json().await?;
+        for hit in &mut hits {
+            hit.format = format;
+        }
+        Ok(hits)
     }
 
     /// The quantizations a repo offers at `revision`, without those under 4 bits.
@@ -124,6 +190,21 @@ impl Hub {
         let url = format!("{}/api/models/{repo}/tree/{revision}?recursive=true", self.endpoint);
         let entries: Vec<TreeEntry> = self.get(&url).send().await?.error_for_status()?.json().await?;
         Ok(group_quants(entries))
+    }
+
+    /// All weight, config, and tokenizer files for an MLX safetensors repository at `revision`.
+    /// Returns an empty list if the repo does not contain both `config.json` and `.safetensors` weights.
+    pub async fn mlx_repo_files(&self, repo: &str, revision: &str) -> anyhow::Result<Vec<RemoteFile>> {
+        let url = format!("{}/api/models/{repo}/tree/{revision}?recursive=true", self.endpoint);
+        let entries: Vec<TreeEntry> = self.get(&url).send().await?.error_for_status()?.json().await?;
+        Ok(collect_mlx_files(entries))
+    }
+
+    /// Fetches and parses a JSON file from a Hub repository (for example `config.json`).
+    pub async fn fetch_json(&self, repo: &str, revision: &str, path: &str) -> anyhow::Result<serde_json::Value> {
+        let url = self.file_url(repo, revision, path);
+        let response = self.get(&url).send().await?.error_for_status().with_context(|| format!("fetching {repo}/{path}"))?;
+        Ok(response.json().await?)
     }
 
     pub fn file_url(&self, repo: &str, revision: &str, path: &str) -> String {
@@ -260,7 +341,32 @@ impl Hub {
 
 /// Where [`Hub::download`] keeps a download to `dest` until it is complete.
 pub fn part_path(dest: &Path) -> std::path::PathBuf {
-    dest.with_extension("gguf.part")
+    let mut name = dest.as_os_str().to_os_string();
+    name.push(".part");
+    std::path::PathBuf::from(name)
+}
+
+fn collect_mlx_files(entries: Vec<TreeEntry>) -> Vec<RemoteFile> {
+    let has_config = entries.iter().any(|e| e.kind == "file" && e.path == "config.json");
+    let has_weights = entries
+        .iter()
+        .any(|e| e.kind == "file" && !e.path.contains('/') && e.path.to_ascii_lowercase().ends_with(".safetensors"));
+    if !has_config || !has_weights {
+        return Vec::new();
+    }
+    let mut files: Vec<RemoteFile> = entries
+        .into_iter()
+        .filter(|e| e.kind == "file" && !e.path.contains('/') && mlx::is_mlx_repo_file(&e.path))
+        .map(|entry| {
+            let (size, sha256) = match entry.lfs {
+                Some(lfs) => (lfs.size, Some(lfs.oid)),
+                None => (entry.size, None),
+            };
+            RemoteFile { path: entry.path, size, sha256 }
+        })
+        .collect();
+    files.sort_by(|a, b| a.path.cmp(&b.path));
+    files
 }
 
 fn group_quants(entries: Vec<TreeEntry>) -> Vec<QuantGroup> {
@@ -332,5 +438,27 @@ mod tests {
         assert_eq!(groups.len(), 1);
         assert_eq!(groups[0].label, "UD-Q4_K_M");
         assert_eq!(groups[0].entry_file().unwrap().path, "Mainline_Support/m-UD-Q4_K_M.gguf_file");
+    }
+
+    #[test]
+    fn collects_mlx_repo_files_and_part_paths() {
+        let files = collect_mlx_files(vec![
+            entry("model-00001-of-00002.safetensors", 100),
+            entry("model-00002-of-00002.safetensors", 100),
+            TreeEntry { kind: "file".into(), path: "config.json".into(), size: 12, lfs: None },
+            TreeEntry { kind: "file".into(), path: "tokenizer.json".into(), size: 34, lfs: None },
+            TreeEntry { kind: "file".into(), path: "README.md".into(), size: 50, lfs: None },
+        ]);
+        let paths: Vec<&str> = files.iter().map(|f| f.path.as_str()).collect();
+        assert_eq!(
+            paths,
+            ["config.json", "model-00001-of-00002.safetensors", "model-00002-of-00002.safetensors", "tokenizer.json"]
+        );
+        // Without config.json, returns empty.
+        assert!(collect_mlx_files(vec![entry("model.safetensors", 100)]).is_empty());
+        // Part paths append `.part` without clobbering extensions.
+        assert_eq!(part_path(Path::new("/m/a.gguf")), Path::new("/m/a.gguf.part"));
+        assert_eq!(part_path(Path::new("/m/config.json")), Path::new("/m/config.json.part"));
+        assert_eq!(part_path(Path::new("/m/model.safetensors")), Path::new("/m/model.safetensors.part"));
     }
 }

@@ -1,8 +1,8 @@
 //! Finds models other apps already downloaded, so they don't have to be downloaded again.
 //!
-//! Files are used where they are: nothing is copied, moved or deleted. Each GGUF header is
-//! read, so found models go through the same rules as downloads (4-bit or better, a chat
-//! model with enough context, memory fit at start). MLX models are listed but can't run yet.
+//! Files are used where they are: nothing is copied, moved or deleted. Each GGUF header or
+//! MLX `config.json` is read, so found models go through the same rules as downloads (4-bit
+//! or better, a chat model with enough context, memory fit at start).
 //!
 //! | Source | Layout |
 //! |---|---|
@@ -19,10 +19,10 @@ use std::sync::LazyLock;
 use regex::Regex;
 use serde::Serialize;
 
-use crate::catalog::{CatalogModel, MIN_CONTEXT, display_name};
+use crate::catalog::{CatalogModel, MIN_CONTEXT, ModelFormat, display_name};
 use crate::hub::{QuantGroup, RemoteFile};
 use crate::installed::{self, InstalledModel, Source};
-use crate::{gguf, quant};
+use crate::{gguf, mlx, quant};
 
 /// Names of models that aren't chat models: speech, embeddings, image generation.
 static NOT_CHAT: LazyLock<Regex> = LazyLock::new(|| {
@@ -111,7 +111,8 @@ pub struct Skipped {
     pub reason: String,
 }
 
-/// An MLX model: found, but not runnable until MLX support lands.
+/// An MLX model directory found on disk. Validated MLX models are also added to
+/// [`Discovery::models`] with [`ModelFormat::Mlx`] so they can be loaded and run.
 #[derive(Debug, Clone, Serialize)]
 pub struct MlxModel {
     pub source: Source,
@@ -180,6 +181,19 @@ pub fn scan(locations: &Locations) -> Discovery {
             Ok(model) if !discovery.models.iter().any(|m| m.id == model.id) => discovery.models.push(model),
             Ok(_) => {}
             Err(reason) => discovery.skipped.push(Skipped { source, name, path, reason }),
+        }
+    }
+    let mlx_candidates = discovery.mlx.clone();
+    for mlx_candidate in mlx_candidates {
+        match evaluate_mlx(&mlx_candidate) {
+            Ok(model) if !discovery.models.iter().any(|m| m.id == model.id) => discovery.models.push(model),
+            Ok(_) => {}
+            Err(reason) => discovery.skipped.push(Skipped {
+                source: mlx_candidate.source,
+                name: mlx_candidate.name,
+                path: mlx_candidate.path,
+                reason,
+            }),
         }
     }
     discovery.models.sort_by_key(|m| m.model.name.to_lowercase());
@@ -422,6 +436,7 @@ fn evaluate(candidate: Candidate) -> Result<InstalledModel, String> {
             revision: candidate.revision,
             name: candidate.name,
             description: String::new(),
+            format: ModelFormat::Gguf,
             capability: None,
             active_params: None,
             arch: info.arch.clone(),
@@ -436,6 +451,55 @@ fn evaluate(candidate: Candidate) -> Result<InstalledModel, String> {
         installed_at,
         source: candidate.source,
         dir: candidate.dir,
+    })
+}
+
+/// Evaluates an MLX model directory (`config.json` + `.safetensors`) using the same quality
+/// and context rules as GGUF models.
+fn evaluate_mlx(candidate: &MlxModel) -> Result<InstalledModel, String> {
+    if NOT_CHAT.is_match(&candidate.name) {
+        return Err("not a chat model".into());
+    }
+    let info = mlx::evaluate_local_dir(&candidate.path, &candidate.name)?;
+    if let Some(context) = info.config.context_length.filter(|c| *c < MIN_CONTEXT) {
+        return Err(format!("{}k context is too short for coding agents", context / 1024));
+    }
+    let installed_at = std::fs::metadata(candidate.path.join("config.json"))
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| time::OffsetDateTime::from(t).format(&time::format_description::well_known::Rfc3339).ok())
+        .unwrap_or_default();
+    let repo = candidate.name.clone();
+    let name = display_name(&candidate.name);
+    let label = info.config.quant_label;
+    let id = match candidate.source {
+        Source::Omlx => format!("omlx:{}:{label}", candidate.name),
+        _ => format!("{repo}:{label}"),
+    };
+    let alias = installed::alias_for(&repo, ModelFormat::Mlx);
+    Ok(InstalledModel {
+        id,
+        alias,
+        model: CatalogModel {
+            repo,
+            revision: String::new(),
+            name,
+            description: String::new(),
+            format: ModelFormat::Mlx,
+            capability: None,
+            active_params: None,
+            arch: info.config.arch,
+            context_length: info.config.context_length,
+            kv_bytes_per_token: info.config.kv.map(|kv| kv.per_token),
+            kv_fixed_bytes: info.config.kv.map_or(0, |kv| kv.fixed),
+            sampling: None,
+            reasoning_budget: None,
+            spec_draft_n_max: None,
+            quant: QuantGroup { label, files: info.files, size: info.size },
+        },
+        installed_at,
+        source: candidate.source,
+        dir: candidate.path.clone(),
     })
 }
 
@@ -566,5 +630,45 @@ mod tests {
     fn missing_locations_find_nothing() {
         let found = scan(&Locations { hf_hub: vec!["/nonexistent".into()], ..Default::default() });
         assert!(found.models.is_empty() && found.skipped.is_empty());
+    }
+
+    #[test]
+    fn evaluates_discovered_mlx_models_from_omlx_and_hf() {
+        let omlx = Tree::new("omlx");
+        let valid_cfg = serde_json::json!({
+            "model_type": "qwen3",
+            "hidden_size": 4096,
+            "num_hidden_layers": 32,
+            "num_attention_heads": 32,
+            "num_key_value_heads": 8,
+            "max_position_embeddings": 131072,
+            "quantization": { "bits": 4, "group_size": 64 }
+        })
+        .to_string();
+        let low_bit_cfg = serde_json::json!({
+            "model_type": "qwen3",
+            "hidden_size": 4096,
+            "num_hidden_layers": 32,
+            "num_attention_heads": 32,
+            "num_key_value_heads": 8,
+            "max_position_embeddings": 131072,
+            "quantization": { "bits": 3, "group_size": 64 }
+        })
+        .to_string();
+
+        omlx.file("Qwen3-8B-4bit/config.json", valid_cfg.as_bytes());
+        omlx.file("Qwen3-8B-4bit/model.safetensors", &[0u8; 32]);
+        omlx.file("Qwen3-8B-3bit/config.json", low_bit_cfg.as_bytes());
+        omlx.file("Qwen3-8B-3bit/model.safetensors", &[0u8; 32]);
+
+        let found = scan(&Locations { omlx: vec![omlx.0.clone()], ..Default::default() });
+        assert_eq!(found.models.len(), 1);
+        let m = &found.models[0];
+        assert_eq!(m.model.format, ModelFormat::Mlx);
+        assert_eq!(m.source, Source::Omlx);
+        assert_eq!(m.model.quant.label, "MLX-4bit");
+        assert_eq!(m.alias, "qwen3-8b-4bit-mlx");
+        assert_eq!(m.entry_path().unwrap(), omlx.0.join("Qwen3-8B-4bit"));
+        assert!(reasons(&found).iter().any(|r| r.contains("below 4-bit")), "{:?}", reasons(&found));
     }
 }

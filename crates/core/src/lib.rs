@@ -11,6 +11,7 @@ pub mod gguf;
 pub mod hardware;
 pub mod hub;
 pub mod installed;
+pub mod mlx;
 pub mod opencode;
 pub mod paths;
 pub mod project;

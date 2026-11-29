@@ -6,7 +6,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use anyhow::Result;
 use superviser_backend::App;
 use superviser_core::catalog::{CatalogModel, Fit};
-use superviser_core::hub::SearchHit;
+use superviser_core::hub::{SearchFormat, SearchHit};
+use superviser_core::mlx::MlxRuntimeStatus;
 
 /// Shared backend held by all GPUI windows and the macOS menu bar tray.
 pub struct Backend {
@@ -54,17 +55,31 @@ impl Backend {
         self.app.shutdown(self.tokio.handle());
     }
 
-    /// Runs a real Hugging Face GGUF search on the Tokio runtime.
+    /// Runs a real Hugging Face search (GGUF, MLX, or both) on the Tokio runtime.
     pub fn search_hf(
         self: &Arc<Self>,
         query: String,
+        format: SearchFormat,
     ) -> tokio::sync::oneshot::Receiver<std::result::Result<Vec<SearchHit>, String>> {
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.tokio.spawn(async move {
             let res = App::hub()
-                .search(&query, 20)
+                .search_models(&query, format, 20)
                 .await
                 .map_err(|e| format!("{e:#}"));
+            let _ = tx.send(res);
+        });
+        rx
+    }
+
+    /// Installs `mlx-lm` into the app's managed virtual environment on Tokio.
+    pub fn install_mlx_runtime(
+        self: &Arc<Self>,
+    ) -> tokio::sync::oneshot::Receiver<std::result::Result<MlxRuntimeStatus, String>> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let app = self.app.clone();
+        self.tokio.spawn(async move {
+            let res = app.install_mlx_runtime().await.map_err(|e| format!("{e:#}"));
             let _ = tx.send(res);
         });
         rx

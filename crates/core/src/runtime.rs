@@ -9,6 +9,7 @@ use serde::Serialize;
 
 use crate::catalog::{KvType, Sampling};
 use crate::gguf::{self, DraftKind};
+use crate::mlx::MlxServer;
 use crate::quant;
 
 /// Overrides where llama-server is found.
@@ -617,10 +618,69 @@ impl LlamaServer {
     }
 }
 
-/// Stops llama-servers a previous run of the app left behind (it was killed, or crashed),
+/// A running local inference server behind the guard: either `llama-server` (GGUF) or an
+/// Apple Silicon MLX server (`mlx_lm.server`, `vllm-mlx`, or a custom MLX sidecar).
+pub enum ModelServer {
+    Llama(LlamaServer),
+    Mlx(MlxServer),
+}
+
+impl ModelServer {
+    pub fn base_url(&self) -> String {
+        match self {
+            Self::Llama(s) => s.base_url(),
+            Self::Mlx(s) => s.base_url(),
+        }
+    }
+
+    pub fn alias(&self) -> &str {
+        match self {
+            Self::Llama(s) => &s.alias,
+            Self::Mlx(s) => &s.alias,
+        }
+    }
+
+    pub fn pid(&self) -> Option<u32> {
+        match self {
+            Self::Llama(s) => s.pid(),
+            Self::Mlx(s) => s.pid(),
+        }
+    }
+
+    pub fn is_running(&mut self) -> bool {
+        match self {
+            Self::Llama(s) => s.is_running(),
+            Self::Mlx(s) => s.is_running(),
+        }
+    }
+
+    pub async fn stop(&mut self) {
+        match self {
+            Self::Llama(s) => s.stop().await,
+            Self::Mlx(s) => s.stop().await,
+        }
+    }
+
+    /// When set, the guard rewrites `body["model"]` to this identifier before forwarding upstream.
+    pub fn upstream_model_override(&self) -> Option<&'static str> {
+        match self {
+            Self::Llama(_) => None,
+            Self::Mlx(s) => s.upstream_model_override(),
+        }
+    }
+
+    pub fn as_llama(&self) -> Option<&LlamaServer> {
+        match self {
+            Self::Llama(s) => Some(s),
+            Self::Mlx(_) => None,
+        }
+    }
+}
+
+/// Stops model servers a previous run of the app left behind (it was killed, or crashed),
 /// listed as `<name>.pid` files in `dir`, and removes the files. A pid is only stopped if it
-/// still runs llama-server with `marker` (the app's key file) in its arguments, so a reused pid
-/// or the user's own llama-server is left alone.
+/// still runs llama-server (with `marker`, the app's key file) or a supervised MLX server, so
+/// a reused pid or the user's own unrelated server is left alone.
 pub fn stop_leftovers(dir: &Path, marker: &str) {
     for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
         let path = entry.path();
@@ -633,7 +693,10 @@ pub fn stop_leftovers(dir: &Path, marker: &str) {
                 .output()
                 .is_ok_and(|out| {
                     let command = String::from_utf8_lossy(&out.stdout);
-                    command.contains("llama-server") && command.contains(marker)
+                    let is_llama = command.contains("llama-server") && command.contains(marker);
+                    let is_mlx = (command.contains("mlx_lm") || command.contains("vllm-mlx") || command.contains("mlx-server"))
+                        && command.contains("127.0.0.1");
+                    is_llama || is_mlx
                 })
         };
         if let Some(pid) = std::fs::read_to_string(&path).ok().and_then(|t| t.trim().parse::<u32>().ok())

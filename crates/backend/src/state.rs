@@ -8,20 +8,21 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, bail};
 use serde::{Deserialize, Serialize};
 use superviser_core::awake::Awake;
-use superviser_core::catalog::{self, Catalog, CatalogModel, Fit, KvType};
+use superviser_core::catalog::{self, Catalog, CatalogModel, Fit, KvType, ModelFormat};
 use superviser_core::conversations::{self, Conversations};
 use superviser_core::discover::{self, Discovery, Locations};
 use superviser_core::hardware::Hardware;
 use superviser_core::hub::Hub;
 use superviser_core::installed::{self, InstalledModel, Source};
+use superviser_core::mlx::{self, MlxRuntimeStatus, MlxServer, MlxServerConfig};
 use superviser_core::paths::{PROTECTED_NAMES, Paths};
 use superviser_core::project::Project;
-use superviser_core::runtime::{self, DEFAULT_SPEC_DRAFT_N_MAX, LlamaServer, ServerConfig, Speculative};
+use superviser_core::runtime::{self, DEFAULT_SPEC_DRAFT_N_MAX, LlamaServer, ModelServer, ServerConfig, Speculative};
 use superviser_core::sandbox::{self, Isolation, Network};
 use superviser_core::{opencode, secrets};
 use superviser_guard::journal::Journal;
 use superviser_guard::selfprotect::SelfProtection;
-use superviser_guard::{CallEvent, GuardServer, Judge, JudgeOptions, ProjectRules, ProxyOptions};
+use superviser_guard::{CallEvent, GuardServer, Judge, JudgeOptions, ProjectRules, ProxyOptions, UpstreamTarget};
 
 use crate::events::{AppEvent, DownloadEvent, EventBus};
 
@@ -137,6 +138,9 @@ pub struct Settings {
     /// Remembered reasoning level per installed model id.
     #[serde(default)]
     pub model_reasoning: HashMap<String, ReasoningLevel>,
+    /// Preferred code editor app name (from `files::EDITORS`) for opening highlighted chat files.
+    #[serde(default)]
+    pub default_editor: Option<String>,
     /// Before projects: internet access for every folder, the folders opened, and how each
     /// was isolated. Read once to make projects of them, never written.
     #[serde(skip_serializing)]
@@ -162,6 +166,7 @@ impl Default for Settings {
             save_conversations: true,
             include_image_paths: true,
             model_reasoning: HashMap::new(),
+            default_editor: None,
             sandbox_network: Network::default(),
             recent_projects: Vec::new(),
             project_isolation: HashMap::new(),
@@ -207,6 +212,8 @@ pub struct LoadedModel {
     pub id: String,
     pub name: String,
     pub alias: String,
+    #[serde(default)]
+    pub format: ModelFormat,
     #[serde(flatten)]
     pub state: LoadState,
     /// Of the memory a model may take (weights, context, buffers).
@@ -244,9 +251,9 @@ pub struct Room {
 }
 
 struct Running {
-    server: LlamaServer,
+    server: ModelServer,
     model: CatalogModel,
-    /// What its conversation is saved with, if it may be.
+    /// What its conversation is saved with, if it may be (GGUF / llama-server only).
     key: Option<conversations::Key>,
 }
 
@@ -290,8 +297,10 @@ pub struct App {
     pub chats: crate::agent::Chats,
     /// OpenCode, run headless for the chat window, by project.
     pub engines: crate::acp::Engines,
-    /// First-class sub-agents triggered in OpenCode ACP or the built-in agent.
+    /// First-class sub-agents triggered in OpenCode ACP or the built-in agent (persisted per session).
     pub subagents: Arc<crate::subagents::SubagentTracker>,
+    /// Turn-level Git workspace checkpoints for `/rewind` and "This Chat" diff view.
+    pub checkpoints: Arc<crate::checkpoints::CheckpointStore>,
     /// The model each chat uses, by `project/chat`: switching a chat's model makes the next
     /// reply read the whole chat again, so each keeps its own.
     chat_models: Mutex<HashMap<String, String>>,
@@ -340,7 +349,8 @@ impl App {
             discovery: Mutex::new(Discovery::default()),
             chats: crate::agent::Chats::default(),
             engines: crate::acp::Engines::default(),
-            subagents: Arc::new(crate::subagents::SubagentTracker::default()),
+            subagents: Arc::new(crate::subagents::SubagentTracker::in_dir(paths.subagents_dir())),
+            checkpoints: Arc::new(crate::checkpoints::CheckpointStore::in_dir(paths.checkpoints_dir())),
             chat_models: Mutex::new(
                 std::fs::read_to_string(paths.chat_models())
                     .ok()
@@ -359,6 +369,19 @@ impl App {
 
     pub fn hub() -> Hub {
         Hub::new(secrets::hf_token())
+    }
+
+    /// Status of the local Apple Silicon MLX runtime (`vllm-mlx`, `mlx-lm`, or bundled sidecar).
+    pub fn mlx_runtime_status(&self) -> MlxRuntimeStatus {
+        mlx::runtime_status(&self.paths)
+    }
+
+    /// Installs `mlx-lm` into the app's isolated virtual environment and notifies listeners.
+    pub async fn install_mlx_runtime(&self) -> anyhow::Result<MlxRuntimeStatus> {
+        mlx::install_managed_runtime(&self.paths).await?;
+        let status = self.mlx_runtime_status();
+        self.bus.emit(AppEvent::Discovery);
+        Ok(status)
     }
 
     /// Whether to offer the setup guide: not finished or skipped, and not set up some other way
@@ -952,13 +975,33 @@ impl App {
         self.bus.emit(AppEvent::Status(self.status()));
     }
 
-    /// Loads `id` in its own llama-server beside the loaded models, if it fits, and points the
-    /// guard (and OpenCode) at it. Emits `AppEvent::Status` on every state change.
+    /// Loads `id` in its own model server (`llama-server` for GGUF, or `mlx_lm.server` / `vllm-mlx`
+    /// for MLX) beside the loaded models, if it fits, and points the guard (and OpenCode) at it.
+    /// Emits `AppEvent::Status` on every state change.
     pub async fn load_model(&self, id: &str) -> anyhow::Result<()> {
         let model = self.find_installed(id).with_context(|| format!("{id} is not installed"))?;
-        let binary = runtime::find_llama_server()
-            .context("llama-server was not found (install llama.cpp, or set SUPERVISER_LLAMA_SERVER)")?;
-        let entry = model.entry_path().context("model has no entry file")?;
+        let is_mlx = model.model.format.is_mlx();
+        let entry = model.entry_path().context("model has no entry path")?;
+        let llama_binary = if !is_mlx {
+            Some(
+                runtime::find_llama_server()
+                    .context("llama-server was not found (install llama.cpp, or set SUPERVISER_LLAMA_SERVER)")?,
+            )
+        } else {
+            None
+        };
+        let mlx_runtime = if is_mlx {
+            if !mlx::is_supported_platform() {
+                bail!("MLX models require a Mac with Apple Silicon.");
+            }
+            Some(
+                mlx::find_mlx_runtime(&self.paths).context(
+                    "MLX runtime is not installed yet — click Install MLX runtime in Settings → Models, or set SUPERVISER_MLX_SERVER",
+                )?,
+            )
+        } else {
+            None
+        };
         secrets::upstream_api_key(&self.paths)?;
         let load_id = self.next_load_id.fetch_add(1, Ordering::Relaxed);
         let file_key = Self::model_file_key(id);
@@ -991,15 +1034,23 @@ impl App {
             let (gpu_used, ram_used) = Self::used(&models, id);
             let hw = self.model_hardware();
             let spare_gpu = hw.model_budget.saturating_sub(gpu_used.saturating_add(fit.required));
-            let (speculative, draft_reserve) = runtime::detect_speculative(&entry, spare_gpu, spec_n_max);
+            let (speculative, draft_reserve) = if is_mlx {
+                (Speculative::None, 0)
+            } else {
+                runtime::detect_speculative(&entry, spare_gpu, spec_n_max)
+            };
             let model_memory = fit.required.saturating_add(draft_reserve);
-            let prompt_cache = model
-                .model
-                .prompt_cache(&fit, hw.ram_budget.saturating_sub(ram_used.saturating_add(draft_reserve)));
+            let prompt_cache = if is_mlx {
+                0
+            } else {
+                model
+                    .model
+                    .prompt_cache(&fit, hw.ram_budget.saturating_sub(ram_used.saturating_add(draft_reserve)))
+            };
             models.retain(|m| m.id != id);
             let state = LoadState::Loading {
                 progress: Some(0.03),
-                stage: Some("Starting llama-server…".into()),
+                stage: Some(if is_mlx { "Starting MLX server…" } else { "Starting llama-server…" }.into()),
             };
             models.insert(
                 0,
@@ -1007,6 +1058,7 @@ impl App {
                     id: id.to_string(),
                     name: model.model.name.clone(),
                     alias: model.alias.clone(),
+                    format: model.model.format,
                     state,
                     memory: model_memory,
                     speculative: speculative.label(),
@@ -1024,14 +1076,18 @@ impl App {
         };
         self.emit_status();
         tracing::info!(
-            "{}: {}k context, {} MiB for saved conversations, speculative: {}",
+            "{} ({}): {}k context, {} MiB for saved conversations, speculative: {}",
             model.alias,
+            model.model.format.label(),
             fit.context / 1024,
             prompt_cache >> 20,
             initial_speculative.label().as_deref().unwrap_or("off"),
         );
-        let log_file = self.paths.logs().join(format!("llama-server-{file_key}.log"));
-        let save_conversations = self.settings.lock().unwrap().save_conversations;
+        let log_file = self.paths.logs().join(format!(
+            "{}-{file_key}.log",
+            if is_mlx { "mlx-server" } else { "llama-server" }
+        ));
+        let save_conversations = !is_mlx && self.settings.lock().unwrap().save_conversations;
         let slot_dir = match save_conversations.then(|| self.conversations.prepare()) {
             Some(Ok(dir)) => Some(dir.to_path_buf()),
             Some(Err(e)) => {
@@ -1040,86 +1096,27 @@ impl App {
             }
             None => None,
         };
-        let started = async {
-            let mmproj_path = runtime::find_companion_mmproj(&entry);
-            if let Some(mmproj) = &mmproj_path {
-                tracing::info!("{}: using companion vision projector {}", model.alias, mmproj.display());
-            }
-            let mut config = ServerConfig {
-                binary,
-                model_path: entry.clone(),
-                mmproj_path,
-                alias: model.alias.clone(),
-                context: fit.context,
-                port: runtime::free_port()?,
-                api_key_file: self.paths.upstream_api_key(),
-                log_file: log_file.clone(),
-                prompt_cache,
-                decision: false,
-                sampling: curated.and_then(|m| m.sampling),
-                reasoning_budget: curated.and_then(|m| m.reasoning_budget),
-                speculative: initial_speculative,
-                kv: fit.kv,
-                slot_dir: slot_dir.clone(),
-            };
-            loop {
-                let mut server = LlamaServer::start(config.clone()).await?;
-                if let Some(pid) = server.pid() {
-                    self.loading_pids.lock().unwrap().insert(load_id, pid);
-                    self.remember_pid(&file_key, Some(pid));
-                }
-                match server
-                    .wait_ready_with_progress(LOAD_TIMEOUT, |p| {
-                        if let Some(m) = self
-                            .models
-                            .lock()
-                            .unwrap()
-                            .iter_mut()
-                            .find(|m| m.id == id && m.load_id == load_id)
-                        {
-                            m.state = LoadState::Loading {
-                                progress: Some(p.fraction),
-                                stage: Some(p.stage.clone()),
-                            };
-                        }
-                        self.bus.emit(AppEvent::LoadProgress {
-                            model: id.to_string(),
-                            name: model.model.name.clone(),
-                            progress: p.fraction,
-                            stage: p.stage,
-                        });
-                    })
-                    .await
-                {
-                    Ok(()) => {
-                        let active_spec = config.speculative.label();
-                        if let Some(m) = self
-                            .models
-                            .lock()
-                            .unwrap()
-                            .iter_mut()
-                            .find(|m| m.id == id && m.load_id == load_id)
-                        {
-                            m.speculative = active_spec.clone();
-                        }
-                        if let Some(spec) = active_spec {
-                            tracing::info!("{}: active speculative decoding: {spec}", model.alias);
-                        }
-                        break anyhow::Ok(server);
+        let started: anyhow::Result<ModelServer> = async {
+            if let Some(mlx_rt) = mlx_runtime {
+                let mut config = MlxServerConfig {
+                    runtime: mlx_rt,
+                    model_dir: entry.clone(),
+                    alias: model.alias.clone(),
+                    context: fit.context,
+                    port: runtime::free_port()?,
+                    api_key_file: self.paths.upstream_api_key(),
+                    log_file: log_file.clone(),
+                    sampling: curated.and_then(|m| m.sampling),
+                    kv: fit.kv,
+                };
+                loop {
+                    let mut server = MlxServer::start(config.clone()).await?;
+                    if let Some(pid) = server.pid() {
+                        self.loading_pids.lock().unwrap().insert(load_id, pid);
+                        self.remember_pid(&file_key, Some(pid));
                     }
-                    // Step down speculative decoding (`Draft+ngram` → `Draft` → `ngram` → `none`)
-                    // if llama.cpp rejects the current strategy while loading.
-                    Err(e) if !server.is_running() && config.speculative.downgrade().is_some() => {
-                        let next_spec = config.speculative.downgrade().unwrap();
-                        self.loading_pids.lock().unwrap().remove(&load_id);
-                        self.remember_pid(&file_key, None);
-                        tracing::warn!(
-                            "{}: {e:#}; retrying speculative decoding as {}",
-                            model.alias,
-                            next_spec.label().as_deref().unwrap_or("off")
-                        );
-                        if !matches!(next_spec, Speculative::Draft { model_path: Some(_), .. }) && draft_reserve > 0 {
-                            draft_reserve = 0;
+                    match server
+                        .wait_ready_with_progress(LOAD_TIMEOUT, |p| {
                             if let Some(m) = self
                                 .models
                                 .lock()
@@ -1127,65 +1124,202 @@ impl App {
                                 .iter_mut()
                                 .find(|m| m.id == id && m.load_id == load_id)
                             {
-                                m.memory = fit.required;
-                                m.ram = fit.required.saturating_add(prompt_cache);
+                                m.state = LoadState::Loading {
+                                    progress: Some(p.fraction),
+                                    stage: Some(p.stage.clone()),
+                                };
                             }
-                        }
-                        config.speculative = next_spec;
-                        config.port = runtime::free_port()?;
-                    }
-                    // If a companion vision projector prevented loading, retry without `--mmproj`.
-                    Err(e) if !server.is_running() && config.mmproj_path.is_some() => {
-                        self.loading_pids.lock().unwrap().remove(&load_id);
-                        self.remember_pid(&file_key, None);
-                        tracing::warn!("{}: {e:#}; retrying without companion vision projector", model.alias);
-                        config.mmproj_path = None;
-                        config.port = runtime::free_port()?;
-                    }
-                    // Nor one whose attention can't use an 8-bit cache: with a 16-bit one, if it fits.
-                    Err(e) if config.kv != KvType::F16 && !server.is_running() => {
-                        self.loading_pids.lock().unwrap().remove(&load_id);
-                        self.remember_pid(&file_key, None);
-                        let mut models = self.models.lock().unwrap();
-                        let Some(f16) = self.fit_beside_with(&models, &model.model, id, KvType::F16) else {
-                            break Err(e.context(format!(
-                                "{} needs a 16-bit context cache here, which doesn't fit beside the loaded models",
-                                model.model.name
-                            )));
-                        };
-                        tracing::warn!(
-                            "{}: {e:#}; loading it again with a 16-bit cache at {}k context",
-                            model.alias,
-                            f16.context / 1024
-                        );
-                        let (gpu_used, ram_used) = Self::used(&models, id);
-                        let hw = self.model_hardware();
-                        fit = f16;
-                        let spare_gpu = hw.model_budget.saturating_sub(gpu_used.saturating_add(fit.required));
-                        let (speculative, new_draft_reserve) =
-                            runtime::detect_speculative(&entry, spare_gpu, spec_n_max);
-                        draft_reserve = new_draft_reserve;
-                        let model_memory = fit.required.saturating_add(draft_reserve);
-                        prompt_cache = model
-                            .model
-                            .prompt_cache(&fit, hw.ram_budget.saturating_sub(ram_used.saturating_add(draft_reserve)));
-                        if let Some(m) = models.iter_mut().find(|m| m.id == id && m.load_id == load_id) {
-                            (m.memory, m.ram, m.speculative) = (
-                                model_memory,
-                                model_memory.saturating_add(prompt_cache),
-                                speculative.label(),
+                            self.bus.emit(AppEvent::LoadProgress {
+                                model: id.to_string(),
+                                name: model.model.name.clone(),
+                                progress: p.fraction,
+                                stage: p.stage,
+                            });
+                        })
+                        .await
+                    {
+                        Ok(()) => break anyhow::Ok(ModelServer::Mlx(server)),
+                        // Hybrid/mixed-cache MLX models may reject `--kv-bits 8`; fall back to 16-bit if it fits.
+                        Err(e) if config.kv != KvType::F16 && !server.is_running() => {
+                            self.loading_pids.lock().unwrap().remove(&load_id);
+                            self.remember_pid(&file_key, None);
+                            let mut models = self.models.lock().unwrap();
+                            let Some(f16) = self.fit_beside_with(&models, &model.model, id, KvType::F16) else {
+                                break Err(e.context(format!(
+                                    "{} needs a 16-bit context cache here, which doesn't fit beside the loaded models",
+                                    model.model.name
+                                )));
+                            };
+                            tracing::warn!(
+                                "{}: {e:#}; retrying MLX without quantized KV cache at {}k context",
+                                model.alias,
+                                f16.context / 1024
                             );
+                            fit = f16;
+                            if let Some(m) = models.iter_mut().find(|m| m.id == id && m.load_id == load_id) {
+                                (m.memory, m.ram) = (fit.required, fit.required);
+                            }
+                            drop(models);
+                            config.kv = fit.kv;
+                            config.context = fit.context;
+                            config.port = runtime::free_port()?;
                         }
-                        drop(models);
-                        (config.kv, config.context, config.prompt_cache, config.speculative) =
-                            (fit.kv, fit.context, prompt_cache, speculative);
-                        config.port = runtime::free_port()?;
+                        Err(e) => {
+                            self.loading_pids.lock().unwrap().remove(&load_id);
+                            self.remember_pid(&file_key, None);
+                            server.stop().await;
+                            break Err(e.context(format!("see {}", log_file.display())));
+                        }
                     }
-                    Err(e) => {
-                        self.loading_pids.lock().unwrap().remove(&load_id);
-                        self.remember_pid(&file_key, None);
-                        server.stop().await;
-                        break Err(e.context(format!("see {}", log_file.display())));
+                }
+            } else {
+                let binary = llama_binary.unwrap();
+                let mmproj_path = runtime::find_companion_mmproj(&entry);
+                if let Some(mmproj) = &mmproj_path {
+                    tracing::info!("{}: using companion vision projector {}", model.alias, mmproj.display());
+                }
+                let mut config = ServerConfig {
+                    binary,
+                    model_path: entry.clone(),
+                    mmproj_path,
+                    alias: model.alias.clone(),
+                    context: fit.context,
+                    port: runtime::free_port()?,
+                    api_key_file: self.paths.upstream_api_key(),
+                    log_file: log_file.clone(),
+                    prompt_cache,
+                    decision: false,
+                    sampling: curated.and_then(|m| m.sampling),
+                    reasoning_budget: curated.and_then(|m| m.reasoning_budget),
+                    speculative: initial_speculative,
+                    kv: fit.kv,
+                    slot_dir: slot_dir.clone(),
+                };
+                loop {
+                    let mut server = LlamaServer::start(config.clone()).await?;
+                    if let Some(pid) = server.pid() {
+                        self.loading_pids.lock().unwrap().insert(load_id, pid);
+                        self.remember_pid(&file_key, Some(pid));
+                    }
+                    match server
+                        .wait_ready_with_progress(LOAD_TIMEOUT, |p| {
+                            if let Some(m) = self
+                                .models
+                                .lock()
+                                .unwrap()
+                                .iter_mut()
+                                .find(|m| m.id == id && m.load_id == load_id)
+                            {
+                                m.state = LoadState::Loading {
+                                    progress: Some(p.fraction),
+                                    stage: Some(p.stage.clone()),
+                                };
+                            }
+                            self.bus.emit(AppEvent::LoadProgress {
+                                model: id.to_string(),
+                                name: model.model.name.clone(),
+                                progress: p.fraction,
+                                stage: p.stage,
+                            });
+                        })
+                        .await
+                    {
+                        Ok(()) => {
+                            let active_spec = config.speculative.label();
+                            if let Some(m) = self
+                                .models
+                                .lock()
+                                .unwrap()
+                                .iter_mut()
+                                .find(|m| m.id == id && m.load_id == load_id)
+                            {
+                                m.speculative = active_spec.clone();
+                            }
+                            if let Some(spec) = active_spec {
+                                tracing::info!("{}: active speculative decoding: {spec}", model.alias);
+                            }
+                            break anyhow::Ok(ModelServer::Llama(server));
+                        }
+                        // Step down speculative decoding (`Draft+ngram` → `Draft` → `ngram` → `none`)
+                        // if llama.cpp rejects the current strategy while loading.
+                        Err(e) if !server.is_running() && config.speculative.downgrade().is_some() => {
+                            let next_spec = config.speculative.downgrade().unwrap();
+                            self.loading_pids.lock().unwrap().remove(&load_id);
+                            self.remember_pid(&file_key, None);
+                            tracing::warn!(
+                                "{}: {e:#}; retrying speculative decoding as {}",
+                                model.alias,
+                                next_spec.label().as_deref().unwrap_or("off")
+                            );
+                            if !matches!(next_spec, Speculative::Draft { model_path: Some(_), .. }) && draft_reserve > 0 {
+                                draft_reserve = 0;
+                                if let Some(m) = self
+                                    .models
+                                    .lock()
+                                    .unwrap()
+                                    .iter_mut()
+                                    .find(|m| m.id == id && m.load_id == load_id)
+                                {
+                                    m.memory = fit.required;
+                                    m.ram = fit.required.saturating_add(prompt_cache);
+                                }
+                            }
+                            config.speculative = next_spec;
+                            config.port = runtime::free_port()?;
+                        }
+                        // If a companion vision projector prevented loading, retry without `--mmproj`.
+                        Err(e) if !server.is_running() && config.mmproj_path.is_some() => {
+                            self.loading_pids.lock().unwrap().remove(&load_id);
+                            self.remember_pid(&file_key, None);
+                            tracing::warn!("{}: {e:#}; retrying without companion vision projector", model.alias);
+                            config.mmproj_path = None;
+                            config.port = runtime::free_port()?;
+                        }
+                        // Nor one whose attention can't use an 8-bit cache: with a 16-bit one, if it fits.
+                        Err(e) if config.kv != KvType::F16 && !server.is_running() => {
+                            self.loading_pids.lock().unwrap().remove(&load_id);
+                            self.remember_pid(&file_key, None);
+                            let mut models = self.models.lock().unwrap();
+                            let Some(f16) = self.fit_beside_with(&models, &model.model, id, KvType::F16) else {
+                                break Err(e.context(format!(
+                                    "{} needs a 16-bit context cache here, which doesn't fit beside the loaded models",
+                                    model.model.name
+                                )));
+                            };
+                            tracing::warn!(
+                                "{}: {e:#}; loading it again with a 16-bit cache at {}k context",
+                                model.alias,
+                                f16.context / 1024
+                            );
+                            let (gpu_used, ram_used) = Self::used(&models, id);
+                            let hw = self.model_hardware();
+                            fit = f16;
+                            let spare_gpu = hw.model_budget.saturating_sub(gpu_used.saturating_add(fit.required));
+                            let (speculative, new_draft_reserve) =
+                                runtime::detect_speculative(&entry, spare_gpu, spec_n_max);
+                            draft_reserve = new_draft_reserve;
+                            let model_memory = fit.required.saturating_add(draft_reserve);
+                            prompt_cache = model
+                                .model
+                                .prompt_cache(&fit, hw.ram_budget.saturating_sub(ram_used.saturating_add(draft_reserve)));
+                            if let Some(m) = models.iter_mut().find(|m| m.id == id && m.load_id == load_id) {
+                                (m.memory, m.ram, m.speculative) = (
+                                    model_memory,
+                                    model_memory.saturating_add(prompt_cache),
+                                    speculative.label(),
+                                );
+                            }
+                            drop(models);
+                            (config.kv, config.context, config.prompt_cache, config.speculative) =
+                                (fit.kv, fit.context, prompt_cache, speculative);
+                            config.port = runtime::free_port()?;
+                        }
+                        Err(e) => {
+                            self.loading_pids.lock().unwrap().remove(&load_id);
+                            self.remember_pid(&file_key, None);
+                            server.stop().await;
+                            break Err(e.context(format!("see {}", log_file.display())));
+                        }
                     }
                 }
             }
@@ -1207,10 +1341,11 @@ impl App {
                     self.emit_status();
                     bail!("{} was unloaded while it loaded", model.model.name);
                 }
-                let key = slot_dir
-                    .as_ref()
+                let key = server
+                    .as_llama()
+                    .and(slot_dir.as_ref())
                     .and_then(|_| conversations::Key::of(&model.entry_path()?, fit.kv, fit.context));
-                if let Some(key) = &key {
+                if let (Some(llama), Some(key)) = (server.as_llama(), &key) {
                     let stage = "Restoring saved conversation…".to_string();
                     set_state(LoadState::Loading {
                         progress: Some(0.96),
@@ -1222,7 +1357,7 @@ impl App {
                         progress: 0.96,
                         stage,
                     });
-                    if let Some(tokens) = self.conversations.restore(&server, id, key).await {
+                    if let Some(tokens) = self.conversations.restore(llama, id, key).await {
                         tracing::info!("{}: picked up its last conversation ({tokens} tokens)", model.alias);
                     }
                 }
@@ -1299,25 +1434,26 @@ impl App {
         self.emit_status();
     }
 
-    /// Saves a model's conversation before it stops, if conversations are saved.
+    /// Saves a model's conversation before it stops, if conversations are saved (llama-server only).
     async fn save_conversation(&self, id: &str, running: &Running) {
+        let Some(llama) = running.server.as_llama() else { return };
         let Some(key) = &running.key else { return };
         if !self.settings.lock().unwrap().save_conversations {
             return;
         }
         match self
             .conversations
-            .save(&running.server, id, key, |tokens| running.model.saved_bytes(tokens, key.kv))
+            .save(llama, id, key, |tokens| running.model.saved_bytes(tokens, key.kv))
             .await
         {
             Ok(Some(saved)) => tracing::info!(
                 "{}: saved its conversation ({} tokens, {} MB)",
-                running.server.alias,
+                llama.alias,
                 saved.tokens,
                 saved.bytes / 1_000_000
             ),
             Ok(None) => {}
-            Err(e) => tracing::warn!("{}: saving its conversation: {e:#}", running.server.alias),
+            Err(e) => tracing::warn!("{}: saving its conversation: {e:#}", llama.alias),
         }
     }
 
@@ -1334,6 +1470,17 @@ impl App {
     /// Toggles sharing local file paths alongside dragged & dropped images.
     pub fn set_include_image_paths(&self, enabled: bool) -> anyhow::Result<()> {
         self.settings.lock().unwrap().include_image_paths = enabled;
+        self.save_settings()
+    }
+
+    /// Preferred code editor app name (`None` = auto-pick first installed editor).
+    pub fn default_editor(&self) -> Option<String> {
+        self.settings.lock().unwrap().default_editor.clone()
+    }
+
+    /// Sets and persists the default code editor for opening files from chat.
+    pub fn set_default_editor(&self, editor: Option<String>) -> anyhow::Result<()> {
+        self.settings.lock().unwrap().default_editor = editor.filter(|s| !s.trim().is_empty());
         self.save_settings()
     }
 
@@ -1354,22 +1501,30 @@ impl App {
     /// Points the guard at every loaded model's server, by alias; requests naming none of
     /// them go to the most recently loaded. Iterates LRU→MRU so a newer model wins alias collisions.
     pub async fn sync_upstreams(&self) {
-        let urls: HashMap<String, String> = self
+        let targets: HashMap<String, UpstreamTarget> = self
             .running
             .lock()
             .await
             .iter()
-            .map(|(id, r)| (id.clone(), r.server.base_url()))
+            .map(|(id, r)| {
+                (
+                    id.clone(),
+                    UpstreamTarget::with_model_override(
+                        r.server.base_url(),
+                        r.server.upstream_model_override().map(str::to_string),
+                    ),
+                )
+            })
             .collect();
         let models = self.models();
-        let by_alias: HashMap<String, String> = models
+        let by_alias: HashMap<String, UpstreamTarget> = models
             .iter()
             .rev()
-            .filter_map(|m| Some((m.alias.clone(), urls.get(&m.id)?.clone())))
+            .filter_map(|m| Some((m.alias.clone(), targets.get(&m.id)?.clone())))
             .collect();
-        let default = models.iter().find_map(|m| urls.get(&m.id).cloned());
+        let default = models.iter().find_map(|m| targets.get(&m.id).cloned());
         if let Some(guard) = self.guard.lock().unwrap().as_ref() {
-            guard.set_upstreams(by_alias, default);
+            guard.set_upstream_targets(by_alias, default);
         }
         self.sync_reasoning();
     }

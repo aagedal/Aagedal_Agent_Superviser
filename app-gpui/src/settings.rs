@@ -29,9 +29,10 @@ use gpui_kit::{
 };
 use superviser_backend::files;
 use superviser_backend::{AppEvent, DownloadEvent, JUDGE_DOWNLOAD, JudgeStatus, LoadState};
-use superviser_core::catalog::{Catalog, CatalogModel, Fit, Role};
-use superviser_core::hub::SearchHit;
+use superviser_core::catalog::{Catalog, CatalogModel, Fit, ModelFormat, Role};
+use superviser_core::hub::{SearchFormat, SearchHit};
 use superviser_core::installed::{self, Source};
+use superviser_core::mlx::{self, MlxRuntimeStatus};
 use superviser_core::project::{Approvals, Folder, Project, SUGGESTED_PROGRAMS, TOOL_GROUPS};
 use superviser_core::sandbox::{self, Isolation, Network};
 use superviser_core::{opencode, runtime, secrets};
@@ -95,8 +96,10 @@ pub struct SettingsWindow {
     search_input: Entity<InputState>,
     hf_token_input: Entity<InputState>,
     searching: bool,
+    search_format: SearchFormat,
     search_results: Vec<SearchHit>,
     search_error: Option<String>,
+    installing_mlx: bool,
     checking_hf: HashSet<String>,
     checked_hf: HashMap<String, Result<(CatalogModel, Option<Fit>), String>>,
     downloads: HashMap<String, (DownloadEvent, Instant)>,
@@ -205,8 +208,10 @@ impl SettingsWindow {
             search_input,
             hf_token_input,
             searching: false,
+            search_format: SearchFormat::All,
             search_results: Vec::new(),
             search_error: None,
+            installing_mlx: false,
             checking_hf: HashSet::new(),
             checked_hf: HashMap::new(),
             downloads,
@@ -404,7 +409,7 @@ impl SettingsWindow {
         self.search_error = None;
         cx.notify();
 
-        let rx = self.backend.search_hf(query);
+        let rx = self.backend.search_hf(query, self.search_format);
         cx.spawn(async move |this, cx| {
             let result = rx.await.unwrap_or_else(|_| Err("search cancelled".into()));
             let _ = this.update(cx, |this, cx| {
@@ -417,6 +422,34 @@ impl SettingsWindow {
                     }
                 }
                 cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn install_mlx_runtime(&mut self, cx: &mut Context<Self>) {
+        if self.installing_mlx {
+            return;
+        }
+        self.installing_mlx = true;
+        self.notice = None;
+        cx.notify();
+        let rx = self.backend.install_mlx_runtime();
+        cx.spawn(async move |this, cx| {
+            let result = rx.await.unwrap_or_else(|_| Err("install cancelled".into()));
+            let _ = this.update(cx, |this, cx| {
+                this.installing_mlx = false;
+                match result {
+                    Ok(MlxRuntimeStatus::Ready { label, source, .. }) => {
+                        this.set_notice(format!("MLX runtime ready ({label} via {source})."), false, cx);
+                    }
+                    Ok(_) => {
+                        this.set_notice("MLX runtime installation finished.", false, cx);
+                    }
+                    Err(e) => {
+                        this.set_notice(format!("MLX runtime install failed: {e}"), true, cx);
+                    }
+                }
             });
         })
         .detach();
@@ -1278,10 +1311,43 @@ impl SettingsWindow {
                                     .mt_3()
                                     .gap_2()
                                     .child(
-                                        div()
-                                            .text_sm()
-                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                            .child("Search Hugging Face (GGUF models)"),
+                                        h_flex()
+                                            .justify_between()
+                                            .items_center()
+                                            .gap_2()
+                                            .child(
+                                                div()
+                                                    .text_sm()
+                                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                    .child(if mlx::is_supported_platform() {
+                                                        "Search Hugging Face (GGUF & MLX models)"
+                                                    } else {
+                                                        "Search Hugging Face (GGUF models)"
+                                                    }),
+                                            )
+                                            .when(mlx::is_supported_platform(), |row| {
+                                                let fmt = self.search_format;
+                                                row.child(
+                                                    h_flex()
+                                                        .gap_1()
+                                                        .children([
+                                                            ("All", SearchFormat::All, "hf-fmt-all"),
+                                                            ("GGUF", SearchFormat::Gguf, "hf-fmt-gguf"),
+                                                            ("MLX", SearchFormat::Mlx, "hf-fmt-mlx"),
+                                                        ].into_iter().map(|(lbl, target, id)| {
+                                                            let btn = Button::new(id).xsmall().label(lbl);
+                                                            let btn = if fmt == target { btn.primary() } else { btn.ghost() };
+                                                            btn.on_click(cx.listener(move |this, _, _, cx| {
+                                                                this.search_format = target;
+                                                                if !this.search_input.read(cx).value().trim().is_empty() {
+                                                                    this.run_hf_search(cx);
+                                                                } else {
+                                                                    cx.notify();
+                                                                }
+                                                            }))
+                                                        })),
+                                                )
+                                            }),
                                     )
                                     .child(
                                         h_flex()
@@ -1337,6 +1403,11 @@ impl SettingsWindow {
                                                             .child(
                                                                 h_flex()
                                                                     .gap_1()
+                                                                    .child(if hit.format == ModelFormat::Mlx {
+                                                                        Tag::primary().small().child("MLX")
+                                                                    } else {
+                                                                        Tag::secondary().small().child("GGUF")
+                                                                    })
                                                                     .child(Tag::secondary().small().child(format!(
                                                                         "{} downloads",
                                                                         hit.downloads
@@ -1419,9 +1490,10 @@ impl SettingsWindow {
             })
             .when(self.model_filter == 1, |col| {
                 let discovery = self.backend.app.discovery.lock().unwrap();
-                let found_other = discovery.models.len();
-                let mlx_count = discovery.mlx.len();
+                let found_gguf = discovery.models.iter().filter(|m| !m.model.format.is_mlx()).count();
+                let found_mlx = discovery.models.iter().filter(|m| m.model.format.is_mlx()).count();
                 drop(discovery);
+                let mlx_status = self.backend.app.mlx_runtime_status();
                 let (use_other, save_convs) = {
                     let s = self.backend.app.settings.lock().unwrap();
                     (s.use_other_apps, s.save_conversations)
@@ -1439,7 +1511,7 @@ impl SettingsWindow {
                         div()
                             .text_sm()
                             .text_color(p.muted)
-                            .child("No local GGUF models found yet. Pick one from Suggested to download."),
+                            .child("No local GGUF or MLX models found yet. Pick one from Suggested or search Hugging Face to download."),
                     )
                 })
                 .children(installed.iter().enumerate().map(|(i, m)| {
@@ -1498,6 +1570,9 @@ impl SettingsWindow {
                                             h_flex()
                                                 .flex_wrap()
                                                 .gap_1()
+                                                .when(m.model.format.is_mlx(), |tags| {
+                                                    tags.child(Tag::primary().small().child("MLX"))
+                                                })
                                                 .child(Tag::secondary().small().child(format!(
                                                     "{} · {}",
                                                     m.model.quant.label,
@@ -1647,7 +1722,7 @@ impl SettingsWindow {
                                 .child(
                                     Checkbox::new("use-other-apps")
                                         .checked(use_other)
-                                        .label("Use models other apps already downloaded (LM Studio, Ollama, HF cache)")
+                                        .label("Use models other apps already downloaded (LM Studio, Ollama, oMLX, HF cache)")
                                         .on_click(cx.listener(|this, checked, _, cx| {
                                             this.backend.app.settings.lock().unwrap().use_other_apps = *checked;
                                             if let Err(e) = this.backend.app.save_settings() {
@@ -1668,9 +1743,85 @@ impl SettingsWindow {
                                 ),
                         )
                         .child(div().text_xs().text_color(p.muted).child(format!(
-                            "Found {found_other} usable GGUF models from other apps and {mlx_count} MLX models."
+                            "Found {found_gguf} usable GGUF models and {found_mlx} usable MLX models from other apps."
                         ))),
                 )
+                // Apple Silicon MLX runtime card
+                .when(mlx::is_supported_platform(), |box_| {
+                    let installing = self.installing_mlx;
+                    box_.child(
+                        v_flex()
+                            .p_3()
+                            .gap_2()
+                            .rounded(px(10.0))
+                            .bg(p.panel)
+                            .border_1()
+                            .border_color(p.line)
+                            .child(
+                                h_flex()
+                                    .justify_between()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        h_flex()
+                                            .gap_2()
+                                            .items_center()
+                                            .child(
+                                                div()
+                                                    .text_sm()
+                                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                    .child("Apple Silicon MLX runtime"),
+                                            )
+                                            .child(match &mlx_status {
+                                                MlxRuntimeStatus::Ready { label, source, .. } => {
+                                                    Tag::success()
+                                                        .small()
+                                                        .child(format!("Ready · {label} ({source})"))
+                                                }
+                                                MlxRuntimeStatus::NotInstalled { .. } => {
+                                                    Tag::secondary().small().child("Not installed")
+                                                }
+                                                MlxRuntimeStatus::UnsupportedPlatform => {
+                                                    Tag::secondary().small().child("Apple Silicon only")
+                                                }
+                                            }),
+                                    )
+                                    .when(matches!(mlx_status, MlxRuntimeStatus::NotInstalled { .. }), |row| {
+                                        row.child(
+                                            Button::new("install-mlx-runtime")
+                                                .primary()
+                                                .small()
+                                                .disabled(installing)
+                                                .label(if installing {
+                                                    "Installing mlx-lm…"
+                                                } else {
+                                                    "Install MLX runtime"
+                                                })
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.install_mlx_runtime(cx);
+                                                })),
+                                        )
+                                    }),
+                            )
+                            .child(div().text_xs().text_color(p.muted).child(match &mlx_status {
+                                MlxRuntimeStatus::Ready { label, source, .. } => format!(
+                                    "MLX models run offline on Apple Silicon unified memory via {label} ({source}). Set SUPERVISER_MLX_SERVER to override with a custom or native Swift sidecar."
+                                ),
+                                MlxRuntimeStatus::NotInstalled { has_uv, has_python } => {
+                                    if *has_uv {
+                                        "Installs Apple's mlx-lm into an isolated app-managed virtual environment using uv (system Python is untouched).".into()
+                                    } else if *has_python {
+                                        "Installs Apple's mlx-lm into an isolated app-managed virtual environment using python3.".into()
+                                    } else {
+                                        "Install uv (`brew install uv`) or Python 3, or point SUPERVISER_MLX_SERVER at an OpenAI-compatible MLX binary.".into()
+                                    }
+                                }
+                                MlxRuntimeStatus::UnsupportedPlatform => {
+                                    "MLX models require a Mac with Apple Silicon.".into()
+                                }
+                            })),
+                    )
+                })
                 // Saved conversations card
                 .child(
                     v_flex()
@@ -2292,6 +2443,77 @@ impl SettingsWindow {
                         }
                     })
             }))
+            .child({
+                let installed_editors = files::editors();
+                let configured = self.backend.app.default_editor();
+                let resolved = files::resolve_default_editor(configured.as_deref());
+                v_flex()
+                    .p_3()
+                    .gap_2()
+                    .rounded(px(10.0))
+                    .bg(p.panel)
+                    .border_1()
+                    .border_color(p.line)
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                            .child("Default code editor"),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(p.muted)
+                            .child("Used when opening highlighted files from chat or the Diff Review Drawer in a code editor."),
+                    )
+                    .child(
+                        h_flex()
+                            .flex_wrap()
+                            .gap_1p5()
+                            .child({
+                                let auto_label = match files::resolve_default_editor(None) {
+                                    Some(ed) => format!("Auto ({})", files::short_editor_label(ed)),
+                                    None => "Auto".into(),
+                                };
+                                let btn = Button::new("editor-auto").small().label(auto_label);
+                                let btn = if configured.is_none() { btn.primary() } else { btn.ghost() };
+                                btn.on_click(cx.listener(|this, _, _, cx| {
+                                    if let Err(e) = this.backend.app.set_default_editor(None) {
+                                        this.set_notice(format!("{e:#}"), true, cx);
+                                    } else {
+                                        cx.notify();
+                                    }
+                                }))
+                            })
+                            .children(installed_editors.iter().enumerate().map(|(i, &ed)| {
+                                let is_sel = configured.as_deref() == Some(ed);
+                                let ed_name = ed.to_string();
+                                let btn = Button::new(("editor-pick", i))
+                                    .small()
+                                    .label(files::short_editor_label(ed));
+                                let btn = if is_sel { btn.primary() } else { btn.ghost() };
+                                btn.on_click(cx.listener(move |this, _, _, cx| {
+                                    if let Err(e) = this
+                                        .backend
+                                        .app
+                                        .set_default_editor(Some(ed_name.clone()))
+                                    {
+                                        this.set_notice(format!("{e:#}"), true, cx);
+                                    } else {
+                                        cx.notify();
+                                    }
+                                }))
+                            })),
+                    )
+                    .when(resolved.is_none(), |card| {
+                        card.child(
+                            div()
+                                .text_xs()
+                                .text_color(p.muted)
+                                .child("No supported code editors detected in /Applications."),
+                        )
+                    })
+            })
     }
 
     fn render_safety_tab(&self, cx: &mut Context<Self>) -> impl IntoElement {
