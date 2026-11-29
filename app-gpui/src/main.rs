@@ -11,6 +11,7 @@
 
 mod backend;
 mod chat;
+mod learn;
 mod main_window;
 mod settings;
 mod setup;
@@ -26,9 +27,35 @@ use crate::backend::Backend;
 use crate::theme::apply_theme;
 use crate::tray::{TrayAction, TrayController};
 use crate::windows::{
-    AppGlobals, choose_project_folder, on_window_closed, open_chat, open_settings, open_setup,
-    set_app_display_name, set_app_icon, switch_mode, toggle_settings_overlay,
+    AppGlobals, choose_project_folder, on_window_closed, open_chat, open_chat_now, open_settings,
+    open_setup, set_app_display_name, set_app_icon, switch_mode, toggle_settings_overlay,
 };
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LaunchAction {
+    Setup,
+    Chat,
+    TrayOnly,
+}
+
+/// Decides what window (if any) to open on app startup:
+/// - `--tray-only` always starts in the menu bar.
+/// - First launch / incomplete setup opens the Welcome / Setup wizard (which then opens
+///   Chat in Chat mode or Server Settings in Server mode).
+/// - Subsequent launches in Chat mode always open the Chat window.
+/// - Subsequent launches in Server mode default to the menu bar tray icon only.
+fn launch_action(tray_only: bool, needs_setup: bool, mode: AppMode) -> LaunchAction {
+    if tray_only {
+        LaunchAction::TrayOnly
+    } else if needs_setup {
+        LaunchAction::Setup
+    } else {
+        match mode {
+            AppMode::Chat => LaunchAction::Chat,
+            AppMode::Server => LaunchAction::TrayOnly,
+        }
+    }
+}
 
 gpui_kit::actions!(
     superviser,
@@ -182,10 +209,26 @@ fn main() {
         });
     }
 
-    gpui_kit::application()
+    let app = gpui_kit::application()
         .with_assets(gpui_kit::assets::AllAssets)
-        .with_quit_mode(QuitMode::Explicit)
-        .run(move |cx| {
+        .with_quit_mode(QuitMode::Explicit);
+    // Reopening the app (e.g. clicking the app icon from Spotlight/Finder/Dock) brings up
+    // the primary window for the active mode.
+    app.on_reopen(|cx| {
+        if !cx.has_global::<AppGlobals>() {
+            return;
+        }
+        let app = cx.global::<AppGlobals>().backend.app.clone();
+        if app.needs_setup() {
+            open_setup(cx);
+        } else {
+            match app.mode() {
+                AppMode::Chat => open_chat(None, cx),
+                AppMode::Server => open_settings(None, cx),
+            }
+        }
+    });
+    app.run(move |cx| {
             set_app_display_name();
             gpui_kit::init(cx);
             set_app_icon();
@@ -270,9 +313,11 @@ fn main() {
 
             apply_app_menus(backend.app.mode(), cx);
 
-            // Only start as menu-bar accessory when launched with `--tray-only`;
-            // otherwise stay Regular from the start so the Dock tile isn't torn down and recreated.
-            if tray_only {
+            let startup = launch_action(tray_only, backend.app.needs_setup(), backend.app.mode());
+            // Start as menu-bar accessory when launching tray-only (explicit `--tray-only` or
+            // sequential launches in Server mode); otherwise stay Regular so the Dock tile
+            // isn't torn down and recreated.
+            if startup == LaunchAction::TrayOnly {
                 cx.set_activation_policy(ActivationPolicy::Accessory);
             }
 
@@ -390,15 +435,31 @@ fn main() {
                 .detach();
             }
 
-            if !tray_only {
-                if backend.app.needs_setup() {
-                    open_setup(cx);
-                } else {
-                    match backend.app.mode() {
-                        AppMode::Chat => open_chat(None, cx),
-                        AppMode::Server => open_settings(None, cx),
-                    }
-                }
+            match startup {
+                LaunchAction::Setup => open_setup(cx),
+                LaunchAction::Chat => open_chat_now(None, cx),
+                LaunchAction::TrayOnly => {}
             }
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn startup_action_respects_first_launch_and_mode() {
+        // First launch always opens setup regardless of mode (unless --tray-only).
+        assert_eq!(launch_action(false, true, AppMode::Chat), LaunchAction::Setup);
+        assert_eq!(launch_action(false, true, AppMode::Server), LaunchAction::Setup);
+
+        // Sequential launches: Chat always opens the chat window; Server defaults to tray only.
+        assert_eq!(launch_action(false, false, AppMode::Chat), LaunchAction::Chat);
+        assert_eq!(launch_action(false, false, AppMode::Server), LaunchAction::TrayOnly);
+
+        // Explicit --tray-only overrides everything.
+        assert_eq!(launch_action(true, true, AppMode::Chat), LaunchAction::TrayOnly);
+        assert_eq!(launch_action(true, false, AppMode::Chat), LaunchAction::TrayOnly);
+        assert_eq!(launch_action(true, false, AppMode::Server), LaunchAction::TrayOnly);
+    }
 }

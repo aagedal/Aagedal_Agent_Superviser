@@ -5,7 +5,9 @@
 //! judge of suspicious calls.
 
 use std::collections::HashMap;
+use std::future::Future;
 use std::net::SocketAddr;
+use std::pin::Pin;
 use std::sync::{Arc, RwLock};
 
 use axum::body::{Body, Bytes};
@@ -55,10 +57,20 @@ pub struct ProxyOptions {
     /// dropped once the response has been sent in full (the app keeps the Mac awake and tracks
     /// per-model activity with it).
     pub on_model_call: Option<CallHook>,
+    /// Optional on-demand model loader invoked when a request names a model that isn't currently
+    /// loaded (or when no model is loaded at all). Returns the loaded [`UpstreamTarget`].
+    pub on_load_model: Option<LoadModelHook>,
 }
 
 /// See [`ProxyOptions::on_model_call`].
 pub type CallHook = Arc<dyn Fn(Option<&str>) -> Box<dyn Send> + Send + Sync>;
+
+/// See [`ProxyOptions::on_load_model`].
+pub type LoadModelHook = Arc<
+    dyn Fn(Option<String>) -> Pin<Box<dyn Future<Output = Result<UpstreamTarget, String>> + Send>>
+        + Send
+        + Sync,
+>;
 
 /// One upstream model server target behind the guard.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -110,6 +122,9 @@ struct AppState {
     options: ProxyOptions,
     api_key: RwLock<Option<String>>,
     upstreams: RwLock<Upstreams>,
+    /// All compatible installed model aliases advertised on `/v1/models` (including unloaded ones
+    /// that can be loaded on demand).
+    available_models: RwLock<Vec<String>>,
     reasoning: RwLock<ReasoningDefaults>,
     judge: RwLock<Option<Judge>>,
     /// Rules of the projects served at `/projects/<id>/`, by id.
@@ -160,6 +175,7 @@ impl GuardServer {
             options,
             api_key,
             upstreams: RwLock::new(Upstreams::default()),
+            available_models: RwLock::new(Vec::new()),
             reasoning: RwLock::new(ReasoningDefaults::default()),
             judge,
             projects: RwLock::new(HashMap::new()),
@@ -212,6 +228,12 @@ impl GuardServer {
             by_model: by_model.into_iter().map(|(m, u)| (m, trim(u))).collect(),
             default: default.map(trim),
         };
+    }
+
+    /// Sets the list of all available (compatible installed) model aliases advertised on
+    /// `GET /v1/models`, including models that can be loaded on demand when requested.
+    pub fn set_available_models(&self, models: Vec<String>) {
+        *self.state.available_models.write().unwrap() = models;
     }
 
     /// Sets per-model `reasoning_effort` defaults (`"none"`, `"low"`, `"medium"`, `"high"`),
@@ -310,13 +332,25 @@ async fn forward_inner(state: &Arc<AppState>, request: Request) -> Response {
         },
         None => (None, path_and_query.to_string()),
     };
-    // Every loaded model, not just one server's (and normalize aliases for servers like MLX
-    // that otherwise advertise raw filesystem paths).
+    // Advertise every available (or loaded) model on `/v1/models` so harnesses can discover and
+    // request any installed model on demand (and normalize aliases for servers like MLX).
     if parts.method == Method::GET && path_and_query.split('?').next().is_some_and(|p| p.ends_with("/v1/models") || p == "/models") {
+        let available = state.available_models.read().unwrap().clone();
         let upstreams = state.upstreams.read().unwrap();
-        if upstreams.by_model.len() > 1 || upstreams.by_model.values().any(|t| t.model_override.is_some()) {
-            let mut names: Vec<&String> = upstreams.by_model.keys().collect();
-            names.sort();
+        if !available.is_empty() || upstreams.by_model.len() > 1 || upstreams.by_model.values().any(|t| t.model_override.is_some()) {
+            let mut names: Vec<String> = Vec::new();
+            for id in available {
+                if !names.contains(&id) {
+                    names.push(id);
+                }
+            }
+            let mut loaded_keys: Vec<String> = upstreams.by_model.keys().cloned().collect();
+            loaded_keys.sort();
+            for id in loaded_keys {
+                if !names.contains(&id) {
+                    names.push(id);
+                }
+            }
             let data: Vec<Value> = names.into_iter().map(|id| json!({ "id": id, "object": "model", "owned_by": "agent-superviser" })).collect();
             return (StatusCode::OK, [(header::CONTENT_TYPE, "application/json")], json!({ "object": "list", "data": data }).to_string()).into_response();
         }
@@ -353,7 +387,23 @@ async fn forward_inner(state: &Arc<AppState>, request: Request) -> Response {
         return error(StatusCode::BAD_REQUEST, "request body must be a valid JSON object");
     }
     let model = request_json.as_ref().and_then(|r| r.get("model")).and_then(Value::as_str).map(str::to_string);
-    let Some(upstream) = state.upstreams.read().unwrap().pick(model.as_deref()) else {
+    let exact_hit = {
+        let upstreams = state.upstreams.read().unwrap();
+        match model.as_deref() {
+            Some(m) => upstreams.by_model.get(m).cloned(),
+            None => upstreams.default.clone(),
+        }
+    };
+    let upstream = if let Some(target) = exact_hit {
+        target
+    } else if let Some(loader) = state.options.on_load_model.clone() {
+        match loader(model.clone()).await {
+            Ok(target) => target,
+            Err(msg) => return error(StatusCode::SERVICE_UNAVAILABLE, &msg),
+        }
+    } else if let Some(target) = state.upstreams.read().unwrap().pick(model.as_deref()) {
+        target
+    } else {
         return error(StatusCode::SERVICE_UNAVAILABLE, "no model is loaded; load one from the Agent Superviser menu");
     };
     let reasoning_level = state.reasoning.read().unwrap().pick(model.as_deref());
@@ -524,6 +574,7 @@ mod tests {
             cors_origins: vec!["tauri://localhost".into()],
             judge: None,
             on_model_call: None,
+            on_load_model: None,
         };
         let server = GuardServer::start(listener, Config::default(), options).await.unwrap();
         server.set_upstream(upstream);
@@ -816,5 +867,69 @@ mod tests {
             .unwrap();
         let seen: Value = serde_json::from_str(r["choices"][0]["message"]["content"].as_str().unwrap()).unwrap();
         assert_eq!(seen["model"], "default_model");
+    }
+
+    #[tokio::test]
+    async fn advertises_available_models_and_loads_unloaded_model_on_demand() {
+        let on_demand_upstream = fake_upstream(
+            r#"{"choices":[{"message":{"content":"loaded-on-demand"},"finish_reason":"stop"}]}"#,
+            "application/json",
+        )
+        .await;
+        let requested_log = Arc::new(std::sync::Mutex::new(Vec::<Option<String>>::new()));
+        let log_for_hook = requested_log.clone();
+        let upstream_for_hook = on_demand_upstream.clone();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let options = ProxyOptions {
+            api_key: Some("client-key".into()),
+            upstream_api_key: Some("upstream-key".into()),
+            cors_origins: vec![],
+            judge: None,
+            on_model_call: None,
+            on_load_model: Some(Arc::new(move |requested| {
+                let log = log_for_hook.clone();
+                let url = upstream_for_hook.clone();
+                Box::pin(async move {
+                    log.lock().unwrap().push(requested);
+                    Ok(UpstreamTarget::new(url))
+                })
+            })),
+        };
+        let server = GuardServer::start(listener, Config::default(), options).await.unwrap();
+        server.set_available_models(vec!["qwen3-27b".into(), "gemma-4b".into()]);
+        let client = reqwest::Client::new();
+
+        // /v1/models lists all available models even when none are loaded yet.
+        let models: Value = client
+            .get(format!("http://{}/v1/models", server.addr))
+            .bearer_auth("client-key")
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let ids: Vec<&str> = models["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, ["qwen3-27b", "gemma-4b"]);
+
+        // Requesting an unloaded model invokes the on-demand loader and forwards to it.
+        let reply: Value = client
+            .post(format!("http://{}/v1/chat/completions", server.addr))
+            .bearer_auth("client-key")
+            .json(&json!({ "model": "gemma-4b", "messages": [{"role": "user", "content": "hi"}] }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(reply["choices"][0]["message"]["content"], "loaded-on-demand");
+        assert_eq!(requested_log.lock().unwrap().as_slice(), &[Some("gemma-4b".to_string())]);
     }
 }

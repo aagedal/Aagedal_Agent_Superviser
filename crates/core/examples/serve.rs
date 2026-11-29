@@ -51,6 +51,7 @@ async fn main() -> anyhow::Result<()> {
         cors_origins: vec![],
         judge: None,
         on_model_call: None,
+        on_load_model: None,
     };
     let guard = GuardServer::start(tokio::net::TcpListener::bind(("127.0.0.1", port)).await?, config, options).await?;
     guard.set_upstream(Some(server.base_url()));

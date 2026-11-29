@@ -41,6 +41,14 @@ pub(super) struct UsageTelemetry {
     pub(super) cached: u64,
     pub(super) cache_write: u64,
     pub(super) estimated: bool,
+    /// Prompt token count from the most recent non-estimated server response (for accurate KV hit rate).
+    pub(super) last_real_prompt: u64,
+    /// Cumulative prompt tokens across real server responses in this chat session.
+    pub(super) session_prompt: u64,
+    /// Cumulative KV-cached prompt tokens across real server responses in this chat session.
+    pub(super) session_cached: u64,
+    /// Number of real server responses observed in this chat session.
+    pub(super) session_turns: u32,
 }
 
 #[derive(Clone)]
@@ -55,6 +63,9 @@ pub(super) struct ContextBreakdown {
     pub(super) prompt_tokens: u64,
     pub(super) cached_tokens: u64,
     pub(super) cache_write_tokens: u64,
+    pub(super) session_prompt_tokens: u64,
+    pub(super) session_cached_tokens: u64,
+    pub(super) session_turns: u32,
     pub(super) estimated: bool,
 }
 

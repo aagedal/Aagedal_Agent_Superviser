@@ -76,8 +76,8 @@ pub fn switch_mode(mode: AppMode, open_primary: bool, cx: &mut App) {
 
         if open_primary {
             match mode {
-                AppMode::Chat => open_chat(None, cx),
-                AppMode::Server => open_settings(Some(server_tab), cx),
+                AppMode::Chat => open_chat_now(None, cx),
+                AppMode::Server => open_settings_now(Some(server_tab), cx),
             }
         }
     });
@@ -320,6 +320,8 @@ fn spawn_main_window(
     }) {
         Ok((handle, entity)) => {
             cx.global_mut::<AppGlobals>().main_window = Some((handle, entity.clone()));
+            let _ = handle.update(cx, |_, window, _| window.activate_window());
+            activate_regular(cx);
             Some((handle, entity))
         }
         Err(e) => {
@@ -329,48 +331,94 @@ fn spawn_main_window(
     }
 }
 
+fn close_setup_window_now(cx: &mut App) {
+    if let Some((setup_handle, _)) = cx.global::<AppGlobals>().setup.clone() {
+        let _ = setup_handle.update(cx, |_, window, _| window.remove_window());
+    }
+}
+
+fn refocus_main_window_now(cx: &mut App) {
+    if let Some((handle, _)) = cx.global::<AppGlobals>().main_window.clone() {
+        let _ = handle.update(cx, |_, window, _| window.activate_window());
+    }
+    activate_regular(cx);
+}
+
+pub fn open_chat_now(project_id: Option<String>, cx: &mut App) {
+    if cx.global::<AppGlobals>().backend.app.mode() != AppMode::Chat {
+        return;
+    }
+    activate_regular(cx);
+    if let Some((handle, entity)) = cx.global::<AppGlobals>().main_window.clone() {
+        let ok = handle.update(cx, |_, window, cx| {
+            entity.update(cx, |view, cx| {
+                view.open_chat_view(project_id.clone(), window, cx)
+            });
+            window.activate_window();
+        });
+        if ok.is_ok() {
+            activate_regular(cx);
+            return;
+        }
+    }
+    spawn_main_window(project_id, false, SettingsTab::Models, cx);
+}
+
+pub fn open_settings_now(initial_tab: Option<SettingsTab>, cx: &mut App) {
+    activate_regular(cx);
+    if let Some((handle, entity)) = cx.global::<AppGlobals>().main_window.clone() {
+        let ok = handle.update(cx, |_, window, cx| {
+            entity.update(cx, |view, cx| {
+                view.open_settings_view(initial_tab, window, cx)
+            });
+            window.activate_window();
+        });
+        if ok.is_ok() {
+            activate_regular(cx);
+            return;
+        }
+    }
+    let mode = cx.global::<AppGlobals>().backend.app.mode();
+    spawn_main_window(
+        None,
+        mode == AppMode::Chat,
+        initial_tab.unwrap_or(SettingsTab::Models),
+        cx,
+    );
+}
+
 pub fn open_chat(project_id: Option<String>, cx: &mut App) {
     if cx.global::<AppGlobals>().backend.app.mode() != AppMode::Chat {
         return;
     }
     cx.defer(move |cx| {
-        activate_regular(cx);
-        if let Some((handle, entity)) = cx.global::<AppGlobals>().main_window.clone() {
-            let ok = handle.update(cx, |_, window, cx| {
-                entity.update(cx, |view, cx| {
-                    view.open_chat_view(project_id.clone(), window, cx)
-                });
-                window.activate_window();
-            });
-            if ok.is_ok() {
-                return;
-            }
-        }
-        spawn_main_window(project_id, false, SettingsTab::Models, cx);
+        open_chat_now(project_id, cx);
     });
 }
 
 pub fn open_settings(initial_tab: Option<SettingsTab>, cx: &mut App) {
     cx.defer(move |cx| {
-        activate_regular(cx);
-        if let Some((handle, entity)) = cx.global::<AppGlobals>().main_window.clone() {
-            let ok = handle.update(cx, |_, window, cx| {
-                entity.update(cx, |view, cx| {
-                    view.open_settings_view(initial_tab, window, cx)
-                });
-                window.activate_window();
-            });
-            if ok.is_ok() {
-                return;
-            }
-        }
-        let mode = cx.global::<AppGlobals>().backend.app.mode();
-        spawn_main_window(
-            None,
-            mode == AppMode::Chat,
-            initial_tab.unwrap_or(SettingsTab::Models),
-            cx,
-        );
+        open_settings_now(initial_tab, cx);
+    });
+}
+
+/// Opens the Chat window first and then closes the Setup window so the app never drops
+/// to `ActivationPolicy::Accessory` during the handoff.
+pub fn open_chat_and_close_setup(project_id: Option<String>, cx: &mut App) {
+    cx.defer(move |cx| {
+        open_chat_now(project_id, cx);
+        close_setup_window_now(cx);
+        refocus_main_window_now(cx);
+    });
+}
+
+/// Opens the Settings / Server window first and then closes the Setup window so the app
+/// never drops to `ActivationPolicy::Accessory` during the handoff.
+pub fn open_settings_and_close_setup(initial_tab: Option<SettingsTab>, cx: &mut App) {
+    cx.defer(move |cx| {
+        open_settings_now(initial_tab, cx);
+        close_setup_window_now(cx);
+        refocus_main_window_now(cx);
     });
 }
 

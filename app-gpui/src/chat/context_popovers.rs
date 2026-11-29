@@ -145,7 +145,16 @@ impl ChatWindow {
             }
         }
 
-        let (used, prompt_tokens, cached_tokens, cache_write_tokens, estimated) = match self.usage {
+        let (
+            used,
+            prompt_tokens,
+            cached_tokens,
+            cache_write_tokens,
+            session_prompt_tokens,
+            session_cached_tokens,
+            session_turns,
+            estimated,
+        ) = match self.usage {
             Some(u) => {
                 // Account for system prompt, tool schemas, and server tokenization overhead
                 // under Text input so the breakdown aligns with the real reported context fill.
@@ -159,12 +168,29 @@ impl ChatWindow {
                     let headroom = u.used.saturating_sub(output_tokens.saturating_add(input_tokens));
                     image_tokens = image_tokens.min(headroom.max(u.used.saturating_sub(output_tokens)));
                 }
-                (u.used, u.prompt, u.cached, u.cache_write, u.estimated)
+                let kv_prompt = if !u.estimated && u.prompt > 0 {
+                    u.prompt
+                } else {
+                    u.last_real_prompt
+                };
+                (
+                    u.used,
+                    kv_prompt,
+                    u.cached,
+                    u.cache_write,
+                    u.session_prompt,
+                    u.session_cached,
+                    u.session_turns,
+                    u.estimated,
+                )
             }
             None => (
                 input_tokens
                     .saturating_add(image_tokens)
                     .saturating_add(output_tokens),
+                0,
+                0,
+                0,
                 0,
                 0,
                 0,
@@ -183,6 +209,9 @@ impl ChatWindow {
             prompt_tokens,
             cached_tokens,
             cache_write_tokens,
+            session_prompt_tokens,
+            session_cached_tokens,
+            session_turns,
             estimated,
         })
     }
@@ -199,7 +228,7 @@ impl ChatWindow {
         let pct = ratio * 100.0;
         let ring_color = context_ring_color(ratio, is_dark);
         let remaining = bd.size.saturating_sub(bd.used);
-        let cache_hit_pct = if bd.cached_tokens > 0 && bd.prompt_tokens > 0 {
+        let cache_hit_pct = if bd.prompt_tokens > 0 {
             Some(((bd.cached_tokens as f64 / bd.prompt_tokens as f64) * 100.0).clamp(0.0, 100.0))
         } else {
             None
@@ -274,6 +303,9 @@ impl ChatWindow {
         let cached_tokens = bd.cached_tokens;
         let cache_write_tokens = bd.cache_write_tokens;
         let prompt_tokens = bd.prompt_tokens;
+        let session_prompt_tokens = bd.session_prompt_tokens;
+        let session_cached_tokens = bd.session_cached_tokens;
+        let session_turns = bd.session_turns;
         let estimated = bd.estimated;
         let can_compact = self.engine == ChatEngine::Builtin
             && self.active_session.is_some()
@@ -296,6 +328,9 @@ impl ChatWindow {
                         this.show_context_popover = open;
                         if open {
                             this.show_model_popover = false;
+                        } else {
+                            this.show_kv_cache_explainer = false;
+                            this.show_tokens_explainer = false;
                         }
                         cx.notify();
                     });
@@ -313,9 +348,74 @@ impl ChatWindow {
             .content(move |state, _window, cx| {
                 let pop_state = cx.entity().downgrade();
                 let view_for_compact = view.clone();
+                let view_for_kv = view.clone();
+                let view_for_tok = view.clone();
+                let pop_for_kv = pop_state.clone();
+                let pop_for_tok = pop_state.clone();
+                let (show_kv_explainer, show_tokens_explainer) = view
+                    .upgrade()
+                    .map(|v| {
+                        let r = v.read(cx);
+                        (r.show_kv_cache_explainer, r.show_tokens_explainer)
+                    })
+                    .unwrap_or((false, false));
                 let _ = state;
+
+                let kv_ratio = if prompt_tokens > 0 {
+                    (cached_tokens as f64 / prompt_tokens as f64).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                let kv_pct = kv_ratio * 100.0;
+                let (kv_badge, kv_color) = if prompt_tokens > 0 {
+                    if cached_tokens == 0 {
+                        ("0% hit (cold)".to_string(), p.muted)
+                    } else if kv_pct >= 50.0 {
+                        (format!("{kv_pct:.0}% hit"), p.good)
+                    } else {
+                        (format!("{kv_pct:.0}% hit"), p.warn)
+                    }
+                } else if cached_tokens > 0 {
+                    (format!("{} cached", format_tokens(cached_tokens)), p.good)
+                } else if cache_write_tokens > 0 {
+                    (format!("{} written", format_tokens(cache_write_tokens)), p.accent)
+                } else {
+                    ("No turns yet".to_string(), p.muted)
+                };
+                let kv_detail = if prompt_tokens > 0 {
+                    let fresh = prompt_tokens.saturating_sub(cached_tokens);
+                    let mut s = format!(
+                        "{} reused · {} new of {} prompt tok",
+                        format_tokens(cached_tokens),
+                        format_tokens(fresh),
+                        format_tokens(prompt_tokens),
+                    );
+                    if cache_write_tokens > 0 {
+                        s.push_str(&format!(" · {} written", format_tokens(cache_write_tokens)));
+                    }
+                    s
+                } else if cached_tokens > 0 {
+                    format!("{} cached prompt tokens reused", format_tokens(cached_tokens))
+                } else if cache_write_tokens > 0 {
+                    format!("{} tokens written to prompt cache", format_tokens(cache_write_tokens))
+                } else {
+                    "Send a message to measure KV-cache reuse.".to_string()
+                };
+                let session_avg_line = if session_turns >= 2 && session_prompt_tokens > 0 {
+                    let avg = ((session_cached_tokens as f64 / session_prompt_tokens as f64)
+                        * 100.0)
+                        .clamp(0.0, 100.0);
+                    Some(format!(
+                        "Session avg: {avg:.0}% hit across {session_turns} requests ({} / {} tok)",
+                        format_tokens(session_cached_tokens),
+                        format_tokens(session_prompt_tokens),
+                    ))
+                } else {
+                    None
+                };
+
                 v_flex()
-                    .w(px(340.0))
+                    .w(px(348.0))
                     .gap_3()
                     .child(
                         v_flex()
@@ -378,47 +478,115 @@ impl ChatWindow {
                                             .bg(ring_color),
                                     ),
                             )
-                            .when(cached_tokens > 0 || cache_write_tokens > 0, |col| {
-                                let detail = if cached_tokens > 0 && prompt_tokens > 0 {
-                                    let hit = ((cached_tokens as f64 / prompt_tokens as f64)
-                                        * 100.0)
-                                        .clamp(0.0, 100.0);
-                                    format!(
-                                        "{:.0}% KV cache hit · {} / {} prompt tok reused",
-                                        hit,
-                                        format_tokens(cached_tokens),
-                                        format_tokens(prompt_tokens),
+                            .child(
+                                v_flex()
+                                    .mt_1()
+                                    .p_2()
+                                    .gap_1p5()
+                                    .rounded(px(7.0))
+                                    .bg(p.chip.opacity(0.65))
+                                    .border_1()
+                                    .border_color(if show_kv_explainer {
+                                        p.accent.opacity(0.45)
+                                    } else {
+                                        p.line
+                                    })
+                                    .child(
+                                        h_flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap_2()
+                                            .child(
+                                                h_flex()
+                                                    .id("ctx-kv-cache-learn")
+                                                    .cursor_pointer()
+                                                    .items_center()
+                                                    .gap_1p5()
+                                                    .rounded(px(4.0))
+                                                    .px(px(2.0))
+                                                    .hover(|d| d.bg(p.chip))
+                                                    .on_click(move |_, _, cx| {
+                                                        if let Some(v) = view_for_kv.upgrade() {
+                                                            v.update(cx, |this, cx| {
+                                                                this.show_kv_cache_explainer =
+                                                                    !this.show_kv_cache_explainer;
+                                                                cx.notify();
+                                                            });
+                                                        }
+                                                        if let Some(pop) = pop_for_kv.upgrade() {
+                                                            pop.update(cx, |_, cx| cx.notify());
+                                                        }
+                                                    })
+                                                    .child(
+                                                        div()
+                                                            .border_b_1()
+                                                            .border_dashed()
+                                                            .border_color(p.accent.opacity(0.75))
+                                                            .text_xs()
+                                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                            .text_color(p.accent)
+                                                            .child("KV cache"),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(10.0))
+                                                            .text_color(p.muted)
+                                                            .child(if show_kv_explainer {
+                                                                "Hide info"
+                                                            } else {
+                                                                "What is this?"
+                                                            }),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .px_1p5()
+                                                    .py(px(1.0))
+                                                    .rounded(px(4.0))
+                                                    .bg(kv_color.opacity(0.16))
+                                                    .text_xs()
+                                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                    .text_color(kv_color)
+                                                    .child(kv_badge),
+                                            ),
                                     )
-                                } else if cached_tokens > 0 {
-                                    format!(
-                                        "{} cached prompt tokens reused",
-                                        format_tokens(cached_tokens)
-                                    )
-                                } else {
-                                    format!(
-                                        "{} tokens written to prompt cache",
-                                        format_tokens(cache_write_tokens)
-                                    )
-                                };
-                                col.child(
-                                    h_flex()
-                                        .mt_1()
-                                        .px_2()
-                                        .py(px(4.0))
-                                        .rounded(px(5.0))
-                                        .bg(p.good.opacity(0.12))
-                                        .items_center()
-                                        .justify_between()
-                                        .gap_2()
-                                        .child(
+                                    .when(prompt_tokens > 0, |card| {
+                                        card.child(
                                             div()
-                                                .text_xs()
-                                                .font_weight(gpui_kit::FontWeight::MEDIUM)
-                                                .text_color(p.good)
-                                                .child(detail),
-                                        ),
-                                )
-                            }),
+                                                .w_full()
+                                                .h(px(4.0))
+                                                .rounded_full()
+                                                .bg(p.bg)
+                                                .overflow_hidden()
+                                                .child(
+                                                    div()
+                                                        .h_full()
+                                                        .w(gpui_kit::relative(kv_ratio as f32))
+                                                        .bg(kv_color),
+                                                ),
+                                        )
+                                    })
+                                    .child(
+                                        div()
+                                            .text_size(px(11.0))
+                                            .text_color(p.muted)
+                                            .child(kv_detail),
+                                    )
+                                    .when_some(session_avg_line, |card, avg| {
+                                        card.child(
+                                            div()
+                                                .text_size(px(10.5))
+                                                .text_color(p.muted.opacity(0.85))
+                                                .child(avg),
+                                        )
+                                    })
+                                    .when(show_kv_explainer, |card| {
+                                        card.child(crate::learn::render_concept_card(
+                                            &crate::learn::KV_CACHE_CONCEPT,
+                                            p,
+                                        ))
+                                    }),
+                            ),
                     )
                     .child(if chart_slices.is_empty() {
                         div()
@@ -547,28 +715,61 @@ impl ChatWindow {
                             .border_t_1()
                             .border_color(p.line)
                             .child(
-                                div()
-                                    .text_xs()
-                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                    .text_color(p.text)
-                                    .child("What are tokens & the context window?"),
+                                h_flex()
+                                    .id("ctx-tokens-learn")
+                                    .cursor_pointer()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .rounded(px(4.0))
+                                    .py(px(2.0))
+                                    .hover(|d| d.bg(p.chip))
+                                    .on_click(move |_, _, cx| {
+                                        if let Some(v) = view_for_tok.upgrade() {
+                                            v.update(cx, |this, cx| {
+                                                this.show_tokens_explainer =
+                                                    !this.show_tokens_explainer;
+                                                cx.notify();
+                                            });
+                                        }
+                                        if let Some(pop) = pop_for_tok.upgrade() {
+                                            pop.update(cx, |_, cx| cx.notify());
+                                        }
+                                    })
+                                    .child(
+                                        Icon::new(if show_tokens_explainer {
+                                            IconName::ChevronDown
+                                        } else {
+                                            IconName::ChevronRight
+                                        })
+                                        .size(px(12.0))
+                                        .text_color(p.muted),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                            .text_color(p.text)
+                                            .child("What are tokens & the context window?"),
+                                    ),
                             )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(p.muted)
-                                    .child(if has_images {
-                                        "A token is a small piece of text — roughly ¾ of a word, or a few characters of code. Images are encoded into vision patches (estimated here from pixel dimensions and the active model, since local servers report a combined prompt total)."
-                                    } else {
-                                        "A token is a small piece of text — roughly ¾ of a word, or a few characters of code. Images and tool outputs also count as tokens."
-                                    }),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(p.muted)
-                                    .child("The context window is the model's working memory for this chat. Everything it reads (input) and writes (output & thinking) shares this budget; older turns are compacted when it gets full."),
-                            ),
+                            .when(show_tokens_explainer, |col| {
+                                col.child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(p.muted)
+                                        .child(if has_images {
+                                            "A token is a small piece of text — roughly ¾ of a word, or a few characters of code. Images are encoded into vision patches (estimated here from pixel dimensions and the active model, since local servers report a combined prompt total)."
+                                        } else {
+                                            "A token is a small piece of text — roughly ¾ of a word, or a few characters of code. Images and tool outputs also count as tokens."
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(p.muted)
+                                        .child("The context window is the model's working memory for this chat. Everything it reads (input) and writes (output & thinking) shares this budget; older turns are compacted when it gets full."),
+                                )
+                            }),
                     )
             })
     }
