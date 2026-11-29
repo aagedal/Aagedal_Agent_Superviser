@@ -26,7 +26,7 @@ use crate::hardware::Hardware;
 use crate::paths::write_private;
 use crate::{opencode, secrets};
 
-use super::{Backend, Isolation, Network, Prepared, Request, Setup, shell_quote};
+use super::{Backend, ExternalHarness, Isolation, Network, Prepared, Request, Setup, shell_quote};
 use crate::project::Folder;
 
 const CONTAINERFILE: &str = include_str!("Containerfile");
@@ -178,31 +178,82 @@ impl Backend for LinuxVm {
     }
 
     fn prepare(&self, request: &Request, stem: &str) -> anyhow::Result<Prepared> {
-        let model = request.model.clone().context("start a model first: OpenCode in the VM needs one to talk to")?;
-        let vm = Vm::new(request, stem, Use::Terminal)?;
-        // OpenCode's config in the VM: the guard through the relay, and the running model.
-        let setup = provider_setup(request.guard_path, vec![model.clone()], Some(model.alias));
-        let config = vm.dir.join("config").join("opencode.json");
-        write_private(&config, opencode::apply("", &setup)?.as_bytes())?;
-        let c = shell_quote(&vm.container.display().to_string());
-        let quoted = |args: &[String]| args.iter().map(|a| shell_quote(a)).collect::<Vec<_>>().join(" ");
-        let name = shell_quote(&vm.name(Use::Terminal));
-        let command = format!(
-            "{c} system start --enable-kernel-install >/dev/null || exit 1\n\
-             if ! {c} image inspect {image} >/dev/null 2>&1; then\n\
-             \x20 echo 'First start: building the Linux environment once (a few minutes)…'\n\
-             \x20 {c} {build} || exit 1\n\
-             fi\n\
-             {c} stop {name} >/dev/null 2>&1\n\
-             SSH_AUTH_SOCK={socket} exec {c} run -it --name {name} {options} {image}",
-            image = shell_quote(&vm.image),
-            build = quoted(&vm.build_args()),
-            socket = shell_quote(&vm.socket.display().to_string()),
-            options = quoted(&vm.options),
-        );
-        let mut banner = vec!["OpenCode runs in a Linux VM. Only this folder is shared (as /workspace); the rest of your Mac isn't visible.".into()];
-        banner.extend(vm_folders(request.related).iter().map(|(folder, target)| format!("{} is shared as {target}.", folder.path.display())));
-        Ok(Prepared { banner, command, files: vec![config, vm.context.join("Containerfile")] })
+        match request.harness {
+            ExternalHarness::OpenCode => {
+                let model = request.model.clone().context("start a model first: OpenCode in the VM needs one to talk to")?;
+                let vm = Vm::new(request, stem, Use::Terminal)?;
+                // OpenCode's config in the VM: the guard through the relay, and the running model.
+                let setup = provider_setup(request.guard_path, vec![model.clone()], Some(model.alias));
+                let config = vm.dir.join("config").join("opencode.json");
+                write_private(&config, opencode::apply("", &setup)?.as_bytes())?;
+                let c = shell_quote(&vm.container.display().to_string());
+                let quoted = |args: &[String]| args.iter().map(|a| shell_quote(a)).collect::<Vec<_>>().join(" ");
+                let name = shell_quote(&vm.name(Use::Terminal));
+                let command = format!(
+                    "{c} system start --enable-kernel-install >/dev/null || exit 1\n\
+                     if ! {c} image inspect {image} >/dev/null 2>&1; then\n\
+                     \x20 echo 'First start: building the Linux environment once (a few minutes)…'\n\
+                     \x20 {c} {build} || exit 1\n\
+                     fi\n\
+                     {c} stop {name} >/dev/null 2>&1\n\
+                     SSH_AUTH_SOCK={socket} exec {c} run -it --name {name} {options} {image}",
+                    image = shell_quote(&vm.image),
+                    build = quoted(&vm.build_args()),
+                    socket = shell_quote(&vm.socket.display().to_string()),
+                    options = quoted(&vm.options),
+                );
+                let mut banner = vec!["OpenCode runs in a Linux VM. Only this folder is shared (as /workspace); the rest of your Mac isn't visible.".into()];
+                banner.extend(vm_folders(request.related).iter().map(|(folder, target)| format!("{} is shared as {target}.", folder.path.display())));
+                Ok(Prepared { banner, command, files: vec![config, vm.context.join("Containerfile")] })
+            }
+            ExternalHarness::Shell => {
+                let vm = Vm::new(request, stem, Use::Terminal)?;
+                let c = shell_quote(&vm.container.display().to_string());
+                let quoted = |args: &[String]| args.iter().map(|a| shell_quote(a)).collect::<Vec<_>>().join(" ");
+                let name = shell_quote(&format!("superviser-shell-{stem}"));
+                let base_url = format!("{GUARD_IN_VM}{}/v1", request.guard_path);
+                let anthropic_base = format!("{GUARD_IN_VM}{}", request.guard_path);
+                let model_export = request
+                    .model
+                    .as_ref()
+                    .map(|m| format!("export SUPERVISER_MODEL={}; ", shell_quote(&m.alias)))
+                    .unwrap_or_default();
+                let init_cmd = format!(
+                    "export OPENAI_BASE_URL={base_url} ANTHROPIC_BASE_URL={anthropic_base} \
+                     OPENAI_API_KEY=\"$(cat {HOME}/.config/opencode/guard-key)\" \
+                     SUPERVISER_API_KEY=\"$(cat {HOME}/.config/opencode/guard-key)\" \
+                     ANTHROPIC_API_KEY=\"$(cat {HOME}/.config/opencode/guard-key)\" \
+                     ANTHROPIC_AUTH_TOKEN=\"$(cat {HOME}/.config/opencode/guard-key)\"; \
+                     {model_export}exec /bin/bash -i",
+                    base_url = shell_quote(&base_url),
+                    anthropic_base = shell_quote(&anthropic_base),
+                );
+                let command = format!(
+                    "{c} system start --enable-kernel-install >/dev/null || exit 1\n\
+                     if ! {c} image inspect {image} >/dev/null 2>&1; then\n\
+                     \x20 echo 'First start: building the Linux environment once (a few minutes)…'\n\
+                     \x20 {c} {build} || exit 1\n\
+                     fi\n\
+                     {c} stop {name} >/dev/null 2>&1\n\
+                     SSH_AUTH_SOCK={socket} exec {c} run -it --name {name} {options} {image} /bin/sh -c {init_cmd}",
+                    image = shell_quote(&vm.image),
+                    build = quoted(&vm.build_args()),
+                    socket = shell_quote(&vm.socket.display().to_string()),
+                    options = quoted(&vm.options),
+                    init_cmd = shell_quote(&init_cmd),
+                );
+                let mut banner = vec![
+                    "Sandboxed shell in a Linux VM. Only this folder is shared (as /workspace); the rest of your Mac isn't visible.".into(),
+                    format!("Guarded project API inside VM: {base_url} (OPENAI_BASE_URL / ANTHROPIC_BASE_URL pre-configured)."),
+                ];
+                banner.extend(vm_folders(request.related).iter().map(|(folder, target)| format!("{} is shared as {target}.", folder.path.display())));
+                Ok(Prepared { banner, command, files: vec![vm.context.join("Containerfile")] })
+            }
+            other => anyhow::bail!(
+                "{} runs host macOS binaries and requires the macOS sandbox backend (switch this project's isolation to macOS sandbox, or open a Sandboxed Shell inside the Linux VM).",
+                other.label()
+            ),
+        }
     }
 }
 

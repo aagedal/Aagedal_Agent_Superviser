@@ -51,13 +51,14 @@ pub struct ProxyOptions {
     pub cors_origins: Vec<String>,
     /// Asked about suspicious calls; `None` only logs them.
     pub judge: Option<Judge>,
-    /// Called as a model call starts; what it returns is dropped once the response has been
-    /// sent in full (the app keeps the Mac awake with it).
+    /// Called as a model call starts (with the requested model name, if any); what it returns is
+    /// dropped once the response has been sent in full (the app keeps the Mac awake and tracks
+    /// per-model activity with it).
     pub on_model_call: Option<CallHook>,
 }
 
 /// See [`ProxyOptions::on_model_call`].
-pub type CallHook = Arc<dyn Fn() -> Box<dyn Send> + Send + Sync>;
+pub type CallHook = Arc<dyn Fn(Option<&str>) -> Box<dyn Send> + Send + Sync>;
 
 /// One upstream model server target behind the guard.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -402,7 +403,7 @@ async fn forward_inner(state: &Arc<AppState>, request: Request) -> Response {
         }
     });
 
-    let busy = guard.as_ref().and(state.options.on_model_call.as_ref()).map(|hook| hook());
+    let busy = guard.as_ref().and(state.options.on_model_call.as_ref()).map(|hook| hook(model.as_deref()));
 
     let url = format!("{}{path_and_query}", upstream.url);
     let mut upstream_request = state.client.request(parts.method.clone(), &url).body(body);

@@ -359,6 +359,7 @@ impl Launch {
                         guard_path: &guard_path,
                         opencode: &config,
                         blocked_programs: &project.blocked_programs,
+                        harness: sandbox::ExternalHarness::OpenCode,
                     };
                     Vm::new(&request, &sandbox::stem(&project.id, &main), Use::Chat)
                 })

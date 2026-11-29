@@ -16,10 +16,11 @@
 use std::path::{Path, PathBuf};
 
 use crate::opencode::PROVIDER_ID;
-use crate::paths::{Paths, write_private};
+use crate::paths::{Paths, private_dir, write_private};
 use crate::project::Folder;
+use crate::secrets;
 
-use super::{Backend, Isolation, Network, Prepared, Request, shell_quote};
+use super::{Backend, ExternalHarness, Isolation, Network, Prepared, Request, shell_quote};
 
 #[derive(Debug, Clone)]
 pub struct Policy {
@@ -33,6 +34,9 @@ pub struct Policy {
     pub hidden: Vec<PathBuf>,
     /// Readable even inside a hidden folder (the key OpenCode sends the guard).
     pub readable: Vec<PathBuf>,
+    /// Isolated per-project harness config/state dirs carved out after `hidden` (so a harness
+    /// gets its own config without ever seeing the user's real `~/.claude`, `~/.codex`, etc.).
+    pub writable_after_hidden: Vec<PathBuf>,
     /// Programs that may not run, besides the ones every project blocks.
     pub blocked: Vec<PathBuf>,
     pub network: Network,
@@ -121,6 +125,7 @@ impl Policy {
             writable: WRITABLE_IN_HOME.iter().map(|p| real(&home.join(p))).collect(),
             hidden: HIDDEN_IN_HOME.iter().map(|p| real(&home.join(p))).collect(),
             readable: Vec::new(),
+            writable_after_hidden: Vec::new(),
             blocked: Vec::new(),
             network,
         }
@@ -150,6 +155,12 @@ impl Policy {
         out.push_str(&format!("\n;; Credentials, other agents' sessions and private data: unreadable and unwritable.\n(deny file-read* file-write*{})\n", subpaths(&self.hidden)));
         if !self.readable.is_empty() {
             out.push_str(&format!("(allow file-read*{})\n", literals(&self.readable)));
+        }
+        if !self.writable_after_hidden.is_empty() {
+            out.push_str(&format!(
+                "(allow file-read* file-write*{})\n",
+                subpaths(&self.writable_after_hidden)
+            ));
         }
         let mut blocked: Vec<PathBuf> = BLOCKED_PROGRAMS.iter().map(PathBuf::from).collect();
         blocked.extend(self.blocked.iter().cloned());
@@ -194,13 +205,59 @@ pub const KEPT_ENVIRONMENT: &[&str] = &["HOME", "USER", "LOGNAME", "SHELL", "PAT
 /// Writes the profile for a project (its writable folders, blocked programs and network)
 /// as `sandbox/<stem>.sb`, and returns its path.
 pub fn write_project_profile(paths: &Paths, main: &Path, related: &[Folder], network: Network, blocked_programs: &[String], stem: &str) -> anyhow::Result<PathBuf> {
+    write_project_profile_with_dirs(paths, main, related, network, blocked_programs, &[], stem)
+}
+
+/// Like [`write_project_profile`], also carving out `harness_dirs` (isolated per-project config
+/// directories under `paths.data/sandbox/`) for external harnesses such as Pi, Codex, or Claude Code.
+pub fn write_project_profile_with_dirs(
+    paths: &Paths,
+    main: &Path,
+    related: &[Folder],
+    network: Network,
+    blocked_programs: &[String],
+    harness_dirs: &[PathBuf],
+    stem: &str,
+) -> anyhow::Result<PathBuf> {
     anyhow::ensure!(!stem.is_empty() && stem.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')), "bad sandbox profile stem");
     let mut policy = Policy::new(main, paths, network)?;
     policy.write_also(related.iter().filter(|f| f.writable).map(|f| f.path.clone()));
     policy.block_programs(blocked_programs);
+    for dir in harness_dirs {
+        policy.writable_after_hidden.push(real(dir));
+    }
     let profile = paths.data.join("sandbox").join(format!("{stem}.sb"));
     write_private(&profile, policy.profile().as_bytes())?;
     Ok(profile)
+}
+
+/// Finds an installed CLI binary (`pi`, `codex`, `claude`, etc.) across `PATH`, the user's login
+/// shell `PATH`, and common Homebrew / npm / local bin locations.
+pub fn find_binary(name: &str) -> Option<PathBuf> {
+    if name.is_empty() || name.contains('/') {
+        return None;
+    }
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let login = login_path();
+    let home = directories::BaseDirs::new().map(|d| d.home_dir().to_path_buf());
+    let extra_home_dirs: Vec<PathBuf> = home
+        .into_iter()
+        .flat_map(|h| {
+            [
+                h.join(".local/bin"),
+                h.join(".opencode/bin"),
+                h.join(".npm-global/bin"),
+                h.join(".bun/bin"),
+                h.join(".cargo/bin"),
+            ]
+        })
+        .collect();
+    std::env::split_paths(&path)
+        .chain(std::env::split_paths(&login))
+        .chain(PROGRAM_DIRS.iter().map(PathBuf::from))
+        .chain(extra_home_dirs)
+        .map(|d| d.join(name))
+        .find(|p| p.is_file())
 }
 
 /// The `PATH` of a login shell, where Homebrew, nvm, cargo and the like add themselves. The
@@ -275,24 +332,49 @@ fn program_paths(name: &str) -> Vec<PathBuf> {
     found
 }
 
-/// The sandbox command for a written profile: a clean environment, then OpenCode, given
-/// `config` as `OPENCODE_CONFIG_CONTENT` when there is one.
-pub fn command(profile: &Path, opencode: &Path, config: Option<&str>) -> String {
+/// Builds a clean-environment `sandbox-exec` invocation with optional extra literal env vars and
+/// key-file-backed env vars (read dynamically from `key_file` so the key is never written into the
+/// launch script).
+fn harness_command(
+    profile: &Path,
+    program: &Path,
+    args: &[String],
+    extra_env: &[(&str, String)],
+    key_file: Option<(&Path, &[&str])>,
+) -> String {
     let mut kept: String = KEPT_ENVIRONMENT
         .iter()
         .map(|k| if *k == "PATH" { format!(" PATH={}", shell_quote(&sandbox_path("$PATH")).replace("$PATH", "'\"$PATH\"'")) } else { format!(" {k}=\"${k}\"") })
         .collect();
-    if let Some(config) = config {
-        kept.push_str(&format!(" OPENCODE_CONFIG_CONTENT={}", shell_quote(config)));
+    for (k, v) in extra_env {
+        kept.push_str(&format!(" {k}={}", shell_quote(v)));
     }
+    let mut prefix = String::new();
+    if let Some((path, vars)) = key_file {
+        prefix.push_str(&format!(
+            "GUARD_KEY=\"$(/bin/cat {})\"\n",
+            shell_quote(&path.display().to_string())
+        ));
+        for var in vars {
+            kept.push_str(&format!(" {var}=\"$GUARD_KEY\""));
+        }
+    }
+    let arg_str: String = args.iter().map(|a| format!(" {}", shell_quote(a))).collect();
     format!(
-        "exec /usr/bin/env -i{kept} /usr/bin/sandbox-exec -f {} {} --standalone",
+        "{prefix}exec /usr/bin/env -i{kept} /usr/bin/sandbox-exec -f {} {}{arg_str}",
         shell_quote(&profile.display().to_string()),
-        shell_quote(&opencode.display().to_string())
+        shell_quote(&program.display().to_string())
     )
 }
 
-/// OpenCode in a Seatbelt profile, on the Mac's own tools.
+/// The sandbox command for a written profile: a clean environment, then OpenCode, given
+/// `config` as `OPENCODE_CONFIG_CONTENT` when there is one.
+pub fn command(profile: &Path, opencode: &Path, config: Option<&str>) -> String {
+    let extra: Vec<(&str, String)> = config.into_iter().map(|c| ("OPENCODE_CONFIG_CONTENT", c.to_string())).collect();
+    harness_command(profile, opencode, &["--standalone".to_string()], &extra, None)
+}
+
+/// Runs an external harness or shell in a Seatbelt profile, on the Mac's own tools.
 pub struct Seatbelt;
 
 impl Backend for Seatbelt {
@@ -315,26 +397,199 @@ impl Backend for Seatbelt {
     }
 
     fn prepare(&self, request: &Request, stem: &str) -> anyhow::Result<Prepared> {
-        let opencode = crate::opencode::binary().ok_or_else(|| anyhow::anyhow!("OpenCode was not found; install it from opencode.ai"))?;
-        let profile = write_project_profile(request.paths, request.project, request.related, request.network, request.blocked_programs, stem)?;
-        // The project's rules, and its path on the guard: OpenCode's global config already
-        // has our provider, so only its address changes (matching its 1.x or 2.x key style).
-        let mut config = request.opencode.clone();
         let base_url = format!("{}{}/v1", request.guard_url, request.guard_path);
-        if crate::opencode::global_uses_v2_keys() {
-            config["providers"] = serde_json::json!({ PROVIDER_ID: { "settings": { "baseURL": base_url } } });
-        } else {
-            config["provider"] = serde_json::json!({ PROVIDER_ID: { "options": { "baseURL": base_url } } });
-        }
+        let anthropic_base = format!("{}{}", request.guard_url, request.guard_path);
         let folders = if request.related.iter().any(|f| f.writable) { "the project's folders" } else { "this folder" };
-        Ok(Prepared {
-            banner: vec![
-                format!("OpenCode runs in a macOS sandbox. It can change files only in {folders},"),
-                "and can't read your SSH keys, cloud credentials, keychains, browser data or other agents' history.".into(),
-            ],
-            command: command(&profile, &opencode, Some(&config.to_string())),
-            files: vec![profile],
-        })
+        let key_path = request.paths.local_api_key();
+
+        match request.harness {
+            ExternalHarness::OpenCode => {
+                let opencode = crate::opencode::binary().ok_or_else(|| anyhow::anyhow!("OpenCode was not found; install it from opencode.ai"))?;
+                let profile = write_project_profile(request.paths, request.project, request.related, request.network, request.blocked_programs, stem)?;
+                // The project's rules, and its path on the guard: OpenCode's global config already
+                // has our provider, so only its address changes (matching its 1.x or 2.x key style).
+                let mut config = request.opencode.clone();
+                if crate::opencode::global_uses_v2_keys() {
+                    config["providers"] = serde_json::json!({ PROVIDER_ID: { "settings": { "baseURL": base_url } } });
+                } else {
+                    config["provider"] = serde_json::json!({ PROVIDER_ID: { "options": { "baseURL": base_url } } });
+                }
+                Ok(Prepared {
+                    banner: vec![
+                        format!("OpenCode runs in a macOS sandbox. It can change files only in {folders},"),
+                        "and can't read your SSH keys, cloud credentials, keychains, browser data or other agents' history.".into(),
+                    ],
+                    command: command(&profile, &opencode, Some(&config.to_string())),
+                    files: vec![profile],
+                })
+            }
+            ExternalHarness::Shell => {
+                let profile = write_project_profile(
+                    request.paths,
+                    request.project,
+                    request.related,
+                    request.network,
+                    request.blocked_programs,
+                    &format!("shell-{stem}"),
+                )?;
+                let mut extra_env = vec![
+                    ("OPENAI_BASE_URL", base_url.clone()),
+                    ("ANTHROPIC_BASE_URL", anthropic_base),
+                    ("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1".into()),
+                ];
+                if let Some(m) = &request.model {
+                    extra_env.push(("SUPERVISER_MODEL", m.alias.clone()));
+                }
+                let key_env = key_path.exists().then_some((
+                    key_path.as_path(),
+                    &["OPENAI_API_KEY", "SUPERVISER_API_KEY", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"][..],
+                ));
+                let cmd = harness_command(&profile, Path::new("/bin/zsh"), &["-f".into()], &extra_env, key_env);
+                Ok(Prepared {
+                    banner: vec![
+                        format!("Sandboxed shell (macOS sandbox). Writes are restricted to {folders},"),
+                        "and SSH keys, cloud credentials, keychains, browser data, and other agents' sessions are hidden.".into(),
+                        format!("Guarded API: {base_url} (OPENAI_BASE_URL / ANTHROPIC_BASE_URL pre-configured)."),
+                    ],
+                    command: cmd,
+                    files: vec![profile],
+                })
+            }
+            ExternalHarness::Pi => {
+                let pi = find_binary("pi").ok_or_else(|| anyhow::anyhow!("Pi (`pi`) was not found on PATH; install `@mariozechner/pi-coding-agent` first"))?;
+                let model = request.model.as_ref().ok_or_else(|| anyhow::anyhow!("Load a model first before launching Pi."))?;
+                let pi_dir = request.paths.data.join("sandbox").join(format!("pi-{stem}"));
+                private_dir(&pi_dir)?;
+                let api_key = secrets::local_api_key(request.paths)?;
+                let max_out = 16_384u64.min(model.context.max(32_768) / 4);
+                let models_json = serde_json::to_string_pretty(&serde_json::json!({
+                    "providers": {
+                        "superviser": {
+                            "baseUrl": base_url,
+                            "api": "openai-completions",
+                            "apiKey": api_key,
+                            "models": [{
+                                "id": model.alias,
+                                "name": model.name,
+                                "contextWindow": model.context.max(32_768),
+                                "maxTokens": max_out
+                            }]
+                        }
+                    }
+                }))?;
+                let settings_json = serde_json::to_string_pretty(&serde_json::json!({
+                    "defaultProvider": "superviser",
+                    "defaultModel": model.alias
+                }))?;
+                let models_file = pi_dir.join("models.json");
+                let settings_file = pi_dir.join("settings.json");
+                write_private(&models_file, models_json.as_bytes())?;
+                write_private(&settings_file, settings_json.as_bytes())?;
+                let profile = write_project_profile_with_dirs(
+                    request.paths,
+                    request.project,
+                    request.related,
+                    request.network,
+                    request.blocked_programs,
+                    std::slice::from_ref(&pi_dir),
+                    &format!("pi-{stem}"),
+                )?;
+                let extra_env = vec![
+                    ("PI_CODING_AGENT_DIR", pi_dir.display().to_string()),
+                    ("OPENAI_BASE_URL", base_url.clone()),
+                ];
+                let cmd = harness_command(&profile, &pi, &[], &extra_env, None);
+                Ok(Prepared {
+                    banner: vec![
+                        format!("Pi runs in a macOS sandbox with an isolated config dir. It can change files only in {folders},"),
+                        "and can't read your SSH keys, cloud credentials, keychains, browser data or other agents' history.".into(),
+                        format!("Guarded project API: {base_url} · Model: {}", model.alias),
+                    ],
+                    command: cmd,
+                    files: vec![profile, models_file, settings_file],
+                })
+            }
+            ExternalHarness::Codex => {
+                let codex = find_binary("codex").ok_or_else(|| anyhow::anyhow!("Codex CLI (`codex`) was not found on PATH; install `@openai/codex` first"))?;
+                let model = request.model.as_ref().ok_or_else(|| anyhow::anyhow!("Load a model first before launching Codex CLI."))?;
+                let codex_dir = request.paths.data.join("sandbox").join(format!("codex-{stem}"));
+                private_dir(&codex_dir)?;
+                let config_toml = format!(
+                    "model_provider = \"superviser\"\n\
+                     model = \"{}\"\n\n\
+                     [model_providers.superviser]\n\
+                     name = \"Agent Superviser (local, guarded)\"\n\
+                     base_url = \"{base_url}\"\n\
+                     env_key = \"SUPERVISER_API_KEY\"\n\
+                     wire_api = \"chat\"\n",
+                    model.alias
+                );
+                let config_file = codex_dir.join("config.toml");
+                write_private(&config_file, config_toml.as_bytes())?;
+                let profile = write_project_profile_with_dirs(
+                    request.paths,
+                    request.project,
+                    request.related,
+                    request.network,
+                    request.blocked_programs,
+                    std::slice::from_ref(&codex_dir),
+                    &format!("codex-{stem}"),
+                )?;
+                let extra_env = vec![("CODEX_HOME", codex_dir.display().to_string())];
+                let cmd = harness_command(
+                    &profile,
+                    &codex,
+                    &[],
+                    &extra_env,
+                    Some((key_path.as_path(), &["SUPERVISER_API_KEY"])),
+                );
+                Ok(Prepared {
+                    banner: vec![
+                        format!("Codex CLI runs in a macOS sandbox with an isolated CODEX_HOME. It can change files only in {folders},"),
+                        "and can't read your SSH keys, cloud credentials, keychains, browser data or ~/.codex.".into(),
+                        format!("Guarded project API: {base_url} · Model: {}", model.alias),
+                    ],
+                    command: cmd,
+                    files: vec![profile, config_file],
+                })
+            }
+            ExternalHarness::ClaudeCode => {
+                let claude = find_binary("claude").ok_or_else(|| anyhow::anyhow!("Claude Code (`claude`) was not found on PATH"))?;
+                let model = request.model.as_ref().ok_or_else(|| anyhow::anyhow!("Load a model first before launching Claude Code."))?;
+                let claude_dir = request.paths.data.join("sandbox").join(format!("claude-{stem}"));
+                private_dir(&claude_dir)?;
+                let profile = write_project_profile_with_dirs(
+                    request.paths,
+                    request.project,
+                    request.related,
+                    request.network,
+                    request.blocked_programs,
+                    std::slice::from_ref(&claude_dir),
+                    &format!("claude-{stem}"),
+                )?;
+                let extra_env = vec![
+                    ("ANTHROPIC_BASE_URL", anthropic_base.clone()),
+                    ("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1".into()),
+                    ("CLAUDE_CONFIG_DIR", claude_dir.display().to_string()),
+                ];
+                let cmd = harness_command(
+                    &profile,
+                    &claude,
+                    &["--model".into(), model.alias.clone()],
+                    &extra_env,
+                    Some((key_path.as_path(), &["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"])),
+                );
+                Ok(Prepared {
+                    banner: vec![
+                        format!("Claude Code runs in a macOS sandbox with an isolated config dir. It can change files only in {folders},"),
+                        "and can't read your SSH keys, cloud credentials, keychains, browser data or ~/.claude.".into(),
+                        format!("Guarded project API: {anthropic_base}/v1/messages · Model: {}", model.alias),
+                    ],
+                    command: cmd,
+                    files: vec![profile],
+                })
+            }
+        }
     }
 }
 
@@ -439,6 +694,48 @@ mod tests {
         for line in expect {
             assert!(out.contains(line), "expected {line} in:\n{out}");
         }
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn sandboxed_shell_prepares_valid_zsh_with_project_guard_urls() {
+        let root = real(&std::env::temp_dir()).join(format!("superviser-shell-{}", std::process::id()));
+        let project = root.join("proj");
+        std::fs::create_dir_all(&project).unwrap();
+        let paths = Paths::at(root.join("data"));
+        let socket = paths.guard_socket();
+        let opencode = serde_json::json!({});
+        let request = Request {
+            paths: &paths,
+            project: &project,
+            related: &[],
+            network: Network::Internet,
+            guard_socket: &socket,
+            model: Some(crate::opencode::SetupModel {
+                alias: "qwen3-27b".into(),
+                name: "Qwen3.8 27B".into(),
+                context: 65_536,
+            }),
+            guard_url: "http://127.0.0.1:8787",
+            guard_path: "/projects/ab12",
+            opencode: &opencode,
+            blocked_programs: &["ssh".into()],
+            harness: ExternalHarness::Shell,
+        };
+        let prepared = Seatbelt.prepare(&request, "ab12").unwrap();
+        assert!(prepared.command.contains("OPENAI_BASE_URL='http://127.0.0.1:8787/projects/ab12/v1'"));
+        assert!(prepared.command.contains("ANTHROPIC_BASE_URL='http://127.0.0.1:8787/projects/ab12'"));
+        assert!(prepared.command.contains("SUPERVISER_MODEL='qwen3-27b'"));
+        assert!(prepared.command.contains("/usr/bin/sandbox-exec -f "));
+        let script = root.join("shell.command");
+        std::fs::write(
+            &script,
+            super::super::launch_script_for(&project, ExternalHarness::Shell, "macOS sandbox", Network::Internet, &prepared),
+        )
+        .unwrap();
+        let check = std::process::Command::new("/bin/zsh").arg("-n").arg(&script).status().unwrap();
+        assert!(check.success());
         std::fs::remove_dir_all(root).ok();
     }
 }
