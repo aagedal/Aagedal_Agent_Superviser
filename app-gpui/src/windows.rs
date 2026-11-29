@@ -83,6 +83,97 @@ pub fn switch_mode(mode: AppMode, open_primary: bool, cx: &mut App) {
     });
 }
 
+/// Updates macOS LaunchServices' `LSDisplayName` for the current process to `"Agent Superviser"`.
+///
+/// Inside a `.app` bundle, macOS reads `CFBundleDisplayName` from `Info.plist`, but when running
+/// the bare binary directly (e.g. via `cargo run -p agent-superviser-gpui`), LaunchServices ignores
+/// the embedded `__TEXT,__info_plist` section for the Dock hover tooltip and Command-Tab label and
+/// falls back to the executable filename (`agent-superviser-gpui`). Updating `kLSDisplayNameKey`
+/// dynamically via `dlopen`/`dlsym` fixes the Dock and App Switcher name in both modes without
+/// hard-linking private symbols.
+#[cfg(target_os = "macos")]
+pub fn set_app_display_name() {
+    use std::ffi::{c_char, c_int, c_void};
+    use std::sync::OnceLock;
+    use objc2_foundation::NSString;
+
+    const RTLD_LAZY: c_int = 0x1;
+    const RTLD_LOCAL: c_int = 0x4;
+    const K_LS_DEFAULT_SESSION_ID: i32 = -2;
+
+    unsafe extern "C" {
+        fn dlopen(path: *const c_char, mode: c_int) -> *mut c_void;
+        fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+    }
+
+    type LSGetCurrentApplicationASNFn = unsafe extern "C" fn() -> *const c_void;
+    type LSSetApplicationInformationItemFn = unsafe extern "C" fn(
+        i32,
+        *const c_void,
+        *const c_void,
+        *const c_void,
+        *mut *const c_void,
+    ) -> i32;
+
+    struct LsApi {
+        get_asn: LSGetCurrentApplicationASNFn,
+        set_item: LSSetApplicationInformationItemFn,
+        display_name_key: usize,
+    }
+
+    static LS_API: OnceLock<Option<LsApi>> = OnceLock::new();
+    let Some(api) = LS_API
+        .get_or_init(|| unsafe {
+            let path = c"/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/LaunchServices";
+            let handle = dlopen(path.as_ptr(), RTLD_LAZY | RTLD_LOCAL);
+            if handle.is_null() {
+                return None;
+            }
+            let get_asn_sym = dlsym(handle, c"_LSGetCurrentApplicationASN".as_ptr());
+            let set_item_sym = dlsym(handle, c"_LSSetApplicationInformationItem".as_ptr());
+            let key_sym = dlsym(handle, c"_kLSDisplayNameKey".as_ptr());
+            if get_asn_sym.is_null() || set_item_sym.is_null() || key_sym.is_null() {
+                return None;
+            }
+            let display_name_key = *(key_sym as *const *const c_void);
+            if display_name_key.is_null() {
+                return None;
+            }
+            Some(LsApi {
+                get_asn: std::mem::transmute::<*mut c_void, LSGetCurrentApplicationASNFn>(get_asn_sym),
+                set_item: std::mem::transmute::<*mut c_void, LSSetApplicationInformationItemFn>(set_item_sym),
+                display_name_key: display_name_key as usize,
+            })
+        })
+        .as_ref()
+    else {
+        return;
+    };
+
+    unsafe {
+        let asn = (api.get_asn)();
+        if asn.is_null() {
+            return;
+        }
+        // `NSString` is toll-free bridged to `CFStringRef`.
+        let name = NSString::from_str("Agent Superviser");
+        let name_ptr = (&*name as *const NSString).cast::<c_void>();
+        let err = (api.set_item)(
+            K_LS_DEFAULT_SESSION_ID,
+            asn,
+            api.display_name_key as *const c_void,
+            name_ptr,
+            std::ptr::null_mut(),
+        );
+        if err != 0 {
+            tracing::debug!("LaunchServices set display name returned {err}");
+        }
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn set_app_display_name() {}
+
 /// Sets the macOS Dock tile and app-switcher (`⌘Tab`) icon from the bundled `app-gpui/icons/icon.png`
 /// so the icon appears both inside `.app` bundles and when launched directly via `cargo run` or
 /// a standalone binary.
@@ -91,6 +182,8 @@ pub fn set_app_icon() {
     use objc2::AnyThread;
     use objc2_app_kit::{NSApplication, NSImage, NSImageScaling, NSImageView};
     use objc2_foundation::{MainThreadMarker, NSData, NSPoint, NSRect, NSSize};
+
+    set_app_display_name();
 
     let Some(mtm) = MainThreadMarker::new() else {
         return;
@@ -147,6 +240,7 @@ pub fn refresh_app_icon(cx: &mut App) {
 }
 
 fn activate_regular(cx: &mut App) {
+    set_app_display_name();
     cx.set_activation_policy(ActivationPolicy::Regular);
     refresh_app_icon(cx);
     cx.activate(true);

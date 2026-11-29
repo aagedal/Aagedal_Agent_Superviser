@@ -23,7 +23,7 @@ impl ChatWindow {
             .contains(&(project_id.to_string(), session_id.to_string()))
     }
 
-    pub(super) fn filtered_sessions(&self, cx: &App) -> (Vec<SessionMeta>, Vec<SessionMeta>) {
+    pub(super) fn filtered_sessions(&self, cx: &App) -> (SessionTree, SessionTree) {
         let query = self
             .sidebar_search
             .read(cx)
@@ -54,19 +54,27 @@ impl ChatWindow {
                 active.push(s.clone());
             }
         }
-        (active, archived)
+        if query.is_empty() {
+            (order_sessions_tree(active), order_sessions_tree(archived))
+        } else {
+            (
+                active.into_iter().map(|s| (s, 0)).collect(),
+                archived.into_iter().map(|s| (s, 0)).collect(),
+            )
+        }
     }
 
     pub(super) fn visible_sessions(&self, cx: &App) -> Vec<SessionMeta> {
-        let (mut active, archived) = self.filtered_sessions(cx);
+        let (active, archived) = self.filtered_sessions(cx);
         let archived_expanded = self.show_archived
             || archived
                 .iter()
-                .any(|s| self.active_session.as_deref() == Some(s.id.as_str()));
+                .any(|(s, _)| self.active_session.as_deref() == Some(s.id.as_str()));
+        let mut out: Vec<SessionMeta> = active.into_iter().map(|(s, _)| s).collect();
         if archived_expanded {
-            active.extend(archived);
+            out.extend(archived.into_iter().map(|(s, _)| s));
         }
-        active
+        out
     }
 
     pub(super) fn switch_adjacent_chat(&mut self, delta: isize, window: &mut Window, cx: &mut Context<Self>) {
@@ -159,12 +167,20 @@ impl ChatWindow {
             .cloned()
             .map(SlashMenuItem::Skill)
             .collect();
-        if self.engine == ChatEngine::Builtin && self.active_session.is_some() {
-            if q.is_empty() || "compact".contains(&q) || "summarize".contains(&q) {
-                items.push(SlashMenuItem::Compact);
+        if self.engine == ChatEngine::Builtin {
+            if q.is_empty() || "plan".contains(&q) || "readonly".contains(&q) {
+                items.push(SlashMenuItem::Plan);
             }
-            if q.is_empty() || "fork".contains(&q) || "branch".contains(&q) {
-                items.push(SlashMenuItem::Fork);
+            if q.is_empty() || "check".contains(&q) || "verify".contains(&q) {
+                items.push(SlashMenuItem::Check);
+            }
+            if self.active_session.is_some() {
+                if q.is_empty() || "compact".contains(&q) || "summarize".contains(&q) {
+                    items.push(SlashMenuItem::Compact);
+                }
+                if q.is_empty() || "fork".contains(&q) || "branch".contains(&q) {
+                    items.push(SlashMenuItem::Fork);
+                }
             }
         }
         if q.is_empty() || "new-skill".contains(&q) || "create-skill".contains(&q) {
@@ -194,6 +210,14 @@ impl ChatWindow {
                 self.active_skill = Some(skill);
                 self.focus_composer(window, cx);
                 cx.notify();
+            }
+            SlashMenuItem::Plan => {
+                self.toggle_plan_mode(cx);
+                self.focus_composer(window, cx);
+            }
+            SlashMenuItem::Check => {
+                self.toggle_post_edit_check(cx);
+                self.focus_composer(window, cx);
             }
             SlashMenuItem::Compact => {
                 self.compact_current_chat(window, cx);
@@ -646,7 +670,11 @@ impl ChatWindow {
     }
 
     pub(super) fn handle_dismiss(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.show_new_chat_modal {
+        if self.inspected_image.is_some() {
+            self.inspected_image = None;
+            self.focus_composer(window, cx);
+            cx.notify();
+        } else if self.show_new_chat_modal {
             self.close_new_chat_modal(window, cx);
         } else if self.show_projects_popout {
             self.close_projects_popout(window, cx);

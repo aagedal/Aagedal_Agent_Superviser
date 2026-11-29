@@ -363,6 +363,82 @@ impl ChatWindow {
                             )
                             .into_any_element()
                     }
+                    SlashMenuItem::Plan => h_flex()
+                        .id(("slash-item", i))
+                        .cursor_pointer()
+                        .px_2()
+                        .py(px(5.0))
+                        .gap_2()
+                        .items_center()
+                        .rounded(px(6.0))
+                        .border_1()
+                        .border_color(if is_selected { p.accent } else { p.panel })
+                        .when(is_selected, move |d| d.bg(p.chip))
+                        .hover(move |d| d.bg(p.chip))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.activate_slash_item(SlashMenuItem::Plan, window, cx);
+                        }))
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                .text_color(if self.plan_mode { p.warn } else { p.text })
+                                .child("/plan"),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(p.muted)
+                                .child(if self.plan_mode {
+                                    "Switch back to Build mode (enable edits & commands)"
+                                } else {
+                                    "Switch to read-only Plan mode (no edits or shell commands)"
+                                }),
+                        )
+                        .into_any_element(),
+                    SlashMenuItem::Check => {
+                        let (check_on, check_cmd) = self.post_edit_check_state();
+                        let desc = match (check_on, check_cmd) {
+                            (true, Some(cmd)) => format!("Disable post-edit check (`{cmd}`)"),
+                            (false, Some(cmd)) => format!("Auto-run `{cmd}` after file edits"),
+                            (_, None) => {
+                                "Toggle batched post-edit check (configure in .entropy/config.toml)"
+                                    .to_string()
+                            }
+                        };
+                        h_flex()
+                            .id(("slash-item", i))
+                            .cursor_pointer()
+                            .px_2()
+                            .py(px(5.0))
+                            .gap_2()
+                            .items_center()
+                            .rounded(px(6.0))
+                            .border_1()
+                            .border_color(if is_selected { p.accent } else { p.panel })
+                            .when(is_selected, move |d| d.bg(p.chip))
+                            .hover(move |d| d.bg(p.chip))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.activate_slash_item(SlashMenuItem::Check, window, cx);
+                            }))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                    .text_color(if check_on { p.good } else { p.text })
+                                    .child("/check"),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_xs()
+                                    .text_color(p.muted)
+                                    .truncate()
+                                    .child(desc),
+                            )
+                            .into_any_element()
+                    }
                     SlashMenuItem::Compact => h_flex()
                         .id(("slash-item", i))
                         .cursor_pointer()

@@ -1460,4 +1460,139 @@ impl ChatWindow {
                     })),
             )
     }
+
+    pub(super) fn render_image_lightbox(
+        &self,
+        attached: &AttachedImage,
+        p: crate::theme::Palette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let est_tok = self.estimate_attached_image_tokens(attached);
+        let mut meta_parts: Vec<String> = Vec::new();
+        if let Some((w, h)) = attached.dimensions {
+            meta_parts.push(format!("{w} × {h}"));
+        }
+        if attached.attachment.size_bytes > 0 {
+            meta_parts.push(attachments::format_bytes(attached.attachment.size_bytes));
+        }
+        meta_parts.push(format!("~{} tokens", format_tokens(est_tok)));
+        let meta_line = meta_parts.join(" · ");
+        let source_path = attached.attachment.source_path.clone();
+
+        h_flex()
+            .id("image-lightbox-backdrop")
+            .absolute()
+            .inset_0()
+            .bg(gpui_kit::hsla(0.0, 0.0, 0.0, 0.76))
+            .items_center()
+            .justify_center()
+            .p_6()
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.inspected_image = None;
+                this.focus_composer(window, cx);
+                cx.notify();
+            }))
+            .child(
+                v_flex()
+                    .id("image-lightbox-card")
+                    .max_w(px(1040.0))
+                    .max_h(px(760.0))
+                    .rounded(px(12.0))
+                    .bg(p.panel)
+                    .border_1()
+                    .border_color(p.line)
+                    .shadow_lg()
+                    .overflow_hidden()
+                    .on_click(|_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .px_4()
+                            .py_2p5()
+                            .gap_3()
+                            .items_center()
+                            .justify_between()
+                            .border_b_1()
+                            .border_color(p.line)
+                            .child(
+                                h_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .items_baseline()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                            .text_color(p.text)
+                                            .truncate()
+                                            .child(attached.attachment.name.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .text_xs()
+                                            .text_color(p.muted)
+                                            .child(meta_line),
+                                    ),
+                            )
+                            .child(
+                                Button::new("image-lightbox-close")
+                                    .ghost()
+                                    .xsmall()
+                                    .label("Close (Esc)")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.inspected_image = None;
+                                        this.focus_composer(window, cx);
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .flex_1()
+                            .min_h(px(240.0))
+                            .p_4()
+                            .items_center()
+                            .justify_center()
+                            .bg(p.bg)
+                            .child(if let Some(preview) = attached.preview.clone() {
+                                img(preview)
+                                    .max_w(px(960.0))
+                                    .max_h(px(620.0))
+                                    .object_fit(ObjectFit::Contain)
+                                    .rounded(px(6.0))
+                                    .into_any_element()
+                            } else {
+                                div()
+                                    .text_xs()
+                                    .text_color(p.muted)
+                                    .child("Preview unavailable for this image format.")
+                                    .into_any_element()
+                            }),
+                    )
+                    .when_some(source_path, |card, path| {
+                        card.child(
+                            h_flex()
+                                .w_full()
+                                .px_4()
+                                .py_2()
+                                .border_t_1()
+                                .border_color(p.line)
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .text_xs()
+                                        .font_family("Menlo")
+                                        .text_color(p.muted)
+                                        .truncate()
+                                        .child(path),
+                                ),
+                        )
+                    }),
+            )
+    }
 }

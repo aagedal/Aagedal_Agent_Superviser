@@ -65,12 +65,12 @@ pub async fn draft_skill_with_model(
         .and_then(|id| app.loaded(id))
         .or_else(|| app.latest_model())
         .ok_or_else(|| anyhow::anyhow!("Load a model first to draft a skill with AI."))?;
-    let endpoint = ModelEndpoint {
-        completions_url: format!("{}/chat/completions", guard_url.trim_end_matches('/')),
-        api_key: secrets::local_api_key(&app.paths)?,
-        model: model.alias,
+    let endpoint = ModelEndpoint::new(
+        format!("{}/chat/completions", guard_url.trim_end_matches('/')),
+        secrets::local_api_key(&app.paths)?,
+        model.alias,
         context_window,
-    };
+    );
     entropy::skills::draft_skill(&endpoint, name_hint, goal).await
 }
 

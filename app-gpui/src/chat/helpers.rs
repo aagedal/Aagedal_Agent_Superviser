@@ -135,22 +135,111 @@ pub(super) fn compute_diff(old_text: &str, new_text: &str) -> Vec<DiffLine> {
     out
 }
 
-pub(super) fn builtin_pending_approval(call_id: String) -> PendingApproval {
+pub(super) fn builtin_pending_approval(
+    call_id: String,
+    name: &str,
+    arguments: &str,
+) -> PendingApproval {
+    let mut options = vec![PermissionOption {
+        option_id: "allow".into(),
+        kind: "allow_once".into(),
+        label: "Allow".into(),
+    }];
+
+    if name == "bash" {
+        let cmd = entropy::extract_bash_command(arguments);
+        if let Some(prefix) = entropy::suggest_command_prefix(&cmd) {
+            options.push(PermissionOption {
+                option_id: format!("allow_prefix:{prefix}"),
+                kind: "allow_always".into(),
+                label: format!("Allow `{prefix}`"),
+            });
+        }
+    } else if !name.is_empty() {
+        options.push(PermissionOption {
+            option_id: format!("allow_tool:{name}"),
+            kind: "allow_always".into(),
+            label: format!("Allow `{name}` (session)"),
+        });
+    }
+
+    options.push(PermissionOption {
+        option_id: "allow_session".into(),
+        kind: "allow_always".into(),
+        label: "Auto-allow session".into(),
+    });
+    options.push(PermissionOption {
+        option_id: "deny".into(),
+        kind: "reject_once".into(),
+        label: "Deny".into(),
+    });
+
     PendingApproval {
         request_id: call_id,
-        options: vec![
-            PermissionOption {
-                option_id: "allow".into(),
-                kind: "allow_once".into(),
-                label: "Allow".into(),
-            },
-            PermissionOption {
-                option_id: "deny".into(),
-                kind: "reject_once".into(),
-                label: "Deny".into(),
-            },
-        ],
+        options,
     }
+}
+
+/// Orders sessions into a Pi/Entropy-style branch tree where forked child chats appear directly
+/// underneath their parent chat (when the parent is present in the same list), returning
+/// `(session, depth)` pairs with depth capped at 2.
+pub(super) fn order_sessions_tree(sessions: Vec<SessionMeta>) -> Vec<(SessionMeta, usize)> {
+    let ids: HashSet<String> = sessions.iter().map(|s| s.id.clone()).collect();
+    let mut children_by_parent: HashMap<String, Vec<usize>> = HashMap::new();
+    let mut roots: Vec<usize> = Vec::new();
+
+    for (idx, s) in sessions.iter().enumerate() {
+        if let Some(parent_id) = s.parent_id.as_ref()
+            && parent_id != &s.id
+            && ids.contains(parent_id)
+        {
+            children_by_parent
+                .entry(parent_id.clone())
+                .or_default()
+                .push(idx);
+        } else {
+            roots.push(idx);
+        }
+    }
+
+    fn visit(
+        idx: usize,
+        depth: usize,
+        sessions: &[SessionMeta],
+        children_by_parent: &HashMap<String, Vec<usize>>,
+        visited: &mut HashSet<usize>,
+        out: &mut Vec<(SessionMeta, usize)>,
+    ) {
+        if !visited.insert(idx) {
+            return;
+        }
+        let item = sessions[idx].clone();
+        let id = item.id.clone();
+        out.push((item, depth.min(2)));
+        if let Some(children) = children_by_parent.get(&id) {
+            for &child_idx in children {
+                visit(
+                    child_idx,
+                    depth + 1,
+                    sessions,
+                    children_by_parent,
+                    visited,
+                    out,
+                );
+            }
+        }
+    }
+
+    let mut visited = HashSet::new();
+    let mut out = Vec::with_capacity(sessions.len());
+    for root in roots {
+        visit(root, 0, &sessions, &children_by_parent, &mut visited, &mut out);
+    }
+    // Defensive fallback in case of unexpected parent cycles.
+    for idx in 0..sessions.len() {
+        visit(idx, 0, &sessions, &children_by_parent, &mut visited, &mut out);
+    }
+    out
 }
 
 pub(super) fn parse_permission_options(options: &Value) -> Vec<PermissionOption> {
@@ -794,5 +883,65 @@ mod work_group_tests {
         assert_eq!(project_monogram("Agent Superviser"), "AS");
         assert_eq!(project_monogram("entropy"), "EN");
         assert_eq!(project_monogram("..."), "PR");
+    }
+
+    #[test]
+    fn builtin_pending_approval_suggests_safe_prefix_and_tool_scopes() {
+        let simple = builtin_pending_approval(
+            "c1".into(),
+            "bash",
+            r#"{"command": "cargo fmt --check"}"#,
+        );
+        let ids: Vec<&str> = simple.options.iter().map(|o| o.option_id.as_str()).collect();
+        assert_eq!(ids, vec!["allow", "allow_prefix:cargo fmt", "allow_session", "deny"]);
+
+        let chained = builtin_pending_approval(
+            "c2".into(),
+            "bash",
+            r#"{"command": "cargo fmt && rm -rf target"}"#,
+        );
+        let ids: Vec<&str> = chained.options.iter().map(|o| o.option_id.as_str()).collect();
+        assert_eq!(ids, vec!["allow", "allow_session", "deny"]);
+
+        let edit = builtin_pending_approval("c3".into(), "edit", r#"{"path":"a.rs"}"#);
+        let ids: Vec<&str> = edit.options.iter().map(|o| o.option_id.as_str()).collect();
+        assert_eq!(ids, vec!["allow", "allow_tool:edit", "allow_session", "deny"]);
+    }
+
+    #[test]
+    fn orders_forked_sessions_as_a_parent_child_tree() {
+        let mk = |id: &str, parent: Option<&str>| SessionMeta {
+            id: id.into(),
+            project_id: "p1".into(),
+            project_name: "demo".into(),
+            isolation: Isolation::MacosSandbox,
+            title: id.into(),
+            updated_at: Some(100),
+            model_name: None,
+            parent_id: parent.map(str::to_string),
+            forked_at: parent.map(|_| 4),
+            message_count: 6,
+        };
+        let ordered = order_sessions_tree(vec![
+            mk("root-a", None),
+            mk("root-b", None),
+            mk("child-a1", Some("root-a")),
+            mk("grandchild-a1", Some("child-a1")),
+            mk("orphan", Some("missing-parent")),
+        ]);
+        let summary: Vec<(&str, usize)> = ordered
+            .iter()
+            .map(|(s, d)| (s.id.as_str(), *d))
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                ("root-a", 0),
+                ("child-a1", 1),
+                ("grandchild-a1", 2),
+                ("root-b", 0),
+                ("orphan", 0),
+            ]
+        );
     }
 }

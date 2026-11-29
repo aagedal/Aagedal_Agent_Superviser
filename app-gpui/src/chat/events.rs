@@ -26,6 +26,7 @@ impl ChatWindow {
             }
             AppEvent::Projects => {
                 self.rebuild_project_select(window, cx);
+                self.refresh_post_edit_check();
                 self.refresh_sessions(cx);
                 cx.notify();
             }
@@ -231,11 +232,16 @@ impl ChatWindow {
                 self.scroll_if_following();
                 cx.notify();
             }
-            ChatEvent::Approval { chat, call, .. } => {
+            ChatEvent::Approval {
+                chat,
+                call,
+                name,
+                arguments,
+            } => {
                 self.record_pending_approval(
                     &chat,
                     call.clone(),
-                    builtin_pending_approval(call),
+                    builtin_pending_approval(call, &name, &arguments),
                 );
                 if self.active_session.as_deref() != Some(chat.as_str()) {
                     cx.notify();
@@ -245,9 +251,35 @@ impl ChatWindow {
                 self.scroll_if_following();
                 cx.notify();
             }
-            ChatEvent::Usage { chat, used, size } => {
+            ChatEvent::Usage {
+                chat,
+                used,
+                size,
+                prompt,
+                cached,
+                cache_write,
+                estimated,
+                ..
+            } => {
                 if self.active_session.as_deref() == Some(chat.as_str()) && size > 0 {
-                    self.usage = Some((used, size));
+                    // Preserve last real KV-cache telemetry if an intermediate pre-flight estimate arrives.
+                    let prev_cached = if estimated {
+                        self.usage.map(|u| (u.cached, u.cache_write)).unwrap_or((0, 0))
+                    } else {
+                        (0, 0)
+                    };
+                    self.usage = Some(UsageTelemetry {
+                        used,
+                        size,
+                        prompt,
+                        cached: if estimated && cached == 0 { prev_cached.0 } else { cached },
+                        cache_write: if estimated && cache_write == 0 {
+                            prev_cached.1
+                        } else {
+                            cache_write
+                        },
+                        estimated,
+                    });
                     cx.notify();
                 }
             }
@@ -453,7 +485,11 @@ impl ChatWindow {
                 let used = update["used"].as_u64().unwrap_or(0);
                 let size = update["size"].as_u64().unwrap_or(0);
                 if size > 0 {
-                    self.usage = Some((used, size));
+                    self.usage = Some(UsageTelemetry {
+                        used,
+                        size,
+                        ..Default::default()
+                    });
                 }
             }
             _ => {}

@@ -39,8 +39,22 @@ pub enum ChatEvent {
     ToolOutput { chat: String, call: String, chunk: String },
     /// A call waits for the user's yes or no.
     Approval { chat: String, call: String, name: String, arguments: String },
-    /// Live context window usage (tokens used out of model context size).
-    Usage { chat: String, used: u64, size: u64 },
+    /// Live context window usage (tokens used out of model context size, plus KV/prompt cache telemetry).
+    Usage {
+        chat: String,
+        used: u64,
+        size: u64,
+        #[serde(default)]
+        prompt: u64,
+        #[serde(default)]
+        completion: u64,
+        #[serde(default)]
+        cached: u64,
+        #[serde(default)]
+        cache_write: u64,
+        #[serde(default)]
+        estimated: bool,
+    },
     /// Informational status notice (e.g. automatic context compaction).
     Notice { chat: String, text: String },
     /// The turn started or ended (with what went wrong, if something did).

@@ -27,7 +27,7 @@ use crate::theme::apply_theme;
 use crate::tray::{TrayAction, TrayController};
 use crate::windows::{
     AppGlobals, choose_project_folder, on_window_closed, open_chat, open_settings, open_setup,
-    set_app_icon, switch_mode, toggle_settings_overlay,
+    set_app_display_name, set_app_icon, switch_mode, toggle_settings_overlay,
 };
 
 gpui_kit::actions!(
@@ -186,6 +186,7 @@ fn main() {
         .with_assets(gpui_kit::assets::AllAssets)
         .with_quit_mode(QuitMode::Explicit)
         .run(move |cx| {
+            set_app_display_name();
             gpui_kit::init(cx);
             set_app_icon();
             apply_theme(None, cx);

@@ -66,8 +66,8 @@ impl ChatWindow {
     }
 
     pub(super) fn selected_context_window(&self) -> Option<u64> {
-        if let Some((_, size)) = self.usage.filter(|(_, size)| *size > 0) {
-            return Some(size);
+        if let Some(u) = self.usage.filter(|u| u.size > 0) {
+            return Some(u.size);
         }
         self.selected_model.as_deref().and_then(|mid| {
             self.backend.app.loaded(mid).map(|(_, ctx)| ctx).or_else(|| {
@@ -79,12 +79,29 @@ impl ChatWindow {
         })
     }
 
+    pub(super) fn selected_model_name(&self) -> Option<String> {
+        let mid = self.selected_model.as_deref()?;
+        self.backend
+            .app
+            .find_installed(mid)
+            .map(|m| m.model.name)
+            .or_else(|| Some(mid.to_string()))
+    }
+
+    pub(super) fn estimate_attached_image_tokens(&self, img: &AttachedImage) -> u64 {
+        let model_name = self.selected_model_name();
+        attachments::estimate_image_tokens(img.dimensions, model_name.as_deref())
+    }
+
     pub(super) fn context_breakdown(&self) -> Option<ContextBreakdown> {
         let size = self.selected_context_window()?;
         if size == 0 {
             return None;
         }
+        let model_name = self.selected_model_name();
         let mut input_tokens = 0u64;
+        let mut image_tokens = 0u64;
+        let mut image_count = 0usize;
         let mut output_tokens = 0u64;
         let mut thinking_tokens = 0u64;
 
@@ -102,7 +119,12 @@ impl ChatWindow {
                     input_tokens += est_str_tokens(summary);
                 }
                 ChatBlock::User { text, images, .. } => {
-                    input_tokens += est_str_tokens(text) + (images.len() as u64) * 1_024;
+                    input_tokens += est_str_tokens(text);
+                    image_count += images.len();
+                    for img in images {
+                        image_tokens +=
+                            attachments::estimate_image_tokens(img.dimensions, model_name.as_deref());
+                    }
                 }
                 ChatBlock::Thinking { text, .. } => {
                     thinking_tokens += est_str_tokens(text);
@@ -123,25 +145,45 @@ impl ChatWindow {
             }
         }
 
-        let used = match self.usage {
-            Some((reported_used, _)) => {
+        let (used, prompt_tokens, cached_tokens, cache_write_tokens, estimated) = match self.usage {
+            Some(u) => {
                 // Account for system prompt, tool schemas, and server tokenization overhead
-                // under Input so the breakdown aligns with the real reported context fill.
-                let active_est = input_tokens.saturating_add(output_tokens);
-                if reported_used > active_est {
-                    input_tokens += reported_used - active_est;
+                // under Text input so the breakdown aligns with the real reported context fill.
+                let active_est = input_tokens
+                    .saturating_add(image_tokens)
+                    .saturating_add(output_tokens);
+                if u.used >= active_est {
+                    input_tokens += u.used - active_est;
+                } else if image_tokens > 0 {
+                    // Never show more estimated image tokens than the real total minus text & output.
+                    let headroom = u.used.saturating_sub(output_tokens.saturating_add(input_tokens));
+                    image_tokens = image_tokens.min(headroom.max(u.used.saturating_sub(output_tokens)));
                 }
-                reported_used
+                (u.used, u.prompt, u.cached, u.cache_write, u.estimated)
             }
-            None => input_tokens.saturating_add(output_tokens),
+            None => (
+                input_tokens
+                    .saturating_add(image_tokens)
+                    .saturating_add(output_tokens),
+                0,
+                0,
+                0,
+                true,
+            ),
         };
 
         Some(ContextBreakdown {
             used,
             size,
             input_tokens,
+            image_tokens,
+            image_count,
             output_tokens,
             thinking_tokens,
+            prompt_tokens,
+            cached_tokens,
+            cache_write_tokens,
+            estimated,
         })
     }
 
@@ -157,48 +199,82 @@ impl ChatWindow {
         let pct = ratio * 100.0;
         let ring_color = context_ring_color(ratio, is_dark);
         let remaining = bd.size.saturating_sub(bd.used);
-        let tooltip: SharedString = format!(
-            "Context: {} / {} tokens ({:.0}%) — click for breakdown",
-            format_tokens(bd.used),
-            format_tokens(bd.size),
-            pct
-        )
-        .into();
+        let cache_hit_pct = if bd.cached_tokens > 0 && bd.prompt_tokens > 0 {
+            Some(((bd.cached_tokens as f64 / bd.prompt_tokens as f64) * 100.0).clamp(0.0, 100.0))
+        } else {
+            None
+        };
+        let approx = if bd.estimated { "~" } else { "" };
+        let tooltip: SharedString = match cache_hit_pct {
+            Some(hit) => format!(
+                "Context: {approx}{} / {} tokens ({:.0}%) · KV cache: {:.0}% hit — click for breakdown",
+                format_tokens(bd.used),
+                format_tokens(bd.size),
+                pct,
+                hit
+            )
+            .into(),
+            None => format!(
+                "Context: {approx}{} / {} tokens ({:.0}%) — click for breakdown",
+                format_tokens(bd.used),
+                format_tokens(bd.size),
+                pct
+            )
+            .into(),
+        };
 
         let input_color: Hsla = rgb(if is_dark { 0x60a5fa } else { 0x2563eb }).into();
+        let image_color: Hsla = rgb(if is_dark { 0xf59e0b } else { 0xd97706 }).into();
         let output_color: Hsla = rgb(if is_dark { 0x4ade80 } else { 0x16a34a }).into();
         let thinking_color: Hsla = rgb(if is_dark { 0xc084fc } else { 0x9333ea }).into();
 
-        let all_slices = [
-            ContextSlice {
-                label: "Input",
-                detail: "prompts, files & tool outputs",
-                tokens: bd.input_tokens,
-                color: input_color,
-            },
-            ContextSlice {
-                label: "Output",
-                detail: "replies & tool calls",
-                tokens: bd.output_tokens,
-                color: output_color,
-            },
-            ContextSlice {
-                label: "Thinking",
-                detail: "model reasoning steps",
-                tokens: bd.thinking_tokens,
-                color: thinking_color,
-            },
-        ];
+        let mut all_slices = vec![ContextSlice {
+            label: if bd.image_count > 0 { "Text input" } else { "Input" },
+            detail: "prompts, files & tool outputs".into(),
+            tokens: bd.input_tokens,
+            color: input_color,
+        }];
+        if bd.image_count > 0 {
+            let img_detail: SharedString = format!(
+                "{} image{} · est. by dimensions & model",
+                bd.image_count,
+                if bd.image_count == 1 { "" } else { "s" }
+            )
+            .into();
+            all_slices.push(ContextSlice {
+                label: "Images",
+                detail: img_detail,
+                tokens: bd.image_tokens,
+                color: image_color,
+            });
+        }
+        all_slices.push(ContextSlice {
+            label: "Output",
+            detail: "replies & tool calls".into(),
+            tokens: bd.output_tokens,
+            color: output_color,
+        });
+        all_slices.push(ContextSlice {
+            label: "Thinking",
+            detail: "model reasoning steps".into(),
+            tokens: bd.thinking_tokens,
+            color: thinking_color,
+        });
         let chart_slices: Vec<ContextSlice> = all_slices
             .iter()
             .filter(|s| s.tokens > 0)
             .cloned()
             .collect();
         let slice_total: u64 = all_slices.iter().map(|s| s.tokens).sum();
+        let has_images = bd.image_count > 0;
 
-        let used_fmt = format_tokens(bd.used);
+        let used_fmt = format!("{approx}{}", format_tokens(bd.used));
         let size_fmt = format_tokens(bd.size);
         let left_fmt = format_tokens(remaining);
+        let cached_tokens = bd.cached_tokens;
+        let cache_write_tokens = bd.cache_write_tokens;
+        let prompt_tokens = bd.prompt_tokens;
+        let estimated = bd.estimated;
         let can_compact = self.engine == ChatEngine::Builtin
             && self.active_session.is_some()
             && selected_is_running
@@ -275,7 +351,11 @@ impl ChatWindow {
                                             .text_xs()
                                             .font_weight(gpui_kit::FontWeight::MEDIUM)
                                             .text_color(p.text)
-                                            .child(format!("{used_fmt} / {size_fmt} tokens")),
+                                            .child(if estimated {
+                                                format!("{used_fmt} / {size_fmt} tokens (est.)")
+                                            } else {
+                                                format!("{used_fmt} / {size_fmt} tokens")
+                                            }),
                                     )
                                     .child(
                                         div()
@@ -297,7 +377,48 @@ impl ChatWindow {
                                             .w(gpui_kit::relative(ratio as f32))
                                             .bg(ring_color),
                                     ),
-                            ),
+                            )
+                            .when(cached_tokens > 0 || cache_write_tokens > 0, |col| {
+                                let detail = if cached_tokens > 0 && prompt_tokens > 0 {
+                                    let hit = ((cached_tokens as f64 / prompt_tokens as f64)
+                                        * 100.0)
+                                        .clamp(0.0, 100.0);
+                                    format!(
+                                        "{:.0}% KV cache hit · {} / {} prompt tok reused",
+                                        hit,
+                                        format_tokens(cached_tokens),
+                                        format_tokens(prompt_tokens),
+                                    )
+                                } else if cached_tokens > 0 {
+                                    format!(
+                                        "{} cached prompt tokens reused",
+                                        format_tokens(cached_tokens)
+                                    )
+                                } else {
+                                    format!(
+                                        "{} tokens written to prompt cache",
+                                        format_tokens(cache_write_tokens)
+                                    )
+                                };
+                                col.child(
+                                    h_flex()
+                                        .mt_1()
+                                        .px_2()
+                                        .py(px(4.0))
+                                        .rounded(px(5.0))
+                                        .bg(p.good.opacity(0.12))
+                                        .items_center()
+                                        .justify_between()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                                .text_color(p.good)
+                                                .child(detail),
+                                        ),
+                                )
+                            }),
                     )
                     .child(if chart_slices.is_empty() {
                         div()
@@ -379,7 +500,7 @@ impl ChatWindow {
                                                 .pl(px(14.0))
                                                 .text_size(px(10.0))
                                                 .text_color(p.muted.opacity(0.85))
-                                                .child(s.detail),
+                                                .child(s.detail.clone()),
                                         )
                                 }),
                             ))
@@ -436,7 +557,11 @@ impl ChatWindow {
                                 div()
                                     .text_xs()
                                     .text_color(p.muted)
-                                    .child("A token is a small piece of text — roughly ¾ of a word, or a few characters of code. Images and tool outputs also count as tokens."),
+                                    .child(if has_images {
+                                        "A token is a small piece of text — roughly ¾ of a word, or a few characters of code. Images are encoded into vision patches (estimated here from pixel dimensions and the active model, since local servers report a combined prompt total)."
+                                    } else {
+                                        "A token is a small piece of text — roughly ¾ of a word, or a few characters of code. Images and tool outputs also count as tokens."
+                                    }),
                             )
                             .child(
                                 div()

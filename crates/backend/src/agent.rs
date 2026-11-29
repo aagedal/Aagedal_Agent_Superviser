@@ -16,17 +16,66 @@ use superviser_core::sandbox::container::{self, ShellVm};
 use superviser_core::sandbox::{Isolation, Network, seatbelt};
 use superviser_core::secrets;
 use entropy::{
-    ApprovalPolicy, Chat, ChatStore, CommandOutput, CommandRunner, EventSink, HarnessEvent,
-    MAX_STEPS, MAX_SUBAGENT_STEPS, ModelEndpoint, OutputCallback, PathMapper, PromptConfig,
-    SessionManager, SubagentEvent, SubagentHandler, SubagentObserver, SubagentPersistence,
-    SubagentRequest, ToolCall, TurnConfig, Workspace, WorkspaceFolder, compact_chat, run_process,
-    run_process_streaming, run_subagent_loop_with_options, run_turn,
+    ApprovalPolicy, Chat, ChatStore, CommandOutput, CommandRunner, CustomToolRegistry,
+    EntropyConfig, EventSink, HarnessEvent, HookRunner, MAX_STEPS, MAX_SUBAGENT_STEPS,
+    ModelEndpoint, OutputCallback, PathMapper, PromptConfig, ReasoningEffort, SessionManager,
+    SubagentEvent, SubagentHandler, SubagentObserver, SubagentPersistence, SubagentRequest,
+    ToolCall, ToolProvider, TurnConfig, Workspace, WorkspaceFolder, compact_chat,
+    detect_post_edit_check, resolve_post_edit_check, run_process, run_process_streaming,
+    run_subagent_loop_with_options, run_turn,
 };
 use tokio::sync::watch;
 
 use crate::events::{AppEvent, ChatEvent, EventBus};
-use crate::state::App;
+use crate::state::{App, ReasoningLevel};
 use crate::subagents::{SubagentFollowUp, SubagentRecord, SubagentState, SubagentStep, now_ms};
+
+/// Optional per-turn harness behavior flags supplied by the UI.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TurnOptions {
+    /// When `true`, forces read-only Plan mode (disables shell commands, file edits, hooks, and
+    /// custom tools for this turn and instructs the model to produce a concrete plan).
+    pub plan_mode: bool,
+    /// Optional override for `post_edit_check` (`Some("auto")`, `Some("off")`, or a custom command).
+    /// When `None`, falls back to `.entropy/config.toml` / `~/.config/entropy/config.toml`.
+    pub post_edit_check: Option<String>,
+}
+
+/// Scope for an interactive approval grant in the built-in Entropy harness.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ApprovalScope {
+    /// Allow only this single tool call.
+    Once,
+    /// Allow this call and any future non-chained `bash` commands matching `prefix` in this session.
+    CommandPrefix(String),
+    /// Allow this call and any future calls to this tool name in this session.
+    Tool(String),
+    /// Auto-allow all tool calls for the remainder of the session (hard safety denylist still applies).
+    Session,
+}
+
+fn to_entropy_reasoning(level: ReasoningLevel) -> ReasoningEffort {
+    match level {
+        ReasoningLevel::Default => ReasoningEffort::Auto,
+        ReasoningLevel::Off => ReasoningEffort::Off,
+        ReasoningLevel::Low => ReasoningEffort::Low,
+        ReasoningLevel::Medium => ReasoningEffort::Medium,
+        ReasoningLevel::High => ReasoningEffort::High,
+    }
+}
+
+/// Auto-detects a fast project verification command (e.g. `cargo check --message-format=short`,
+/// `npx --no-install tsc --noEmit`, `go vet ./...`, `ruff check`) from marker files in `project_root`.
+pub fn detected_post_edit_check(project_root: &Path) -> Option<String> {
+    detect_post_edit_check(project_root)
+}
+
+/// Returns the post-edit check command configured in `~/.config/entropy/config.toml` or
+/// `<project_root>/.entropy/config.toml` (resolving `"auto"`), if any.
+pub fn configured_post_edit_check(project_root: &Path) -> Option<String> {
+    let cfg = EntropyConfig::load(Some(project_root));
+    resolve_post_edit_check(cfg.post_edit_check.as_deref(), project_root)
+}
 
 /// A tool call currently waiting on user approval in the built-in harness.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -120,11 +169,59 @@ impl Chats {
     }
 
     pub fn answer(&self, chat: &str, call: &str, allow: bool) {
+        self.answer_with_scope(chat, call, allow, ApprovalScope::Once);
+    }
+
+    /// Answers a pending tool approval and, when `allow` is true, atomically registers any
+    /// session-scoped command-prefix, tool, or auto-allow rule BEFORE resuming the turn loop.
+    pub fn answer_with_scope(&self, chat: &str, call: &str, allow: bool, scope: ApprovalScope) {
+        if allow {
+            match scope {
+                ApprovalScope::Once => {}
+                ApprovalScope::CommandPrefix(prefix) => {
+                    self.sessions.allow_command_prefix(prefix);
+                }
+                ApprovalScope::Tool(tool_name) => {
+                    self.sessions.allow_tool(tool_name);
+                }
+                ApprovalScope::Session => {
+                    self.sessions.set_auto_allow_session(true);
+                }
+            }
+        }
         self.pending_approvals
             .lock()
             .unwrap()
             .remove(&(chat.to_string(), call.to_string()));
         self.sessions.answer(chat, call, allow);
+    }
+
+    pub fn allow_command_prefix(&self, prefix: impl Into<String>) {
+        self.sessions.allow_command_prefix(prefix);
+    }
+
+    pub fn allow_tool(&self, tool_name: impl Into<String>) {
+        self.sessions.allow_tool(tool_name);
+    }
+
+    pub fn set_auto_allow_session(&self, enabled: bool) {
+        self.sessions.set_auto_allow_session(enabled);
+    }
+
+    pub fn is_auto_allow_session(&self) -> bool {
+        self.sessions.is_auto_allow_session()
+    }
+
+    pub fn session_allowed_prefixes(&self) -> Vec<String> {
+        self.sessions.session_allowed_prefixes()
+    }
+
+    pub fn session_allowed_tools(&self) -> Vec<String> {
+        self.sessions.session_allowed_tools()
+    }
+
+    pub fn clear_session_approvals(&self) {
+        self.sessions.clear_session_approvals();
     }
 }
 
@@ -169,6 +266,19 @@ pub fn send(
     images: &[crate::attachments::ImageAttachment],
     model: &str,
 ) -> anyhow::Result<String> {
+    send_with_options(app, project, chat, text, images, model, TurnOptions::default())
+}
+
+/// Same as [`send`], with explicit per-turn harness options (Plan mode, post-edit check override).
+pub fn send_with_options(
+    app: Arc<App>,
+    project: &str,
+    chat: Option<&str>,
+    text: &str,
+    images: &[crate::attachments::ImageAttachment],
+    model: &str,
+    options: TurnOptions,
+) -> anyhow::Result<String> {
     if images.len() > crate::attachments::MAX_IMAGES_PER_MESSAGE {
         bail!("Too many images (max {}).", crate::attachments::MAX_IMAGES_PER_MESSAGE);
     }
@@ -194,6 +304,7 @@ pub fn send(
     }
 
     let (loaded_model, context_window) = app.loaded(model).context("Load the chat's model first.")?;
+    let reasoning_effort = to_entropy_reasoning(app.model_reasoning(&loaded_model.id));
     app.touch(&loaded_model.id);
 
     let store = ChatStore::in_data_dir(&app.paths.data);
@@ -242,7 +353,8 @@ pub fn send(
         let result = run_project_turn(
             &app,
             &project,
-            (&loaded_model.alias, context_window),
+            (&loaded_model.alias, context_window, reasoning_effort),
+            options,
             store,
             &mut chat,
             stopped,
@@ -270,12 +382,12 @@ pub async fn compact(app: &App, project_id: &str, chat_id: &str, model: &str) ->
     let project = app.project(project_id).context("that project no longer exists")?;
     let (loaded_model, context_window) = app.loaded(model).context("Load a model first to compact this chat.")?;
     let guard = app.guard_url().context("the guard is not running")?;
-    let endpoint = ModelEndpoint {
-        completions_url: format!("{}{}/v1/chat/completions", guard.trim_end_matches("/v1"), project.guard_path()),
-        api_key: secrets::local_api_key(&app.paths)?,
-        model: loaded_model.alias,
+    let endpoint = ModelEndpoint::new(
+        format!("{}{}/v1/chat/completions", guard.trim_end_matches("/v1"), project.guard_path()),
+        secrets::local_api_key(&app.paths)?,
+        loaded_model.alias,
         context_window,
-    };
+    );
     let store = ChatStore::in_data_dir(&app.paths.data);
     let mut chat = store.load(&project.id, chat_id)?;
     let summary = compact_chat(&store, &endpoint, &mut chat, 4).await?;
@@ -304,16 +416,18 @@ struct IsolationRuntime {
 async fn run_project_turn(
     app: &Arc<App>,
     project: &Project,
-    model_info: (&str, u64),
+    model_info: (&str, u64, ReasoningEffort),
+    options: TurnOptions,
     store: ChatStore,
     chat: &mut Chat,
     stopped: watch::Receiver<bool>,
     steer_rx: tokio::sync::mpsc::UnboundedReceiver<Value>,
     follow_up_rx: tokio::sync::mpsc::UnboundedReceiver<Value>,
 ) -> anyhow::Result<()> {
-    let (model_alias, context_window) = model_info;
+    let (model_alias, context_window, reasoning_effort) = model_info;
     let main = std::fs::canonicalize(project.main())
         .with_context(|| format!("{} is gone", project.main().display()))?;
+    let entropy_cfg = EntropyConfig::load(Some(&main));
     let related: Vec<Folder> = project
         .related()
         .iter()
@@ -325,8 +439,8 @@ async fn run_project_turn(
         })
         .collect();
     let (commands, edits, allow_subagents) = (
-        project.allows("commands"),
-        project.allows("edits"),
+        !options.plan_mode && project.allows("commands"),
+        !options.plan_mode && project.allows("edits"),
         project.allows("subagents"),
     );
 
@@ -409,18 +523,34 @@ async fn run_project_turn(
     prompt_cfg.subagents = allow_subagents;
     prompt_cfg.internet = project.network == Network::Internet;
 
-    let mut workspace = Workspace::new(&ws_folders, runner, edits)?;
+    let runner_for_extras = runner.clone();
+    let mut workspace = Workspace::new(&ws_folders, runner, edits)?
+        .with_read_tracker(app.chats.sessions.file_tracker());
     if let Some(mapper) = path_mapper {
         workspace = workspace.with_path_mapper(mapper);
     }
+    if edits && runner_for_extras.is_some() {
+        let configured_check = options
+            .post_edit_check
+            .as_deref()
+            .or(entropy_cfg.post_edit_check.as_deref());
+        if let Some(check_cmd) = resolve_post_edit_check(configured_check, &main) {
+            let timeout_secs = entropy_cfg
+                .post_edit_check_timeout_secs
+                .unwrap_or(15)
+                .clamp(1, 120);
+            workspace = workspace.with_post_edit_check(check_cmd, Duration::from_secs(timeout_secs));
+        }
+    }
 
     let guard = app.guard_url().context("the guard is not running")?;
-    let endpoint = ModelEndpoint {
-        completions_url: format!("{}{}/v1/chat/completions", guard.trim_end_matches("/v1"), project.guard_path()),
-        api_key: secrets::local_api_key(&app.paths)?,
-        model: model_alias.to_string(),
+    let mut endpoint = ModelEndpoint::new(
+        format!("{}{}/v1/chat/completions", guard.trim_end_matches("/v1"), project.guard_path()),
+        secrets::local_api_key(&app.paths)?,
+        model_alias.to_string(),
         context_window,
-    };
+    );
+    endpoint.reasoning_effort = reasoning_effort;
 
     let subagents: Option<Arc<dyn SubagentHandler>> = allow_subagents.then(|| {
         Arc::new(BackendSubagentHandler {
@@ -428,6 +558,7 @@ async fn run_project_turn(
             project: project.clone(),
             parent_model_alias: model_alias.to_string(),
             folders: ws_folders.clone(),
+            subagent_cfg: entropy_cfg.subagent.clone(),
         }) as Arc<dyn SubagentHandler>
     });
 
@@ -437,6 +568,32 @@ async fn run_project_turn(
         Approvals::Never => ApprovalPolicy::Never,
     };
 
+    let mut extra_tools: Vec<Arc<dyn ToolProvider>> = Vec::new();
+    let mut hooks: Option<HookRunner> = None;
+    if !options.plan_mode
+        && let Some(extra_runner) = runner_for_extras
+    {
+        if !entropy_cfg.tools.is_empty() {
+            extra_tools.push(Arc::new(CustomToolRegistry::new(
+                entropy_cfg.tools.clone(),
+                extra_runner.clone(),
+            )));
+        }
+        if !entropy_cfg.hooks.is_empty() {
+            hooks = Some(HookRunner::new(entropy_cfg.hooks.clone(), extra_runner));
+        }
+    }
+
+    let mut system_prompt = entropy::prompt::build(&prompt_cfg);
+    if options.plan_mode {
+        system_prompt.push_str(
+            "\n\n## Plan Mode (Read-Only)\n\
+             You are in Plan mode. Inspect the codebase using read-only tools and present a clear, \
+             actionable implementation plan (exact files, symbols, steps, and edge cases). \
+             Do not attempt to edit files or run shell commands.",
+        );
+    }
+
     let sink = Arc::new(BusEventSink {
         bus: app.bus.clone(),
         pending_approvals: app.chats.pending_approvals.clone(),
@@ -444,11 +601,14 @@ async fn run_project_turn(
     let cfg = TurnConfig {
         store,
         endpoint,
-        system_prompt: entropy::prompt::build(&prompt_cfg),
+        system_prompt,
         workspace,
         approvals,
+        approval_rules: entropy_cfg.permissions,
+        non_interactive: false,
         subagents,
-        extra_tools: Vec::new(),
+        extra_tools,
+        hooks,
         max_steps: MAX_STEPS,
     };
     run_turn(&app.chats.sessions, sink, cfg, chat, stopped, steer_rx, follow_up_rx).await
@@ -486,7 +646,25 @@ impl EventSink for BusEventSink {
                 );
                 ChatEvent::Approval { chat, call, name, arguments }
             }
-            HarnessEvent::Usage { chat, used, size } => ChatEvent::Usage { chat, used, size },
+            HarnessEvent::Usage {
+                chat,
+                used,
+                size,
+                prompt,
+                completion,
+                cached,
+                cache_write,
+                estimated,
+            } => ChatEvent::Usage {
+                chat,
+                used,
+                size,
+                prompt,
+                completion,
+                cached,
+                cache_write,
+                estimated,
+            },
             HarnessEvent::Notice { chat, text } => ChatEvent::Notice { chat, text },
             HarnessEvent::State { chat, busy, error } => {
                 if !busy {
@@ -581,6 +759,7 @@ struct BackendSubagentHandler {
     project: Project,
     parent_model_alias: String,
     folders: Vec<WorkspaceFolder>,
+    subagent_cfg: entropy::SubagentConfig,
 }
 
 impl SubagentHandler for BackendSubagentHandler {
@@ -596,31 +775,44 @@ impl SubagentHandler for BackendSubagentHandler {
             chat_id,
             &self.parent_model_alias,
             &self.folders,
+            &self.subagent_cfg,
             call,
             cancel,
         ))
     }
 }
 
-/// Picks the best currently-loaded model for a sub-agent: if the machine has another lighter
-/// model loaded alongside `parent_alias`, route the sub-agent there to avoid evicting the
-/// main model's KV cache; otherwise stay on `parent_alias`.
-/// Returns `(alias, display_name, context_window)`.
-fn pick_subagent_model(app: &App, parent_alias: &str) -> (String, String, u64) {
+/// Picks the best currently-loaded model for a sub-agent: honors an explicit `[subagent].model`
+/// override when that model is loaded, otherwise routes to a lighter secondary loaded model to
+/// avoid evicting the main model's KV cache, or stays on `parent_alias`.
+/// Returns `(model_id, alias, display_name, context_window)`.
+fn pick_subagent_model(
+    app: &App,
+    parent_alias: &str,
+    preferred_model: Option<&str>,
+) -> (Option<String>, String, String, u64) {
     let loaded = app.loaded_models();
+    if let Some(pref) = preferred_model.map(str::trim).filter(|s| !s.is_empty())
+        && let Some((m, ctx)) = loaded.iter().find(|(m, _)| {
+            m.alias.eq_ignore_ascii_case(pref)
+                || m.id.eq_ignore_ascii_case(pref)
+                || m.model.name.eq_ignore_ascii_case(pref)
+        })
+    {
+        return (Some(m.id.clone()), m.alias.clone(), m.model.name.clone(), *ctx);
+    }
     if let Some((other, ctx)) = loaded
         .iter()
         .filter(|(m, _)| m.alias != parent_alias)
         .min_by_key(|(m, _)| m.model.quant.size)
     {
-        return (other.alias.clone(), other.model.name.clone(), *ctx);
+        return (Some(other.id.clone()), other.alias.clone(), other.model.name.clone(), *ctx);
     }
-    let (name, ctx) = loaded
-        .iter()
-        .find(|(m, _)| m.alias == parent_alias)
-        .map(|(m, ctx)| (m.model.name.clone(), *ctx))
-        .unwrap_or_else(|| (parent_alias.to_string(), 32_768));
-    (parent_alias.to_string(), name, ctx)
+    let found = loaded.iter().find(|(m, _)| m.alias == parent_alias);
+    let (id, name, ctx) = found
+        .map(|(m, ctx)| (Some(m.id.clone()), m.model.name.clone(), *ctx))
+        .unwrap_or_else(|| (None, parent_alias.to_string(), 32_768));
+    (id, parent_alias.to_string(), name, ctx)
 }
 
 struct BackendSubagentObserver<'a> {
@@ -869,16 +1061,16 @@ pub fn followup_subagent(
         .context("Load a model first to ask a sub-agent follow-up.")?;
     let guard = app.guard_url().context("the guard is not running")?;
     let api_key = secrets::local_api_key(&app.paths)?;
-    let endpoint = ModelEndpoint {
-        completions_url: format!(
+    let endpoint = ModelEndpoint::new(
+        format!(
             "{}{}/v1/chat/completions",
             guard.trim_end_matches("/v1"),
             project.guard_path()
         ),
         api_key,
-        model: loaded_model.alias.clone(),
+        loaded_model.alias.clone(),
         context_window,
-    };
+    );
 
     let asked_ms = now_ms();
     let followup_index = {
@@ -948,12 +1140,14 @@ pub fn followup_subagent(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_subagent(
     app: &App,
     project: &Project,
     parent_chat_id: String,
     parent_model_alias: &str,
     folders: &[WorkspaceFolder],
+    subagent_cfg: &entropy::SubagentConfig,
     call: ToolCall,
     parent_stopped: watch::Receiver<bool>,
 ) -> String {
@@ -962,7 +1156,8 @@ async fn run_subagent(
         Err(msg) => return msg,
     };
 
-    let (model_alias, model_name, context_window) = pick_subagent_model(app, parent_model_alias);
+    let (model_id, model_alias, model_name, context_window) =
+        pick_subagent_model(app, parent_model_alias, subagent_cfg.model.as_deref());
     let guard = match app.guard_url() {
         Some(g) => g,
         None => return "Sub-agent error: the guard is not running.".into(),
@@ -971,16 +1166,22 @@ async fn run_subagent(
         Ok(k) => k,
         Err(e) => return format!("Sub-agent error: {e:#}"),
     };
-    let endpoint = ModelEndpoint {
-        completions_url: format!(
+    let mut endpoint = ModelEndpoint::new(
+        format!(
             "{}{}/v1/chat/completions",
             guard.trim_end_matches("/v1"),
             project.guard_path()
         ),
         api_key,
-        model: model_alias,
-        context_window,
-    };
+        model_alias,
+        subagent_cfg.context_window.unwrap_or(context_window),
+    );
+    endpoint.reasoning_effort = subagent_cfg.reasoning_effort.unwrap_or_else(|| {
+        model_id
+            .as_deref()
+            .map(|id| to_entropy_reasoning(app.model_reasoning(id)))
+            .unwrap_or(ReasoningEffort::Auto)
+    });
 
     let (cancel_tx, cancel_rx) = watch::channel(false);
     app.subagents.register_cancel(&req.id, cancel_tx);
@@ -993,6 +1194,10 @@ async fn run_subagent(
         store: ChatStore::in_data_dir(&app.paths.data),
         project_id: project.id.clone(),
     };
+    let max_steps = subagent_cfg
+        .max_steps
+        .unwrap_or(MAX_SUBAGENT_STEPS)
+        .clamp(1, MAX_STEPS);
     let result = run_subagent_loop_with_options(
         &project.name,
         &parent_chat_id,
@@ -1004,7 +1209,7 @@ async fn run_subagent(
         cancel_rx,
         Some(&observer),
         Some(&persistence),
-        MAX_SUBAGENT_STEPS,
+        max_steps,
     )
     .await;
 
@@ -1177,5 +1382,100 @@ mod tests {
         let streamed = chunks.lock().unwrap().clone();
         assert!(streamed.contains("alpha") && streamed.contains("beta"), "streamed={streamed:?}");
         std::fs::remove_dir_all(root).ok();
+    }
+
+    #[test]
+    fn bus_event_sink_forwards_kv_cache_usage_telemetry() {
+        let bus = EventBus::new();
+        let mut rx = bus.subscribe();
+        let chats = Chats::default();
+        let sink = BusEventSink {
+            bus,
+            pending_approvals: chats.pending_approvals.clone(),
+        };
+        sink.emit(HarnessEvent::Usage {
+            chat: "chat-1".into(),
+            used: 12_400,
+            size: 32_768,
+            prompt: 11_800,
+            completion: 600,
+            cached: 9_600,
+            cache_write: 200,
+            estimated: false,
+        });
+        match rx.try_recv() {
+            Ok(AppEvent::Chat(ChatEvent::Usage {
+                chat,
+                used,
+                size,
+                prompt,
+                completion,
+                cached,
+                cache_write,
+                estimated,
+            })) => {
+                assert_eq!(chat, "chat-1");
+                assert_eq!(used, 12_400);
+                assert_eq!(size, 32_768);
+                assert_eq!(prompt, 11_800);
+                assert_eq!(completion, 600);
+                assert_eq!(cached, 9_600);
+                assert_eq!(cache_write, 200);
+                assert!(!estimated);
+            }
+            other => panic!("expected ChatEvent::Usage, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn chats_tracks_and_clears_scoped_session_approvals() {
+        let chats = Chats::default();
+        assert!(!chats.is_auto_allow_session());
+        assert!(chats.session_allowed_prefixes().is_empty());
+        assert!(chats.session_allowed_tools().is_empty());
+
+        chats.answer_with_scope(
+            "c1",
+            "call-1",
+            true,
+            ApprovalScope::CommandPrefix("cargo fmt".into()),
+        );
+        chats.answer_with_scope("c1", "call-2", true, ApprovalScope::Tool("edit".into()));
+        // Denying never grants session scope even if a scope was passed.
+        chats.answer_with_scope("c1", "call-3", false, ApprovalScope::Session);
+
+        assert_eq!(chats.session_allowed_prefixes(), vec!["cargo fmt".to_string()]);
+        assert_eq!(chats.session_allowed_tools(), vec!["edit".to_string()]);
+        assert!(!chats.is_auto_allow_session());
+
+        chats.answer_with_scope("c1", "call-4", true, ApprovalScope::Session);
+        assert!(chats.is_auto_allow_session());
+
+        chats.clear_session_approvals();
+        assert!(!chats.is_auto_allow_session());
+        assert!(chats.session_allowed_prefixes().is_empty());
+        assert!(chats.session_allowed_tools().is_empty());
+    }
+
+    #[test]
+    fn reasoning_level_maps_to_entropy_reasoning_effort() {
+        assert_eq!(to_entropy_reasoning(ReasoningLevel::Default), ReasoningEffort::Auto);
+        assert_eq!(to_entropy_reasoning(ReasoningLevel::Off), ReasoningEffort::Off);
+        assert_eq!(to_entropy_reasoning(ReasoningLevel::Low), ReasoningEffort::Low);
+        assert_eq!(to_entropy_reasoning(ReasoningLevel::Medium), ReasoningEffort::Medium);
+        assert_eq!(to_entropy_reasoning(ReasoningLevel::High), ReasoningEffort::High);
+    }
+
+    #[test]
+    fn detects_project_post_edit_check() {
+        let root = std::env::temp_dir().join(format!("superviser-post-edit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("Cargo.toml"), "[package]\nname = \"demo\"\n").unwrap();
+        assert_eq!(
+            detected_post_edit_check(&root).as_deref(),
+            Some("cargo check --message-format=short")
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
