@@ -4,23 +4,24 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use muda::{CheckMenuItem, IsMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem, Submenu};
-use superviser_backend::{App, LoadState, ServerStatus};
+use superviser_backend::{App, AppMode, LoadState, ServerStatus};
 use superviser_core::installed::Source;
 use superviser_guard::Verdict;
 use tokio::sync::mpsc;
 use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
 
 use crate::backend::Backend;
+use crate::settings::SettingsTab;
 
 const MAX_TRAY_PROJECTS: usize = 8;
 
 #[derive(Debug, Clone)]
 pub enum TrayAction {
     OpenChat(Option<String>),
-    OpenProjectInOpenCode(String),
-    OpenSettings(Option<usize>),
+    OpenSettings(Option<SettingsTab>),
     OpenSetup,
     ChooseProjectFolder,
+    SwitchMode(AppMode),
     ToggleModel(String),
     UnloadAll,
     Quit,
@@ -82,15 +83,17 @@ fn parse_menu_id(id: &str) -> Option<TrayAction> {
         "quit" => Some(TrayAction::Quit),
         "chat" => Some(TrayAction::OpenChat(None)),
         "settings" => Some(TrayAction::OpenSettings(None)),
-        "opencode" => Some(TrayAction::OpenSettings(Some(3))),
+        "server-models" => Some(TrayAction::OpenSettings(Some(SettingsTab::Models))),
+        "connect" => Some(TrayAction::OpenSettings(Some(SettingsTab::Connect))),
+        "safety" => Some(TrayAction::OpenSettings(Some(SettingsTab::Safety))),
         "setup" => Some(TrayAction::OpenSetup),
         "choose-project" => Some(TrayAction::ChooseProjectFolder),
+        "mode:chat" => Some(TrayAction::SwitchMode(AppMode::Chat)),
+        "mode:server" => Some(TrayAction::SwitchMode(AppMode::Server)),
         "stop" => Some(TrayAction::UnloadAll),
         _ => {
             if let Some(proj) = id.strip_prefix("chat:") {
                 Some(TrayAction::OpenChat(Some(proj.to_string())))
-            } else if let Some(proj) = id.strip_prefix("project:") {
-                Some(TrayAction::OpenProjectInOpenCode(proj.to_string()))
             } else {
                 id.strip_prefix("load:")
                     .map(|model| TrayAction::ToggleModel(model.to_string()))
@@ -113,6 +116,7 @@ fn status_line(status: &ServerStatus) -> String {
 }
 
 fn build_menu(app: &App) -> Result<Menu> {
+    let mode = app.mode();
     let status = app.status();
     let loaded = app.models();
     let running_count = loaded
@@ -135,9 +139,10 @@ fn build_menu(app: &App) -> Result<Menu> {
     } else {
         status_line(&status)
     };
-    let guard_text = match app.guard_url() {
-        Some(url) => format!("Guard on at {url} · {blocked} blocked"),
-        None => "Guard is not running".into(),
+    let guard_text = match (mode, app.guard_url()) {
+        (AppMode::Server, Some(url)) => format!("API at {url} · {blocked} blocked"),
+        (AppMode::Chat, Some(_)) => format!("Guard active · {blocked} blocked"),
+        (_, None) => "Guard is not running".into(),
     };
 
     let status_item = MenuItem::with_id("status", status_text, false, None);
@@ -165,7 +170,10 @@ fn build_menu(app: &App) -> Result<Menu> {
         .collect();
     let none_item = MenuItem::with_id(
         "none",
-        "No models yet. Open Settings to download one.",
+        match mode {
+            AppMode::Chat => "No models yet. Open Settings to download one.",
+            AppMode::Server => "No models yet. Open Server Window to download one.",
+        },
         false,
         None,
     );
@@ -182,36 +190,18 @@ fn build_menu(app: &App) -> Result<Menu> {
     };
     let stop_item = MenuItem::with_id("stop", stop_label, any_active, None);
 
-    let projects = app.settings.lock().unwrap().projects.clone();
-
-    let chat_items: Vec<MenuItem> = projects
-        .iter()
-        .take(MAX_TRAY_PROJECTS)
-        .map(|p| MenuItem::with_id(format!("chat:{}", p.id), &p.name, true, None))
-        .collect();
-    let sep_proj = PredefinedMenuItem::separator();
-    let choose_item = MenuItem::with_id("choose-project", "New Project from Folder…", true, None);
-    let mut proj_refs: Vec<&dyn IsMenuItem> = chat_items
-        .iter()
-        .map(|i| i as &dyn IsMenuItem)
-        .collect();
-    if !proj_refs.is_empty() {
-        proj_refs.push(&sep_proj);
-    }
-    proj_refs.push(&choose_item);
-    let code_sub = Submenu::with_id_and_items(
-        "code",
-        "Code in a Project",
-        cfg!(target_os = "macos"),
-        &proj_refs,
-    )?;
-
-    let chat_item = MenuItem::with_id("chat", "Open Chat…", true, None);
-    let connect_item = MenuItem::with_id("opencode", "Connect External Harness…", true, None);
-    let settings_item = MenuItem::with_id("settings", "Settings…", true, None);
-    let setup_item = app
-        .needs_setup()
-        .then(|| MenuItem::with_id("setup", "Continue Setup…", true, None));
+    let setup_item = app.needs_setup().then(|| {
+        let label = if app.mode_chosen() {
+            "Continue Setup…"
+        } else {
+            "Choose Mode & Set Up…"
+        };
+        MenuItem::with_id("setup", label, true, None)
+    });
+    let switch_mode_item = match mode {
+        AppMode::Chat => MenuItem::with_id("mode:server", "Switch to Server Mode", true, None),
+        AppMode::Server => MenuItem::with_id("mode:chat", "Switch to Chat Mode", true, None),
+    };
     let quit_item = MenuItem::with_id("quit", "Quit Agent Superviser", true, None);
 
     let menu = Menu::new();
@@ -225,10 +215,49 @@ fn build_menu(app: &App) -> Result<Menu> {
         &models_sub,
         &stop_item,
         &PredefinedMenuItem::separator(),
-        &code_sub,
-        &chat_item,
-        &connect_item,
-        &settings_item,
+    ])?;
+
+    match mode {
+        AppMode::Chat => {
+            let projects = app.settings.lock().unwrap().projects.clone();
+            let chat_items: Vec<MenuItem> = projects
+                .iter()
+                .take(MAX_TRAY_PROJECTS)
+                .map(|p| MenuItem::with_id(format!("chat:{}", p.id), &p.name, true, None))
+                .collect();
+            let sep_proj = PredefinedMenuItem::separator();
+            let choose_item =
+                MenuItem::with_id("choose-project", "New Project from Folder…", true, None);
+            let mut proj_refs: Vec<&dyn IsMenuItem> = chat_items
+                .iter()
+                .map(|i| i as &dyn IsMenuItem)
+                .collect();
+            if !proj_refs.is_empty() {
+                proj_refs.push(&sep_proj);
+            }
+            proj_refs.push(&choose_item);
+            let code_sub = Submenu::with_id_and_items(
+                "code",
+                "Code in a Project",
+                cfg!(target_os = "macos"),
+                &proj_refs,
+            )?;
+            let chat_item = MenuItem::with_id("chat", "Open Chat…", true, None);
+            let settings_item = MenuItem::with_id("settings", "Settings…", true, None);
+            menu.append_items(&[&code_sub, &chat_item, &settings_item])?;
+        }
+        AppMode::Server => {
+            let server_item = MenuItem::with_id("server-models", "Open Server Window…", true, None);
+            let connect_item =
+                MenuItem::with_id("connect", "Connect External Harness…", true, None);
+            let safety_item = MenuItem::with_id("safety", "Safety & Guard…", true, None);
+            menu.append_items(&[&server_item, &connect_item, &safety_item])?;
+        }
+    }
+
+    menu.append_items(&[
+        &PredefinedMenuItem::separator(),
+        &switch_mode_item,
         &PredefinedMenuItem::separator(),
         &quit_item,
     ])?;

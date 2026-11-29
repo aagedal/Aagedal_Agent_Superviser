@@ -3,14 +3,16 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use gpui_kit::component::TitleBar;
 use gpui_kit::{
     ActivationPolicy, AnyWindowHandle, App, AppContext, Bounds, Entity, Global, PathPromptOptions,
-    WindowBounds, WindowId, WindowOptions, px, size,
+    WindowBounds, WindowId, WindowOptions, point, px, size,
 };
+use superviser_backend::AppMode;
 
 use crate::backend::Backend;
-use crate::chat::ChatWindow;
-use crate::settings::SettingsWindow;
+use crate::main_window::MainWindow;
+use crate::settings::SettingsTab;
 use crate::setup::SetupWindow;
 use crate::theme::apply_theme;
 use crate::tray::TrayController;
@@ -18,8 +20,7 @@ use crate::tray::TrayController;
 pub struct AppGlobals {
     pub backend: Arc<Backend>,
     pub tray: Option<TrayController>,
-    pub chat: Option<(AnyWindowHandle, Entity<ChatWindow>)>,
-    pub settings: Option<(AnyWindowHandle, Entity<SettingsWindow>)>,
+    pub main_window: Option<(AnyWindowHandle, Entity<MainWindow>)>,
     pub setup: Option<(AnyWindowHandle, Entity<SetupWindow>)>,
 }
 
@@ -31,6 +32,55 @@ impl AppGlobals {
             tray.refresh(&self.backend.app);
         }
     }
+}
+
+pub fn main_window_title(mode: AppMode) -> &'static str {
+    match mode {
+        AppMode::Chat => "Agent Superviser",
+        AppMode::Server => "Agent Superviser — Server",
+    }
+}
+
+/// Switches between integrated Chat mode and standalone Server mode, updating menus, tray,
+/// the unified main window, and persisted settings.
+pub fn switch_mode(mode: AppMode, open_primary: bool, cx: &mut App) {
+    let backend = cx.global::<AppGlobals>().backend.clone();
+    if let Err(e) = backend.app.set_mode(mode) {
+        tracing::warn!("saving app mode: {e:#}");
+    }
+    crate::apply_app_menus(mode, cx);
+    cx.global::<AppGlobals>().refresh_tray();
+
+    cx.defer(move |cx| {
+        let server_tab = if backend.app.installed().is_empty() {
+            SettingsTab::Models
+        } else {
+            SettingsTab::Connect
+        };
+
+        if let Some((handle, entity)) = cx.global::<AppGlobals>().main_window.clone() {
+            let tab = (mode == AppMode::Server).then_some(server_tab);
+            let ok = handle.update(cx, |_, window, cx| {
+                entity.update(cx, |view, cx| view.on_mode_changed(mode, tab, window, cx));
+                if open_primary {
+                    window.activate_window();
+                }
+            });
+            if ok.is_ok() {
+                if open_primary {
+                    activate_regular(cx);
+                }
+                return;
+            }
+        }
+
+        if open_primary {
+            match mode {
+                AppMode::Chat => open_chat(None, cx),
+                AppMode::Server => open_settings(Some(server_tab), cx),
+            }
+        }
+    });
 }
 
 /// Sets the macOS Dock tile and app-switcher (`⌘Tab`) icon from the bundled `app-gpui/icons/icon.png`
@@ -107,18 +157,11 @@ pub fn on_window_closed(closed_id: WindowId, cx: &mut App) {
     if cx.has_global::<AppGlobals>() {
         let globals = cx.global_mut::<AppGlobals>();
         if globals
-            .chat
+            .main_window
             .as_ref()
             .is_some_and(|(h, _)| h.window_id() == closed_id)
         {
-            globals.chat = None;
-        }
-        if globals
-            .settings
-            .as_ref()
-            .is_some_and(|(h, _)| h.window_id() == closed_id)
-        {
-            globals.settings = None;
+            globals.main_window = None;
         }
         if globals
             .setup
@@ -152,94 +195,146 @@ fn centered_options(title: &str, width: f32, height: f32, cx: &App) -> WindowOpt
     }
 }
 
-pub fn open_chat(project_id: Option<String>, cx: &mut App) {
-    activate_regular(cx);
-
-    if let Some((handle, entity)) = cx.global::<AppGlobals>().chat.clone() {
-        let ok = handle.update(cx, |_, window, cx| {
-            if let Some(pid) = project_id.clone() {
-                entity.update(cx, |view, cx| view.select_project(pid, window, cx));
-            } else {
-                entity.update(cx, |view, cx| view.focus_composer(window, cx));
-            }
-            window.activate_window();
-        });
-        if ok.is_ok() {
-            return;
-        }
-    }
-
-    let backend = cx.global::<AppGlobals>().backend.clone();
-    let options = centered_options("Agent Superviser Chat", 1040.0, 720.0, cx);
-    match gpui_kit::open_window(options, cx, |window, cx| {
-        apply_theme(Some(window), cx);
-        cx.new(|cx| ChatWindow::new(backend, project_id, window, cx))
-    }) {
-        Ok((handle, entity)) => {
-            cx.global_mut::<AppGlobals>().chat = Some((handle, entity));
-        }
-        Err(e) => tracing::warn!("opening chat window: {e:#}"),
+fn unified_main_options(mode: AppMode, cx: &App) -> WindowOptions {
+    let bounds = Bounds::centered(None, size(px(1080.0), px(740.0)), cx);
+    let mut titlebar = TitleBar::title_bar_options();
+    titlebar.title = Some(main_window_title(mode).to_string().into());
+    titlebar.traffic_light_position = Some(point(px(14.0), px(16.0)));
+    WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(bounds)),
+        titlebar: Some(titlebar),
+        window_min_size: Some(size(px(720.0), px(480.0))),
+        focus: true,
+        show: true,
+        ..TitleBar::window_options()
     }
 }
 
-pub fn open_settings(initial_tab: Option<usize>, cx: &mut App) {
-    activate_regular(cx);
-
-    if let Some((handle, entity)) = cx.global::<AppGlobals>().settings.clone() {
-        let ok = handle.update(cx, |_, window, cx| {
-            if let Some(tab) = initial_tab {
-                entity.update(cx, |view, cx| view.set_tab(tab, cx));
-            }
-            window.activate_window();
-        });
-        if ok.is_ok() {
-            return;
-        }
-    }
-
+fn spawn_main_window(
+    initial_project: Option<String>,
+    open_settings_overlay: bool,
+    initial_settings_tab: SettingsTab,
+    cx: &mut App,
+) -> Option<(AnyWindowHandle, Entity<MainWindow>)> {
     let backend = cx.global::<AppGlobals>().backend.clone();
-    let options = centered_options("Agent Superviser", 920.0, 680.0, cx);
+    let mode = backend.app.mode();
+    let options = unified_main_options(mode, cx);
+    let tab = initial_settings_tab.coerce_for_mode(mode);
     match gpui_kit::open_window(options, cx, |window, cx| {
         apply_theme(Some(window), cx);
-        cx.new(|cx| SettingsWindow::new(backend, initial_tab.unwrap_or(0), window, cx))
+        cx.new(|cx| MainWindow::new(backend, initial_project, open_settings_overlay, tab, window, cx))
     }) {
         Ok((handle, entity)) => {
-            cx.global_mut::<AppGlobals>().settings = Some((handle, entity));
+            cx.global_mut::<AppGlobals>().main_window = Some((handle, entity.clone()));
+            Some((handle, entity))
         }
-        Err(e) => tracing::warn!("opening settings window: {e:#}"),
+        Err(e) => {
+            tracing::warn!("opening main window: {e:#}");
+            None
+        }
     }
+}
+
+pub fn open_chat(project_id: Option<String>, cx: &mut App) {
+    if cx.global::<AppGlobals>().backend.app.mode() != AppMode::Chat {
+        return;
+    }
+    cx.defer(move |cx| {
+        activate_regular(cx);
+        if let Some((handle, entity)) = cx.global::<AppGlobals>().main_window.clone() {
+            let ok = handle.update(cx, |_, window, cx| {
+                entity.update(cx, |view, cx| {
+                    view.open_chat_view(project_id.clone(), window, cx)
+                });
+                window.activate_window();
+            });
+            if ok.is_ok() {
+                return;
+            }
+        }
+        spawn_main_window(project_id, false, SettingsTab::Models, cx);
+    });
+}
+
+pub fn open_settings(initial_tab: Option<SettingsTab>, cx: &mut App) {
+    cx.defer(move |cx| {
+        activate_regular(cx);
+        if let Some((handle, entity)) = cx.global::<AppGlobals>().main_window.clone() {
+            let ok = handle.update(cx, |_, window, cx| {
+                entity.update(cx, |view, cx| {
+                    view.open_settings_view(initial_tab, window, cx)
+                });
+                window.activate_window();
+            });
+            if ok.is_ok() {
+                return;
+            }
+        }
+        let mode = cx.global::<AppGlobals>().backend.app.mode();
+        spawn_main_window(
+            None,
+            mode == AppMode::Chat,
+            initial_tab.unwrap_or(SettingsTab::Models),
+            cx,
+        );
+    });
+}
+
+pub fn toggle_settings_overlay(cx: &mut App) {
+    cx.defer(move |cx| {
+        activate_regular(cx);
+        if let Some((handle, entity)) = cx.global::<AppGlobals>().main_window.clone() {
+            let ok = handle.update(cx, |_, window, cx| {
+                entity.update(cx, |view, cx| view.toggle_settings_overlay(window, cx));
+                window.activate_window();
+            });
+            if ok.is_ok() {
+                return;
+            }
+        }
+        let mode = cx.global::<AppGlobals>().backend.app.mode();
+        spawn_main_window(None, mode == AppMode::Chat, SettingsTab::Models, cx);
+    });
+}
+
+pub fn close_settings_overlay(cx: &mut App) {
+    cx.defer(move |cx| {
+        if let Some((handle, entity)) = cx.global::<AppGlobals>().main_window.clone() {
+            let _ = handle.update(cx, |_, window, cx| {
+                entity.update(cx, |view, cx| view.close_settings_overlay(window, cx));
+            });
+        }
+    });
 }
 
 pub fn open_project_settings(project_id: String, cx: &mut App) {
-    activate_regular(cx);
-
-    if let Some((handle, entity)) = cx.global::<AppGlobals>().settings.clone() {
-        let ok = handle.update(cx, |_, window, cx| {
-            entity.update(cx, |view, cx| {
-                view.open_project_settings(&project_id, window, cx);
+    if cx.global::<AppGlobals>().backend.app.mode() != AppMode::Chat {
+        open_settings(None, cx);
+        return;
+    }
+    cx.defer(move |cx| {
+        activate_regular(cx);
+        if let Some((handle, entity)) = cx.global::<AppGlobals>().main_window.clone() {
+            let ok = handle.update(cx, |_, window, cx| {
+                entity.update(cx, |view, cx| {
+                    view.open_project_settings(&project_id, window, cx);
+                });
+                window.activate_window();
             });
-            window.activate_window();
-        });
-        if ok.is_ok() {
-            return;
+            if ok.is_ok() {
+                return;
+            }
         }
-    }
-
-    let backend = cx.global::<AppGlobals>().backend.clone();
-    let options = centered_options("Agent Superviser", 920.0, 680.0, cx);
-    match gpui_kit::open_window(options, cx, |window, cx| {
-        apply_theme(Some(window), cx);
-        cx.new(|cx| {
-            let mut win = SettingsWindow::new(backend, 1, window, cx);
-            win.open_project_settings(&project_id, window, cx);
-            win
-        })
-    }) {
-        Ok((handle, entity)) => {
-            cx.global_mut::<AppGlobals>().settings = Some((handle, entity));
+        if let Some((handle, entity)) =
+            spawn_main_window(None, true, SettingsTab::Projects, cx)
+        {
+            let _ = handle.update(cx, |_, window, cx| {
+                entity.update(cx, |view, cx| {
+                    view.open_project_settings(&project_id, window, cx);
+                });
+            });
         }
-        Err(e) => tracing::warn!("opening project settings window: {e:#}"),
-    }
+    });
 }
 
 pub fn open_setup(cx: &mut App) {
@@ -254,7 +349,12 @@ pub fn open_setup(cx: &mut App) {
     }
 
     let backend = cx.global::<AppGlobals>().backend.clone();
-    let options = centered_options("Set Up Agent Superviser", 800.0, 680.0, cx);
+    let title = if backend.app.mode_chosen() {
+        "Set Up Agent Superviser"
+    } else {
+        "Welcome to Agent Superviser"
+    };
+    let options = centered_options(title, 820.0, 680.0, cx);
     match gpui_kit::open_window(options, cx, |window, cx| {
         apply_theme(Some(window), cx);
         cx.new(|cx| SetupWindow::new(backend, window, cx))

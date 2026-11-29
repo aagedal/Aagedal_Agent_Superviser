@@ -79,6 +79,8 @@ pub fn apply_theme(window: Option<&mut Window>, cx: &mut App) {
     let theme = Theme::global_mut(cx);
     theme.background = p.bg;
     theme.foreground = p.text;
+    theme.title_bar = p.panel;
+    theme.title_bar_border = p.line;
     theme.muted = p.chip;
     theme.muted_foreground = p.muted;
     theme.border = p.line;

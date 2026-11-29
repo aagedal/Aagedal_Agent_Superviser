@@ -19,8 +19,8 @@ pub use attachments::ImageAttachment;
 pub use checkpoints::{CheckpointStore, TurnCheckpoint};
 pub use events::{AcpEvent, AppEvent, ChatEvent, DownloadEvent, EventBus};
 pub use state::{
-    App, DEFAULT_GUARD_PORT, JUDGE_DOWNLOAD, JUDGE_NAME, JudgeStatus, LoadState, LoadedModel,
-    ReasoningLevel, Room, ServerStatus, Settings,
+    App, AppMode, DEFAULT_GUARD_PORT, JUDGE_DOWNLOAD, JUDGE_NAME, JudgeStatus, LoadState,
+    LoadedModel, ReasoningLevel, Room, ServerStatus, Settings,
 };
 pub use subagents::{SubagentFollowUp, SubagentRecord, SubagentState, SubagentStep};
 pub use entropy::{Chat, ChatStore, ChatSummary, Compaction};

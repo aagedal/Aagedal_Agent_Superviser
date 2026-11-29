@@ -1,0 +1,945 @@
+//! Unified single main window combining the native macOS toolbar, integrated Chat view,
+//! Settings overlay (in Chat Mode), and full-window Server view (in Server Mode).
+
+use std::sync::Arc;
+
+use gpui_kit::assets::IconName;
+use gpui_kit::component::TitleBar;
+use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::popover::Popover;
+use gpui_kit::component::scroll::ScrollableElement;
+use gpui_kit::component::theme::{ActiveTheme, ThemeMode};
+use gpui_kit::component::tooltip::Tooltip;
+use gpui_kit::component::{Icon, Selectable, Sizable, h_flex, v_flex};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::{
+    Anchor, AppContext, ClipboardItem, Context, Div, Entity, Hsla, InteractiveElement, IntoElement,
+    ParentElement, Render, SharedString, Stateful, StatefulInteractiveElement, Styled, Window, div,
+    hsla, px,
+};
+use superviser_backend::{AppEvent, AppMode, LoadState, ReasoningLevel};
+use superviser_guard::Verdict;
+
+use crate::backend::Backend;
+use crate::chat::ChatWindow;
+use crate::settings::{SettingsTab, SettingsWindow};
+use crate::theme::palette;
+use crate::windows::{main_window_title, open_settings, switch_mode};
+
+pub const UNIFIED_TOOLBAR_HEIGHT: f32 = 44.0;
+
+struct ServerModelTrigger {
+    label: SharedString,
+    thinking_suffix: Option<SharedString>,
+    dot_color: Hsla,
+    text_color: Hsla,
+    muted_color: Hsla,
+    bg_color: Hsla,
+    border_color: Hsla,
+    hover_bg: Hsla,
+    tooltip: SharedString,
+    selected: bool,
+}
+
+impl Selectable for ServerModelTrigger {
+    fn selected(mut self, selected: bool) -> Self {
+        self.selected = selected;
+        self
+    }
+
+    fn is_selected(&self) -> bool {
+        self.selected
+    }
+}
+
+impl IntoElement for ServerModelTrigger {
+    type Element = Stateful<Div>;
+
+    fn into_element(self) -> Self::Element {
+        let hover_bg = self.hover_bg;
+        let tip = self.tooltip;
+        div()
+            .id("toolbar-server-model-trigger")
+            .h(px(28.0))
+            .px_2p5()
+            .flex()
+            .items_center()
+            .gap_1p5()
+            .rounded(px(6.0))
+            .cursor_pointer()
+            .bg(if self.selected { hover_bg } else { self.bg_color })
+            .border_1()
+            .border_color(self.border_color)
+            .hover(move |d| d.bg(hover_bg))
+            .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+            .child(
+                div()
+                    .size(px(7.0))
+                    .flex_shrink_0()
+                    .rounded_full()
+                    .bg(self.dot_color),
+            )
+            .child(
+                div()
+                    .max_w(px(200.0))
+                    .text_xs()
+                    .font_weight(gpui_kit::FontWeight::MEDIUM)
+                    .text_color(self.text_color)
+                    .truncate()
+                    .child(self.label),
+            )
+            .when_some(self.thinking_suffix, |row, suffix| {
+                row.child(
+                    div()
+                        .flex_shrink_0()
+                        .text_xs()
+                        .text_color(self.muted_color)
+                        .child(suffix),
+                )
+            })
+            .child(
+                Icon::new(IconName::ChevronDown)
+                    .size(px(12.0))
+                    .text_color(self.muted_color),
+            )
+    }
+}
+
+pub struct MainWindow {
+    backend: Arc<Backend>,
+    chat: Entity<ChatWindow>,
+    settings: Entity<SettingsWindow>,
+    settings_overlay_open: bool,
+    show_server_model_popover: bool,
+    copied_url: bool,
+}
+
+impl MainWindow {
+    pub fn new(
+        backend: Arc<Backend>,
+        initial_project: Option<String>,
+        open_settings_overlay: bool,
+        initial_settings_tab: SettingsTab,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let mode = backend.app.mode();
+        let settings_overlay_open = mode == AppMode::Chat && open_settings_overlay;
+
+        let chat = cx.new(|cx| ChatWindow::new(backend.clone(), initial_project, window, cx));
+        let settings =
+            cx.new(|cx| SettingsWindow::new(backend.clone(), initial_settings_tab, window, cx));
+
+        if mode == AppMode::Chat && !settings_overlay_open {
+            chat.update(cx, |view, cx| view.focus_composer(window, cx));
+        } else {
+            settings.update(cx, |view, cx| view.focus(window, cx));
+        }
+
+        // Keep the unified toolbar (model status, guard blocks, mode) live with backend events.
+        let mut rx = backend.app.bus.subscribe();
+        cx.spawn(async move |this, cx| {
+            while let Some(event) = rx.recv().await {
+                let notify = matches!(
+                    event,
+                    AppEvent::Status(_)
+                        | AppEvent::LoadProgress { .. }
+                        | AppEvent::GuardCall(_)
+                        | AppEvent::Discovery
+                        | AppEvent::Projects
+                        | AppEvent::Judge
+                        | AppEvent::Reasoning
+                        | AppEvent::Mode(_)
+                        | AppEvent::Download(_)
+                );
+                if notify {
+                    let _ = this.update(cx, |this, cx| {
+                        if let AppEvent::Mode(mode) = event {
+                            if mode == AppMode::Server {
+                                this.settings_overlay_open = false;
+                            } else {
+                                this.show_server_model_popover = false;
+                            }
+                            this.copied_url = false;
+                        }
+                        cx.notify();
+                    });
+                }
+            }
+        })
+        .detach();
+
+        Self {
+            backend,
+            chat,
+            settings,
+            settings_overlay_open,
+            show_server_model_popover: false,
+            copied_url: false,
+        }
+    }
+
+    pub fn open_chat_view(
+        &mut self,
+        project_id: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.settings_overlay_open = false;
+        self.chat.update(cx, |view, cx| {
+            if let Some(pid) = project_id {
+                view.select_project(pid, window, cx);
+            } else {
+                view.focus_composer(window, cx);
+            }
+        });
+        cx.notify();
+    }
+
+    pub fn open_settings_view(
+        &mut self,
+        tab: Option<SettingsTab>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mode = self.backend.app.mode();
+        if mode == AppMode::Chat {
+            self.settings_overlay_open = true;
+        }
+        self.settings.update(cx, |view, cx| {
+            if let Some(t) = tab {
+                view.set_tab(t, cx);
+            }
+            view.focus(window, cx);
+        });
+        cx.notify();
+    }
+
+    pub fn toggle_settings_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.backend.app.mode() != AppMode::Chat {
+            self.settings.update(cx, |view, cx| view.focus(window, cx));
+            cx.notify();
+            return;
+        }
+        if self.settings_overlay_open {
+            self.close_settings_overlay(window, cx);
+        } else {
+            self.settings_overlay_open = true;
+            self.settings.update(cx, |view, cx| view.focus(window, cx));
+            cx.notify();
+        }
+    }
+
+    pub fn close_settings_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.settings_overlay_open {
+            return;
+        }
+        self.settings_overlay_open = false;
+        self.chat
+            .update(cx, |view, cx| view.focus_composer(window, cx));
+        cx.notify();
+    }
+
+    pub fn open_project_settings(
+        &mut self,
+        project_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.backend.app.mode() != AppMode::Chat {
+            return;
+        }
+        self.settings_overlay_open = true;
+        self.settings.update(cx, |view, cx| {
+            view.open_project_settings(project_id, window, cx);
+        });
+        cx.notify();
+    }
+
+    pub fn on_mode_changed(
+        &mut self,
+        mode: AppMode,
+        tab: Option<SettingsTab>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        window.set_window_title(main_window_title(mode));
+        self.settings_overlay_open = false;
+        self.show_server_model_popover = false;
+        self.copied_url = false;
+        self.settings.update(cx, |view, cx| {
+            view.on_mode_changed(mode, cx);
+            if let Some(t) = tab {
+                view.set_tab(t, cx);
+            }
+        });
+        match mode {
+            AppMode::Chat => {
+                self.chat
+                    .update(cx, |view, cx| view.focus_composer(window, cx));
+            }
+            AppMode::Server => {
+                self.settings.update(cx, |view, cx| view.focus(window, cx));
+            }
+        }
+        cx.notify();
+    }
+
+    fn render_server_model_popover(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let is_dark = cx.theme().mode == ThemeMode::Dark;
+        let p = palette(is_dark);
+        let loaded = self.backend.app.models();
+
+        #[derive(Clone)]
+        struct ServerModelRow {
+            id: String,
+            name: String,
+            meta: String,
+            running: bool,
+            loading: bool,
+            loading_label: String,
+        }
+
+        let rows: Vec<ServerModelRow> = self
+            .backend
+            .app
+            .installed()
+            .into_iter()
+            .filter_map(|m| {
+                let fit = self.backend.app.fit(&m.model)?;
+                let state = loaded.iter().find(|l| l.id == m.id).map(|l| &l.state);
+                let running = matches!(state, Some(LoadState::Running { .. }));
+                let loading = matches!(state, Some(LoadState::Loading { .. }));
+                let loading_label = match state {
+                    Some(LoadState::Loading {
+                        progress: Some(frac),
+                        ..
+                    }) => format!("Loading {:.0}%", frac * 100.0),
+                    Some(LoadState::Loading { .. }) => "Loading…".into(),
+                    _ => String::new(),
+                };
+                let ctx_k = match state {
+                    Some(LoadState::Running { context }) => context / 1024,
+                    _ => fit.context / 1024,
+                };
+                let fmt_tag = if m.model.format.is_mlx() {
+                    " · MLX"
+                } else {
+                    ""
+                };
+                let meta = format!("{} · {}k{fmt_tag}", m.model.quant.label, ctx_k);
+                Some(ServerModelRow {
+                    id: m.id,
+                    name: m.model.name,
+                    meta,
+                    running,
+                    loading,
+                    loading_label,
+                })
+            })
+            .collect();
+
+        let running: Vec<_> = loaded
+            .iter()
+            .filter(|m| matches!(m.state, LoadState::Running { .. }))
+            .collect();
+        let loading = loaded
+            .iter()
+            .find(|m| matches!(m.state, LoadState::Loading { .. }));
+
+        let (dot_color, trigger_label): (Hsla, SharedString) = if running.len() > 1 {
+            (p.good, format!("{} models running", running.len()).into())
+        } else if let Some(m) = running.first() {
+            let ctx = match m.state {
+                LoadState::Running { context } => format!(" ({}k)", context / 1024),
+                _ => String::new(),
+            };
+            (p.good, format!("{}{ctx}", m.name).into())
+        } else if let Some(m) = loading {
+            (p.accent, format!("Loading {}…", m.name).into())
+        } else {
+            (p.warn, "No model loaded".into())
+        };
+
+        let primary_running_id = running.first().map(|m| m.id.clone());
+        let primary_running_name = running.first().map(|m| m.name.clone());
+        let current_reasoning = primary_running_id
+            .as_deref()
+            .map(|id| self.backend.app.model_reasoning(id))
+            .unwrap_or_default();
+        let thinking_suffix: Option<SharedString> = if running.len() == 1 {
+            match current_reasoning {
+                ReasoningLevel::Default => None,
+                ReasoningLevel::Off => Some("· Off".into()),
+                ReasoningLevel::Low => Some("· Low".into()),
+                ReasoningLevel::Medium => Some("· Med".into()),
+                ReasoningLevel::High => Some("· High".into()),
+            }
+        } else {
+            None
+        };
+
+        let running_count = running.len();
+        let view = cx.entity().downgrade();
+        let view_for_open = view.clone();
+        let backend = self.backend.clone();
+
+        Popover::new("toolbar-server-model-popover")
+            .anchor(Anchor::TopRight)
+            .arrow(true)
+            .open(self.show_server_model_popover)
+            .on_open_change(move |open, _window, cx| {
+                let open = *open;
+                if let Some(view) = view_for_open.upgrade() {
+                    view.update(cx, |this, cx| {
+                        this.show_server_model_popover = open;
+                        cx.notify();
+                    });
+                }
+            })
+            .trigger(ServerModelTrigger {
+                label: trigger_label,
+                thinking_suffix,
+                dot_color,
+                text_color: p.text,
+                muted_color: p.muted,
+                bg_color: p.bg,
+                border_color: p.line,
+                hover_bg: p.chip,
+                tooltip: if running_count == 0 {
+                    "Click to select and load a model".into()
+                } else {
+                    "Switch, load, or unload served models".into()
+                },
+                selected: self.show_server_model_popover,
+            })
+            .content(move |_state, _window, cx| {
+                let pop_state = cx.entity().downgrade();
+                let view_models = view.clone();
+                let view_think = view.clone();
+                let backend_rows = backend.clone();
+                let backend_think = backend.clone();
+                let backend_unload_all = backend.clone();
+
+                v_flex()
+                    .w(px(328.0))
+                    .gap_2p5()
+                    .child(
+                        v_flex()
+                            .gap_1p5()
+                            .child(
+                                h_flex()
+                                    .justify_between()
+                                    .items_center()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                            .text_color(p.muted)
+                                            .child("SERVED MODELS"),
+                                    )
+                                    .child({
+                                        let pop_s = pop_state.clone();
+                                        let view_s = view_models.clone();
+                                        Button::new("server-pop-manage-models")
+                                            .ghost()
+                                            .xsmall()
+                                            .label("Manage…")
+                                            .on_click(move |_, window, cx| {
+                                                if let Some(pop) = pop_s.upgrade() {
+                                                    pop.update(cx, |s, cx| s.dismiss(window, cx));
+                                                }
+                                                if let Some(v) = view_s.upgrade() {
+                                                    v.update(cx, |this, _| {
+                                                        this.show_server_model_popover = false;
+                                                    });
+                                                }
+                                                open_settings(Some(SettingsTab::Models), cx);
+                                            })
+                                    }),
+                            )
+                            .child(if rows.is_empty() {
+                                let pop_s = pop_state.clone();
+                                let view_s = view_models.clone();
+                                v_flex()
+                                    .p_2p5()
+                                    .gap_2()
+                                    .rounded(px(8.0))
+                                    .bg(p.chip)
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(p.muted)
+                                            .child("No compatible models installed yet."),
+                                    )
+                                    .child(
+                                        Button::new("server-pop-browse-models")
+                                            .primary()
+                                            .small()
+                                            .label("Browse & download models")
+                                            .on_click(move |_, window, cx| {
+                                                if let Some(pop) = pop_s.upgrade() {
+                                                    pop.update(cx, |s, cx| s.dismiss(window, cx));
+                                                }
+                                                if let Some(v) = view_s.upgrade() {
+                                                    v.update(cx, |this, _| {
+                                                        this.show_server_model_popover = false;
+                                                    });
+                                                }
+                                                open_settings(Some(SettingsTab::Models), cx);
+                                            }),
+                                    )
+                                    .into_any_element()
+                            } else {
+                                v_flex()
+                                    .id("server-pop-model-list")
+                                    .max_h(px(240.0))
+                                    .overflow_y_scrollbar()
+                                    .gap_1()
+                                    .children(rows.iter().enumerate().map(|(i, row)| {
+                                        let id_load = row.id.clone();
+                                        let id_unload = row.id.clone();
+                                        let pop_row = pop_state.clone();
+                                        let view_row = view_models.clone();
+                                        let backend_load = backend_rows.clone();
+                                        let backend_unload = backend_rows.clone();
+                                        let is_running = row.running;
+                                        let is_loading = row.loading;
+                                        let row_dot = if is_running {
+                                            p.good
+                                        } else if is_loading {
+                                            p.accent
+                                        } else {
+                                            p.muted.opacity(0.45)
+                                        };
+                                        let hover_bg = p.chip;
+
+                                        h_flex()
+                                            .id(("server-pop-model", i))
+                                            .w_full()
+                                            .px_2()
+                                            .py_1p5()
+                                            .gap_2()
+                                            .items_center()
+                                            .rounded(px(6.0))
+                                            .bg(if is_running {
+                                                p.chip.opacity(0.75)
+                                            } else {
+                                                p.panel
+                                            })
+                                            .when(!is_running && !is_loading, |el| {
+                                                el.cursor_pointer()
+                                                    .hover(move |s| s.bg(hover_bg))
+                                                    .on_click(move |_, window, cx| {
+                                                        let unload = match backend_load
+                                                            .app
+                                                            .room_for(&id_load)
+                                                        {
+                                                            Ok(room) => room.unload,
+                                                            Err(e) => {
+                                                                tracing::warn!(
+                                                                    "cannot load {id_load}: {e:#}"
+                                                                );
+                                                                return;
+                                                            }
+                                                        };
+                                                        backend_load.spawn_load_model(
+                                                            id_load.clone(),
+                                                            unload,
+                                                        );
+                                                        if let Some(pop) = pop_row.upgrade() {
+                                                            pop.update(cx, |s, cx| {
+                                                                s.dismiss(window, cx)
+                                                            });
+                                                        }
+                                                        if let Some(v) = view_row.upgrade() {
+                                                            v.update(cx, |this, cx| {
+                                                                this.show_server_model_popover =
+                                                                    false;
+                                                                cx.notify();
+                                                            });
+                                                        }
+                                                    })
+                                            })
+                                            .child(
+                                                div()
+                                                    .size(px(7.0))
+                                                    .flex_shrink_0()
+                                                    .rounded_full()
+                                                    .bg(row_dot),
+                                            )
+                                            .child(
+                                                v_flex()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .font_weight(if is_running {
+                                                                gpui_kit::FontWeight::SEMIBOLD
+                                                            } else {
+                                                                gpui_kit::FontWeight::MEDIUM
+                                                            })
+                                                            .text_color(p.text)
+                                                            .truncate()
+                                                            .child(row.name.clone()),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(10.5))
+                                                            .text_color(p.muted)
+                                                            .truncate()
+                                                            .child(row.meta.clone()),
+                                                    ),
+                                            )
+                                            .child(if is_running {
+                                                Button::new(("server-pop-unload", i))
+                                                    .ghost()
+                                                    .xsmall()
+                                                    .label("Unload")
+                                                    .on_click(move |_, _, cx| {
+                                                        cx.stop_propagation();
+                                                        backend_unload.spawn_unload_model(Some(
+                                                            id_unload.clone(),
+                                                        ));
+                                                    })
+                                                    .into_any_element()
+                                            } else if is_loading {
+                                                h_flex()
+                                                    .gap_1()
+                                                    .items_center()
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(10.5))
+                                                            .text_color(p.accent)
+                                                            .child(row.loading_label.clone()),
+                                                    )
+                                                    .child(
+                                                        Button::new(("server-pop-cancel", i))
+                                                            .ghost()
+                                                            .xsmall()
+                                                            .label("Cancel")
+                                                            .on_click(move |_, _, cx| {
+                                                                cx.stop_propagation();
+                                                                backend_unload.spawn_unload_model(
+                                                                    Some(id_unload.clone()),
+                                                                );
+                                                            }),
+                                                    )
+                                                    .into_any_element()
+                                            } else {
+                                                div()
+                                                    .text_size(px(11.0))
+                                                    .text_color(p.accent)
+                                                    .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                                    .child("Load")
+                                                    .into_any_element()
+                                            })
+                                    }))
+                                    .into_any_element()
+                            }),
+                    )
+                    // Default thinking level injected by the guard for external harnesses
+                    .when_some(primary_running_id.clone(), |col, active_id| {
+                        let model_label = primary_running_name
+                            .clone()
+                            .unwrap_or_else(|| "active model".into());
+                        col.child(div().w_full().h(px(1.0)).bg(p.line)).child(
+                            v_flex()
+                                .gap_1p5()
+                                .child(
+                                    h_flex()
+                                        .justify_between()
+                                        .items_center()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                .text_color(p.muted)
+                                                .child("DEFAULT THINKING"),
+                                        )
+                                        .child(
+                                            div()
+                                                .max_w(px(160.0))
+                                                .text_size(px(10.5))
+                                                .text_color(p.muted)
+                                                .truncate()
+                                                .child(model_label),
+                                        ),
+                                )
+                                .child(
+                                    h_flex().gap_1().children(
+                                        ReasoningLevel::ALL.iter().enumerate().map(|(i, &lvl)| {
+                                            let is_cur = lvl == current_reasoning;
+                                            let mid = active_id.clone();
+                                            let b = backend_think.clone();
+                                            let v = view_think.clone();
+                                            let label = match lvl {
+                                                ReasoningLevel::Default => "Auto",
+                                                ReasoningLevel::Off => "Off",
+                                                ReasoningLevel::Low => "Low",
+                                                ReasoningLevel::Medium => "Med",
+                                                ReasoningLevel::High => "High",
+                                            };
+                                            Button::new(("server-pop-think", i))
+                                                .flex_1()
+                                                .xsmall()
+                                                .when(is_cur, |btn| btn.primary())
+                                                .when(!is_cur, |btn| btn.ghost())
+                                                .label(label)
+                                                .on_click(move |_, _, cx| {
+                                                    if let Err(e) =
+                                                        b.app.set_model_reasoning(&mid, lvl)
+                                                    {
+                                                        tracing::warn!(
+                                                            "setting reasoning level: {e:#}"
+                                                        );
+                                                    }
+                                                    if let Some(view) = v.upgrade() {
+                                                        view.update(cx, |_, cx| cx.notify());
+                                                    }
+                                                })
+                                        }),
+                                    ),
+                                ),
+                        )
+                    })
+                    .when(running_count > 1, |col| {
+                        let pop_u = pop_state.clone();
+                        let view_u = view_models.clone();
+                        col.child(div().w_full().h(px(1.0)).bg(p.line)).child(
+                            h_flex().justify_end().child(
+                                Button::new("server-pop-unload-all")
+                                    .ghost()
+                                    .xsmall()
+                                    .label("Unload all models")
+                                    .on_click(move |_, window, cx| {
+                                        backend_unload_all.spawn_unload_model(None);
+                                        if let Some(pop) = pop_u.upgrade() {
+                                            pop.update(cx, |s, cx| s.dismiss(window, cx));
+                                        }
+                                        if let Some(v) = view_u.upgrade() {
+                                            v.update(cx, |this, cx| {
+                                                this.show_server_model_popover = false;
+                                                cx.notify();
+                                            });
+                                        }
+                                    }),
+                            ),
+                        )
+                    })
+            })
+    }
+
+    fn render_server_toolbar_controls(&self, cx: &mut Context<Self>) -> gpui_kit::AnyElement {
+        let is_dark = cx.theme().mode == ThemeMode::Dark;
+        let p = palette(is_dark);
+        let loaded = self.backend.app.models();
+        let any_active = loaded
+            .iter()
+            .any(|m| !matches!(m.state, LoadState::Failed { .. }));
+
+        let guard_url = self.backend.app.guard_url();
+        let blocked = self
+            .backend
+            .app
+            .events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|e| matches!(e.verdict, Verdict::Blocked | Verdict::Flagged))
+            .count();
+        let copied_url = self.copied_url;
+
+        h_flex()
+            .flex_shrink_0()
+            .gap_2()
+            .items_center()
+            .child(self.render_server_model_popover(cx))
+            .when(any_active, |row| {
+                row.child(
+                    Button::new("toolbar-server-unload")
+                        .ghost()
+                        .small()
+                        .icon(IconName::Eject)
+                        .tooltip("Unload running model(s) to free memory")
+                        .on_click(cx.listener(|this, _, _, _| {
+                            this.backend.spawn_unload_model(None);
+                        })),
+                )
+            })
+            .when_some(guard_url, |row, url| {
+                let copy_url = url.clone();
+                row.child(div().w(px(1.0)).h(px(16.0)).bg(p.line))
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_family("Menlo")
+                            .text_color(p.muted)
+                            .child(url),
+                    )
+                    .child(
+                        Button::new("toolbar-copy-api-url")
+                            .ghost()
+                            .xsmall()
+                            .label(if copied_url { "Copied" } else { "Copy URL" })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(copy_url.clone()));
+                                this.copied_url = true;
+                                cx.notify();
+                            })),
+                    )
+            })
+            .when(blocked > 0, |row| {
+                row.child(
+                    div()
+                        .px_2()
+                        .py_0p5()
+                        .rounded(px(6.0))
+                        .bg(p.warn.opacity(0.16))
+                        .text_xs()
+                        .text_color(p.warn)
+                        .child(format!("{blocked} blocked")),
+                )
+            })
+            .into_any_element()
+    }
+
+    fn render_toolbar(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        let is_dark = cx.theme().mode == ThemeMode::Dark;
+        let p = palette(is_dark);
+        let mode = self.backend.app.mode();
+
+        let mode_switcher = h_flex()
+            .flex_shrink_0()
+            .p_0p5()
+            .gap_0p5()
+            .items_center()
+            .rounded(px(8.0))
+            .bg(p.bg)
+            .border_1()
+            .border_color(p.line)
+            .child(
+                Button::new("toolbar-mode-chat")
+                    .small()
+                    .icon(IconName::Bot)
+                    .when(mode == AppMode::Chat, |b| b.primary())
+                    .when(mode != AppMode::Chat, |b| b.ghost())
+                    .label("Chat")
+                    .tooltip("Chat Mode: integrated chat, projects & local models")
+                    .on_click(|_, _, cx| switch_mode(AppMode::Chat, false, cx)),
+            )
+            .child(
+                Button::new("toolbar-mode-server")
+                    .small()
+                    .icon(IconName::Globe)
+                    .when(mode == AppMode::Server, |b| b.primary())
+                    .when(mode != AppMode::Server, |b| b.ghost())
+                    .label("Server")
+                    .tooltip("Server Mode: guarded local API for external harnesses & Chat UIs")
+                    .on_click(|_, _, cx| switch_mode(AppMode::Server, false, cx)),
+            );
+
+        let right_controls: gpui_kit::AnyElement = match mode {
+            AppMode::Chat => {
+                let chat_controls = self
+                    .chat
+                    .update(cx, |chat, cx| chat.render_toolbar_controls(cx));
+                let overlay_open = self.settings_overlay_open;
+                h_flex()
+                    .flex_shrink_0()
+                    .gap_2()
+                    .items_center()
+                    .child(chat_controls)
+                    .child(div().w(px(1.0)).h(px(18.0)).bg(p.line))
+                    .child(
+                        Button::new("toolbar-settings-toggle")
+                            .small()
+                            .icon(IconName::Settings)
+                            .when(overlay_open, |b| b.primary())
+                            .when(!overlay_open, |b| b.ghost())
+                            .tooltip(if overlay_open {
+                                "Close Settings (⌘, / Esc)"
+                            } else {
+                                "Settings (⌘,)"
+                            })
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.toggle_settings_overlay(window, cx);
+                            })),
+                    )
+                    .into_any_element()
+            }
+            AppMode::Server => self.render_server_toolbar_controls(cx),
+        };
+
+        TitleBar::new()
+            .h(px(UNIFIED_TOOLBAR_HEIGHT))
+            .pr_3()
+            .child(mode_switcher)
+            .child(right_controls)
+    }
+}
+
+impl Render for MainWindow {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let is_dark = cx.theme().mode == ThemeMode::Dark;
+        let p = palette(is_dark);
+        let mode = self.backend.app.mode();
+
+        v_flex()
+            .size_full()
+            .bg(p.bg)
+            .text_color(p.text)
+            .child(self.render_toolbar(cx))
+            .child(
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .child(match mode {
+                        AppMode::Chat => div()
+                            .size_full()
+                            .child(self.chat.clone())
+                            .into_any_element(),
+                        AppMode::Server => div()
+                            .size_full()
+                            .child(self.settings.clone())
+                            .into_any_element(),
+                    })
+                    .when(mode == AppMode::Chat && self.settings_overlay_open, |body| {
+                        body.child(
+                            h_flex()
+                                .id("settings-overlay-backdrop")
+                                .absolute()
+                                .inset_0()
+                                .p_5()
+                                .items_center()
+                                .justify_center()
+                                .bg(hsla(0.0, 0.0, 0.0, if is_dark { 0.56 } else { 0.32 }))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.close_settings_overlay(window, cx);
+                                }))
+                                .child(
+                                    v_flex()
+                                        .id("settings-overlay-sheet")
+                                        .w_full()
+                                        .max_w(px(940.0))
+                                        .h_full()
+                                        .max_h(px(740.0))
+                                        .rounded(px(12.0))
+                                        .overflow_hidden()
+                                        .bg(p.bg)
+                                        .border_1()
+                                        .border_color(p.line)
+                                        .shadow_lg()
+                                        .on_click(|_, _, cx| {
+                                            cx.stop_propagation();
+                                        })
+                                        .child(self.settings.clone()),
+                                ),
+                        )
+                    }),
+            )
+    }
+}

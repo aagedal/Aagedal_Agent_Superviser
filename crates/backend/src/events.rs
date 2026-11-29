@@ -10,7 +10,7 @@ use serde_json::Value;
 use superviser_guard::CallEvent;
 use tokio::sync::mpsc;
 
-use crate::state::ServerStatus;
+use crate::state::{AppMode, ServerStatus};
 use crate::subagents::SubagentRecord;
 
 /// What a chat window hears from OpenCode over ACP.
@@ -72,6 +72,7 @@ pub enum AppEvent {
     Projects,
     Judge,
     Reasoning,
+    Mode(AppMode),
     Download(DownloadEvent),
     Acp(AcpEvent),
     Chat(ChatEvent),

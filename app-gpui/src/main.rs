@@ -3,7 +3,7 @@
 //! Runs the shared `superviser-backend` runtime (llama-server, guard proxy, decision judge,
 //! Hub downloads, OpenCode ACP, built-in agent, projects) with native macOS `NSStatusItem`
 //! tray + dynamic Dock `ActivationPolicy::Accessory`/`Regular` toggling and Metal-rendered
-//! Chat, Settings, and Setup windows.
+//! Chat, Settings / Server, and Setup windows.
 //!
 //! Run with:
 //!   cargo run -p agent-superviser-gpui
@@ -11,6 +11,7 @@
 
 mod backend;
 mod chat;
+mod main_window;
 mod settings;
 mod setup;
 mod theme;
@@ -18,7 +19,7 @@ mod tray;
 mod windows;
 
 use gpui_kit::{ActivationPolicy, KeyBinding, Menu, MenuItem, QuitMode};
-use superviser_backend::AppEvent;
+use superviser_backend::{AppEvent, AppMode};
 use superviser_guard::Verdict;
 
 use crate::backend::Backend;
@@ -26,7 +27,7 @@ use crate::theme::apply_theme;
 use crate::tray::{TrayAction, TrayController};
 use crate::windows::{
     AppGlobals, choose_project_folder, on_window_closed, open_chat, open_settings, open_setup,
-    set_app_icon,
+    set_app_icon, switch_mode, toggle_settings_overlay,
 };
 
 gpui_kit::actions!(
@@ -38,6 +39,7 @@ gpui_kit::actions!(
         HideApp,
         OpenSettingsAction,
         OpenChatAction,
+        SwitchModeAction,
         NewChat,
         AddProject,
         AttachImage,
@@ -63,10 +65,91 @@ gpui_kit::actions!(
         SelectStep1,
         SelectStep2,
         SelectStep3,
+        SelectStep4,
         PrevStep,
         NextStep,
     ]
 );
+
+pub fn apply_app_menus(mode: AppMode, cx: &mut gpui_kit::App) {
+    let mut menus = vec![Menu {
+        name: "Agent Superviser".into(),
+        disabled: false,
+        items: vec![
+            MenuItem::action(
+                match mode {
+                    AppMode::Chat => "Settings…",
+                    AppMode::Server => "Server Window…",
+                },
+                OpenSettingsAction,
+            ),
+            MenuItem::action(
+                match mode {
+                    AppMode::Chat => "Switch to Server Mode",
+                    AppMode::Server => "Switch to Chat Mode",
+                },
+                SwitchModeAction,
+            ),
+            MenuItem::separator(),
+            MenuItem::action("Hide Agent Superviser", HideApp),
+            MenuItem::separator(),
+            MenuItem::action("Quit Agent Superviser", Quit),
+        ],
+    }];
+
+    match mode {
+        AppMode::Chat => {
+            menus.push(Menu {
+                name: "File".into(),
+                disabled: false,
+                items: vec![
+                    MenuItem::action("New Chat", NewChat),
+                    MenuItem::action("Add Project Folder…", AddProject),
+                    MenuItem::action("Open Chat", OpenChatAction),
+                    MenuItem::separator(),
+                    MenuItem::action("Close Window", CloseWindow),
+                ],
+            });
+            menus.push(Menu {
+                name: "Chat".into(),
+                disabled: false,
+                items: vec![
+                    MenuItem::action("Focus Composer", FocusComposer),
+                    MenuItem::separator(),
+                    MenuItem::action("Previous Chat", PrevChat),
+                    MenuItem::action("Next Chat", NextChat),
+                    MenuItem::separator(),
+                    MenuItem::action("Switch Project", FocusProjectPicker),
+                    MenuItem::action("Switch Model", FocusModelPicker),
+                    MenuItem::action("Switch Reasoning", FocusReasoningPicker),
+                    MenuItem::separator(),
+                    MenuItem::action("Commit Changes…", ToggleGitCommit),
+                    MenuItem::action("Archive Chat", ArchiveActiveChat),
+                    MenuItem::action("Stop Generation", StopGeneration),
+                ],
+            });
+        }
+        AppMode::Server => {
+            menus.push(Menu {
+                name: "File".into(),
+                disabled: false,
+                items: vec![MenuItem::action("Close Window", CloseWindow)],
+            });
+        }
+    }
+
+    menus.push(Menu {
+        name: "Window".into(),
+        disabled: false,
+        items: vec![
+            MenuItem::action("Minimize", MinimizeWindow),
+            MenuItem::separator(),
+            MenuItem::action("Keyboard Shortcuts", ToggleShortcutsHelp),
+        ],
+    });
+
+    cx.set_menus(menus);
+}
 
 fn main() {
     tracing_subscriber::fmt()
@@ -134,7 +217,7 @@ fn main() {
                 KeyBinding::new("cmd-.", StopGeneration, Some("ChatWindow")),
                 KeyBinding::new("cmd-/", ToggleShortcutsHelp, Some("ChatWindow")),
                 KeyBinding::new("escape", Dismiss, Some("ChatWindow")),
-                // Settings window shortcuts
+                // Settings / Server window shortcuts
                 KeyBinding::new("cmd-1", SelectTab1, Some("SettingsWindow")),
                 KeyBinding::new("cmd-2", SelectTab2, Some("SettingsWindow")),
                 KeyBinding::new("cmd-3", SelectTab3, Some("SettingsWindow")),
@@ -150,6 +233,7 @@ fn main() {
                 KeyBinding::new("cmd-1", SelectStep1, Some("SetupWindow")),
                 KeyBinding::new("cmd-2", SelectStep2, Some("SetupWindow")),
                 KeyBinding::new("cmd-3", SelectStep3, Some("SetupWindow")),
+                KeyBinding::new("cmd-4", SelectStep4, Some("SetupWindow")),
                 KeyBinding::new("cmd-[", PrevStep, Some("SetupWindow")),
                 KeyBinding::new("alt-left", PrevStep, Some("SetupWindow")),
                 KeyBinding::new("cmd-]", NextStep, Some("SetupWindow")),
@@ -173,62 +257,17 @@ fn main() {
                 cx.hide();
             });
             cx.on_action(|_: &OpenSettingsAction, cx| {
-                open_settings(None, cx);
+                toggle_settings_overlay(cx);
             });
             cx.on_action(|_: &OpenChatAction, cx| {
                 open_chat(None, cx);
             });
-            cx.set_menus(vec![
-                Menu {
-                    name: "Agent Superviser".into(),
-                    disabled: false,
-                    items: vec![
-                        MenuItem::action("Settings…", OpenSettingsAction),
-                        MenuItem::separator(),
-                        MenuItem::action("Hide Agent Superviser", HideApp),
-                        MenuItem::separator(),
-                        MenuItem::action("Quit Agent Superviser", Quit),
-                    ],
-                },
-                Menu {
-                    name: "File".into(),
-                    disabled: false,
-                    items: vec![
-                        MenuItem::action("New Chat", NewChat),
-                        MenuItem::action("Add Project Folder…", AddProject),
-                        MenuItem::action("Open Chat", OpenChatAction),
-                        MenuItem::separator(),
-                        MenuItem::action("Close Window", CloseWindow),
-                    ],
-                },
-                Menu {
-                    name: "Chat".into(),
-                    disabled: false,
-                    items: vec![
-                        MenuItem::action("Focus Composer", FocusComposer),
-                        MenuItem::separator(),
-                        MenuItem::action("Previous Chat", PrevChat),
-                        MenuItem::action("Next Chat", NextChat),
-                        MenuItem::separator(),
-                        MenuItem::action("Switch Project", FocusProjectPicker),
-                        MenuItem::action("Switch Model", FocusModelPicker),
-                        MenuItem::action("Switch Reasoning", FocusReasoningPicker),
-                        MenuItem::separator(),
-                        MenuItem::action("Commit Changes…", ToggleGitCommit),
-                        MenuItem::action("Archive Chat", ArchiveActiveChat),
-                        MenuItem::action("Stop Generation", StopGeneration),
-                    ],
-                },
-                Menu {
-                    name: "Window".into(),
-                    disabled: false,
-                    items: vec![
-                        MenuItem::action("Minimize", MinimizeWindow),
-                        MenuItem::separator(),
-                        MenuItem::action("Keyboard Shortcuts", ToggleShortcutsHelp),
-                    ],
-                },
-            ]);
+            cx.on_action(|_: &SwitchModeAction, cx| {
+                let next = cx.global::<AppGlobals>().backend.app.mode().other();
+                switch_mode(next, true, cx);
+            });
+
+            apply_app_menus(backend.app.mode(), cx);
 
             // Only start as menu-bar accessory when launched with `--tray-only`;
             // otherwise stay Regular from the start so the Dock tile isn't torn down and recreated.
@@ -247,8 +286,7 @@ fn main() {
             cx.set_global(AppGlobals {
                 backend: backend.clone(),
                 tray,
-                chat: None,
-                settings: None,
+                main_window: None,
                 setup: None,
             });
 
@@ -277,11 +315,23 @@ fn main() {
             let mut event_rx = backend.app.bus.subscribe();
             cx.spawn(async move |cx| {
                 while let Some(event) = event_rx.recv().await {
+                    match &event {
+                        AppEvent::Mode(mode) => {
+                            let mode = *mode;
+                            cx.update(|cx| {
+                                apply_app_menus(mode, cx);
+                                cx.global::<AppGlobals>().refresh_tray();
+                            });
+                            continue;
+                        }
+                        _ => {}
+                    }
                     let refresh = match &event {
                         AppEvent::Status(_)
                         | AppEvent::Discovery
                         | AppEvent::Projects
-                        | AppEvent::Judge => true,
+                        | AppEvent::Judge
+                        | AppEvent::Mode(_) => true,
                         AppEvent::GuardCall(ev) => {
                             matches!(ev.verdict, Verdict::Blocked | Verdict::Flagged)
                         }
@@ -307,21 +357,13 @@ fn main() {
                     while let Some(action) = rx.recv().await {
                         cx.update(|cx| match action {
                             TrayAction::OpenChat(project) => open_chat(project, cx),
-                            TrayAction::OpenProjectInOpenCode(project_id) => {
-                                let app = cx.global::<AppGlobals>().backend.app.clone();
-                                cx.global::<AppGlobals>().backend.tokio.spawn(async move {
-                                    if let Err(e) = tokio::task::spawn_blocking(move || app.open_project(&project_id))
-                                        .await
-                                        .unwrap_or_else(|e| Err(e.into()))
-                                    {
-                                        tracing::warn!("open project in OpenCode failed: {e:#}");
-                                    }
-                                });
-                            }
                             TrayAction::OpenSettings(tab) => open_settings(tab, cx),
                             TrayAction::OpenSetup => open_setup(cx),
                             TrayAction::ChooseProjectFolder => {
                                 choose_project_folder("Choose a project folder", true, cx);
+                            }
+                            TrayAction::SwitchMode(mode) => {
+                                switch_mode(mode, true, cx);
                             }
                             TrayAction::ToggleModel(model_id) => {
                                 let backend = cx.global::<AppGlobals>().backend.clone();
@@ -355,7 +397,10 @@ fn main() {
                 if backend.app.needs_setup() {
                     open_setup(cx);
                 } else {
-                    open_chat(None, cx);
+                    match backend.app.mode() {
+                        AppMode::Chat => open_chat(None, cx),
+                        AppMode::Server => open_settings(None, cx),
+                    }
                 }
             }
         });
