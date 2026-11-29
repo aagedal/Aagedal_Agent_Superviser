@@ -1369,7 +1369,7 @@ impl ChatWindow {
                         .when_some(approval.clone(), |body, pending| {
                             let req_id = pending.request_id.clone();
                             body.child(
-                                h_flex()
+                                v_flex()
                                     .px_3()
                                     .py_2()
                                     .rounded(px(6.0))
@@ -1377,10 +1377,8 @@ impl ChatWindow {
                                     .border_1()
                                     .border_color(p.warn.opacity(0.6))
                                     .gap_2()
-                                    .items_center()
                                     .child(
                                         v_flex()
-                                            .flex_1()
                                             .child(
                                                 div()
                                                     .text_sm()
@@ -1396,25 +1394,33 @@ impl ChatWindow {
                                                 )
                                             }),
                                     )
-                                    .children(pending.options.into_iter().enumerate().map(
-                                        |(i, opt)| {
-                                            let is_primary = opt.kind == "allow_once";
-                                            let req = req_id.clone();
-                                            let opt_clone = opt.clone();
-                                            Button::new(("perm-opt", block_id * 16 + i))
-                                                .when(is_primary, |b| b.primary())
-                                                .small()
-                                                .label(opt.label)
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.answer_permission(
-                                                        block_id,
-                                                        req.clone(),
-                                                        opt_clone.clone(),
-                                                        cx,
-                                                    );
-                                                }))
-                                        },
-                                    )),
+                                    .child(
+                                        h_flex()
+                                            .flex_wrap()
+                                            .gap_1p5()
+                                            .items_center()
+                                            .children(pending.options.into_iter().enumerate().map(
+                                                |(i, opt)| {
+                                                    let is_primary = opt.kind == "allow_once";
+                                                    let req = req_id.clone();
+                                                    let opt_clone = opt.clone();
+                                                    Button::new(("perm-opt", block_id * 16 + i))
+                                                        .when(is_primary, |b| b.primary())
+                                                        .small()
+                                                        .label(opt.label)
+                                                        .on_click(cx.listener(
+                                                            move |this, _, _, cx| {
+                                                                this.answer_permission(
+                                                                    block_id,
+                                                                    req.clone(),
+                                                                    opt_clone.clone(),
+                                                                    cx,
+                                                                );
+                                                            },
+                                                        ))
+                                                },
+                                            )),
+                                    ),
                             )
                         }),
                 )
@@ -1475,18 +1481,47 @@ impl ChatWindow {
                                         .flex_wrap()
                                         .gap_2()
                                         .children(images.iter().map(|attached| {
+                                            let img_id = attached.id;
+                                            let to_inspect = attached.clone();
+                                            let est_tok = self.estimate_attached_image_tokens(attached);
+                                            let mut tip = attached.attachment.name.clone();
+                                            if let Some((w, h)) = attached.dimensions {
+                                                tip.push_str(&format!(" · {w}×{h}"));
+                                            }
+                                            tip.push_str(&format!(
+                                                " · ~{} tok · Click to view larger",
+                                                format_tokens(est_tok)
+                                            ));
                                             v_flex()
+                                                .id(("chat-msg-img", img_id))
                                                 .gap_1()
                                                 .max_w(px(220.0))
+                                                .cursor_pointer()
+                                                .tooltip(move |w, cx| {
+                                                    Tooltip::new(tip.clone()).build(w, cx)
+                                                })
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.inspected_image = Some(to_inspect.clone());
+                                                    cx.notify();
+                                                }))
                                                 .when_some(attached.preview.clone(), |card, preview| {
                                                     card.child(
-                                                        img(preview)
-                                                            .max_w(px(220.0))
-                                                            .max_h(px(160.0))
-                                                            .object_fit(ObjectFit::Contain)
+                                                        div()
                                                             .rounded(px(6.0))
                                                             .border_1()
-                                                            .border_color(p.accent_text.opacity(0.25)),
+                                                            .border_color(p.accent_text.opacity(0.25))
+                                                            .hover(|d| {
+                                                                d.border_color(
+                                                                    p.accent_text.opacity(0.75),
+                                                                )
+                                                            })
+                                                            .overflow_hidden()
+                                                            .child(
+                                                                img(preview)
+                                                                    .max_w(px(220.0))
+                                                                    .max_h(px(160.0))
+                                                                    .object_fit(ObjectFit::Contain),
+                                                            ),
                                                     )
                                                 })
                                                 .child(
@@ -1795,10 +1830,12 @@ impl ChatWindow {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn render_session_row(
         &self,
         idx: usize,
         s: &SessionMeta,
+        depth: usize,
         is_archived: bool,
         p: crate::theme::Palette,
         window: &mut Window,
@@ -1852,7 +1889,21 @@ impl ChatWindow {
             if !footer_meta.is_empty() {
                 footer_meta.push_str(" · ");
             }
-            footer_meta.push_str("↳ branch");
+            if let Some(at) = s.forked_at {
+                footer_meta.push_str(&format!("↳ branch @#{at}"));
+            } else {
+                footer_meta.push_str("↳ branch");
+            }
+        }
+        if s.message_count > 0 {
+            if !footer_meta.is_empty() {
+                footer_meta.push_str(" · ");
+            }
+            footer_meta.push_str(&format!(
+                "{} msg{}",
+                s.message_count,
+                if s.message_count == 1 { "" } else { "s" }
+            ));
         }
         if active_subagent_count > 0 {
             if !footer_meta.is_empty() {
@@ -1864,13 +1915,13 @@ impl ChatWindow {
             ));
         }
 
-        v_flex()
+        let card = v_flex()
             .id(("session-row", idx))
             .track_focus(&focus_handle)
             .tab_stop(true)
             .tab_index(0)
-            .flex_shrink_0()
-            .w_full()
+            .flex_1()
+            .min_w_0()
             .cursor_pointer()
             .px_2p5()
             .py_2()
@@ -2104,6 +2155,23 @@ impl ChatWindow {
                                     })),
                             ),
                     ),
-            )
+            );
+
+        h_flex()
+            .flex_shrink_0()
+            .w_full()
+            .when(depth > 0, |row| {
+                row.pl(px(10.0 * depth as f32))
+                    .gap_1p5()
+                    .items_stretch()
+                    .child(
+                        div()
+                            .w(px(2.0))
+                            .my_1()
+                            .rounded_full()
+                            .bg(if active { p.accent } else { p.line }),
+                    )
+            })
+            .child(card)
     }
 }

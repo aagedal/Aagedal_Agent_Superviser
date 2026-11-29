@@ -28,9 +28,19 @@ pub(super) struct QueuedFollowup {
 #[derive(Clone)]
 pub(super) struct ContextSlice {
     pub(super) label: &'static str,
-    pub(super) detail: &'static str,
+    pub(super) detail: SharedString,
     pub(super) tokens: u64,
     pub(super) color: Hsla,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct UsageTelemetry {
+    pub(super) used: u64,
+    pub(super) size: u64,
+    pub(super) prompt: u64,
+    pub(super) cached: u64,
+    pub(super) cache_write: u64,
+    pub(super) estimated: bool,
 }
 
 #[derive(Clone)]
@@ -38,8 +48,14 @@ pub(super) struct ContextBreakdown {
     pub(super) used: u64,
     pub(super) size: u64,
     pub(super) input_tokens: u64,
+    pub(super) image_tokens: u64,
+    pub(super) image_count: usize,
     pub(super) output_tokens: u64,
     pub(super) thinking_tokens: u64,
+    pub(super) prompt_tokens: u64,
+    pub(super) cached_tokens: u64,
+    pub(super) cache_write_tokens: u64,
+    pub(super) estimated: bool,
 }
 
 pub(super) struct ContextRingTrigger {
@@ -211,7 +227,11 @@ pub(super) struct SessionMeta {
     pub(super) updated_at: Option<u64>,
     pub(super) model_name: Option<String>,
     pub(super) parent_id: Option<String>,
+    pub(super) forked_at: Option<usize>,
+    pub(super) message_count: usize,
 }
+
+pub(super) type SessionTree = Vec<(SessionMeta, usize)>;
 
 #[derive(Clone)]
 pub(super) struct DiffLine {
@@ -259,28 +279,33 @@ pub(super) struct AttachedImage {
     pub(super) id: usize,
     pub(super) attachment: ImageAttachment,
     pub(super) preview: Option<Arc<Image>>,
+    pub(super) dimensions: Option<(u32, u32)>,
 }
 
 impl AttachedImage {
     pub(super) fn from_attachment(id: usize, attachment: ImageAttachment) -> Self {
+        let bytes = attachment.decode_bytes().ok();
+        let dimensions = bytes.as_deref().and_then(attachments::image_dimensions);
         let preview = ImageFormat::from_mime_type(&attachment.mime_type).and_then(|format| {
-            let bytes = attachment.decode_bytes().ok()?;
-            Some(Arc::new(Image::from_bytes(format, bytes)))
+            Some(Arc::new(Image::from_bytes(format, bytes?)))
         });
         Self {
             id,
             attachment,
             preview,
+            dimensions,
         }
     }
 
     pub(super) fn from_gpui_image(id: usize, image: &Image, name: String) -> anyhow::Result<Self> {
+        let dimensions = attachments::image_dimensions(&image.bytes);
         let attachment =
             ImageAttachment::from_bytes(name, image.format.mime_type(), &image.bytes)?;
         Ok(Self {
             id,
             attachment,
             preview: Some(Arc::new(image.clone())),
+            dimensions,
         })
     }
 }
@@ -351,6 +376,8 @@ pub(super) struct SkillEditor {
 
 pub(super) enum SlashMenuItem {
     Skill(Skill),
+    Plan,
+    Check,
     Compact,
     Fork,
     NewSkill,

@@ -15,6 +15,7 @@ pub mod skills;
 pub mod state;
 pub mod subagents;
 
+pub use agent::{ApprovalScope, TurnOptions};
 pub use attachments::ImageAttachment;
 pub use checkpoints::{CheckpointStore, TurnCheckpoint};
 pub use events::{AcpEvent, AppEvent, ChatEvent, DownloadEvent, EventBus};

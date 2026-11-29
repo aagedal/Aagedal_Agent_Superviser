@@ -37,7 +37,10 @@ use superviser_backend::files;
 use superviser_backend::git::{self, DiffReport, GitStatus};
 use superviser_backend::skills::{self, Skill, SkillScope};
 use superviser_backend::subagents::{self, SubagentRecord, SubagentState};
-use superviser_backend::{AcpEvent, AppEvent, ChatEvent, JudgeStatus, LoadState, ReasoningLevel};
+use superviser_backend::{
+    AcpEvent, AppEvent, ApprovalScope, ChatEvent, JudgeStatus, LoadState, ReasoningLevel,
+    TurnOptions,
+};
 use superviser_core::project::Approvals;
 use superviser_core::sandbox::Isolation;
 use entropy::Chat;
@@ -97,11 +100,16 @@ pub struct ChatWindow {
     builtin_msg_count: usize,
     compacting: bool,
     copied_block: Option<usize>,
-    usage: Option<(u64, u64)>, // (used, size)
+    usage: Option<UsageTelemetry>,
+    plan_mode: bool,
+    post_edit_check_override: Option<bool>,
+    cached_post_edit_configured: Option<String>,
+    cached_post_edit_detected: Option<String>,
     starting_note: Option<String>,
     sessions_error: Option<String>,
     pending_send: Option<PendingSend>,
     pending_images: Vec<AttachedImage>,
+    inspected_image: Option<AttachedImage>,
     attach_notice: Option<String>,
     next_image_id: usize,
     confirm_delete_chat: Option<(String, String, String)>, // (project_id, chat_id, title)
@@ -247,7 +255,7 @@ impl ChatWindow {
                 }
                 InputEvent::PressEnter { .. } => {
                     let (active, archived) = this.filtered_sessions(cx);
-                    if let Some(first) = active.into_iter().chain(archived).next() {
+                    if let Some((first, _)) = active.into_iter().chain(archived).next() {
                         this.open_session(first.project_id, first.id, window, cx);
                     }
                 }
@@ -395,10 +403,15 @@ impl ChatWindow {
             compacting: false,
             copied_block: None,
             usage: None,
+            plan_mode: false,
+            post_edit_check_override: None,
+            cached_post_edit_configured: None,
+            cached_post_edit_detected: None,
             starting_note: None,
             sessions_error: None,
             pending_send: None,
             pending_images: Vec::new(),
+            inspected_image: None,
             attach_notice: None,
             next_image_id: 1,
             confirm_delete_chat: None,
@@ -469,6 +482,7 @@ impl ChatWindow {
         };
 
         this.refresh_skills();
+        this.refresh_post_edit_check();
         if selected_project.is_some() {
             this.refresh_workspace_files(cx);
             this.refresh_sessions(cx);
@@ -578,8 +592,8 @@ impl Render for ChatWindow {
 
         let usage_ratio = self
             .usage
-            .filter(|(_, size)| *size > 0)
-            .map(|(used, size)| used as f64 / size as f64);
+            .filter(|u| u.size > 0)
+            .map(|u| u.used as f64 / u.size as f64);
         let is_long_chat =
             self.active_session.is_some() && !self.busy && usage_ratio.is_some_and(|r| r >= LONG_CHAT_RATIO);
 
@@ -662,12 +676,12 @@ impl Render for ChatWindow {
         let archived_expanded = self.show_archived
             || archived_sessions
                 .iter()
-                .any(|s| self.active_session.as_deref() == Some(s.id.as_str()));
+                .any(|(s, _)| self.active_session.as_deref() == Some(s.id.as_str()));
         let rendered_active_sessions: Vec<gpui_kit::AnyElement> = active_sessions
             .iter()
             .enumerate()
-            .map(|(i, s)| {
-                self.render_session_row(i, s, false, p, window, cx)
+            .map(|(i, (s, depth))| {
+                self.render_session_row(i, s, *depth, false, p, window, cx)
                     .into_any_element()
             })
             .collect();
@@ -675,8 +689,8 @@ impl Render for ChatWindow {
             archived_sessions
                 .iter()
                 .enumerate()
-                .map(|(i, s)| {
-                    self.render_session_row(10_000 + i, s, true, p, window, cx)
+                .map(|(i, (s, depth))| {
+                    self.render_session_row(10_000 + i, s, *depth, true, p, window, cx)
                         .into_any_element()
                 })
                 .collect()
@@ -2085,14 +2099,40 @@ impl Render for ChatWindow {
                                                             .when_some(
                                                                 attached.preview.clone(),
                                                                 |card, preview| {
+                                                                    let to_inspect = attached.clone();
+                                                                    let tip = format!(
+                                                                        "Click to preview {} larger",
+                                                                        attached.attachment.name
+                                                                    );
                                                                     card.child(
-                                                                        img(preview)
-                                                                            .size(px(44.0))
-                                                                            .object_fit(
-                                                                                ObjectFit::Cover,
-                                                                            )
+                                                                        div()
+                                                                            .id((
+                                                                                "preview-pending-img",
+                                                                                img_id,
+                                                                            ))
+                                                                            .cursor_pointer()
                                                                             .rounded(px(5.0))
-                                                                            .flex_shrink_0(),
+                                                                            .flex_shrink_0()
+                                                                            .tooltip(move |w, cx| {
+                                                                                Tooltip::new(
+                                                                                    tip.clone(),
+                                                                                )
+                                                                                .build(w, cx)
+                                                                            })
+                                                                            .on_click(cx.listener(
+                                                                                move |this, _, _, cx| {
+                                                                                    this.inspected_image = Some(to_inspect.clone());
+                                                                                    cx.notify();
+                                                                                },
+                                                                            ))
+                                                                            .child(
+                                                                                img(preview)
+                                                                                    .size(px(44.0))
+                                                                                    .object_fit(
+                                                                                        ObjectFit::Cover,
+                                                                                    )
+                                                                                    .rounded(px(5.0)),
+                                                                            ),
                                                                     )
                                                                 },
                                                             )
@@ -2221,6 +2261,50 @@ impl Render for ChatWindow {
                                             || !self.pending_images.is_empty()
                                             || self.active_skill.is_some();
                                         let can_steer = steer_supported && has_draft;
+                                        let is_builtin = self.engine == ChatEngine::Builtin;
+                                        let (check_enabled, check_cmd) = if is_builtin {
+                                            self.post_edit_check_state()
+                                        } else {
+                                            (false, None)
+                                        };
+                                        let session_auto_allow =
+                                            is_builtin && self.backend.app.chats.is_auto_allow_session();
+                                        let session_prefixes = if is_builtin {
+                                            self.backend.app.chats.session_allowed_prefixes()
+                                        } else {
+                                            Vec::new()
+                                        };
+                                        let session_tools = if is_builtin {
+                                            self.backend.app.chats.session_allowed_tools()
+                                        } else {
+                                            Vec::new()
+                                        };
+                                        let session_override_count =
+                                            session_prefixes.len() + session_tools.len();
+                                        let has_session_overrides =
+                                            session_auto_allow || session_override_count > 0;
+                                        let session_override_label = if session_auto_allow {
+                                            "Auto-allow ×".to_string()
+                                        } else {
+                                            format!(
+                                                "{session_override_count} allowed ×"
+                                            )
+                                        };
+                                        let session_override_tip = {
+                                            let mut parts = Vec::new();
+                                            if session_auto_allow {
+                                                parts.push("Auto-allow session active (hard denylist still enforced)".to_string());
+                                            }
+                                            if !session_prefixes.is_empty() {
+                                                parts.push(format!("Commands: {}", session_prefixes.join(", ")));
+                                            }
+                                            if !session_tools.is_empty() {
+                                                parts.push(format!("Tools: {}", session_tools.join(", ")));
+                                            }
+                                            parts.push("Click to reset session approval overrides".to_string());
+                                            parts.join(" · ")
+                                        };
+
                                         h_flex()
                                             .w_full()
                                             .items_center()
@@ -2229,7 +2313,7 @@ impl Render for ChatWindow {
                                             .child(
                                                 h_flex()
                                                     .items_center()
-                                                    .gap_2()
+                                                    .gap_1p5()
                                                     .child(
                                                         Button::new("attach-image-btn")
                                                             .ghost()
@@ -2244,6 +2328,82 @@ impl Render for ChatWindow {
                                                                 },
                                                             )),
                                                     )
+                                                    .when(is_builtin, |row| {
+                                                        row.child(
+                                                            Button::new("toggle-plan-mode-btn")
+                                                                .when(self.plan_mode, |b| b.warning())
+                                                                .when(!self.plan_mode, |b| b.ghost())
+                                                                .xsmall()
+                                                                .label(if self.plan_mode {
+                                                                    "Plan"
+                                                                } else {
+                                                                    "Build"
+                                                                })
+                                                                .tooltip(if self.plan_mode {
+                                                                    "Plan mode active (read-only — edits & shell commands disabled). Click or use /plan to return to Build mode."
+                                                                } else {
+                                                                    "Build mode (edits & commands per project settings). Click or use /plan for read-only Plan mode."
+                                                                })
+                                                                .on_click(cx.listener(
+                                                                    |this, _, _, cx| {
+                                                                        this.toggle_plan_mode(cx);
+                                                                    },
+                                                                )),
+                                                        )
+                                                    })
+                                                    .when(
+                                                        is_builtin
+                                                            && !self.plan_mode
+                                                            && check_cmd.is_some(),
+                                                        |row| {
+                                                            let cmd_label = check_cmd
+                                                                .clone()
+                                                                .unwrap_or_default();
+                                                            row.child(
+                                                                Button::new("toggle-post-edit-check-btn")
+                                                                    .when(check_enabled, |b| b.primary())
+                                                                    .when(!check_enabled, |b| b.ghost())
+                                                                    .xsmall()
+                                                                    .label(if check_enabled {
+                                                                        "✓ Check"
+                                                                    } else {
+                                                                        "Check"
+                                                                    })
+                                                                    .tooltip(if check_enabled {
+                                                                        format!(
+                                                                            "Post-edit check ON: runs `{cmd_label}` after edits so the agent self-corrects (/check)"
+                                                                        )
+                                                                    } else {
+                                                                        format!(
+                                                                            "Post-edit check OFF: click to auto-run `{cmd_label}` after edits (/check)"
+                                                                        )
+                                                                    })
+                                                                    .on_click(cx.listener(
+                                                                        |this, _, _, cx| {
+                                                                            this.toggle_post_edit_check(cx);
+                                                                        },
+                                                                    )),
+                                                            )
+                                                        },
+                                                    )
+                                                    .when(has_session_overrides, |row| {
+                                                        row.child(
+                                                            Button::new("reset-session-approvals-btn")
+                                                                .ghost()
+                                                                .xsmall()
+                                                                .label(session_override_label.clone())
+                                                                .tooltip(session_override_tip.clone())
+                                                                .on_click(cx.listener(
+                                                                    |this, _, _, cx| {
+                                                                        this.backend
+                                                                            .app
+                                                                            .chats
+                                                                            .clear_session_approvals();
+                                                                        cx.notify();
+                                                                    },
+                                                                )),
+                                                        )
+                                                    })
                                                     .when(steer_supported, |row| {
                                                         row.child(
                                                             div()
@@ -2303,6 +2463,9 @@ impl Render for ChatWindow {
             })
             .when(self.show_new_chat_modal, |root| {
                 root.child(self.render_new_chat_modal(p, cx))
+            })
+            .when_some(self.inspected_image.as_ref(), |root, attached| {
+                root.child(self.render_image_lightbox(attached, p, cx))
             })
     }
 }

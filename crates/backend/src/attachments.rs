@@ -234,6 +234,186 @@ pub fn format_bytes(bytes: usize) -> String {
     }
 }
 
+/// Parses `(width, height)` in pixels directly from PNG, JPEG, WebP, GIF, or BMP header bytes
+/// without decoding pixel data.
+pub fn image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    // PNG: 8-byte signature + 4-byte IHDR length + "IHDR" + u32 width + u32 height.
+    if bytes.len() >= 24 && bytes.starts_with(b"\x89PNG\r\n\x1a\n") && &bytes[12..16] == b"IHDR" {
+        let w = u32::from_be_bytes(bytes[16..20].try_into().ok()?);
+        let h = u32::from_be_bytes(bytes[20..24].try_into().ok()?);
+        return (w > 0 && h > 0).then_some((w, h));
+    }
+
+    // GIF: "GIF87a" / "GIF89a" + u16 LE width + u16 LE height.
+    if bytes.len() >= 10 && (bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a")) {
+        let w = u16::from_le_bytes(bytes[6..8].try_into().ok()?) as u32;
+        let h = u16::from_le_bytes(bytes[8..10].try_into().ok()?) as u32;
+        return (w > 0 && h > 0).then_some((w, h));
+    }
+
+    // BMP: "BM" + ... + i32 LE width @ 18 + i32 LE height @ 22.
+    if bytes.len() >= 26 && bytes.starts_with(b"BM") {
+        let w = i32::from_le_bytes(bytes[18..22].try_into().ok()?).unsigned_abs();
+        let h = i32::from_le_bytes(bytes[22..26].try_into().ok()?).unsigned_abs();
+        return (w > 0 && h > 0).then_some((w, h));
+    }
+
+    // WebP: RIFF....WEBP followed by VP8X / VP8L / VP8  chunk.
+    if bytes.len() >= 30 && bytes.starts_with(b"RIFF") && &bytes[8..12] == b"WEBP" {
+        match &bytes[12..16] {
+            b"VP8X" => {
+                let w = 1 + (bytes[24] as u32 | ((bytes[25] as u32) << 8) | ((bytes[26] as u32) << 16));
+                let h = 1 + (bytes[27] as u32 | ((bytes[28] as u32) << 8) | ((bytes[29] as u32) << 16));
+                return Some((w, h));
+            }
+            b"VP8L" if bytes.len() >= 25 && bytes[20] == 0x2f => {
+                let bits = u32::from_le_bytes(bytes[21..25].try_into().ok()?);
+                let w = (bits & 0x3fff) + 1;
+                let h = ((bits >> 14) & 0x3fff) + 1;
+                return Some((w, h));
+            }
+            b"VP8 " if bytes.len() >= 30 && bytes[23..26] == [0x9d, 0x01, 0x2a] => {
+                let w = (u16::from_le_bytes(bytes[26..28].try_into().ok()?) & 0x3fff) as u32;
+                let h = (u16::from_le_bytes(bytes[28..30].try_into().ok()?) & 0x3fff) as u32;
+                return (w > 0 && h > 0).then_some((w, h));
+            }
+            _ => {}
+        }
+    }
+
+    // JPEG: scan marker segments for SOF0..SOF15 (excluding DHT=0xC4, JPG=0xC8, DAC=0xCC).
+    if bytes.len() >= 4 && bytes[0] == 0xFF && bytes[1] == 0xD8 {
+        let mut i = 2usize;
+        while i + 3 < bytes.len() {
+            if bytes[i] != 0xFF {
+                i += 1;
+                continue;
+            }
+            while i < bytes.len() && bytes[i] == 0xFF {
+                i += 1;
+            }
+            if i >= bytes.len() {
+                break;
+            }
+            let marker = bytes[i];
+            i += 1;
+            // Standalone markers with no length field (RST0..RST7, SOI, EOI, TEM).
+            if marker == 0x00 || marker == 0x01 || (0xD0..=0xD9).contains(&marker) {
+                if marker == 0xD9 {
+                    break;
+                }
+                continue;
+            }
+            if marker == 0xDA {
+                // Start of Scan — frame header always precedes SOS.
+                break;
+            }
+            if i + 2 > bytes.len() {
+                break;
+            }
+            let seg_len = u16::from_be_bytes([bytes[i], bytes[i + 1]]) as usize;
+            if seg_len < 2 || i + seg_len > bytes.len() {
+                break;
+            }
+            let is_sof = matches!(
+                marker,
+                0xC0..=0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF
+            );
+            if is_sof && seg_len >= 7 {
+                let h = u16::from_be_bytes([bytes[i + 3], bytes[i + 4]]) as u32;
+                let w = u16::from_be_bytes([bytes[i + 5], bytes[i + 6]]) as u32;
+                return (w > 0 && h > 0).then_some((w, h));
+            }
+            i += seg_len;
+        }
+    }
+
+    None
+}
+
+/// Estimates how many vision tokens an attached image consumes for `model_name` based on its pixel
+/// dimensions and the model family's patch/soft-token budget.
+///
+/// Local OpenAI-compatible servers (`llama-server`, `mlx_lm.server`) report a single combined
+/// `prompt_tokens` count without breaking out vision embeddings separately, so this estimate lets
+/// the UI separate image token cost from text tokens in context stats and image previews.
+pub fn estimate_image_tokens(dimensions: Option<(u32, u32)>, model_name: Option<&str>) -> u64 {
+    let model = model_name.unwrap_or("").to_ascii_lowercase();
+
+    // Helper: scale (w, h) preserving aspect ratio so max(w, h) <= max_edge.
+    let fit_edge = |w: u32, h: u32, max_edge: f64| -> (f64, f64) {
+        let (wf, hf) = (w as f64, h as f64);
+        let longest = wf.max(hf);
+        if longest > max_edge && longest > 0.0 {
+            let scale = max_edge / longest;
+            (wf * scale, hf * scale)
+        } else {
+            (wf, hf)
+        }
+    };
+
+    if model.contains("gemma") {
+        // Gemma 4 uses variable soft-token budgets (70 / 140 / 280 / 560, default cap 560 in llama.cpp);
+        // Gemma 3 uses 256 tokens per 896x896 tile.
+        let Some((w, h)) = dimensions else {
+            return 280;
+        };
+        let (sw, sh) = fit_edge(w, h, 896.0);
+        let raw = ((sw / 32.0).ceil() * (sh / 32.0).ceil()) as u64;
+        return if raw <= 105 {
+            70
+        } else if raw <= 210 {
+            140
+        } else if raw <= 420 {
+            280
+        } else {
+            560
+        };
+    }
+
+    if model.contains("qwen") {
+        // Qwen2.5-VL / Qwen3-VL / Qwen3.5 / Qwen3.6: spatial 2x2 merged patches (28px or 32px),
+        // scaled within ~1M pixels (~1280 tokens cap).
+        let Some((w, h)) = dimensions else {
+            return 512;
+        };
+        let patch = if model.contains("qwen3.5") || model.contains("qwen3.6") || model.contains("qwen3.8") {
+            32.0
+        } else {
+            28.0
+        };
+        let max_pixels = 1280.0 * patch * patch;
+        let pixels = (w as f64) * (h as f64);
+        let scale = if pixels > max_pixels {
+            (max_pixels / pixels).sqrt()
+        } else {
+            1.0
+        };
+        let cols = ((w as f64 * scale) / patch).ceil().max(1.0) as u64;
+        let rows = ((h as f64 * scale) / patch).ceil().max(1.0) as u64;
+        return (cols * rows).clamp(64, 1_280);
+    }
+
+    if model.contains("mistral") || model.contains("devstral") || model.contains("pixtral") {
+        let Some((w, h)) = dimensions else {
+            return 512;
+        };
+        let (sw, sh) = fit_edge(w, h, 1024.0);
+        let cols = (sw / 32.0).ceil().max(1.0) as u64;
+        let rows = (sh / 32.0).ceil().max(1.0) as u64;
+        return (cols * rows).clamp(64, 1_024);
+    }
+
+    // Generic ViT / OpenAI-style fallback.
+    let Some((w, h)) = dimensions else {
+        return 512;
+    };
+    let (sw, sh) = fit_edge(w, h, 1024.0);
+    let cols = (sw / 28.0).ceil().max(1.0) as u64;
+    let rows = (sh / 28.0).ceil().max(1.0) as u64;
+    (cols * rows).clamp(85, 1_105)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -289,5 +469,68 @@ mod tests {
         vm_proj.isolation = Isolation::LinuxVm;
         let vm_note = format_image_paths_note(std::slice::from_ref(&att), Some(&vm_proj)).unwrap();
         assert!(vm_note.contains("- shot.png: /workspace/assets/shot.png"));
+    }
+
+    #[test]
+    fn parses_dimensions_for_png_jpeg_gif_bmp_and_webp() {
+        // PNG 1920x1080
+        let mut png = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 13];
+        png.extend_from_slice(b"IHDR");
+        png.extend_from_slice(&1920u32.to_be_bytes());
+        png.extend_from_slice(&1080u32.to_be_bytes());
+        assert_eq!(image_dimensions(&png), Some((1920, 1080)));
+
+        // JPEG SOF0 1280x720
+        let jpeg: &[u8] = &[
+            0xFF, 0xD8, // SOI
+            0xFF, 0xE0, 0x00, 0x04, 0x00, 0x00, // dummy APP0
+            0xFF, 0xC0, 0x00, 0x0B, 0x08, // SOF0, len=11, precision=8
+            0x02, 0xD0, // height = 720
+            0x05, 0x00, // width = 1280
+            0x03, 0x01, 0x11, 0x00,
+        ];
+        assert_eq!(image_dimensions(jpeg), Some((1280, 720)));
+
+        // GIF 640x480
+        let mut gif = b"GIF89a".to_vec();
+        gif.extend_from_slice(&640u16.to_le_bytes());
+        gif.extend_from_slice(&480u16.to_le_bytes());
+        assert_eq!(image_dimensions(&gif), Some((640, 480)));
+
+        // BMP 800x600 (top-down negative height)
+        let mut bmp = vec![0u8; 26];
+        bmp[0] = b'B';
+        bmp[1] = b'M';
+        bmp[18..22].copy_from_slice(&800i32.to_le_bytes());
+        bmp[22..26].copy_from_slice(&(-600i32).to_le_bytes());
+        assert_eq!(image_dimensions(&bmp), Some((800, 600)));
+
+        // WebP VP8X 1024x512
+        let mut webp = vec![0u8; 30];
+        webp[0..4].copy_from_slice(b"RIFF");
+        webp[8..12].copy_from_slice(b"WEBP");
+        webp[12..16].copy_from_slice(b"VP8X");
+        let w_m1: u32 = 1023;
+        let h_m1: u32 = 511;
+        webp[24] = (w_m1 & 0xff) as u8;
+        webp[25] = ((w_m1 >> 8) & 0xff) as u8;
+        webp[26] = ((w_m1 >> 16) & 0xff) as u8;
+        webp[27] = (h_m1 & 0xff) as u8;
+        webp[28] = ((h_m1 >> 8) & 0xff) as u8;
+        webp[29] = ((h_m1 >> 16) & 0xff) as u8;
+        assert_eq!(image_dimensions(&webp), Some((1024, 512)));
+    }
+
+    #[test]
+    fn estimates_image_tokens_by_model_and_dimensions() {
+        assert_eq!(estimate_image_tokens(Some((1920, 1080)), Some("Gemma 4 12B")), 560);
+        assert_eq!(estimate_image_tokens(Some((256, 256)), Some("Gemma 4 12B")), 70);
+        assert_eq!(estimate_image_tokens(None, Some("Gemma 4 12B")), 280);
+
+        let qwen_hd = estimate_image_tokens(Some((1920, 1080)), Some("Qwen3.5 9B"));
+        assert!((64..=1_280).contains(&qwen_hd), "qwen_hd={qwen_hd}");
+
+        let devstral_hd = estimate_image_tokens(Some((1920, 1080)), Some("Devstral Small 2 24B"));
+        assert!((64..=1_024).contains(&devstral_hd), "devstral_hd={devstral_hd}");
     }
 }

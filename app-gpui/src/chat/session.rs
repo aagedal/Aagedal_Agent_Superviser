@@ -13,12 +13,14 @@ impl ChatWindow {
             return;
         }
         self.selected_project = Some(project_id);
+        self.post_edit_check_override = None;
         self.git_panel = None;
         self.git_notice = None;
         self.git_status = None;
         self.show_diff_drawer = false;
         self.diff_report = None;
         self.refresh_skills();
+        self.refresh_post_edit_check();
         self.refresh_workspace_files(cx);
         self.show_chat(None, window, cx);
         self.refresh_sessions(cx);
@@ -35,12 +37,14 @@ impl ChatWindow {
         self.done_sessions.remove(&session_id);
         if self.selected_project.as_deref() != Some(project_id.as_str()) {
             self.selected_project = Some(project_id);
+            self.post_edit_check_override = None;
             self.git_panel = None;
             self.git_notice = None;
             self.git_status = None;
             self.show_diff_drawer = false;
             self.diff_report = None;
             self.refresh_skills();
+            self.refresh_post_edit_check();
             self.refresh_workspace_files(cx);
             self.refresh_git(true, cx);
         }
@@ -126,6 +130,8 @@ impl ChatWindow {
                                         updated_at,
                                         model_name,
                                         parent_id: None,
+                                        forked_at: None,
+                                        message_count: 0,
                                     });
                                 }
                             }
@@ -154,6 +160,8 @@ impl ChatWindow {
                                 updated_at: (c.updated > 0).then_some(c.updated),
                                 model_name,
                                 parent_id: c.parent_id,
+                                forked_at: c.forked_at,
+                                message_count: c.message_count,
                             });
                         }
                     }
@@ -217,7 +225,7 @@ impl ChatWindow {
                             this.record_pending_approval(
                                 &sid,
                                 item.call.clone(),
-                                builtin_pending_approval(item.call),
+                                builtin_pending_approval(item.call, &item.name, &item.arguments),
                             );
                         }
                     }
@@ -247,6 +255,7 @@ impl ChatWindow {
         self.working_phase = WorkingPhase::ReadingPrompt;
         self.pending_send = None;
         self.pending_images.clear();
+        self.inspected_image = None;
         self.attach_notice = None;
         self.confirm_delete_chat = None;
         self.confirm_open_file = None;
@@ -383,7 +392,11 @@ impl ChatWindow {
                                     this.record_pending_approval(
                                         &sid_for_ui,
                                         item.call.clone(),
-                                        builtin_pending_approval(item.call),
+                                        builtin_pending_approval(
+                                            item.call,
+                                            &item.name,
+                                            &item.arguments,
+                                        ),
                                     );
                                 }
                             }
@@ -473,7 +486,13 @@ impl ChatWindow {
             &active,
             &[],
         );
-        self.usage = Some((used, context_window));
+        self.usage = Some(UsageTelemetry {
+            used,
+            size: context_window,
+            prompt: used,
+            estimated: true,
+            ..Default::default()
+        });
     }
 
     pub(super) fn archive_chat(
@@ -929,6 +948,7 @@ impl ChatWindow {
         let app = self.backend.app.clone();
         let engine = self.engine;
         let pid_task = pid.clone();
+        let turn_options = self.current_turn_options();
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.backend.tokio.spawn(async move {
             let res: Result<String, String> = async {
@@ -1003,13 +1023,14 @@ impl ChatWindow {
                         .map_err(|e| format!("{e:#}"))?;
                         sid
                     }
-                    ChatEngine::Builtin => superviser_backend::agent::send(
+                    ChatEngine::Builtin => superviser_backend::agent::send_with_options(
                         app.clone(),
                         &pid_task,
                         start_session.as_deref(),
                         &prompt_text,
                         &raw_images,
                         &model_id,
+                        turn_options,
                     )
                     .map_err(|e| format!("{e:#}"))?,
                 };
@@ -1129,15 +1150,17 @@ impl ChatWindow {
         cx.notify();
 
         let app = self.backend.app.clone();
+        let turn_options = self.current_turn_options();
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.backend.tokio.spawn(async move {
-            let res = superviser_backend::agent::send(
+            let res = superviser_backend::agent::send_with_options(
                 app,
                 &pid,
                 Some(&sid),
                 &prompt_text,
                 &raw_images,
                 &model_id,
+                turn_options,
             )
             .map_err(|e| format!("{e:#}"));
             let _ = tx.send(res);
@@ -1469,10 +1492,87 @@ impl ChatWindow {
             }
             ChatEngine::Builtin => {
                 if let Some(sid) = self.active_session.clone() {
-                    app.chats.answer(&sid, &request_id, allow);
+                    let scope = if let Some(prefix) = option.option_id.strip_prefix("allow_prefix:")
+                    {
+                        ApprovalScope::CommandPrefix(prefix.to_string())
+                    } else if let Some(tool) = option.option_id.strip_prefix("allow_tool:") {
+                        ApprovalScope::Tool(tool.to_string())
+                    } else if option.option_id == "allow_session" {
+                        ApprovalScope::Session
+                    } else {
+                        ApprovalScope::Once
+                    };
+                    app.chats.answer_with_scope(&sid, &request_id, allow, scope);
                 }
             }
         }
     }
 
+    /// Refreshes the cached configured/auto-detected post-edit checker for the active project
+    /// (keeps `render()` completely free of filesystem I/O).
+    pub(super) fn refresh_post_edit_check(&mut self) {
+        let Some(proj) = self
+            .selected_project
+            .as_deref()
+            .and_then(|id| self.backend.app.project(id))
+        else {
+            self.cached_post_edit_configured = None;
+            self.cached_post_edit_detected = None;
+            return;
+        };
+        let main = proj.main();
+        self.cached_post_edit_configured =
+            superviser_backend::agent::configured_post_edit_check(main);
+        self.cached_post_edit_detected = superviser_backend::agent::detected_post_edit_check(main);
+    }
+
+    /// Returns `(is_enabled, command_preview)` for batched post-edit verification on the active project.
+    pub(super) fn post_edit_check_state(&self) -> (bool, Option<String>) {
+        let configured = self.cached_post_edit_configured.clone();
+        let detected = self.cached_post_edit_detected.clone();
+        match self.post_edit_check_override {
+            Some(true) => {
+                let cmd = configured.or(detected);
+                (cmd.is_some(), cmd)
+            }
+            Some(false) => (false, configured.or(detected)),
+            None => (configured.is_some(), configured.or(detected)),
+        }
+    }
+
+    pub(super) fn current_turn_options(&self) -> TurnOptions {
+        let post_edit_check = match self.post_edit_check_override {
+            Some(true) => Some(
+                self.post_edit_check_state()
+                    .1
+                    .unwrap_or_else(|| "auto".into()),
+            ),
+            Some(false) => Some("off".into()),
+            None => None,
+        };
+        TurnOptions {
+            plan_mode: self.plan_mode,
+            post_edit_check,
+        }
+    }
+
+    pub(super) fn toggle_plan_mode(&mut self, cx: &mut Context<Self>) {
+        self.plan_mode = !self.plan_mode;
+        cx.notify();
+    }
+
+    pub(super) fn toggle_post_edit_check(&mut self, cx: &mut Context<Self>) {
+        let (currently_on, preview) = self.post_edit_check_state();
+        if !currently_on && preview.is_none() {
+            self.blocks.push(ChatBlock::StatusNote {
+                text: "No post-edit checker auto-detected for this project. Configure `post_edit_check` in `.entropy/config.toml`.".into(),
+                is_error: false,
+            });
+            self.scroll_if_following();
+            cx.notify();
+            return;
+        }
+        self.post_edit_check_override = Some(!currently_on);
+        cx.notify();
+    }
 }
