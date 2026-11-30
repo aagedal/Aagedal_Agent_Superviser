@@ -686,15 +686,45 @@ impl ChatWindow {
                                 this.open_skill_editor(Some(s_edit.clone()), "", "", window, cx);
                             })),
                     )
-                    .child(
-                        Button::new(("skill-del", i))
-                            .ghost()
-                            .xsmall()
-                            .label("×")
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.delete_skill_entry(s_del.clone(), cx);
-                            })),
-                    )
+                    .child({
+                        let confirming = self.confirm_delete_skill.as_deref() == Some(skill.name.as_str());
+                        let name_confirm = skill.name.clone();
+                        if confirming {
+                            h_flex()
+                                .gap_1()
+                                .child(
+                                    Button::new(("skill-del-confirm", i))
+                                        .danger()
+                                        .xsmall()
+                                        .label("Delete")
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.confirm_delete_skill = None;
+                                            this.delete_skill_entry(s_del.clone(), cx);
+                                        })),
+                                )
+                                .child(
+                                    Button::new(("skill-del-cancel", i))
+                                        .ghost()
+                                        .xsmall()
+                                        .label("Cancel")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.confirm_delete_skill = None;
+                                            cx.notify();
+                                        })),
+                                )
+                                .into_any_element()
+                        } else {
+                            Button::new(("skill-del", i))
+                                .ghost()
+                                .xsmall()
+                                .label("×")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.confirm_delete_skill = Some(name_confirm.clone());
+                                    cx.notify();
+                                }))
+                                .into_any_element()
+                        }
+                    })
             }))
     }
 

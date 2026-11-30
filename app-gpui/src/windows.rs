@@ -316,6 +316,12 @@ fn spawn_main_window(
     let tab = initial_settings_tab.coerce_for_mode(mode);
     match gpui_kit::open_window(options, cx, |window, cx| {
         apply_theme(Some(window), cx);
+        window
+            .observe_window_appearance(|window, cx| {
+                apply_theme(Some(window), cx);
+                window.refresh();
+            })
+            .detach();
         cx.new(|cx| MainWindow::new(backend, initial_project, open_settings_overlay, tab, window, cx))
     }) {
         Ok((handle, entity)) => {
@@ -499,12 +505,34 @@ pub fn open_setup(cx: &mut App) {
     let options = centered_options(title, 820.0, 680.0, cx);
     match gpui_kit::open_window(options, cx, |window, cx| {
         apply_theme(Some(window), cx);
+        window
+            .observe_window_appearance(|window, cx| {
+                apply_theme(Some(window), cx);
+                window.refresh();
+            })
+            .detach();
         cx.new(|cx| SetupWindow::new(backend, window, cx))
     }) {
         Ok((handle, entity)) => {
             cx.global_mut::<AppGlobals>().setup = Some((handle, entity));
         }
         Err(e) => tracing::warn!("opening setup window: {e:#}"),
+    }
+}
+
+/// Opens the app's logs directory in Finder (creating it if needed).
+pub fn open_logs_folder(cx: &App) {
+    let logs = cx.global::<AppGlobals>().backend.app.paths.logs();
+    let _ = std::fs::create_dir_all(&logs);
+    let opener = if cfg!(target_os = "macos") {
+        "/usr/bin/open"
+    } else if cfg!(windows) {
+        "explorer"
+    } else {
+        "xdg-open"
+    };
+    if let Err(e) = std::process::Command::new(opener).arg(&logs).status() {
+        tracing::warn!("could not open logs folder {}: {e:#}", logs.display());
     }
 }
 

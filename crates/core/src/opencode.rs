@@ -193,13 +193,12 @@ pub fn install(setup: &Setup) -> anyhow::Result<Installed> {
     if updated != original {
         if !original.is_empty() {
             let bak = path.with_extension(format!("{}.bak", path.extension().and_then(|e| e.to_str()).unwrap_or("json")));
-            crate::paths::write_private(&bak, original.as_bytes())?;
+            if !bak.exists() {
+                crate::paths::write_private(&bak, original.as_bytes())?;
+            }
             backup = Some(bak);
         }
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        std::fs::write(&path, updated)?;
+        crate::paths::write_private(&path, updated.as_bytes())?;
     }
     let version = version();
     // Only an OpenCode the user installed runs a background service; the bundled one doesn't.

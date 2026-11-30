@@ -552,9 +552,15 @@ impl MainWindow {
                                                         {
                                                             Ok(room) => room.unload,
                                                             Err(e) => {
-                                                                tracing::warn!(
-                                                                    "cannot load {id_load}: {e:#}"
-                                                                );
+                                                                let msg = format!("{e:#}");
+                                                                tracing::warn!("cannot load {id_load}: {msg}");
+                                                                if let Some(v) = view_row.upgrade() {
+                                                                    v.update(cx, |this, cx| {
+                                                                        this.settings.update(cx, |s, cx| {
+                                                                            s.show_notice(msg.clone(), true, cx);
+                                                                        });
+                                                                    });
+                                                                }
                                                                 return;
                                                             }
                                                         };
@@ -798,22 +804,43 @@ impl MainWindow {
                             .ghost()
                             .xsmall()
                             .label(if copied_url { "Copied" } else { "Copy URL" })
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                cx.write_to_clipboard(ClipboardItem::new_string(copy_url.clone()));
-                                this.copied_url = true;
-                                cx.notify();
-                            })),
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(copy_url.clone()));
+                                    this.copied_url = true;
+                                    cx.notify();
+                                    cx.spawn(async move |this, cx| {
+                                        cx.background_executor()
+                                            .timer(std::time::Duration::from_secs(2))
+                                            .await;
+                                        let _ = this.update(cx, |this, cx| {
+                                            if this.copied_url {
+                                                this.copied_url = false;
+                                                cx.notify();
+                                            }
+                                        });
+                                    })
+                                    .detach();
+                                })),
                     )
             })
             .when(blocked > 0, |row| {
                 row.child(
                     div()
+                        .id("toolbar-blocked-badge")
+                        .cursor_pointer()
                         .px_2()
                         .py_0p5()
                         .rounded(px(6.0))
                         .bg(p.warn.opacity(0.16))
+                        .hover(|s| s.bg(p.warn.opacity(0.28)))
                         .text_xs()
                         .text_color(p.warn)
+                        .tooltip(|w, cx| {
+                            Tooltip::new("Open Safety & Guard call log").build(w, cx)
+                        })
+                        .on_click(cx.listener(|_, _, _, cx| {
+                            open_settings(Some(SettingsTab::Safety), cx);
+                        }))
                         .child(format!("{blocked} blocked")),
                 )
             })

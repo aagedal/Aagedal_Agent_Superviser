@@ -48,7 +48,8 @@ use crate::backend::Backend;
 use crate::setup::format_eta;
 use crate::theme::{gib, palette, whole_gib};
 use crate::windows::{
-    choose_folder, choose_project_folder, close_settings_overlay, open_chat, open_setup,
+    choose_folder, choose_project_folder, close_settings_overlay, open_chat, open_logs_folder,
+    open_setup,
 };
 use crate::{
     Dismiss, FocusSearch, NextTab, PrevTab, SelectTab1, SelectTab2, SelectTab3, SelectTab4,
@@ -138,6 +139,33 @@ impl Default for ConnectInfo {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SafetyFilter {
+    All,
+    Blocked,
+    Warn,
+    Passed,
+}
+
+impl SafetyFilter {
+    fn matches(self, v: Verdict) -> bool {
+        match self {
+            Self::All => true,
+            Self::Blocked => matches!(v, Verdict::Blocked | Verdict::Flagged),
+            Self::Warn => matches!(v, Verdict::Suspicious),
+            Self::Passed => matches!(v, Verdict::Passed),
+        }
+    }
+}
+
+fn format_event_time(epoch_secs: f64) -> String {
+    let secs = epoch_secs.max(0.0) as u64;
+    let h = (secs / 3600) % 24;
+    let m = (secs / 60) % 60;
+    let s = secs % 60;
+    format!("{h:02}:{m:02}:{s:02} UTC")
+}
+
 pub struct SettingsWindow {
     backend: Arc<Backend>,
     focus_handle: FocusHandle,
@@ -146,6 +174,9 @@ pub struct SettingsWindow {
     model_filter: usize, // 0 = Suggested, 1 = On this Mac
     search_input: Entity<InputState>,
     hf_token_input: Entity<InputState>,
+    safety_search_input: Entity<InputState>,
+    safety_verdict_filter: SafetyFilter,
+    expanded_guard_call: Option<(Option<u64>, u64)>,
     searching: bool,
     search_format: SearchFormat,
     search_results: Vec<SearchHit>,
@@ -160,6 +191,8 @@ pub struct SettingsWindow {
     pending_load: Option<PendingLoad>,
     confirm_delete_model: Option<String>,
     confirm_delete_project: Option<String>,
+    confirm_clear_convs: bool,
+    confirm_regen_key: bool,
     editing_project: Option<ProjectEditor>,
     connect_info: ConnectInfo,
     connect_project: Option<String>,
@@ -191,8 +224,14 @@ impl SettingsWindow {
         focus_handle.focus(window, cx);
         let search_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("e.g. unsloth coder"));
-        let hf_token_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("hf_… (stored in macOS Keychain)"));
+        let hf_token_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("hf_… (stored in macOS Keychain)")
+                .masked(true)
+        });
+        let safety_search_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("Filter by tool, command, reason, or project…")
+        });
 
         let sub = cx.subscribe_in(
             &search_input,
@@ -209,6 +248,15 @@ impl SettingsWindow {
             |this, _, event: &InputEvent, window, cx| {
                 if let InputEvent::PressEnter { .. } = event {
                     this.save_hf_token(window, cx);
+                }
+            },
+        );
+        let safety_sub = cx.subscribe_in(
+            &safety_search_input,
+            window,
+            |_this, _, event: &InputEvent, _window, cx| {
+                if matches!(event, InputEvent::Change) {
+                    cx.notify();
                 }
             },
         );
@@ -281,6 +329,9 @@ impl SettingsWindow {
             model_filter: 0,
             search_input,
             hf_token_input,
+            safety_search_input,
+            safety_verdict_filter: SafetyFilter::All,
+            expanded_guard_call: None,
             searching: false,
             search_format: SearchFormat::All,
             search_results: Vec::new(),
@@ -299,6 +350,8 @@ impl SettingsWindow {
             pending_load: None,
             confirm_delete_model: None,
             confirm_delete_project: None,
+            confirm_clear_convs: false,
+            confirm_regen_key: false,
             editing_project: None,
             connect_info: ConnectInfo::default(),
             connect_project: None,
@@ -310,7 +363,7 @@ impl SettingsWindow {
             copied_field: None,
             show_all_models: false,
             show_shortcuts_help: false,
-            _subscriptions: vec![sub, hf_sub],
+            _subscriptions: vec![sub, hf_sub, safety_sub],
         };
         this.refresh_connect_info(cx);
         this.refresh_local_storage_info(cx);
@@ -934,10 +987,26 @@ impl SettingsWindow {
         }
     }
 
+    pub fn show_notice(&mut self, msg: String, is_error: bool, cx: &mut Context<Self>) {
+        self.set_notice(msg, is_error, cx);
+    }
+
     fn copy_text(&mut self, field: &'static str, text: String, cx: &mut Context<Self>) {
         cx.write_to_clipboard(ClipboardItem::new_string(text));
         self.copied_field = Some(field);
         cx.notify();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_secs(2))
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.copied_field == Some(field) {
+                    this.copied_field = None;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     fn info_popover(
@@ -2079,16 +2148,48 @@ impl SettingsWindow {
                                         })),
                                 )
                                 .when(conv_summary.count > 0, |row| {
-                                    row.child(
-                                        Button::new("clear-convs")
-                                            .small()
-                                            .label("Clear saved")
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.backend.app.conversations.clear();
-                                                this.refresh_local_storage_info(cx);
-                                                cx.notify();
-                                            })),
-                                    )
+                                    if self.confirm_clear_convs {
+                                        row.child(
+                                            h_flex()
+                                                .gap_1p5()
+                                                .child(
+                                                    Button::new("confirm-clear-convs")
+                                                        .danger()
+                                                        .small()
+                                                        .label("Confirm clear")
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            this.confirm_clear_convs = false;
+                                                            this.backend.app.conversations.clear();
+                                                            this.refresh_local_storage_info(cx);
+                                                            this.set_notice(
+                                                                "Cleared saved model conversations.",
+                                                                false,
+                                                                cx,
+                                                            );
+                                                        })),
+                                                )
+                                                .child(
+                                                    Button::new("cancel-clear-convs")
+                                                        .ghost()
+                                                        .small()
+                                                        .label("Cancel")
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            this.confirm_clear_convs = false;
+                                                            cx.notify();
+                                                        })),
+                                                ),
+                                        )
+                                    } else {
+                                        row.child(
+                                            Button::new("clear-convs")
+                                                .small()
+                                                .label("Clear saved")
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.confirm_clear_convs = true;
+                                                    cx.notify();
+                                                })),
+                                        )
+                                    }
                                 }),
                         )
                         .child(div().text_xs().text_color(p.muted).child(if conv_summary.count > 0 {
@@ -3050,77 +3151,302 @@ impl SettingsWindow {
                         )),
                 )
             })
-            .child(
-                div()
-                    .text_sm()
-                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                    .child(format!("Recent tool calls ({})", events.len())),
-            )
-            .when(events.is_empty(), |box_| {
-                box_.child(
-                    div()
-                        .text_sm()
-                        .text_color(p.muted)
-                        .child(match mode {
-                            AppMode::Chat => {
-                                "No tool calls recorded yet. Calls made by the chat agent appear here live."
-                            }
-                            AppMode::Server => {
-                                "No tool calls recorded yet. Calls made by external harnesses through the local API appear here live."
-                            }
-                        }),
-                )
-            })
-            .children(events.iter().take(100).enumerate().map(|(i, ev)| {
-                let (label, color) = match ev.verdict {
-                    Verdict::Passed => ("PASS", p.good),
-                    Verdict::Suspicious => ("WARN", p.warn),
-                    Verdict::Flagged => ("FLAG", p.warn),
-                    Verdict::Blocked => ("BLOCK", p.bad),
+            .child({
+                let total_count = events.len();
+                let blocked_count = events
+                    .iter()
+                    .filter(|e| matches!(e.verdict, Verdict::Blocked | Verdict::Flagged))
+                    .count();
+                let warn_count = events
+                    .iter()
+                    .filter(|e| matches!(e.verdict, Verdict::Suspicious))
+                    .count();
+                let pass_count = events
+                    .iter()
+                    .filter(|e| matches!(e.verdict, Verdict::Passed))
+                    .count();
+                let query = self
+                    .safety_search_input
+                    .read(cx)
+                    .value()
+                    .trim()
+                    .to_ascii_lowercase();
+                let filtered: Vec<_> = events
+                    .iter()
+                    .filter(|ev| self.safety_verdict_filter.matches(ev.verdict))
+                    .filter(|ev| {
+                        query.is_empty()
+                            || ev.tool.to_ascii_lowercase().contains(&query)
+                            || ev.summary.to_ascii_lowercase().contains(&query)
+                            || ev
+                                .reason
+                                .as_deref()
+                                .is_some_and(|r| r.to_ascii_lowercase().contains(&query))
+                            || ev
+                                .project
+                                .as_deref()
+                                .is_some_and(|pr| pr.to_ascii_lowercase().contains(&query))
+                            || ev.model.to_ascii_lowercase().contains(&query)
+                    })
+                    .cloned()
+                    .collect();
+                let filter_pill = |id: &'static str,
+                                   label: String,
+                                   target: SafetyFilter,
+                                   active: bool,
+                                   cx: &mut Context<Self>| {
+                    Button::new(id)
+                        .xsmall()
+                        .when(active, |b| b.primary())
+                        .when(!active, |b| b.ghost())
+                        .label(label)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.safety_verdict_filter = target;
+                            cx.notify();
+                        }))
                 };
-                let judge_note = ev.judge.as_ref().map(|j| format!("Judge: {j}"));
-                h_flex()
-                    .id(("call-row", i))
-                    .py_2()
-                    .gap_3()
-                    .border_b_1()
-                    .border_color(p.line)
+                v_flex()
+                    .gap_2()
                     .child(
-                        div()
-                            .w(px(52.0))
-                            .text_xs()
-                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                            .text_color(color)
-                            .child(label),
-                    )
-                    .child(
-                        v_flex()
-                            .flex_1()
-                            .min_w_0()
+                        h_flex()
+                            .justify_between()
+                            .items_center()
+                            .gap_2()
                             .child(
                                 div()
-                                    .text_xs()
-                                    .child(format!("{}: {}", ev.tool, ev.summary)),
+                                    .text_sm()
+                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                    .child(format!("Recent tool calls ({total_count})")),
                             )
-                            .when_some(ev.reason.clone(), |col, reason| {
-                                col.child(div().text_xs().text_color(p.muted).child(reason))
-                            })
-                            .when_some(judge_note, |col, note| {
-                                col.child(div().text_xs().text_color(p.muted).child(note))
-                            }),
+                            .child(
+                                h_flex()
+                                    .gap_1p5()
+                                    .items_center()
+                                    .when(total_count > 0, |row| {
+                                        row.child(
+                                            Button::new("clear-guard-feed")
+                                                .ghost()
+                                                .xsmall()
+                                                .label("Clear feed")
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.expanded_guard_call = None;
+                                                    this.backend.app.clear_events();
+                                                    cx.notify();
+                                                })),
+                                        )
+                                    })
+                                    .child(
+                                        Button::new("open-logs-folder")
+                                            .ghost()
+                                            .xsmall()
+                                            .icon(IconName::FolderOpen)
+                                            .label("Logs")
+                                            .on_click(|_, _, cx| {
+                                                open_logs_folder(cx);
+                                            }),
+                                    ),
+                            ),
                     )
-            }))
-            .when(events.len() > 100, |col| {
-                col.child(
-                    div()
-                        .pt_2()
-                        .text_xs()
-                        .text_color(p.muted)
-                        .child(format!(
-                            "Showing the 100 most recent of {} recorded tool calls.",
-                            events.len()
-                        )),
-                )
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .flex_wrap()
+                            .child(
+                                h_flex()
+                                    .gap_1()
+                                    .child(filter_pill(
+                                        "safety-filter-all",
+                                        format!("All ({total_count})"),
+                                        SafetyFilter::All,
+                                        self.safety_verdict_filter == SafetyFilter::All,
+                                        cx,
+                                    ))
+                                    .child(filter_pill(
+                                        "safety-filter-blocked",
+                                        format!("Blocked ({blocked_count})"),
+                                        SafetyFilter::Blocked,
+                                        self.safety_verdict_filter == SafetyFilter::Blocked,
+                                        cx,
+                                    ))
+                                    .child(filter_pill(
+                                        "safety-filter-warn",
+                                        format!("Warn ({warn_count})"),
+                                        SafetyFilter::Warn,
+                                        self.safety_verdict_filter == SafetyFilter::Warn,
+                                        cx,
+                                    ))
+                                    .child(filter_pill(
+                                        "safety-filter-pass",
+                                        format!("Pass ({pass_count})"),
+                                        SafetyFilter::Passed,
+                                        self.safety_verdict_filter == SafetyFilter::Passed,
+                                        cx,
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(180.0))
+                                    .child(Input::new(&self.safety_search_input).small()),
+                            ),
+                    )
+                    .when(filtered.is_empty(), |box_| {
+                        box_.child(
+                            div()
+                                .text_sm()
+                                .text_color(p.muted)
+                                .child(if total_count == 0 {
+                                    match mode {
+                                        AppMode::Chat => {
+                                            "No tool calls recorded yet. Calls made by the chat agent appear here live."
+                                        }
+                                        AppMode::Server => {
+                                            "No tool calls recorded yet. Calls made by external harnesses through the local API appear here live."
+                                        }
+                                    }
+                                } else {
+                                    "No tool calls match the current filter."
+                                }),
+                        )
+                    })
+                    .children(filtered.iter().take(100).enumerate().map(|(i, ev)| {
+                        let (label, color) = match ev.verdict {
+                            Verdict::Passed => ("PASS", p.good),
+                            Verdict::Suspicious => ("WARN", p.warn),
+                            Verdict::Flagged => ("FLAG", p.warn),
+                            Verdict::Blocked => ("BLOCK", p.bad),
+                        };
+                        let key = (ev.journal_id, ev.time.to_bits());
+                        let is_open = self.expanded_guard_call == Some(key);
+                        let ts = format_event_time(ev.time);
+                        let judge_note = ev.judge.as_ref().map(|j| format!("Judge: {j}"));
+                        v_flex()
+                            .id(("call-row", i))
+                            .cursor_pointer()
+                            .py_2()
+                            .px_1()
+                            .gap_1()
+                            .rounded(px(6.0))
+                            .border_b_1()
+                            .border_color(p.line)
+                            .hover(|s| s.bg(p.chip.opacity(0.45)))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if this.expanded_guard_call == Some(key) {
+                                    this.expanded_guard_call = None;
+                                } else {
+                                    this.expanded_guard_call = Some(key);
+                                }
+                                cx.notify();
+                            }))
+                            .child(
+                                h_flex()
+                                    .gap_2p5()
+                                    .items_start()
+                                    .child(
+                                        div()
+                                            .w(px(48.0))
+                                            .flex_shrink_0()
+                                            .text_xs()
+                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                            .text_color(color)
+                                            .child(label),
+                                    )
+                                    .child(
+                                        v_flex()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .gap_0p5()
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .child(format!("{}: {}", ev.tool, ev.summary)),
+                                            )
+                                            .when_some(ev.reason.clone(), |col, reason| {
+                                                col.child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(p.muted)
+                                                        .child(reason),
+                                                )
+                                            }),
+                                    )
+                                    .child(
+                                        h_flex()
+                                            .flex_shrink_0()
+                                            .gap_1p5()
+                                            .items_center()
+                                            .when_some(ev.project.clone(), |r, proj| {
+                                                r.child(
+                                                    div()
+                                                        .px_1p5()
+                                                        .py(px(1.0))
+                                                        .rounded(px(4.0))
+                                                        .bg(p.chip)
+                                                        .text_size(px(10.0))
+                                                        .text_color(p.muted)
+                                                        .child(proj),
+                                                )
+                                            })
+                                            .child(
+                                                div()
+                                                    .text_size(px(10.0))
+                                                    .font_family("Menlo")
+                                                    .text_color(p.muted)
+                                                    .child(ts),
+                                            ),
+                                    ),
+                            )
+                            .when(is_open, |card| {
+                                card.child(
+                                    v_flex()
+                                        .ml(px(56.0))
+                                        .mt_1()
+                                        .p_2()
+                                        .gap_1()
+                                        .rounded(px(6.0))
+                                        .bg(p.panel)
+                                        .border_1()
+                                        .border_color(p.line)
+                                        .text_xs()
+                                        .text_color(p.muted)
+                                        .when(!ev.model.is_empty(), |c| {
+                                            c.child(format!("Model: {}", ev.model))
+                                        })
+                                        .when(!ev.signals.is_empty(), |c| {
+                                            c.child(format!("Signals: {}", ev.signals.join(", ")))
+                                        })
+                                        .when_some(judge_note, |c, note| c.child(note))
+                                        .when_some(ev.journal_id, |c, jid| {
+                                            c.child(format!(
+                                                "Journal entry #{jid} (guard/calls.jsonl)"
+                                            ))
+                                        }),
+                                )
+                            })
+                    }))
+                    .when(filtered.len() > 100, |col| {
+                        col.child(
+                            div()
+                                .pt_2()
+                                .text_xs()
+                                .text_color(p.muted)
+                                .child(format!(
+                                    "Showing the 100 most recent of {} matching tool calls.",
+                                    filtered.len()
+                                )),
+                        )
+                    })
+                    .child(
+                        div()
+                            .pt_3()
+                            .text_xs()
+                            .text_color(p.muted)
+                            .child(format!(
+                                "Agent Superviser v{}",
+                                env!("CARGO_PKG_VERSION")
+                            )),
+                    )
             })
     }
 
@@ -3135,12 +3461,11 @@ impl SettingsWindow {
             .cloned();
         let selected_pid = selected_project.as_ref().map(|proj| proj.id.as_str());
 
-        let base_url = self
-            .backend
-            .app
-            .connect_base_url(selected_pid)
-            .unwrap_or_else(|| "(guard not running)".into());
+        let raw_base_url = self.backend.app.connect_base_url(selected_pid);
+        let guard_ready = raw_base_url.is_some();
+        let base_url = raw_base_url.unwrap_or_else(|| "(guard not running)".into());
         let api_key = self.connect_info.api_key.clone();
+        let api_key_ready = !api_key.is_empty() && !api_key.starts_with('(');
         let display_key = if self.reveal_key {
             api_key.clone()
         } else {
@@ -3677,6 +4002,7 @@ impl SettingsWindow {
                             .child(
                                 Button::new("copy-url")
                                     .small()
+                                    .disabled(!guard_ready)
                                     .label(if self.copied_field == Some("url") {
                                         "Copied"
                                     } else {
@@ -3707,6 +4033,7 @@ impl SettingsWindow {
                             .child(
                                 Button::new("copy-model")
                                     .small()
+                                    .disabled(!has_connect_model)
                                     .label(if self.copied_field == Some("model") {
                                         "Copied"
                                     } else {
@@ -3737,6 +4064,7 @@ impl SettingsWindow {
                             .child(
                                 Button::new("toggle-key")
                                     .small()
+                                    .disabled(!api_key_ready)
                                     .label(if self.reveal_key { "Hide" } else { "Show" })
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.reveal_key = !this.reveal_key;
@@ -3746,6 +4074,7 @@ impl SettingsWindow {
                             .child(
                                 Button::new("copy-key")
                                     .small()
+                                    .disabled(!api_key_ready)
                                     .label(if self.copied_field == Some("key") {
                                         "Copied"
                                     } else {
@@ -3755,24 +4084,52 @@ impl SettingsWindow {
                                         this.copy_text("key", api_key_copy.clone(), cx);
                                     })),
                             )
-                            .child(
+                            .child(if self.confirm_regen_key {
+                                h_flex()
+                                    .gap_1()
+                                    .child(
+                                        Button::new("confirm-regen-key")
+                                            .danger()
+                                            .small()
+                                            .label("Confirm")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.confirm_regen_key = false;
+                                                match this.backend.app.regenerate_api_key() {
+                                                    Ok(new_key) => {
+                                                        this.connect_info.api_key = new_key;
+                                                        this.set_notice(
+                                                            "Generated a new local API key. OpenCode updates automatically; re-run Auto-setup for Pi, Codex CLI, or Claude Code if configured.",
+                                                            false,
+                                                            cx,
+                                                        );
+                                                    }
+                                                    Err(e) => {
+                                                        this.set_notice(format!("{e:#}"), true, cx);
+                                                    }
+                                                }
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("cancel-regen-key")
+                                            .ghost()
+                                            .small()
+                                            .label("Cancel")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.confirm_regen_key = false;
+                                                cx.notify();
+                                            })),
+                                    )
+                                    .into_any_element()
+                            } else {
                                 Button::new("regen-key")
                                     .small()
                                     .label("Regenerate")
                                     .on_click(cx.listener(|this, _, _, cx| {
-                                        match this.backend.app.regenerate_api_key() {
-                                            Ok(new_key) => {
-                                                this.connect_info.api_key = new_key;
-                                                this.set_notice(
-                                                    "Generated a new local API key. Click Update config on your harnesses to refresh them.",
-                                                    false,
-                                                    cx,
-                                                );
-                                            }
-                                            Err(e) => this.set_notice(format!("{e:#}"), true, cx),
-                                        }
-                                    })),
-                            ),
+                                        this.confirm_regen_key = true;
+                                        cx.notify();
+                                    }))
+                                    .into_any_element()
+                            }),
                     ),
             )
     }

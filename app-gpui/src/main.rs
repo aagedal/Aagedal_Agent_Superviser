@@ -27,8 +27,9 @@ use crate::backend::Backend;
 use crate::theme::apply_theme;
 use crate::tray::{TrayAction, TrayController};
 use crate::windows::{
-    AppGlobals, choose_project_folder, on_window_closed, open_chat, open_chat_now, open_settings,
-    open_setup, set_app_display_name, set_app_icon, switch_mode, toggle_settings_overlay,
+    AppGlobals, choose_project_folder, on_window_closed, open_chat, open_chat_now,
+    open_logs_folder, open_settings, open_setup, set_app_display_name, set_app_icon, switch_mode,
+    toggle_settings_overlay,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -66,6 +67,7 @@ gpui_kit::actions!(
         HideApp,
         OpenSettingsAction,
         OpenChatAction,
+        OpenLogsFolder,
         SwitchModeAction,
         NewChat,
         AddProject,
@@ -117,12 +119,31 @@ pub fn apply_app_menus(mode: AppMode, cx: &mut gpui_kit::App) {
                 },
                 SwitchModeAction,
             ),
+            MenuItem::action("Open Logs Folder", OpenLogsFolder),
             MenuItem::separator(),
             MenuItem::action("Hide Agent Superviser", HideApp),
             MenuItem::separator(),
             MenuItem::action("Quit Agent Superviser", Quit),
         ],
     }];
+
+    menus.push(Menu {
+        name: "Edit".into(),
+        disabled: false,
+        items: vec![
+            MenuItem::os_action("Undo", gpui_kit::component::input::Undo, gpui_kit::OsAction::Undo),
+            MenuItem::os_action("Redo", gpui_kit::component::input::Redo, gpui_kit::OsAction::Redo),
+            MenuItem::separator(),
+            MenuItem::os_action("Cut", gpui_kit::component::input::Cut, gpui_kit::OsAction::Cut),
+            MenuItem::os_action("Copy", gpui_kit::component::input::Copy, gpui_kit::OsAction::Copy),
+            MenuItem::os_action("Paste", gpui_kit::component::input::Paste, gpui_kit::OsAction::Paste),
+            MenuItem::os_action(
+                "Select All",
+                gpui_kit::component::input::SelectAll,
+                gpui_kit::OsAction::SelectAll,
+            ),
+        ],
+    });
 
     match mode {
         AppMode::Chat => {
@@ -306,6 +327,9 @@ fn main() {
             cx.on_action(|_: &OpenChatAction, cx| {
                 open_chat(None, cx);
             });
+            cx.on_action(|_: &OpenLogsFolder, cx| {
+                open_logs_folder(cx);
+            });
             cx.on_action(|_: &SwitchModeAction, cx| {
                 let next = cx.global::<AppGlobals>().backend.app.mode().other();
                 switch_mode(next, true, cx);
@@ -401,6 +425,7 @@ fn main() {
                             TrayAction::OpenChat(project) => open_chat(project, cx),
                             TrayAction::OpenSettings(tab) => open_settings(tab, cx),
                             TrayAction::OpenSetup => open_setup(cx),
+                            TrayAction::OpenLogs => open_logs_folder(cx),
                             TrayAction::ChooseProjectFolder => {
                                 choose_project_folder("Choose a project folder", true, cx);
                             }

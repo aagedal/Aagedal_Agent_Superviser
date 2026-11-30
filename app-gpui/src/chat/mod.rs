@@ -142,6 +142,7 @@ pub struct ChatWindow {
     slash_selected: usize,
     slash_dismissed_query: Option<String>,
     show_skills_panel: bool,
+    confirm_delete_skill: Option<String>,
     skill_editor: Option<SkillEditor>,
     skill_drafting: bool,
     skill_notice: Option<(String, bool)>,
@@ -451,6 +452,7 @@ impl ChatWindow {
             slash_selected: 0,
             slash_dismissed_query: None,
             show_skills_panel: false,
+            confirm_delete_skill: None,
             skill_editor: None,
             skill_drafting: false,
             skill_notice: None,
@@ -635,7 +637,13 @@ impl Render for ChatWindow {
         });
         let has_loading_models = !loading_models.is_empty();
         let has_model = self.selected_model.is_some();
-        let can_send = !self.busy && !self.compacting && proj.is_some() && has_model;
+        let composer_has_content = !self.composer.read(cx).value().trim().is_empty()
+            || !self.pending_images.is_empty();
+        let can_send = !self.busy
+            && !self.compacting
+            && proj.is_some()
+            && has_model
+            && composer_has_content;
 
         let judge_loading = matches!(
             *self.backend.app.judge_status.lock().unwrap(),
@@ -2443,6 +2451,17 @@ impl Render for ChatWindow {
                                                     .gap_1p5()
                                                     .when(can_steer, |row| {
                                                         row.child(
+                                                            Button::new("queue-btn")
+                                                                .small()
+                                                                .label("Queue")
+                                                                .tooltip("Queue follow-up for after this turn finishes (⌥↵ or Tab)")
+                                                                .on_click(cx.listener(
+                                                                    |this, _, window, cx| {
+                                                                        this.queue_followup_current(window, cx);
+                                                                    },
+                                                                )),
+                                                        )
+                                                        .child(
                                                             Button::new("steer-btn")
                                                                 .primary()
                                                                 .small()

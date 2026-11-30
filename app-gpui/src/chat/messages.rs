@@ -1555,6 +1555,46 @@ impl ChatWindow {
                             })
                             .when(!text.is_empty(), |bubble| bubble.child(text.clone())),
                     )
+                    .when(!text.is_empty(), |col| {
+                        let user_copy_id = msg_index.map_or(usize::MAX - 1, |i| 500_000 + i);
+                        let copied_user = self.copied_block == Some(user_copy_id);
+                        let copy_text = text.clone();
+                        col.child(
+                            h_flex()
+                                .justify_end()
+                                .gap_1()
+                                .child(
+                                    Button::new(("copy-user-msg", user_copy_id))
+                                        .ghost()
+                                        .xsmall()
+                                        .icon(if copied_user {
+                                            IconName::Check
+                                        } else {
+                                            IconName::Copy
+                                        })
+                                        .label(if copied_user { "Copied" } else { "Copy" })
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            cx.write_to_clipboard(ClipboardItem::new_string(
+                                                copy_text.clone(),
+                                            ));
+                                            this.copied_block = Some(user_copy_id);
+                                            cx.notify();
+                                            cx.spawn(async move |this, cx| {
+                                                cx.background_executor()
+                                                    .timer(Duration::from_secs(2))
+                                                    .await;
+                                                let _ = this.update(cx, |this, cx| {
+                                                    if this.copied_block == Some(user_copy_id) {
+                                                        this.copied_block = None;
+                                                        cx.notify();
+                                                    }
+                                                });
+                                            })
+                                            .detach();
+                                        })),
+                                ),
+                        )
+                    })
                     .when_some(cp_idx, |col, idx| {
                         col.child(
                             h_flex()
@@ -1788,6 +1828,18 @@ impl ChatWindow {
                                             ));
                                             this.copied_block = Some(block_id);
                                             cx.notify();
+                                            cx.spawn(async move |this, cx| {
+                                                cx.background_executor()
+                                                    .timer(Duration::from_secs(2))
+                                                    .await;
+                                                let _ = this.update(cx, |this, cx| {
+                                                    if this.copied_block == Some(block_id) {
+                                                        this.copied_block = None;
+                                                        cx.notify();
+                                                    }
+                                                });
+                                            })
+                                            .detach();
                                         }))
                                         .child(
                                             Icon::new(if copied {
@@ -1889,24 +1941,56 @@ impl ChatWindow {
                                 .border_color(p.line)
                                 .text_xs()
                                 .text_color(p.muted)
-                                .child(summary.clone()),
+                                .child(
+                                    TextView::markdown(("md-compact", block_id), summary.clone())
+                                        .selectable(true),
+                                ),
                         )
                     })
             }
-            ChatBlock::StatusNote { text, is_error } => div()
-                .w_full()
-                .flex_shrink_0()
-                .px_3()
-                .py_2()
-                .rounded(px(6.0))
-                .bg(if *is_error {
-                    p.bad.opacity(0.14)
+            ChatBlock::StatusNote { text, is_error } => {
+                let last_user_prompt = if *is_error && !self.busy && !self.compacting {
+                    self.blocks.iter().rev().find_map(|b| match b {
+                        ChatBlock::User { text, .. } if !text.trim().is_empty() => {
+                            Some(text.clone())
+                        }
+                        _ => None,
+                    })
                 } else {
-                    p.chip
-                })
-                .text_color(if *is_error { p.bad } else { p.muted })
-                .text_xs()
-                .child(text.clone()),
+                    None
+                };
+                h_flex()
+                    .w_full()
+                    .flex_shrink_0()
+                    .px_3()
+                    .py_2()
+                    .gap_2()
+                    .items_center()
+                    .justify_between()
+                    .rounded(px(6.0))
+                    .bg(if *is_error {
+                        p.bad.opacity(0.14)
+                    } else {
+                        p.chip
+                    })
+                    .text_color(if *is_error { p.bad } else { p.muted })
+                    .text_xs()
+                    .child(div().flex_1().min_w_0().child(text.clone()))
+                    .when_some(last_user_prompt, |row, prompt| {
+                        row.child(
+                            Button::new("retry-last-turn")
+                                .xsmall()
+                                .ghost()
+                                .label("Retry")
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.composer.update(cx, |s, cx| {
+                                        s.set_value(prompt.clone(), window, cx);
+                                    });
+                                    this.send_current(window, cx);
+                                })),
+                        )
+                    })
+            }
         }
     }
 

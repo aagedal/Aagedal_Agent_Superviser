@@ -335,6 +335,25 @@ fn backup_path(path: &Path) -> PathBuf {
     path.with_extension(ext)
 }
 
+fn write_atomic(path: &Path, contents: &[u8]) -> std::io::Result<()> {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut nonce = [0u8; 8];
+    getrandom::fill(&mut nonce).map_err(|e| std::io::Error::other(e.to_string()))?;
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("file");
+    let tmp = path.with_file_name(format!(".{name}.{}.{}.tmp", std::process::id(), hex::encode(nonce)));
+    if let Err(e) = std::fs::write(&tmp, contents) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok(())
+}
+
 fn write_with_backup(path: &Path, original: &str, updated: &str, private: bool) -> anyhow::Result<Option<PathBuf>> {
     if updated == original {
         return Ok(None);
@@ -342,18 +361,19 @@ fn write_with_backup(path: &Path, original: &str, updated: &str, private: bool) 
     let mut backup = None;
     if !original.is_empty() {
         let bak = backup_path(path);
-        write_private(&bak, original.as_bytes())
-            .with_context(|| format!("backing up {}", path.display()))?;
+        // Preserve the original pre-Superviser backup if one already exists.
+        if !bak.exists() {
+            write_private(&bak, original.as_bytes())
+                .with_context(|| format!("backing up {}", path.display()))?;
+        }
         backup = Some(bak);
     }
     if private {
         write_private(path, updated.as_bytes())
             .with_context(|| format!("writing {}", path.display()))?;
     } else {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        std::fs::write(path, updated).with_context(|| format!("writing {}", path.display()))?;
+        write_atomic(path, updated.as_bytes())
+            .with_context(|| format!("writing {}", path.display()))?;
     }
     Ok(backup)
 }
@@ -405,7 +425,11 @@ pub fn apply_pi_settings(original: &str, default_model: &str) -> anyhow::Result<
 }
 
 fn toml_escape(s: &str) -> String {
-    s.replace('\\', "\\\\").replace('"', "\\\"")
+    s.replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\n', "\\n")
+        .replace('\r', "\\r")
+        .replace('\t', "\\t")
 }
 
 fn toml_table_header(trimmed: &str) -> Option<&str> {
@@ -492,20 +516,25 @@ pub fn apply_codex_config(original: &str, params: &AutoSetupParams) -> String {
         top.insert(insert_at, provider_line);
     }
 
-    // Walk remaining lines, replacing any existing `[model_providers.superviser]` section.
+    // Walk remaining lines, replacing `[model_providers.superviser]` and any nested subtables
+    // like `[model_providers.superviser.http_headers]` so we never leave duplicate keys behind.
     let target_header = format!("[model_providers.{}]", opencode::PROVIDER_ID);
+    let target_subtable_prefix = format!("[model_providers.{}.", opencode::PROVIDER_ID);
     let mut rest: Vec<String> = Vec::new();
     let mut replaced_section = false;
     let mut i = first_table;
     while i < lines.len() {
         let trimmed = lines[i].trim();
-        if toml_table_header(trimmed) == Some(target_header.as_str()) {
+        let header = toml_table_header(trimmed);
+        let is_target = header == Some(target_header.as_str());
+        let is_subtable = header.is_some_and(|h| h.starts_with(&target_subtable_prefix));
+        if is_target || is_subtable {
             // Skip all lines until the next table header.
             i += 1;
             while i < lines.len() && !is_toml_table_header(lines[i].trim()) {
                 i += 1;
             }
-            if !replaced_section {
+            if is_target && !replaced_section {
                 rest.extend(section_lines.clone());
                 if i < lines.len() {
                     rest.push(String::new());
@@ -845,6 +874,9 @@ name = \"Old\"
 base_url = \"http://127.0.0.1:9999/v1\"
 env_key = \"OLD_KEY\"
 
+[model_providers.superviser.http_headers]
+Authorization = \"Bearer old-token\"
+
 [mcp_servers.docs] # keep me
 command = \"npx\"
 ";
@@ -858,6 +890,8 @@ command = \"npx\"
         assert!(updated.contains("base_url = \"http://127.0.0.1:8787/v1\""));
         assert!(updated.contains("Bearer sk-local-secret"));
         assert!(!updated.contains("OLD_KEY"));
+        assert!(!updated.contains("[model_providers.superviser.http_headers]"));
+        assert!(!updated.contains("old-token"));
         assert_eq!(updated.matches("[model_providers.superviser]").count(), 1);
     }
 
@@ -891,6 +925,14 @@ command = \"npx\"
         assert_eq!(pi_res.files.len(), 2);
         assert_eq!(pi_res.backups.len(), 1);
         assert!(pi_dir.join("models.json.bak").exists());
+        // Re-running with updated params preserves the original pre-Superviser backup.
+        let mut rotated = sample_params();
+        rotated.api_key = "sk-local-rotated".into();
+        let _ = install_pi_in(&pi_dir, &rotated).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(pi_dir.join("models.json.bak")).unwrap(),
+            r#"{"providers":{}}"#
+        );
 
         let codex_dir = root.join("codex");
         let codex_res = install_codex_in(&codex_dir, &sample_params()).unwrap();

@@ -1378,6 +1378,15 @@ impl App {
             .as_deref()
             .and_then(|p| std::fs::metadata(p).ok())
             .map_or(0, |m| m.len());
+        let initial_kv = if matches!(
+            mlx_runtime.as_ref().map(|r| r.kind),
+            Some(mlx::MlxBackendKind::VllmMlx)
+        ) {
+            // `vllm-mlx` does not accept `--kv-bits 8`, so size memory for a 16-bit KV cache.
+            KvType::F16
+        } else {
+            KvType::default()
+        };
         // Check the room and claim it in one go, so two loads can't both take it.
         let claimed = 'claim: {
             let mut models = self.models.lock().unwrap();
@@ -1388,7 +1397,7 @@ impl App {
                     LoadState::Failed { .. } => {}
                 }
             }
-            let fit = match self.fit_beside(&models, &model.model, id) {
+            let fit = match self.fit_beside_with(&models, &model.model, id, initial_kv) {
                 Some(fit) => fit,
                 None => {
                     let others: Vec<&str> = models
@@ -2393,6 +2402,12 @@ impl App {
         })
     }
 
+    /// Clears the in-memory live guard call feed shown in Settings → Safety (the disk journal is preserved).
+    pub fn clear_events(&self) {
+        self.events.lock().unwrap().clear();
+        self.bus.emit(AppEvent::Status(self.status()));
+    }
+
     /// Automatically writes/merges Agent Superviser's guarded configuration into an external
     /// harness's config file(s), creating `.bak` backups first.
     pub fn auto_setup_harness(
@@ -2400,7 +2415,15 @@ impl App {
         harness: superviser_core::connect::AutoSetupHarness,
         project_id: Option<&str>,
     ) -> anyhow::Result<superviser_core::connect::AutoSetupResult> {
-        let models = self.connect_models();
+        let mut models = self.connect_models();
+        if harness == superviser_core::connect::AutoSetupHarness::ClaudeCode {
+            models.retain(|(m, _)| !m.model.format.is_mlx());
+            if models.is_empty() {
+                bail!(
+                    "Claude Code uses Anthropic's /v1/messages API, which requires a GGUF model (llama-server). Install a GGUF model first."
+                );
+            }
+        }
         let Some((primary, _)) = models.first() else {
             bail!("Install a compatible model first so Agent Superviser knows which model to configure.");
         };
