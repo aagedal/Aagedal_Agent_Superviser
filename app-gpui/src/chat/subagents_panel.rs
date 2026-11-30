@@ -633,7 +633,7 @@ impl ChatWindow {
                                                         .and_then(|pid| {
                                                             let clean = step.subject.trim();
                                                             (!clean.is_empty())
-                                                                .then(|| files::project_file(&self.backend.app, pid, clean))
+                                                                .then(|| self.cached_project_file(pid, clean))
                                                                 .flatten()
                                                         })
                                                         .filter(|info| !info.is_dir);

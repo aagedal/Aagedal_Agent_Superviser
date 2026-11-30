@@ -1107,7 +1107,7 @@ impl ChatWindow {
                 self.selected_project.as_deref().and_then(|pid| {
                     let clean = subject.trim();
                     (!clean.is_empty())
-                        .then(|| files::project_file(&self.backend.app, pid, clean))
+                        .then(|| self.cached_project_file(pid, clean))
                         .flatten()
                 })
             })
@@ -1323,6 +1323,8 @@ impl ChatWindow {
                             )
                         })
                         .when(!diff.is_empty(), |body| {
+                            const MAX_INLINE_DIFF_LINES: usize = 400;
+                            let omitted = diff.len().saturating_sub(MAX_INLINE_DIFF_LINES);
                             body.child(
                                 div()
                                     .id(("tool-diff", block_id))
@@ -1333,21 +1335,38 @@ impl ChatWindow {
                                     .border_color(p.line)
                                     .bg(p.bg)
                                     .font_family("Menlo")
-                                    .child(v_flex().w_full().children(diff.iter().map(|line| {
-                                        let (prefix, bg, fg) = match line.kind {
-                                            DiffKind::Same => (" ", p.bg, p.muted),
-                                            DiffKind::Del => ("-", p.bad.opacity(0.14), p.text),
-                                            DiffKind::Add => ("+", p.good.opacity(0.14), p.text),
-                                        };
-                                        div()
-                                            .flex_shrink_0()
-                                            .px_2()
-                                            .py(px(2.0))
-                                            .bg(bg)
-                                            .text_color(fg)
-                                            .text_xs()
-                                            .child(format!("{prefix} {}", line.text))
-                                    }))),
+                                    .child(
+                                        v_flex()
+                                            .w_full()
+                                            .children(diff.iter().take(MAX_INLINE_DIFF_LINES).map(|line| {
+                                                let (prefix, bg, fg) = match line.kind {
+                                                    DiffKind::Same => (" ", p.bg, p.muted),
+                                                    DiffKind::Del => ("-", p.bad.opacity(0.14), p.text),
+                                                    DiffKind::Add => ("+", p.good.opacity(0.14), p.text),
+                                                };
+                                                div()
+                                                    .flex_shrink_0()
+                                                    .px_2()
+                                                    .py(px(2.0))
+                                                    .bg(bg)
+                                                    .text_color(fg)
+                                                    .text_xs()
+                                                    .child(format!("{prefix} {}", line.text))
+                                            }))
+                                            .when(omitted > 0, |col| {
+                                                col.child(
+                                                    div()
+                                                        .flex_shrink_0()
+                                                        .px_2()
+                                                        .py_1()
+                                                        .text_xs()
+                                                        .text_color(p.muted)
+                                                        .child(format!(
+                                                            "… {omitted} more diff lines omitted (open Diff Review Drawer for full view)"
+                                                        )),
+                                                )
+                                            }),
+                                    ),
                             )
                         })
                         .when_some(output.clone(), |body, out| {
@@ -1640,7 +1659,7 @@ impl ChatWindow {
                         let mentioned = self
                             .selected_project
                             .as_deref()
-                            .map(|pid| files::extract_project_files(&self.backend.app, pid, text, 6))
+                            .map(|pid| self.cached_mentioned_files(pid, block_id, text))
                             .unwrap_or_default();
                         col.when(!mentioned.is_empty(), |col| {
                             let ed_label = self.effective_editor_label();
@@ -1898,6 +1917,7 @@ impl ChatWindow {
         s: &SessionMeta,
         depth: usize,
         is_archived: bool,
+        active_subagents: &HashMap<(String, String), usize>,
         p: crate::theme::Palette,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -1929,11 +1949,7 @@ impl ChatWindow {
             .pending_approvals_by_session
             .get(&s.id)
             .is_some_and(|list| !list.is_empty());
-        let active_subagent_count = self
-            .backend
-            .app
-            .subagents
-            .active_count_by_session()
+        let active_subagent_count = active_subagents
             .get(&(s.project_id.clone(), s.id.clone()))
             .copied()
             .unwrap_or(0);

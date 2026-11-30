@@ -454,7 +454,19 @@ impl Engine {
         self.alive.store(false, Ordering::SeqCst);
         let pid = self.pid.swap(0, Ordering::SeqCst);
         if pid != 0 {
-            let _ = std::process::Command::new("/bin/kill").args(["-TERM", &format!("-{pid}")]).status();
+            let pgid = format!("-{pid}");
+            let _ = std::process::Command::new("/bin/kill").args(["-TERM", &pgid]).status();
+            // Escalate to SIGKILL asynchronously if the sandboxed process group ignores SIGTERM.
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(1500));
+                let alive = std::process::Command::new("/bin/kill")
+                    .args(["-0", &pid.to_string()])
+                    .status()
+                    .is_ok_and(|s| s.success());
+                if alive {
+                    let _ = std::process::Command::new("/bin/kill").args(["-KILL", &pgid]).status();
+                }
+            });
         }
         let (container, name) = self.vm.clone()?;
         Some(std::thread::spawn(move || container::stop(&container, &name)))

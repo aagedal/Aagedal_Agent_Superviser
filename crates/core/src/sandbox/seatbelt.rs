@@ -50,7 +50,7 @@ const HIDDEN_IN_HOME: &[&str] = &[
     // Shell startup files often export API keys and cloud credentials.
     ".zshrc", ".zshenv", ".zprofile", ".zlogin", ".bashrc", ".bash_profile", ".bash_login", ".profile", ".config/fish/config.fish",
     // Other agents' sessions and settings.
-    ".claude", ".claude.json", ".codex", ".cursor", ".gemini", ".openhands",
+    ".claude", ".claude.json", ".codex", ".cursor", ".gemini", ".openhands", ".pi",
     // Keychains, cookies, mail and messages, browser profiles.
     "Library/Keychains", "Library/Cookies", "Library/Mail", "Library/Messages", "Library/Safari",
     "Library/Application Support/Google/Chrome", "Library/Application Support/Firefox", "Library/Application Support/BraveSoftware",

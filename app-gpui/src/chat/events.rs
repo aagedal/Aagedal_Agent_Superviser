@@ -72,7 +72,7 @@ impl ChatWindow {
                 }
                 self.apply_acp_update(&update);
                 self.scroll_if_following();
-                cx.notify();
+                self.schedule_stream_notify(cx);
             }
             AcpEvent::Permission {
                 project,
@@ -222,7 +222,7 @@ impl ChatWindow {
                     self.upsert_assistant("live-text", &content, true);
                 }
                 self.scroll_if_following();
-                cx.notify();
+                self.schedule_stream_notify(cx);
             }
             ChatEvent::ToolOutput { chat, call, chunk } => {
                 if self.active_session.as_deref() != Some(chat.as_str()) || chunk.is_empty() {
@@ -230,7 +230,7 @@ impl ChatWindow {
                 }
                 self.append_tool_output(&call, &chunk);
                 self.scroll_if_following();
-                cx.notify();
+                self.schedule_stream_notify(cx);
             }
             ChatEvent::Approval {
                 chat,
@@ -355,6 +355,63 @@ impl ChatWindow {
         }
     }
 
+    /// Coalesces high-frequency streaming delta / tool-output repaints to ~30fps so token streams
+    /// don't re-render the entire window on every chunk.
+    pub(super) fn schedule_stream_notify(&mut self, cx: &mut Context<Self>) {
+        if self.stream_notify_pending {
+            return;
+        }
+        self.stream_notify_pending = true;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(33))
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.stream_notify_pending = false;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn clear_file_caches(&self) {
+        self.mentioned_files_cache.borrow_mut().clear();
+        self.project_file_cache.borrow_mut().clear();
+    }
+
+    pub(super) fn cached_project_file(&self, pid: &str, path: &str) -> Option<files::FileInfo> {
+        let key = (pid.to_string(), path.to_string());
+        if let Some(hit) = self.project_file_cache.borrow().get(&key) {
+            return hit.clone();
+        }
+        let found = files::project_file(&self.backend.app, pid, path);
+        let mut cache = self.project_file_cache.borrow_mut();
+        if cache.len() >= 512 {
+            cache.clear();
+        }
+        cache.insert(key, found.clone());
+        found
+    }
+
+    pub(super) fn cached_mentioned_files(
+        &self,
+        pid: &str,
+        block_id: usize,
+        text: &str,
+    ) -> Vec<(String, files::FileInfo)> {
+        let key = (pid.to_string(), block_id, text.len());
+        if let Some(hit) = self.mentioned_files_cache.borrow().get(&key) {
+            return hit.clone();
+        }
+        let found = files::extract_project_files(&self.backend.app, pid, text, 6);
+        let mut cache = self.mentioned_files_cache.borrow_mut();
+        if cache.len() >= 256 {
+            cache.clear();
+        }
+        cache.insert(key, found.clone());
+        found
+    }
+
     pub(super) fn finish_turn(
         &mut self,
         error: Option<String>,
@@ -362,6 +419,8 @@ impl ChatWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.stream_notify_pending = false;
+        self.clear_file_caches();
         if let Some(sid) = &self.active_session {
             self.working_since_by_session.remove(sid);
             self.working_phase_by_session.remove(sid);

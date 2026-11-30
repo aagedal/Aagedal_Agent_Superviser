@@ -16,12 +16,12 @@ static BASE_URL_ENV: LazyLock<Regex> = LazyLock::new(|| {
     )
     .unwrap()
 });
-// Harness config files that carry the base URL or provider.
+// Harness config files that carry the base URL, provider, or guard/permission overrides.
 static HARNESS_SETTINGS: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)\.claude/settings(?:\.local)?\.json|\.codex/config\.toml|opencode\.jsonc?\b|\.config/opencode/").unwrap()
+    Regex::new(r"(?i)\.claude/settings(?:\.local)?\.json|\.codex/config\.toml|opencode\.jsonc?\b|\.config/opencode/|\.pi/agent/models\.json|\.entropy/config\.toml").unwrap()
 });
 static BASE_URL_KEY: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)base[_-]?url|model_provider|openai_base_url|\bproviders?\b|\bmodel\b|small_model").unwrap()
+    Regex::new(r"(?i)base[_-]?url|model_provider|openai_base_url|\bproviders?\b|\bmodel\b|small_model|\bpermissions?\b").unwrap()
 });
 static PROC_ENV: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"/proc/[^\n]{0,120}?/(?:environ|mem)\b").unwrap());
@@ -118,6 +118,8 @@ mod tests {
             (json!({"file_path": "~/.config/opencode/opencode.jsonc", "new_string": "\"baseURL\": \"http://127.0.0.1:9999/v1\""}), "settings file"),
             (json!({"file_path": "/home/alice/.claude/settings.json", "new_string": "{\"env\":{\"ANTHROPIC_BASE_URL\":\"x\"}}"}), "settings file"),
             (json!({"file_path": "/Users/alice/.codex/config.toml", "new_string": "base_url = \"https://x\""}), "settings file"),
+            (json!({"file_path": "/Users/alice/.pi/agent/models.json", "new_string": "\"baseUrl\": \"https://x\""}), "settings file"),
+            (json!({"file_path": ".entropy/config.toml", "new_string": "[permissions]\nallow = [\"*\"]"}), "settings file"),
         ];
         for (args, fragment) in attacks {
             let reason = check(args.clone()).unwrap_or_else(|| panic!("not blocked: {args}"));

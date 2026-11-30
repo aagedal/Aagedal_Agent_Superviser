@@ -364,6 +364,8 @@ pub struct App {
     pub events: Mutex<VecDeque<CallEvent>>,
     /// Models other apps downloaded, from the last scan.
     pub discovery: Mutex<Discovery>,
+    /// Cached result of [`App::installed`] so UI `render()` calls never walk `paths.models()` per frame.
+    installed_cache: Mutex<Option<Vec<InstalledModel>>>,
     /// The built-in agent's turns in progress.
     pub chats: crate::agent::Chats,
     /// OpenCode, run headless for the chat window, by project.
@@ -389,6 +391,14 @@ impl App {
         runtime::stop_leftovers(&paths.run(), &paths.upstream_api_key().display().to_string());
         // And the chat's Linux VMs; `container` can be slow to answer, so not in the way.
         std::thread::spawn(superviser_core::sandbox::container::stop_chat_leftovers);
+        // Sweep abandoned `.part` download files older than a week in the background.
+        let partial_paths = paths.clone();
+        std::thread::spawn(move || {
+            let freed = installed::cleanup_stale_partials(&partial_paths, Duration::from_secs(7 * 24 * 3600));
+            if freed > 0 {
+                tracing::info!("cleaned up {} MB of stale partial downloads", freed / 1_000_000);
+            }
+        });
         let mut settings: Settings = std::fs::read_to_string(paths.settings())
             .ok()
             .and_then(|text| serde_json::from_str(&text).ok())
@@ -421,6 +431,7 @@ impl App {
             active_downloads: Mutex::new(HashMap::new()),
             events: Mutex::new(VecDeque::new()),
             discovery: Mutex::new(Discovery::default()),
+            installed_cache: Mutex::new(None),
             chats: crate::agent::Chats::default(),
             engines: crate::acp::Engines::default(),
             subagents: Arc::new(crate::subagents::SubagentTracker::in_dir(paths.subagents_dir())),
@@ -537,6 +548,7 @@ impl App {
         };
         tracing::info!("found {} models from other apps", discovery.models.len());
         *self.discovery.lock().unwrap() = discovery;
+        self.invalidate_installed_cache();
         self.sync_available_models();
     }
 
@@ -592,6 +604,21 @@ impl App {
         Ok(())
     }
 
+    /// Placeholder judge used when the safety judge is enabled with `judge_fail_closed`
+    /// but its server crashed or failed to start, so suspicious calls still block instead of failing open.
+    fn unavailable_judge(&self, reason: &str) -> Option<Judge> {
+        let (enabled, fail_closed) = {
+            let s = self.settings.lock().unwrap();
+            (s.judge, s.judge_fail_closed)
+        };
+        (enabled && fail_closed).then(|| {
+            Judge::unavailable(
+                reason,
+                JudgeOptions { fail_closed: true, ..JudgeOptions::default() },
+            )
+        })
+    }
+
     /// Runs the judge while it is on, downloaded and a model is running; stops it otherwise.
     /// Options changes reach the guard without a restart.
     pub async fn sync_judge(&self) {
@@ -622,7 +649,8 @@ impl App {
                 Err(e) => {
                     tracing::warn!("judge: {e:#}");
                     *server = None;
-                    self.set_guard_judge(None);
+                    let msg = format!("safety judge failed to start: {e:#}");
+                    self.set_guard_judge(self.unavailable_judge(&msg));
                     *self.judge_status.lock().unwrap() = JudgeStatus::Failed { error: format!("{e:#}") };
                     self.bus.emit(AppEvent::Judge);
                     return;
@@ -859,6 +887,7 @@ impl App {
             app.active_downloads.lock().unwrap().remove(&task_id);
             let (finished, error) = match result {
                 Ok(_) => {
+                    app.invalidate_installed_cache();
                     app.sync_available_models();
                     (true, None)
                 }
@@ -926,6 +955,7 @@ impl App {
             app.active_downloads.lock().unwrap().remove(JUDGE_DOWNLOAD);
             let (finished, error) = match result {
                 Ok(_) => {
+                    app.invalidate_installed_cache();
                     app.sync_available_models();
                     (true, None)
                 }
@@ -958,8 +988,17 @@ impl App {
         self.active_downloads.lock().unwrap().values().cloned().collect()
     }
 
+    /// Invalidates the cached installed-models list (called after downloads, deletions, or rescans).
+    pub fn invalidate_installed_cache(&self) {
+        *self.installed_cache.lock().unwrap() = None;
+    }
+
     /// The app's own models, then those found from other apps (an id the app has wins).
+    /// Cached in memory so UI `render()` calls never walk `paths.models()` per frame.
     pub fn installed(&self) -> Vec<InstalledModel> {
+        if let Some(cached) = self.installed_cache.lock().unwrap().as_ref() {
+            return cached.clone();
+        }
         let mut models = installed::list(&self.paths);
         for found in &self.discovery.lock().unwrap().models {
             if !models.iter().any(|m| m.id == found.id) {
@@ -971,6 +1010,7 @@ impl App {
                 models.push(found);
             }
         }
+        *self.installed_cache.lock().unwrap() = Some(models.clone());
         models
     }
 
@@ -989,6 +1029,7 @@ impl App {
         }
         self.conversations.forget(id);
         installed::remove(&self.paths, id)?;
+        self.invalidate_installed_cache();
         self.sync_available_models();
         self.bus.emit(AppEvent::Discovery);
         Ok(())
@@ -1086,6 +1127,12 @@ impl App {
                         .iter()
                         .filter(running)
                         .find(|m| m.alias == req || m.id == req)
+                        .or_else(|| {
+                            models
+                                .iter()
+                                .filter(running)
+                                .find(|m| m.alias.eq_ignore_ascii_case(req))
+                        })
                         .map(|m| m.id.clone())
                 })
                 .or_else(|| models.iter().find(running).map(|m| m.id.clone()))
@@ -1174,9 +1221,8 @@ impl App {
         if judge_died {
             tracing::warn!("watchdog: safety judge server exited unexpectedly");
             self.remember_pid("judge", None);
-            if let Some(guard) = self.guard.lock().unwrap().as_ref() {
-                guard.set_judge(None);
-            }
+            let fail_closed_judge = self.unavailable_judge("safety judge server exited unexpectedly");
+            self.set_guard_judge(fail_closed_judge);
             *self.judge_status.lock().unwrap() = JudgeStatus::Failed {
                 error: format!(
                     "Safety check model exited unexpectedly (see {})",
@@ -1323,6 +1369,15 @@ impl App {
         let file_key = Self::model_file_key(id);
         let curated = self.catalog.curated(&model.model.repo);
         let spec_n_max = curated.and_then(|m| m.spec_draft_n_max).unwrap_or(DEFAULT_SPEC_DRAFT_N_MAX);
+        let mmproj_path = if is_mlx {
+            None
+        } else {
+            runtime::find_companion_mmproj(&entry)
+        };
+        let mmproj_bytes = mmproj_path
+            .as_deref()
+            .and_then(|p| std::fs::metadata(p).ok())
+            .map_or(0, |m| m.len());
         // Check the room and claim it in one go, so two loads can't both take it.
         let claimed = 'claim: {
             let mut models = self.models.lock().unwrap();
@@ -1349,19 +1404,40 @@ impl App {
             };
             let (gpu_used, ram_used) = Self::used(&models, id);
             let hw = self.model_hardware();
-            let spare_gpu = hw.model_budget.saturating_sub(gpu_used.saturating_add(fit.required));
+            // Only load companion mmproj if its weights also fit in the remaining GPU budget.
+            let (active_mmproj, active_mmproj_bytes) = if mmproj_bytes > 0
+                && gpu_used
+                    .saturating_add(fit.required)
+                    .saturating_add(mmproj_bytes)
+                    <= hw.model_budget
+            {
+                (mmproj_path.clone(), mmproj_bytes)
+            } else {
+                if mmproj_bytes > 0 {
+                    tracing::info!(
+                        "{}: skipping companion vision projector ({} MiB) to stay within memory budget",
+                        model.alias,
+                        mmproj_bytes >> 20
+                    );
+                }
+                (None, 0)
+            };
+            let base_gpu = fit.required.saturating_add(active_mmproj_bytes);
+            let spare_gpu = hw.model_budget.saturating_sub(gpu_used.saturating_add(base_gpu));
             let (speculative, draft_reserve) = if is_mlx {
                 (Speculative::None, 0)
             } else {
                 runtime::detect_speculative(&entry, spare_gpu, spec_n_max)
             };
-            let model_memory = fit.required.saturating_add(draft_reserve);
+            let model_memory = base_gpu.saturating_add(draft_reserve);
             let prompt_cache = if is_mlx {
                 0
             } else {
-                model
-                    .model
-                    .prompt_cache(&fit, hw.ram_budget.saturating_sub(ram_used.saturating_add(draft_reserve)))
+                model.model.prompt_cache(
+                    &fit,
+                    hw.ram_budget
+                        .saturating_sub(ram_used.saturating_add(active_mmproj_bytes).saturating_add(draft_reserve)),
+                )
             };
             models.retain(|m| m.id != id);
             let state = LoadState::Loading {
@@ -1382,9 +1458,9 @@ impl App {
                     load_id,
                 },
             );
-            Some((fit, prompt_cache, speculative, draft_reserve))
+            Some((fit, prompt_cache, speculative, draft_reserve, active_mmproj, active_mmproj_bytes))
         };
-        let Some((mut fit, mut prompt_cache, initial_speculative, mut draft_reserve)) = claimed else {
+        let Some((mut fit, mut prompt_cache, initial_speculative, mut draft_reserve, mmproj_path, mut mmproj_reserve)) = claimed else {
             self.touch(id);
             self.sync_upstreams().await;
             self.emit_status();
@@ -1412,6 +1488,19 @@ impl App {
             }
             None => None,
         };
+        let still_active = || self.models.lock().unwrap().iter().any(|m| m.id == id && m.load_id == load_id);
+        let clear_pid_if_owned = || {
+            // Only remove the PID file if no newer load for the same model id has superseded us.
+            let superseded = self
+                .models
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|m| m.id == id && m.load_id != load_id);
+            if !superseded {
+                self.remember_pid(&file_key, None);
+            }
+        };
         let started: anyhow::Result<ModelServer> = async {
             if let Some(mlx_rt) = mlx_runtime {
                 let mut config = MlxServerConfig {
@@ -1426,10 +1515,13 @@ impl App {
                     kv: fit.kv,
                 };
                 loop {
+                    if !still_active() {
+                        bail!("{} was unloaded while it loaded", model.model.name);
+                    }
                     let mut server = MlxServer::start(config.clone()).await?;
                     if let Some(pid) = server.pid() {
                         self.loading_pids.lock().unwrap().insert(load_id, pid);
-                        self.remember_pid(&file_key, Some(pid));
+                        self.remember_pid_port(&file_key, pid, Some(config.port));
                     }
                     match server
                         .wait_ready_with_progress(LOAD_TIMEOUT, |p| {
@@ -1455,10 +1547,17 @@ impl App {
                         .await
                     {
                         Ok(()) => break anyhow::Ok(ModelServer::Mlx(server)),
+                        // Unloaded or app shutting down while starting: never retry with fallbacks.
+                        Err(_) if !still_active() => {
+                            self.loading_pids.lock().unwrap().remove(&load_id);
+                            clear_pid_if_owned();
+                            server.stop().await;
+                            break Err(anyhow::anyhow!("{} was unloaded while it loaded", model.model.name));
+                        }
                         // Hybrid/mixed-cache MLX models may reject `--kv-bits 8`; fall back to 16-bit if it fits.
                         Err(e) if config.kv != KvType::F16 && !server.is_running() => {
                             self.loading_pids.lock().unwrap().remove(&load_id);
-                            self.remember_pid(&file_key, None);
+                            clear_pid_if_owned();
                             let mut models = self.models.lock().unwrap();
                             let Some(f16) = self.fit_beside_with(&models, &model.model, id, KvType::F16) else {
                                 break Err(e.context(format!(
@@ -1482,7 +1581,7 @@ impl App {
                         }
                         Err(e) => {
                             self.loading_pids.lock().unwrap().remove(&load_id);
-                            self.remember_pid(&file_key, None);
+                            clear_pid_if_owned();
                             server.stop().await;
                             break Err(e.context(format!("see {}", log_file.display())));
                         }
@@ -1490,10 +1589,10 @@ impl App {
                 }
             } else {
                 let binary = llama_binary.unwrap();
-                let mmproj_path = runtime::find_companion_mmproj(&entry);
                 if let Some(mmproj) = &mmproj_path {
                     tracing::info!("{}: using companion vision projector {}", model.alias, mmproj.display());
                 }
+                let mut spec_failed = false;
                 let mut config = ServerConfig {
                     binary,
                     model_path: entry.clone(),
@@ -1512,10 +1611,13 @@ impl App {
                     slot_dir: slot_dir.clone(),
                 };
                 loop {
+                    if !still_active() {
+                        bail!("{} was unloaded while it loaded", model.model.name);
+                    }
                     let mut server = LlamaServer::start(config.clone()).await?;
                     if let Some(pid) = server.pid() {
                         self.loading_pids.lock().unwrap().insert(load_id, pid);
-                        self.remember_pid(&file_key, Some(pid));
+                        self.remember_pid_port(&file_key, pid, Some(config.port));
                     }
                     match server
                         .wait_ready_with_progress(LOAD_TIMEOUT, |p| {
@@ -1556,12 +1658,22 @@ impl App {
                             }
                             break anyhow::Ok(ModelServer::Llama(server));
                         }
+                        // Unloaded or app shutting down while starting: never retry with fallbacks.
+                        Err(_) if !still_active() => {
+                            self.loading_pids.lock().unwrap().remove(&load_id);
+                            clear_pid_if_owned();
+                            server.stop().await;
+                            break Err(anyhow::anyhow!("{} was unloaded while it loaded", model.model.name));
+                        }
                         // Step down speculative decoding (`Draft+ngram` → `Draft` → `ngram` → `none`)
                         // if llama.cpp rejects the current strategy while loading.
                         Err(e) if !server.is_running() && config.speculative.downgrade().is_some() => {
                             let next_spec = config.speculative.downgrade().unwrap();
+                            if matches!(next_spec, Speculative::None) {
+                                spec_failed = true;
+                            }
                             self.loading_pids.lock().unwrap().remove(&load_id);
-                            self.remember_pid(&file_key, None);
+                            clear_pid_if_owned();
                             tracing::warn!(
                                 "{}: {e:#}; retrying speculative decoding as {}",
                                 model.alias,
@@ -1569,15 +1681,18 @@ impl App {
                             );
                             if !matches!(next_spec, Speculative::Draft { model_path: Some(_), .. }) && draft_reserve > 0 {
                                 draft_reserve = 0;
-                                if let Some(m) = self
-                                    .models
-                                    .lock()
-                                    .unwrap()
-                                    .iter_mut()
-                                    .find(|m| m.id == id && m.load_id == load_id)
-                                {
-                                    m.memory = fit.required;
-                                    m.ram = fit.required.saturating_add(prompt_cache);
+                                let mut models = self.models.lock().unwrap();
+                                let (_, ram_used) = Self::used(&models, id);
+                                let hw = self.model_hardware();
+                                let base_mem = fit.required.saturating_add(mmproj_reserve);
+                                prompt_cache = model.model.prompt_cache(
+                                    &fit,
+                                    hw.ram_budget.saturating_sub(ram_used.saturating_add(mmproj_reserve)),
+                                );
+                                config.prompt_cache = prompt_cache;
+                                if let Some(m) = models.iter_mut().find(|m| m.id == id && m.load_id == load_id) {
+                                    m.memory = base_mem;
+                                    m.ram = base_mem.saturating_add(prompt_cache);
                                 }
                             }
                             config.speculative = next_spec;
@@ -1586,15 +1701,24 @@ impl App {
                         // If a companion vision projector prevented loading, retry without `--mmproj`.
                         Err(e) if !server.is_running() && config.mmproj_path.is_some() => {
                             self.loading_pids.lock().unwrap().remove(&load_id);
-                            self.remember_pid(&file_key, None);
+                            clear_pid_if_owned();
                             tracing::warn!("{}: {e:#}; retrying without companion vision projector", model.alias);
                             config.mmproj_path = None;
+                            if mmproj_reserve > 0 {
+                                mmproj_reserve = 0;
+                                let mut models = self.models.lock().unwrap();
+                                let base_mem = fit.required.saturating_add(draft_reserve);
+                                if let Some(m) = models.iter_mut().find(|m| m.id == id && m.load_id == load_id) {
+                                    m.memory = base_mem;
+                                    m.ram = base_mem.saturating_add(prompt_cache);
+                                }
+                            }
                             config.port = runtime::free_port()?;
                         }
                         // Nor one whose attention can't use an 8-bit cache: with a 16-bit one, if it fits.
                         Err(e) if config.kv != KvType::F16 && !server.is_running() => {
                             self.loading_pids.lock().unwrap().remove(&load_id);
-                            self.remember_pid(&file_key, None);
+                            clear_pid_if_owned();
                             let mut models = self.models.lock().unwrap();
                             let Some(f16) = self.fit_beside_with(&models, &model.model, id, KvType::F16) else {
                                 break Err(e.context(format!(
@@ -1610,14 +1734,24 @@ impl App {
                             let (gpu_used, ram_used) = Self::used(&models, id);
                             let hw = self.model_hardware();
                             fit = f16;
-                            let spare_gpu = hw.model_budget.saturating_sub(gpu_used.saturating_add(fit.required));
-                            let (speculative, new_draft_reserve) =
-                                runtime::detect_speculative(&entry, spare_gpu, spec_n_max);
+                            let spare_gpu = hw.model_budget.saturating_sub(
+                                gpu_used.saturating_add(fit.required).saturating_add(mmproj_reserve),
+                            );
+                            let (speculative, new_draft_reserve) = if spec_failed {
+                                (Speculative::None, 0)
+                            } else {
+                                runtime::detect_speculative(&entry, spare_gpu, spec_n_max)
+                            };
                             draft_reserve = new_draft_reserve;
-                            let model_memory = fit.required.saturating_add(draft_reserve);
-                            prompt_cache = model
-                                .model
-                                .prompt_cache(&fit, hw.ram_budget.saturating_sub(ram_used.saturating_add(draft_reserve)));
+                            let model_memory = fit
+                                .required
+                                .saturating_add(mmproj_reserve)
+                                .saturating_add(draft_reserve);
+                            prompt_cache = model.model.prompt_cache(
+                                &fit,
+                                hw.ram_budget
+                                    .saturating_sub(ram_used.saturating_add(mmproj_reserve).saturating_add(draft_reserve)),
+                            );
                             if let Some(m) = models.iter_mut().find(|m| m.id == id && m.load_id == load_id) {
                                 (m.memory, m.ram, m.speculative) = (
                                     model_memory,
@@ -1632,7 +1766,7 @@ impl App {
                         }
                         Err(e) => {
                             self.loading_pids.lock().unwrap().remove(&load_id);
-                            self.remember_pid(&file_key, None);
+                            clear_pid_if_owned();
                             server.stop().await;
                             break Err(e.context(format!("see {}", log_file.display())));
                         }
@@ -1641,7 +1775,6 @@ impl App {
             }
         }
         .await;
-        let still_active = || self.models.lock().unwrap().iter().any(|m| m.id == id && m.load_id == load_id);
         let set_state = |state: LoadState| {
             if let Some(m) = self.models.lock().unwrap().iter_mut().find(|m| m.id == id && m.load_id == load_id) {
                 m.state = state;
@@ -1652,7 +1785,7 @@ impl App {
                 // Unloaded or superseded while loading: don't restore or keep it.
                 if !still_active() {
                     self.loading_pids.lock().unwrap().remove(&load_id);
-                    self.remember_pid(&file_key, None);
+                    clear_pid_if_owned();
                     server.stop().await;
                     self.emit_status();
                     bail!("{} was unloaded while it loaded", model.model.name);
@@ -1684,7 +1817,7 @@ impl App {
                     if !still_active() {
                         drop(running);
                         self.loading_pids.lock().unwrap().remove(&load_id);
-                        self.remember_pid(&file_key, None);
+                        clear_pid_if_owned();
                         server.stop().await;
                         self.emit_status();
                         bail!("{} was unloaded while it loaded", model.model.name);
@@ -1726,21 +1859,26 @@ impl App {
                 .collect();
             ids.into_iter().filter_map(|k| running.remove(&k).map(|r| (k, r))).collect()
         };
-        // Kill any mid-load processes matching the unloaded model(s) too.
-        let cancel_load_ids: Vec<u64> = self
-            .models
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|m| id.is_none_or(|id| id == m.id))
-            .map(|m| m.load_id)
-            .collect();
+        // Remove from `self.models` BEFORE killing mid-load PIDs so `load_model`'s retry loops
+        // immediately observe `!still_active()` instead of retrying with fallback configs.
+        let cancel_load_ids: Vec<u64> = {
+            let mut models = self.models.lock().unwrap();
+            let ids = models
+                .iter()
+                .filter(|m| id.is_none_or(|id| id == m.id))
+                .map(|m| m.load_id)
+                .collect();
+            models.retain(|m| id.is_some_and(|id| id != m.id));
+            ids
+        };
         for load_id in cancel_load_ids {
             if let Some(pid) = self.loading_pids.lock().unwrap().remove(&load_id) {
+                let _ = std::process::Command::new("/bin/kill")
+                    .args(["-TERM", &format!("-{pid}")])
+                    .status();
                 let _ = std::process::Command::new("/bin/kill").arg(pid.to_string()).status();
             }
         }
-        self.models.lock().unwrap().retain(|m| id.is_some_and(|id| id != m.id));
         self.last_activity.lock().unwrap().retain(|k, _| id.is_some_and(|id| id != k));
         self.active_calls.lock().unwrap().retain(|k, _| id.is_some_and(|id| id != k));
         for (model_id, mut running) in stopping {
@@ -1805,16 +1943,23 @@ impl App {
 
     /// Records (or with `None` forgets) a model server's pid in `run/`, for [`runtime::stop_leftovers`].
     fn remember_pid(&self, name: &str, pid: Option<u32>) {
-        let file = self.paths.run().join(format!("{name}.pid"));
         match pid {
-            Some(pid) => {
-                let _ = superviser_core::paths::private_dir(&self.paths.run());
-                let _ = superviser_core::paths::write_private(&file, pid.to_string().as_bytes());
-            }
+            Some(pid) => self.remember_pid_port(name, pid, None),
             None => {
+                let file = self.paths.run().join(format!("{name}.pid"));
                 let _ = std::fs::remove_file(file);
             }
         }
+    }
+
+    fn remember_pid_port(&self, name: &str, pid: u32, port: Option<u16>) {
+        let file = self.paths.run().join(format!("{name}.pid"));
+        let _ = superviser_core::paths::private_dir(&self.paths.run());
+        let content = match port {
+            Some(p) => format!("{pid}\n{p}"),
+            None => pid.to_string(),
+        };
+        let _ = superviser_core::paths::write_private(&file, content.as_bytes());
     }
 
     /// Points the guard at every loaded model's server, by alias; requests naming none of
@@ -1962,6 +2107,8 @@ impl App {
                         if let Some(target) = self.running_target_for(&target_model.id).await {
                             return Ok(target);
                         }
+                        // Briefly yield if `unload_model` removed `running` just before `models`.
+                        tokio::time::sleep(Duration::from_millis(25)).await;
                     }
                     Some(LoadState::Loading { .. }) => {
                         if rx.recv().await.is_none() {
@@ -2125,8 +2272,12 @@ impl App {
         Ok(())
     }
 
-    /// Forgets what the app keeps about a deleted chat.
+    /// Forgets what the app keeps about a deleted chat (including checkpoints and sub-agent logs).
     pub fn forget_chat(&self, project: &str, chat: &str) -> anyhow::Result<()> {
+        let project_root = self.project(project).map(|p| p.main().to_path_buf());
+        self.checkpoints
+            .delete_chat(project_root.as_deref(), project, chat);
+        self.subagents.delete_session(project, chat);
         self.set_chat_model(project, chat, None)?;
         self.set_chat_archived(project, chat, false)
     }
@@ -2275,10 +2426,17 @@ impl App {
     }
 
     pub fn delete_project(&self, id: &str) -> anyhow::Result<()> {
+        let project_root = self.project(id).map(|p| p.main().to_path_buf());
         self.engines.stop(id);
         self.chats.stop_project(id);
         self.settings.lock().unwrap().projects.retain(|p| p.id != id);
         entropy::Chat::delete_all_in(&self.paths.data, id);
+        self.checkpoints.delete_project(project_root.as_deref(), id);
+        self.subagents.delete_project(id);
+        let sandbox_dir = self.paths.data.join("sandbox");
+        for stem in [format!("chat-{id}.sb"), format!("acp-{id}.sb"), format!("{id}.sb")] {
+            let _ = std::fs::remove_file(sandbox_dir.join(stem));
+        }
         {
             let mut chat_models = self.chat_models.lock().unwrap();
             let before = chat_models.len();
@@ -2365,8 +2523,14 @@ impl App {
     pub async fn shutdown_async(&self) {
         self.chats.stop_all();
         self.engines.stop_all();
-        // Stop any llama-server processes still mid-load before waiting on locks.
+        // Clear `models` before killing mid-load servers so in-flight `load_model` loops
+        // observe `!still_active()` immediately and never spawn fallback retries during shutdown.
+        self.models.lock().unwrap().clear();
+        // Stop any model server processes still mid-load before waiting on locks.
         for (_, pid) in self.loading_pids.lock().unwrap().drain() {
+            let _ = std::process::Command::new("/bin/kill")
+                .args(["-TERM", &format!("-{pid}")])
+                .status();
             let _ = std::process::Command::new("/bin/kill").arg(pid.to_string()).status();
         }
         if let Ok(mut running) = tokio::time::timeout(Duration::from_secs(5), self.running.lock()).await {

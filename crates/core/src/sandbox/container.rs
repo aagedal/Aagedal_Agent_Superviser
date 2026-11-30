@@ -93,7 +93,7 @@ pub async fn installer_url() -> String {
 
 /// Whether `container` is missing (rather than the Mac being too old for it).
 fn tool_missing() -> bool {
-    cfg!(all(target_os = "macos", target_arch = "aarch64")) && macos_major().is_some_and(|v| v >= MIN_MACOS) && which::which("container").is_err()
+    cfg!(all(target_os = "macos", target_arch = "aarch64")) && macos_major().is_some_and(|v| v >= MIN_MACOS) && crate::paths::find_program("container").is_none()
 }
 
 pub struct LinuxVm;
@@ -153,7 +153,7 @@ impl Backend for LinuxVm {
         if macos_major().is_none_or(|v| v < MIN_MACOS) {
             return Err(format!("needs macOS {MIN_MACOS} or later"));
         }
-        if which::which("container").is_err() {
+        if crate::paths::find_program("container").is_none() {
             return Err("needs Apple's container tool (github.com/apple/container)".into());
         }
         Ok(())
@@ -307,7 +307,7 @@ impl Vm {
             let path = folder.display().to_string();
             anyhow::ensure!(!path.contains(':') && !path.contains(','), "the Linux VM can't share {path}: its path has ':' or ','");
         }
-        let container = which::which("container").context("Apple's container tool isn't installed")?;
+        let container = crate::paths::find_program("container").context("Apple's container tool isn't installed")?;
         run(&container, &["system", "start", "--enable-kernel-install"])?;
         let network = network_name(&container, request.network)?;
 
@@ -409,7 +409,7 @@ impl ShellVm {
                 "the Linux VM can't share {path}: its path has ':' or ','"
             );
         }
-        let container = which::which("container").context("Apple's container tool isn't installed")?;
+        let container = crate::paths::find_program("container").context("Apple's container tool isn't installed")?;
         run(&container, &["system", "start", "--enable-kernel-install"])?;
         let net = network_name(&container, network)?;
 
@@ -484,7 +484,7 @@ pub fn stop(container: &Path, name: &str) {
 
 /// Stops chat VMs an earlier run of the app left (it was killed, or crashed).
 pub fn stop_chat_leftovers() {
-    let Ok(container) = which::which("container") else { return };
+    let Some(container) = crate::paths::find_program("container") else { return };
     let Ok(listed) = run(&container, &["list", "--quiet"]) else { return };
     for name in listed.lines().map(str::trim).filter(|n| n.starts_with(CHAT_PREFIX)) {
         tracing::info!("stopping a chat VM left from an earlier run ({name})");
@@ -610,7 +610,7 @@ mod tests {
 
     #[test]
     fn available_exactly_when_container_is_installed() {
-        let installed = which::which("container").is_ok() && cfg!(all(target_os = "macos", target_arch = "aarch64")) && macos_major().is_some_and(|v| v >= MIN_MACOS);
+        let installed = crate::paths::find_program("container").is_some() && cfg!(all(target_os = "macos", target_arch = "aarch64")) && macos_major().is_some_and(|v| v >= MIN_MACOS);
         assert_eq!(LinuxVm.available().is_ok(), installed);
         assert_eq!(LinuxVm.setup().is_some(), !installed && tool_missing());
     }

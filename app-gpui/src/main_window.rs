@@ -139,19 +139,34 @@ impl MainWindow {
         // Keep the unified toolbar (model status, guard blocks, mode) live with backend events.
         let mut rx = backend.app.bus.subscribe();
         cx.spawn(async move |this, cx| {
+            let mut last_progress = std::time::Instant::now();
             while let Some(event) = rx.recv().await {
-                let notify = matches!(
-                    event,
+                let notify = match &event {
+                    AppEvent::LoadProgress { .. } => {
+                        if last_progress.elapsed().as_millis() >= 100 {
+                            last_progress = std::time::Instant::now();
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    AppEvent::Download(dl) => {
+                        if dl.finished || dl.error.is_some() || last_progress.elapsed().as_millis() >= 100 {
+                            last_progress = std::time::Instant::now();
+                            true
+                        } else {
+                            false
+                        }
+                    }
                     AppEvent::Status(_)
-                        | AppEvent::LoadProgress { .. }
-                        | AppEvent::GuardCall(_)
-                        | AppEvent::Discovery
-                        | AppEvent::Projects
-                        | AppEvent::Judge
-                        | AppEvent::Reasoning
-                        | AppEvent::Mode(_)
-                        | AppEvent::Download(_)
-                );
+                    | AppEvent::GuardCall(_)
+                    | AppEvent::Discovery
+                    | AppEvent::Projects
+                    | AppEvent::Judge
+                    | AppEvent::Reasoning
+                    | AppEvent::Mode(_) => true,
+                    _ => false,
+                };
                 if notify {
                     let _ = this.update(cx, |this, cx| {
                         if let AppEvent::Mode(mode) = event {

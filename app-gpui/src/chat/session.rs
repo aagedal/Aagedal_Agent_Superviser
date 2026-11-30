@@ -246,6 +246,7 @@ impl ChatWindow {
         self.active_session = session_id.clone();
         self.active_parent_id = None;
         self.blocks.clear();
+        self.clear_file_caches();
         self.builtin_msg_count = 0;
         self.compacting = false;
         self.copied_block = None;
@@ -428,6 +429,7 @@ impl ChatWindow {
 
     pub(super) fn replay_builtin_chat(&mut self, chat: &Chat) {
         self.blocks.clear();
+        self.clear_file_caches();
         self.expanded_work_groups.clear();
         self.expanded_cli_groups.clear();
         self.active_parent_id = chat.parent_id.clone();
@@ -715,13 +717,27 @@ impl ChatWindow {
         let raw = self.composer.read(cx).value().to_string();
         let text = raw.trim().to_string();
 
-        // Handle local slash commands even while busy (opening skills panel / creator, compact, fork).
+        // Handle local slash commands even while busy (plan/check toggles, skills panel / creator, compact, fork).
         if let Some(after_slash) = text.strip_prefix('/') {
             let (cmd_raw, rest) = match after_slash.split_once(char::is_whitespace) {
                 Some((c, r)) => (c.trim(), r.trim()),
                 None => (after_slash.trim(), ""),
             };
             let cmd = cmd_raw.to_ascii_lowercase();
+            if matches!(cmd.as_str(), "plan" | "readonly") {
+                self.composer
+                    .update(cx, |state, cx| state.set_value("", window, cx));
+                self.show_slash_menu = false;
+                self.toggle_plan_mode(cx);
+                return;
+            }
+            if matches!(cmd.as_str(), "check" | "verify") {
+                self.composer
+                    .update(cx, |state, cx| state.set_value("", window, cx));
+                self.show_slash_menu = false;
+                self.toggle_post_edit_check(cx);
+                return;
+            }
             if matches!(cmd.as_str(), "compact" | "summarize") {
                 self.composer
                     .update(cx, |state, cx| state.set_value("", window, cx));
@@ -793,7 +809,7 @@ impl ChatWindow {
             let Some(skill) = matched else {
                 self.blocks.push(ChatBlock::StatusNote {
                     text: format!(
-                        "Unknown command `/{cmd_raw}`. Try `/compact`, `/fork`, `/skills`, or `/new-skill`."
+                        "Unknown command `/{cmd_raw}`. Try `/plan`, `/check`, `/compact`, `/fork`, `/skills`, or `/new-skill`."
                     ),
                     is_error: false,
                 });

@@ -151,6 +151,9 @@ pub struct SettingsWindow {
     search_results: Vec<SearchHit>,
     search_error: Option<String>,
     installing_mlx: bool,
+    mlx_status: MlxRuntimeStatus,
+    conv_summary: superviser_core::conversations::Summary,
+    last_progress_notify: Instant,
     checking_hf: HashSet<String>,
     checked_hf: HashMap<String, Result<(CatalogModel, Option<Fit>), String>>,
     downloads: HashMap<String, (DownloadEvent, Instant)>,
@@ -221,13 +224,16 @@ impl SettingsWindow {
             while let Some(event) = rx.recv().await {
                 let _ = this.update(cx, |this, cx| match event {
                     AppEvent::Download(dl) => {
-                        if dl.finished || dl.error.is_some() {
+                        let terminal = dl.finished || dl.error.is_some();
+                        if terminal {
                             this.downloads.remove(&dl.id);
                             if let Some(err) = dl.error {
                                 this.notice = Some((format!("{}: {err}", dl.name), true));
                             } else {
                                 this.notice = Some((format!("Downloaded {}.", dl.name), false));
                             }
+                            this.last_progress_notify = Instant::now();
+                            cx.notify();
                         } else {
                             let started = this
                                 .downloads
@@ -235,16 +241,26 @@ impl SettingsWindow {
                                 .map(|(_, t)| *t)
                                 .unwrap_or_else(Instant::now);
                             this.downloads.insert(dl.id.clone(), (dl, started));
+                            if this.last_progress_notify.elapsed().as_millis() >= 100 {
+                                this.last_progress_notify = Instant::now();
+                                cx.notify();
+                            }
                         }
-                        cx.notify();
+                    }
+                    AppEvent::LoadProgress { .. } => {
+                        if this.last_progress_notify.elapsed().as_millis() >= 100 {
+                            this.last_progress_notify = Instant::now();
+                            cx.notify();
+                        }
                     }
                     AppEvent::Mode(mode) => {
                         this.on_mode_changed(mode, cx);
                     }
-                    AppEvent::Status(_)
-                    | AppEvent::LoadProgress { .. }
-                    | AppEvent::GuardCall(_)
-                    | AppEvent::Discovery
+                    AppEvent::Status(_) | AppEvent::Discovery => {
+                        this.refresh_local_storage_info(cx);
+                        cx.notify();
+                    }
+                    AppEvent::GuardCall(_)
                     | AppEvent::Projects
                     | AppEvent::Judge
                     | AppEvent::Reasoning => {
@@ -270,6 +286,13 @@ impl SettingsWindow {
             search_results: Vec::new(),
             search_error: None,
             installing_mlx: false,
+            mlx_status: if mlx::is_supported_platform() {
+                MlxRuntimeStatus::NotInstalled { has_uv: false, has_python: false }
+            } else {
+                MlxRuntimeStatus::UnsupportedPlatform
+            },
+            conv_summary: superviser_core::conversations::Summary { count: 0, bytes: 0, limit: 0 },
+            last_progress_notify: Instant::now(),
             checking_hf: HashSet::new(),
             checked_hf: HashMap::new(),
             downloads,
@@ -290,7 +313,32 @@ impl SettingsWindow {
             _subscriptions: vec![sub, hf_sub],
         };
         this.refresh_connect_info(cx);
+        this.refresh_local_storage_info(cx);
         this
+    }
+
+    fn refresh_local_storage_info(&mut self, cx: &mut Context<Self>) {
+        let app = self.backend.app.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.backend.tokio.spawn(async move {
+            let res = tokio::task::spawn_blocking(move || {
+                (app.mlx_runtime_status(), app.conversations.summary())
+            })
+            .await;
+            if let Ok(pair) = res {
+                let _ = tx.send(pair);
+            }
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok((mlx_status, conv_summary)) = rx.await {
+                let _ = this.update(cx, |this, cx| {
+                    this.mlx_status = mlx_status;
+                    this.conv_summary = conv_summary;
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
     }
 
     fn refresh_connect_info(&mut self, cx: &mut Context<Self>) {
@@ -615,11 +663,15 @@ impl SettingsWindow {
             let _ = this.update(cx, |this, cx| {
                 this.installing_mlx = false;
                 match result {
-                    Ok(MlxRuntimeStatus::Ready { label, source, .. }) => {
-                        this.set_notice(format!("MLX runtime ready ({label} via {source})."), false, cx);
-                    }
-                    Ok(_) => {
-                        this.set_notice("MLX runtime installation finished.", false, cx);
+                    Ok(status) => {
+                        let msg = match &status {
+                            MlxRuntimeStatus::Ready { label, source, .. } => {
+                                format!("MLX runtime ready ({label} via {source}).")
+                            }
+                            _ => "MLX runtime installation finished.".into(),
+                        };
+                        this.mlx_status = status;
+                        this.set_notice(msg, false, cx);
                     }
                     Err(e) => {
                         this.set_notice(format!("MLX runtime install failed: {e}"), true, cx);
@@ -1302,6 +1354,9 @@ impl SettingsWindow {
                         .selected_index(self.model_filter)
                         .on_click(cx.listener(|this, ix, _, cx| {
                             this.model_filter = *ix;
+                            if *ix == 1 {
+                                this.refresh_local_storage_info(cx);
+                            }
                             cx.notify();
                         }))
                         .child(Tab::new().label("Suggested"))
@@ -1668,12 +1723,12 @@ impl SettingsWindow {
                 let found_gguf = discovery.models.iter().filter(|m| !m.model.format.is_mlx()).count();
                 let found_mlx = discovery.models.iter().filter(|m| m.model.format.is_mlx()).count();
                 drop(discovery);
-                let mlx_status = self.backend.app.mlx_runtime_status();
+                let mlx_status = self.mlx_status.clone();
                 let (use_other, save_convs, idle_unload) = {
                     let s = self.backend.app.settings.lock().unwrap();
                     (s.use_other_apps, s.save_conversations, s.idle_unload_minutes)
                 };
-                let conv_summary = self.backend.app.conversations.summary();
+                let conv_summary = &self.conv_summary;
 
                 col.child(
                     div()
@@ -2018,6 +2073,7 @@ impl SettingsWindow {
                                             if let Err(e) = this.backend.app.set_save_conversations(*checked) {
                                                 this.set_notice(format!("{e:#}"), true, cx);
                                             } else {
+                                                this.refresh_local_storage_info(cx);
                                                 cx.notify();
                                             }
                                         })),
@@ -2029,6 +2085,7 @@ impl SettingsWindow {
                                             .label("Clear saved")
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 this.backend.app.conversations.clear();
+                                                this.refresh_local_storage_info(cx);
                                                 cx.notify();
                                             })),
                                     )
@@ -3014,7 +3071,7 @@ impl SettingsWindow {
                         }),
                 )
             })
-            .children(events.iter().enumerate().map(|(i, ev)| {
+            .children(events.iter().take(100).enumerate().map(|(i, ev)| {
                 let (label, color) = match ev.verdict {
                     Verdict::Passed => ("PASS", p.good),
                     Verdict::Suspicious => ("WARN", p.warn),
@@ -3053,6 +3110,18 @@ impl SettingsWindow {
                             }),
                     )
             }))
+            .when(events.len() > 100, |col| {
+                col.child(
+                    div()
+                        .pt_2()
+                        .text_xs()
+                        .text_color(p.muted)
+                        .child(format!(
+                            "Showing the 100 most recent of {} recorded tool calls.",
+                            events.len()
+                        )),
+                )
+            })
     }
 
     fn render_connect_tab(&self, cx: &mut Context<Self>) -> impl IntoElement {

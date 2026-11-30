@@ -107,19 +107,24 @@ pub fn now_ms() -> u64 {
         .map_or(0, |d| d.as_millis() as u64)
 }
 
+/// Single-lock state for `SubagentTracker` so `order`, `records`, and `hydrated` can never
+/// suffer AB/BA lock-order deadlocks or observe half-hydrated sessions.
+#[derive(Default)]
+struct TrackerState {
+    order: Vec<String>,
+    records: HashMap<String, SubagentRecord>,
+    hydrated: HashSet<(String, String)>,
+}
+
 /// Registry of active and recent sub-agents across all projects and sessions, with optional
 /// per-session JSON persistence so sub-agent timelines survive app restarts.
 #[derive(Default)]
 pub struct SubagentTracker {
-    /// Ordered list of ids (creation order) + records by id.
-    order: Mutex<Vec<String>>,
-    records: Mutex<HashMap<String, SubagentRecord>>,
+    state: Mutex<TrackerState>,
     /// Direct cancellation channels for built-in/app-managed sub-agents.
     cancels: Mutex<HashMap<String, watch::Sender<bool>>>,
     /// Optional directory for persisting `<project>/<parent_session>.json`.
     persist_dir: Option<PathBuf>,
-    /// `(project, parent_session)` pairs already hydrated from disk.
-    hydrated: Mutex<HashSet<(String, String)>>,
 }
 
 fn sanitize_path_part(raw: &str) -> String {
@@ -150,27 +155,27 @@ impl SubagentTracker {
         )
     }
 
+    fn project_dir(&self, project: &str) -> Option<PathBuf> {
+        let dir = self.persist_dir.as_ref()?;
+        Some(dir.join(sanitize_path_part(project)))
+    }
+
     fn hydrate_session(&self, project: &str, parent_session: &str) {
         let key = (project.to_string(), parent_session.to_string());
-        {
-            let mut hydrated = self.hydrated.lock().unwrap();
-            if !hydrated.insert(key) {
-                return;
-            }
+        if self.state.lock().unwrap().hydrated.contains(&key) {
+            return;
         }
-        let Some(path) = self.session_file(project, parent_session) else {
+        let saved: Vec<SubagentRecord> = self
+            .session_file(project, parent_session)
+            .and_then(|path| std::fs::read_to_string(&path).ok())
+            .and_then(|raw| serde_json::from_str::<Vec<SubagentRecord>>(&raw).ok())
+            .unwrap_or_default();
+        let mut st = self.state.lock().unwrap();
+        if !st.hydrated.insert(key) {
             return;
-        };
-        let Ok(raw) = std::fs::read_to_string(&path) else {
-            return;
-        };
-        let Ok(saved) = serde_json::from_str::<Vec<SubagentRecord>>(&raw) else {
-            return;
-        };
-        let mut records = self.records.lock().unwrap();
-        let mut order = self.order.lock().unwrap();
+        }
         for mut rec in saved {
-            if records.contains_key(&rec.id) {
+            if st.records.contains_key(&rec.id) {
                 continue;
             }
             // Any record left `Running` on disk belonged to a previous terminated process.
@@ -179,8 +184,8 @@ impl SubagentTracker {
                 rec.cancellable = false;
                 rec.finished_ms.get_or_insert(rec.started_ms);
             }
-            order.push(rec.id.clone());
-            records.insert(rec.id.clone(), rec);
+            st.order.push(rec.id.clone());
+            st.records.insert(rec.id.clone(), rec);
         }
     }
 
@@ -189,11 +194,10 @@ impl SubagentTracker {
             return;
         };
         let snapshot: Vec<SubagentRecord> = {
-            let order = self.order.lock().unwrap();
-            let records = self.records.lock().unwrap();
-            order
+            let st = self.state.lock().unwrap();
+            st.order
                 .iter()
-                .filter_map(|id| records.get(id))
+                .filter_map(|id| st.records.get(id))
                 .filter(|r| r.project == project && r.parent_session == parent_session)
                 .cloned()
                 .collect()
@@ -203,17 +207,79 @@ impl SubagentTracker {
         }
     }
 
+    /// Deletes persisted and in-memory sub-agent records for one deleted chat session.
+    pub fn delete_session(&self, project: &str, parent_session: &str) {
+        let mut removed_ids = Vec::new();
+        {
+            let mut st = self.state.lock().unwrap();
+            st.hydrated.remove(&(project.to_string(), parent_session.to_string()));
+            st.records.retain(|id, r| {
+                let keep = !(r.project == project && r.parent_session == parent_session);
+                if !keep {
+                    removed_ids.push(id.clone());
+                }
+                keep
+            });
+            if !removed_ids.is_empty() {
+                let drop_set: HashSet<&str> = removed_ids.iter().map(String::as_str).collect();
+                st.order.retain(|id| !drop_set.contains(id.as_str()));
+            }
+        }
+        if !removed_ids.is_empty() {
+            let mut cancels = self.cancels.lock().unwrap();
+            for id in removed_ids {
+                if let Some(tx) = cancels.remove(&id) {
+                    let _ = tx.send(true);
+                }
+            }
+        }
+        if let Some(path) = self.session_file(project, parent_session) {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+
+    /// Deletes all persisted and in-memory sub-agent records for a deleted project.
+    pub fn delete_project(&self, project: &str) {
+        let mut removed_ids = Vec::new();
+        {
+            let mut st = self.state.lock().unwrap();
+            st.hydrated.retain(|(p, _)| p != project);
+            st.records.retain(|id, r| {
+                let keep = r.project != project;
+                if !keep {
+                    removed_ids.push(id.clone());
+                }
+                keep
+            });
+            if !removed_ids.is_empty() {
+                let drop_set: HashSet<&str> = removed_ids.iter().map(String::as_str).collect();
+                st.order.retain(|id| !drop_set.contains(id.as_str()));
+            }
+        }
+        if !removed_ids.is_empty() {
+            let mut cancels = self.cancels.lock().unwrap();
+            for id in removed_ids {
+                if let Some(tx) = cancels.remove(&id) {
+                    let _ = tx.send(true);
+                }
+            }
+        }
+        if let Some(dir) = self.project_dir(project) {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
     pub fn upsert(&self, record: SubagentRecord, bus: &EventBus) {
         self.hydrate_session(&record.project, &record.parent_session);
         let id = record.id.clone();
         let project = record.project.clone();
         let parent_session = record.parent_session.clone();
         {
-            let mut records = self.records.lock().unwrap();
-            if !records.contains_key(&id) {
-                self.order.lock().unwrap().push(id.clone());
+            let mut st = self.state.lock().unwrap();
+            if !st.records.contains_key(&id) {
+                st.order.push(id.clone());
             }
-            records.insert(id, record.clone());
+            st.records.insert(id, record.clone());
         }
         self.persist_session(&project, &parent_session);
         bus.emit(AppEvent::Subagent(record));
@@ -226,8 +292,8 @@ impl SubagentTracker {
         mutate: impl FnOnce(&mut SubagentRecord),
     ) -> Option<SubagentRecord> {
         let updated = {
-            let mut records = self.records.lock().unwrap();
-            let rec = records.get_mut(id)?;
+            let mut st = self.state.lock().unwrap();
+            let rec = st.records.get_mut(id)?;
             mutate(rec);
             rec.clone()
         };
@@ -245,8 +311,8 @@ impl SubagentTracker {
         mutate: impl FnOnce(&mut SubagentRecord),
     ) -> Option<SubagentRecord> {
         let updated = {
-            let mut records = self.records.lock().unwrap();
-            let rec = records.get_mut(id)?;
+            let mut st = self.state.lock().unwrap();
+            let rec = st.records.get_mut(id)?;
             mutate(rec);
             rec.clone()
         };
@@ -256,9 +322,9 @@ impl SubagentTracker {
 
     /// Active (running) sub-agent counts keyed by `(project, parent_session)` for sidebar badges.
     pub fn active_count_by_session(&self) -> HashMap<(String, String), usize> {
-        let records = self.records.lock().unwrap();
+        let st = self.state.lock().unwrap();
         let mut counts = HashMap::new();
-        for rec in records.values() {
+        for rec in st.records.values() {
             if rec.state.is_active() {
                 *counts
                     .entry((rec.project.clone(), rec.parent_session.clone()))
@@ -296,9 +362,10 @@ impl SubagentTracker {
     /// Cancels all running app-managed sub-agents belonging to `parent_session`.
     pub fn cancel_for_session(&self, parent_session: &str, bus: &EventBus) {
         let ids: Vec<String> = self
-            .records
+            .state
             .lock()
             .unwrap()
+            .records
             .values()
             .filter(|r| r.parent_session == parent_session && r.state == SubagentState::Running)
             .map(|r| r.id.clone())
@@ -311,25 +378,25 @@ impl SubagentTracker {
     /// Sub-agents triggered in `(project, parent_session)`, in creation order (hydrating from disk on first read).
     pub fn for_session(&self, project: &str, parent_session: &str) -> Vec<SubagentRecord> {
         self.hydrate_session(project, parent_session);
-        let order = self.order.lock().unwrap();
-        let records = self.records.lock().unwrap();
-        order
+        let st = self.state.lock().unwrap();
+        st.order
             .iter()
-            .filter_map(|id| records.get(id))
+            .filter_map(|id| st.records.get(id))
             .filter(|r| r.project == project && r.parent_session == parent_session)
             .cloned()
             .collect()
     }
 
     pub fn get(&self, id: &str) -> Option<SubagentRecord> {
-        self.records.lock().unwrap().get(id).cloned()
+        self.state.lock().unwrap().records.get(id).cloned()
     }
 
     /// Finds a tracked sub-agent whose `child_session` matches `session`.
     pub fn find_by_child_session(&self, project: &str, child_session: &str) -> Option<String> {
-        self.records
+        self.state
             .lock()
             .unwrap()
+            .records
             .values()
             .find(|r| r.project == project && r.child_session.as_deref() == Some(child_session))
             .map(|r| r.id.clone())
@@ -361,7 +428,7 @@ impl SubagentTracker {
             return;
         };
 
-        let already_tracked = self.records.lock().unwrap().contains_key(call_id);
+        let already_tracked = self.state.lock().unwrap().records.contains_key(call_id);
         if !already_tracked && !looks_like_subagent_call(update) {
             return;
         }
@@ -837,6 +904,57 @@ mod tests {
         assert_eq!(list[1].state, SubagentState::Cancelled);
         assert!(!list[1].cancellable);
 
+        reloaded.delete_session("p1", "chat1");
+        assert!(reloaded.for_session("p1", "chat1").is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn concurrent_upsert_and_for_session_never_deadlocks() {
+        use std::sync::Arc;
+        let dir = std::env::temp_dir().join(format!("superviser-sub-conc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let tracker = Arc::new(SubagentTracker::in_dir(dir.clone()));
+        let bus = Arc::new(EventBus::new());
+
+        let mut handles = Vec::new();
+        for t in 0..4 {
+            let tracker = tracker.clone();
+            let bus = bus.clone();
+            handles.push(std::thread::spawn(move || {
+                for i in 0..50 {
+                    tracker.upsert(
+                        SubagentRecord {
+                            id: format!("sub_{t}_{i}"),
+                            project: "p1".into(),
+                            parent_session: "chat1".into(),
+                            child_session: None,
+                            role: "Explore".into(),
+                            title: format!("Task {i}"),
+                            prompt: "scan".into(),
+                            model: None,
+                            state: SubagentState::Running,
+                            started_ms: i as u64,
+                            finished_ms: None,
+                            steps: Vec::new(),
+                            live_text: None,
+                            result: None,
+                            error: None,
+                            tokens: None,
+                            follow_ups: Vec::new(),
+                            cancellable: false,
+                        },
+                        &bus,
+                    );
+                    let _ = tracker.for_session("p1", "chat1");
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        assert_eq!(tracker.for_session("p1", "chat1").len(), 200);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

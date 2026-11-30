@@ -387,11 +387,32 @@ async fn forward_inner(state: &Arc<AppState>, request: Request) -> Response {
         return error(StatusCode::BAD_REQUEST, "request body must be a valid JSON object");
     }
     let model = request_json.as_ref().and_then(|r| r.get("model")).and_then(Value::as_str).map(str::to_string);
+    // Register active call BEFORE yielding or releasing the upstream check so an on-demand
+    // swap or idle-unload cannot evict the target model between lookup and forwarding.
+    let mut busy: Option<Box<dyn Send>> = None;
     let exact_hit = {
-        let upstreams = state.upstreams.read().unwrap();
-        match model.as_deref() {
-            Some(m) => upstreams.by_model.get(m).cloned(),
-            None => upstreams.default.clone(),
+        let initial = {
+            let upstreams = state.upstreams.read().unwrap();
+            match model.as_deref() {
+                Some(m) => upstreams.by_model.get(m).cloned(),
+                None => upstreams.default.clone(),
+            }
+        };
+        if initial.is_some() {
+            if request_json.is_some() {
+                busy = state.options.on_model_call.as_ref().map(|hook| hook(model.as_deref()));
+            }
+            let upstreams = state.upstreams.read().unwrap();
+            let confirmed = match model.as_deref() {
+                Some(m) => upstreams.by_model.get(m).cloned(),
+                None => upstreams.default.clone(),
+            };
+            if confirmed.is_none() {
+                busy = None;
+            }
+            confirmed
+        } else {
+            None
         }
     };
     let upstream = if let Some(target) = exact_hit {
@@ -453,7 +474,9 @@ async fn forward_inner(state: &Arc<AppState>, request: Request) -> Response {
         }
     });
 
-    let busy = guard.as_ref().and(state.options.on_model_call.as_ref()).map(|hook| hook(model.as_deref()));
+    if busy.is_none() {
+        busy = guard.as_ref().and(state.options.on_model_call.as_ref()).map(|hook| hook(model.as_deref()));
+    }
 
     let url = format!("{}{path_and_query}", upstream.url);
     let mut upstream_request = state.client.request(parts.method.clone(), &url).body(body);

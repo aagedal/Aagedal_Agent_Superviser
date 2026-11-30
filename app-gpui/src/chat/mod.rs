@@ -71,6 +71,9 @@ mod workspace;
 use helpers::*;
 use types::*;
 
+type MentionedFilesCache = HashMap<(String, usize, usize), Vec<(String, files::FileInfo)>>;
+type ProjectFileCache = HashMap<(String, String), Option<files::FileInfo>>;
+
 pub struct ChatWindow {
     backend: Arc<Backend>,
     focus_handle: FocusHandle,
@@ -185,6 +188,11 @@ pub struct ChatWindow {
     expanded_work_groups: HashSet<usize>,
     expanded_cli_groups: HashSet<usize>,
     show_shortcuts_help: bool,
+    // Streaming UI coalesce flag (prevents per-token full-window re-renders)
+    stream_notify_pending: bool,
+    // Render-time caches for filesystem `stat` lookups (cleared on turn end / session switch)
+    mentioned_files_cache: std::cell::RefCell<MentionedFilesCache>,
+    project_file_cache: std::cell::RefCell<ProjectFileCache>,
     _composer_sub: Subscription,
 }
 
@@ -482,6 +490,9 @@ impl ChatWindow {
             expanded_work_groups: HashSet::new(),
             expanded_cli_groups: HashSet::new(),
             show_shortcuts_help: false,
+            stream_notify_pending: false,
+            mentioned_files_cache: std::cell::RefCell::new(HashMap::new()),
+            project_file_cache: std::cell::RefCell::new(HashMap::new()),
             _composer_sub: composer_sub,
         };
 
@@ -674,7 +685,7 @@ impl Render for ChatWindow {
         let slash_query = self.active_slash_query(cx);
 
         let (active_sessions, archived_sessions) = self.filtered_sessions(cx);
-        let project_count = self.backend.app.settings.lock().unwrap().projects.len();
+        let active_subagents = self.backend.app.subagents.active_count_by_session();
         let search_empty = self.sidebar_search.read(cx).value().trim().is_empty();
         let archived_count = archived_sessions.len();
         let archived_expanded = self.show_archived
@@ -685,7 +696,7 @@ impl Render for ChatWindow {
             .iter()
             .enumerate()
             .map(|(i, (s, depth))| {
-                self.render_session_row(i, s, *depth, false, p, window, cx)
+                self.render_session_row(i, s, *depth, false, &active_subagents, p, window, cx)
                     .into_any_element()
             })
             .collect();
@@ -694,8 +705,17 @@ impl Render for ChatWindow {
                 .iter()
                 .enumerate()
                 .map(|(i, (s, depth))| {
-                    self.render_session_row(10_000 + i, s, *depth, true, p, window, cx)
-                        .into_any_element()
+                    self.render_session_row(
+                        10_000 + i,
+                        s,
+                        *depth,
+                        true,
+                        &active_subagents,
+                        p,
+                        window,
+                        cx,
+                    )
+                    .into_any_element()
                 })
                 .collect()
         } else {
@@ -755,7 +775,7 @@ impl Render for ChatWindow {
             let (bg, fg) = project_badge_colors(&pr.id, is_dark);
             Some((project_monogram(&pr.name), pr.name, bg, fg))
         });
-        let _ = project_count;
+        // (project_count unused)
 
         h_flex()
             .id("chat-window-root")
