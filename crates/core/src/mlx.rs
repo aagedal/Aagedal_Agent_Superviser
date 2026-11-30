@@ -1070,5 +1070,43 @@ mod tests {
         assert_eq!(vllm[0], "serve");
         assert_eq!(vllm[1], "/models/qwen3-4bit");
         assert!(vllm.windows(2).any(|w| w == ["--served-model-name", "qwen3-4bit-mlx"]));
+
+        let custom = args(&MlxServerConfig {
+            runtime: MlxRuntime {
+                kind: MlxBackendKind::Custom,
+                program: "/opt/bin/mlx-server".into(),
+                prefix_args: Vec::new(),
+                source: "SUPERVISER_MLX_SERVER".into(),
+            },
+            ..MlxServerConfig {
+                runtime: MlxRuntime {
+                    kind: MlxBackendKind::Custom,
+                    program: "/opt/bin/mlx-server".into(),
+                    prefix_args: Vec::new(),
+                    source: "SUPERVISER_MLX_SERVER".into(),
+                },
+                model_dir: "/models/qwen3-4bit".into(),
+                alias: "qwen3-4bit-mlx".into(),
+                context: 65536,
+                port: 9001,
+                api_key_file: "/keys/up".into(),
+                log_file: "/logs/mlx.log".into(),
+                sampling: None,
+                kv: KvType::Q8,
+            }
+        });
+        assert!(custom.windows(2).any(|w| w == ["--api-key-file", "/keys/up"]));
+    }
+
+    #[test]
+    fn parses_mlx_load_progress_stages_monotonically() {
+        let p0 = parse_load_progress("");
+        let p1 = parse_load_progress("INFO loading model weights from disk\n");
+        let p2 = parse_load_progress("INFO loading model\nINFO initialized tokenizer\n");
+        let p3 = parse_load_progress("INFO tokenizer ready\nINFO Starting httpd at 127.0.0.1:9001\n");
+        assert!(p0.fraction < p1.fraction);
+        assert!(p1.fraction < p2.fraction);
+        assert!(p2.fraction < p3.fraction);
+        assert!(p3.fraction <= 0.99);
     }
 }

@@ -756,3 +756,119 @@ impl Engine {
             .await
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::process::Stdio;
+
+    use super::*;
+
+    #[test]
+    fn launch_folders_maps_macos_and_linux_vm_paths() {
+        let launch = Launch {
+            config: Value::Null,
+            fingerprint: String::new(),
+            main: PathBuf::from("/Users/dev/app"),
+            related: vec![Folder {
+                path: PathBuf::from("/Users/dev/docs"),
+                writable: false,
+            }],
+        };
+        let mut proj = Project::new(PathBuf::from("/Users/dev/app"));
+        proj.isolation = Isolation::MacosSandbox;
+        assert_eq!(
+            launch.folders(&proj),
+            ("/Users/dev/app".into(), vec!["/Users/dev/docs".into()])
+        );
+
+        proj.isolation = Isolation::LinuxVm;
+        assert_eq!(
+            launch.folders(&proj),
+            ("/workspace".into(), vec!["/folders/docs".into()])
+        );
+    }
+
+    #[tokio::test]
+    async fn engine_receive_routes_responses_quiet_updates_and_permissions() {
+        let mut child = tokio::process::Command::new("/bin/cat")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let stdin = child.stdin.take().unwrap();
+        let engine = Engine {
+            project: "proj1".into(),
+            fingerprint: "fp".into(),
+            stdin: tokio::sync::Mutex::new(stdin),
+            next_id: AtomicU64::new(1),
+            pending: Mutex::new(HashMap::new()),
+            asks: Mutex::new(HashMap::new()),
+            busy: Mutex::new(HashMap::new()),
+            open: Mutex::new(HashSet::new()),
+            quiet: Mutex::new(HashSet::new()),
+            session_models: Mutex::new(HashMap::new()),
+            subagents: Arc::new(SubagentTracker::default()),
+            alive: AtomicBool::new(true),
+            pid: AtomicU32::new(child.id().unwrap_or(0)),
+            vm: None,
+            cwd: "/tmp".into(),
+            folders: Vec::new(),
+        };
+        let bus = EventBus::new();
+        let mut rx = bus.subscribe();
+
+        // 1. JSON-RPC response resolves pending request.
+        let (tx, wait_rx) = oneshot::channel();
+        engine.pending.lock().unwrap().insert(7, tx);
+        engine
+            .receive(&bus, json!({ "jsonrpc": "2.0", "id": 7, "result": { "ok": true } }))
+            .await;
+        assert_eq!(wait_rx.await.unwrap().unwrap(), json!({ "ok": true }));
+
+        // 2. Quiet session suppresses `session/update` events; unmuted emits them.
+        engine.quiet.lock().unwrap().insert("s1".into());
+        engine
+            .receive(
+                &bus,
+                json!({
+                    "jsonrpc": "2.0",
+                    "method": "session/update",
+                    "params": { "sessionId": "s1", "update": { "sessionUpdate": "agent_message_chunk" } }
+                }),
+            )
+            .await;
+        assert!(rx.try_recv().is_err());
+
+        engine.quiet.lock().unwrap().remove("s1");
+        engine
+            .receive(
+                &bus,
+                json!({
+                    "jsonrpc": "2.0",
+                    "method": "session/update",
+                    "params": { "sessionId": "s1", "update": { "sessionUpdate": "agent_message_chunk" } }
+                }),
+            )
+            .await;
+        assert!(matches!(rx.try_recv(), Ok(AppEvent::Acp(AcpEvent::Update { session, .. })) if session == "s1"));
+
+        // 3. Permission request records ask and emits `AcpEvent::Permission`.
+        engine
+            .receive(
+                &bus,
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 9,
+                    "method": "session/request_permission",
+                    "params": { "sessionId": "s1", "toolCall": { "toolCallId": "tc1" }, "options": [] }
+                }),
+            )
+            .await;
+        assert!(engine.asks.lock().unwrap().contains_key("proj1-9"));
+        assert!(matches!(rx.try_recv(), Ok(AppEvent::Acp(AcpEvent::Permission { request, .. })) if request == "proj1-9"));
+
+        let _ = child.kill().await;
+    }
+}

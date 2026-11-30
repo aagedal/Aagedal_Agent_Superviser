@@ -477,4 +477,44 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&store_dir);
     }
+
+    #[test]
+    fn copy_for_fork_filters_indices_and_non_git_dir_returns_none() {
+        let non_git = std::env::temp_dir().join(format!("superviser-cp-nongit-{}", std::process::id()));
+        let store_dir = std::env::temp_dir().join(format!("superviser-cp-fork-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&non_git);
+        let _ = std::fs::remove_dir_all(&store_dir);
+        std::fs::create_dir_all(&non_git).unwrap();
+
+        let store = CheckpointStore::in_dir(store_dir.clone());
+        assert_eq!(store.capture(&non_git, "p", "c1", 0).unwrap(), None);
+        assert_ne!(unique_temp_index("diff"), unique_temp_index("diff"));
+
+        // Seed 3 checkpoints directly and fork at msg_index 2.
+        store
+            .save_unlocked(
+                "p",
+                "c1",
+                &ChatCheckpoints {
+                    checkpoints: vec![
+                        TurnCheckpoint { msg_index: 0, tree_sha: "t0".into(), created_ms: 1 },
+                        TurnCheckpoint { msg_index: 2, tree_sha: "t2".into(), created_ms: 2 },
+                        TurnCheckpoint { msg_index: 4, tree_sha: "t4".into(), created_ms: 3 },
+                    ],
+                },
+            )
+            .unwrap();
+        store.copy_for_fork("p", "c1", "c2", 2);
+        let forked = store.list("p", "c2");
+        assert_eq!(forked.len(), 2);
+        assert_eq!(forked[0].msg_index, 0);
+        assert_eq!(forked[1].msg_index, 2);
+
+        store.delete_project(None, "p");
+        assert!(store.list("p", "c1").is_empty());
+        assert!(store.list("p", "c2").is_empty());
+
+        let _ = std::fs::remove_dir_all(&non_git);
+        let _ = std::fs::remove_dir_all(&store_dir);
+    }
 }

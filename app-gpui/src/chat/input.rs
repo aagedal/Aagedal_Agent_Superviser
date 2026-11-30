@@ -797,7 +797,7 @@ impl ChatWindow {
     }
 
     pub(super) fn ordered_projects(&self, query: &str) -> Vec<superviser_core::project::Project> {
-        let mut projects = self.backend.app.settings.lock().unwrap().projects.clone();
+        let mut projects = self.backend.app.settings.lock_or_recover().projects.clone();
         if let Some(cur) = self.selected_project.as_deref()
             && let Some(pos) = projects.iter().position(|p| p.id == cur)
         {
@@ -852,7 +852,7 @@ impl ChatWindow {
     }
 
     pub(super) fn open_new_chat_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let has_projects = !self.backend.app.settings.lock().unwrap().projects.is_empty();
+        let has_projects = !self.backend.app.settings.lock_or_recover().projects.is_empty();
         if !has_projects {
             choose_project_folder("Add a project folder", true, cx);
             return;

@@ -22,7 +22,7 @@ use superviser_backend::{AppEvent, AppMode, DownloadEvent, JUDGE_DOWNLOAD};
 use superviser_core::catalog::Role;
 use superviser_core::installed;
 
-use crate::backend::Backend;
+use crate::backend::{Backend, MutexExt};
 use crate::settings::SettingsTab;
 use crate::theme::{gib, palette, whole_gib};
 use crate::windows::{
@@ -176,7 +176,7 @@ impl SetupWindow {
     }
 
     fn resolved_project(&self) -> Option<superviser_core::project::Project> {
-        let projects = self.backend.app.settings.lock().unwrap().projects.clone();
+        let projects = self.backend.app.settings.lock_or_recover().projects.clone();
         self.chosen_project
             .as_deref()
             .and_then(|id| projects.iter().find(|pr| pr.id == id).cloned())
@@ -212,7 +212,7 @@ impl SetupWindow {
         switch_mode(chosen, false, cx);
 
         let (setup_done, first_project_id) = {
-            let s = self.backend.app.settings.lock().unwrap();
+            let s = self.backend.app.settings.lock_or_recover();
             (s.setup_done, s.projects.first().map(|pr| pr.id.clone()))
         };
         let has_model = self.resolved_model().is_some();
@@ -225,7 +225,7 @@ impl SetupWindow {
         if already_ready {
             if !setup_done {
                 {
-                    let mut settings = self.backend.app.settings.lock().unwrap();
+                    let mut settings = self.backend.app.settings.lock_or_recover();
                     settings.setup_done = true;
                 }
                 if let Err(e) = self.backend.app.save_settings() {
@@ -307,7 +307,7 @@ impl SetupWindow {
         cx: &mut Context<Self>,
     ) {
         {
-            let mut settings = self.backend.app.settings.lock().unwrap();
+            let mut settings = self.backend.app.settings.lock_or_recover();
             settings.setup_done = true;
         }
         if let Err(e) = self.backend.app.save_settings() {
@@ -613,7 +613,7 @@ impl Render for SetupWindow {
 
         let installed = self.backend.app.installed();
         let ready = self.resolved_model();
-        let setup_done = self.backend.app.settings.lock().unwrap().setup_done;
+        let setup_done = self.backend.app.settings.lock_or_recover().setup_done;
         let project = self.resolved_project();
         let chat_already_ready = setup_done || (ready.is_some() && project.is_some());
         let server_already_ready = setup_done || ready.is_some();
@@ -786,7 +786,7 @@ impl Render for SetupWindow {
         };
 
         let (judge_on, judge_fail_closed) = {
-            let s = self.backend.app.settings.lock().unwrap();
+            let s = self.backend.app.settings.lock_or_recover();
             (s.judge, s.judge_fail_closed)
         };
         let judge_fits = self.backend.app.judge_fits();

@@ -385,31 +385,38 @@ pub struct App {
 
 impl App {
     pub fn new() -> anyhow::Result<Self> {
-        let paths = Paths::new()?;
+        Self::new_with_paths(Paths::new()?, true)
+    }
+
+    fn new_with_paths(paths: Paths, startup_cleanup: bool) -> anyhow::Result<Self> {
         superviser_core::paths::private_dir(&paths.data)?;
-        // Model servers a killed or crashed earlier run left behind.
-        runtime::stop_leftovers(&paths.run(), &paths.upstream_api_key().display().to_string());
-        // And the chat's Linux VMs; `container` can be slow to answer, so not in the way.
-        std::thread::spawn(superviser_core::sandbox::container::stop_chat_leftovers);
-        // Sweep abandoned `.part` download files older than a week in the background.
-        let partial_paths = paths.clone();
-        std::thread::spawn(move || {
-            let freed = installed::cleanup_stale_partials(&partial_paths, Duration::from_secs(7 * 24 * 3600));
-            if freed > 0 {
-                tracing::info!("cleaned up {} MB of stale partial downloads", freed / 1_000_000);
-            }
-        });
+        if startup_cleanup {
+            // Model servers a killed or crashed earlier run left behind.
+            runtime::stop_leftovers(&paths.run(), &paths.upstream_api_key().display().to_string());
+            // And the chat's Linux VMs; `container` can be slow to answer, so not in the way.
+            std::thread::spawn(superviser_core::sandbox::container::stop_chat_leftovers);
+            // Sweep abandoned `.part` download files older than a week in the background.
+            let partial_paths = paths.clone();
+            std::thread::spawn(move || {
+                let freed = installed::cleanup_stale_partials(&partial_paths, Duration::from_secs(7 * 24 * 3600));
+                if freed > 0 {
+                    tracing::info!("cleaned up {} MB of stale partial downloads", freed / 1_000_000);
+                }
+            });
+        }
         let mut settings: Settings = std::fs::read_to_string(paths.settings())
             .ok()
             .and_then(|text| serde_json::from_str(&text).ok())
             .unwrap_or_default();
         settings.migrate();
         let conversations = Conversations::new(paths.saved_conversations());
-        if settings.save_conversations {
-            let pruning = Conversations::new(paths.saved_conversations());
-            std::thread::spawn(move || pruning.prune());
-        } else {
-            conversations.clear();
+        if startup_cleanup {
+            if settings.save_conversations {
+                let pruning = Conversations::new(paths.saved_conversations());
+                std::thread::spawn(move || pruning.prune());
+            } else {
+                conversations.clear();
+            }
         }
         Ok(Self {
             conversations,
@@ -2680,5 +2687,69 @@ mod tests {
         assert!(App::needs_setup_for(false, AppMode::Server, true, false, true));
         assert!(!App::needs_setup_for(false, AppMode::Server, true, true, false));
         assert!(!App::needs_setup_for(false, AppMode::Server, true, true, true));
+    }
+
+    #[test]
+    fn used_memory_excludes_self_and_failed_models() {
+        let mk = |id: &str, state: LoadState, memory: u64, ram: u64| LoadedModel {
+            id: id.into(),
+            name: id.into(),
+            alias: id.into(),
+            format: superviser_core::catalog::ModelFormat::Gguf,
+            state,
+            memory,
+            speculative: None,
+            ram,
+            load_id: 1,
+        };
+        let models = vec![
+            mk("a", LoadState::Running { context: 65536 }, 10, 12),
+            mk("b", LoadState::Loading { progress: Some(0.5), stage: None }, 20, 24),
+            mk("c", LoadState::Failed { error: "oom".into() }, 50, 50),
+        ];
+        assert_eq!(App::used(&models, "other"), (30, 36));
+        assert_eq!(App::used(&models, "a"), (20, 24));
+    }
+
+    #[test]
+    fn model_file_key_sanitizes_paths_and_dot_segments() {
+        assert_eq!(App::model_file_key("unsloth/Qwen3.5-9B:Q4_K_M"), "unsloth_Qwen3.5-9B_Q4_K_M");
+        assert_eq!(App::model_file_key(".."), "model");
+        assert_eq!(App::model_file_key(""), "model");
+    }
+
+    #[test]
+    fn record_call_start_matches_case_insensitively_and_unavailable_judge_honors_fail_closed() {
+        let dir = std::env::temp_dir().join(format!("superviser-state-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let app = App::new_with_paths(Paths::at(&dir), false).unwrap();
+        {
+            let mut models = app.models.lock().unwrap();
+            models.push(LoadedModel {
+                id: "m1".into(),
+                name: "Qwen".into(),
+                alias: "qwen3-27b".into(),
+                format: superviser_core::catalog::ModelFormat::Gguf,
+                state: LoadState::Running { context: 65536 },
+                memory: 1,
+                speculative: None,
+                ram: 1,
+                load_id: 1,
+            });
+        }
+        assert_eq!(app.record_call_start(Some("QWEN3-27B")).as_deref(), Some("m1"));
+        assert_eq!(app.active_calls.lock().unwrap().get("m1"), Some(&1));
+
+        {
+            let mut s = app.settings.lock().unwrap();
+            s.judge = true;
+            s.judge_fail_closed = false;
+        }
+        assert!(app.unavailable_judge("down").is_none());
+
+        app.settings.lock().unwrap().judge_fail_closed = true;
+        let judge = app.unavailable_judge("down").expect("fail-closed judge");
+        assert!(judge.options.fail_closed);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

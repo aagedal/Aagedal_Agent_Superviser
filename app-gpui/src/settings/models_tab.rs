@@ -1,0 +1,990 @@
+//! Settings → Models tab (Suggested, HF search, On this Mac, MLX, conversations, idle-unload).
+
+use super::*;
+
+impl SettingsWindow {
+    pub(super) fn render_models_tab(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let is_dark = cx.theme().mode == ThemeMode::Dark;
+        let p = palette(is_dark);
+        let hw = &self.backend.app.hardware;
+        let model_hw = self.backend.app.model_hardware();
+        let offers = self.backend.app.catalog.offers(&model_hw);
+        let picks = Catalog::picks(&offers, hw.total_memory);
+        let hidden = self
+            .backend
+            .app
+            .catalog
+            .models
+            .len()
+            .saturating_sub(offers.len());
+        let installed = self.backend.app.installed();
+        let loaded = self.backend.app.models();
+
+        let local_label = if installed.is_empty() {
+            "On this Mac".to_string()
+        } else {
+            format!("On this Mac ({})", installed.len())
+        };
+
+        v_flex()
+            .gap_4()
+            // Inline room confirmation when loading a model requires unloading another
+            .when_some(self.pending_load.as_ref(), |col, pending| {
+                let mid = pending.model_id.clone();
+                let unload_ids = pending.unload_ids.clone();
+                let names = pending.unload_names.join(" and ");
+                let verb = if pending.unload_ids.len() == 1 {
+                    "uses"
+                } else {
+                    "use"
+                };
+                col.child(
+                    h_flex()
+                        .p_3()
+                        .gap_3()
+                        .items_center()
+                        .rounded(px(8.0))
+                        .bg(p.warn.opacity(0.14))
+                        .border_1()
+                        .border_color(p.warn)
+                        .child(
+                            div()
+                                .flex_1()
+                                .text_xs()
+                                .child(format!(
+                                    "Loading {} needs the memory {names} {verb}. Unload {names} to make room?",
+                                    pending.model_name
+                                )),
+                        )
+                        .child(
+                            Button::new("confirm-room-load")
+                                .primary()
+                                .small()
+                                .label("Unload & load")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.dispatch_load(mid.clone(), unload_ids.clone(), cx);
+                                })),
+                        )
+                        .child(
+                            Button::new("cancel-room-load")
+                                .small()
+                                .label("Cancel")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.pending_load = None;
+                                    cx.notify();
+                                })),
+                        ),
+                )
+            })
+            .child(
+                h_flex().child(
+                    TabBar::new("model-filter")
+                        .segmented()
+                        .selected_index(self.model_filter)
+                        .on_click(cx.listener(|this, ix, _, cx| {
+                            this.model_filter = *ix;
+                            if *ix == 1 {
+                                this.refresh_local_storage_info(cx);
+                            }
+                            cx.notify();
+                        }))
+                        .child(Tab::new().label("Suggested"))
+                        .child(Tab::new().label(local_label)),
+                ),
+            )
+            .when(self.model_filter == 0, |col| {
+                let kind = if hw.unified_memory {
+                    "This Mac"
+                } else {
+                    "This computer"
+                };
+                col.child(
+                    v_flex()
+                        .gap_1()
+                        .child(
+                            div()
+                                .text_lg()
+                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                .child("Pick a model"),
+                        )
+                        .child(div().text_sm().text_color(p.muted).child(format!(
+                            "{kind} has {} of memory. Up to {} can go to a model. Only models that fit are shown.",
+                            whole_gib(hw.total_memory),
+                            gib(model_hw.model_budget)
+                        ))),
+                )
+                .child(
+                    v_flex()
+                        .gap_2()
+                        .children(picks.iter().enumerate().map(|(i, pick)| {
+                            let role = match pick.role {
+                                Role::MostCapable => "Most capable",
+                                Role::Fast => "Capable and fast",
+                                Role::Light => "Lighter",
+                                Role::Basic => "For basic tasks",
+                            };
+                            let left = hw.total_memory.saturating_sub(pick.offer.fit.required);
+                            let summary = format!(
+                                "{} · Leaves {} for your other apps",
+                                if pick.offer.fast {
+                                    "Quick replies"
+                                } else {
+                                    "Slower replies"
+                                },
+                                whole_gib(left)
+                            );
+                            let suggested = i == 0;
+
+                            h_flex()
+                                .p_3()
+                                .gap_3()
+                                .items_center()
+                                .rounded(px(10.0))
+                                .bg(p.panel)
+                                .border_1()
+                                .border_color(if suggested { p.accent } else { p.line })
+                                .child(
+                                    v_flex()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .gap_1()
+                                        .child(
+                                            h_flex()
+                                                .gap_2()
+                                                .items_baseline()
+                                                .child(
+                                                    div()
+                                                        .text_sm()
+                                                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                        .child(role),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(p.muted)
+                                                        .child(pick.offer.model.name.clone()),
+                                                ),
+                                        )
+                                        .child(div().text_xs().text_color(p.muted).child(summary))
+                                        .when(suggested, |body| {
+                                            body.child(
+                                                h_flex().mt_1().child(
+                                                    Tag::primary()
+                                                        .small()
+                                                        .child("Good place to start"),
+                                                ),
+                                            )
+                                        }),
+                                )
+                                .child(self.info_popover(
+                                    ("pick-info", i),
+                                    &pick.offer.model,
+                                    Some(&pick.offer.fit),
+                                    cx,
+                                ))
+                                .child(self.render_model_action(
+                                    "pick-act",
+                                    i,
+                                    &pick.offer.model,
+                                    &installed,
+                                    &loaded,
+                                    cx,
+                                ))
+                        })),
+                )
+                // Expandable full catalog + Hugging Face search
+                .child(
+                    v_flex()
+                        .gap_2()
+                        .pt_2()
+                        .child(
+                            Button::new("toggle-all-models")
+                                .link()
+                                .small()
+                                .label(if self.show_all_models {
+                                    format!(
+                                        "▾ Hide all {} catalog models & Hugging Face search",
+                                        offers.len()
+                                    )
+                                } else {
+                                    format!(
+                                        "▸ All {} catalog models & Hugging Face search ({hidden} too large)",
+                                        offers.len()
+                                    )
+                                })
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.show_all_models = !this.show_all_models;
+                                    cx.notify();
+                                })),
+                        )
+                        .when(self.show_all_models, |more| {
+                            more.child(
+                                v_flex()
+                                    .gap_2()
+                                    .children(offers.iter().enumerate().map(|(i, offer)| {
+                                        h_flex()
+                                            .p_3()
+                                            .gap_3()
+                                            .items_center()
+                                            .rounded(px(8.0))
+                                            .bg(p.panel)
+                                            .border_1()
+                                            .border_color(p.line)
+                                            .child(
+                                                v_flex()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .child(
+                                                        div()
+                                                            .text_sm()
+                                                            .font_weight(
+                                                                gpui_kit::FontWeight::SEMIBOLD,
+                                                            )
+                                                            .child(offer.model.name.clone()),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .text_color(p.muted)
+                                                            .child(offer.model.description.clone()),
+                                                    ),
+                                            )
+                                            .child(self.info_popover(
+                                                ("offer-info", i),
+                                                &offer.model,
+                                                Some(&offer.fit),
+                                                cx,
+                                            ))
+                                            .child(self.render_model_action(
+                                                "offer-act",
+                                                i,
+                                                &offer.model,
+                                                &installed,
+                                                &loaded,
+                                                cx,
+                                            ))
+                                    })),
+                            )
+                            .child(
+                                v_flex()
+                                    .mt_3()
+                                    .gap_2()
+                                    .child(
+                                        h_flex()
+                                            .justify_between()
+                                            .items_center()
+                                            .gap_2()
+                                            .child(
+                                                div()
+                                                    .text_sm()
+                                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                    .child(if mlx::is_supported_platform() {
+                                                        "Search Hugging Face (GGUF & MLX models)"
+                                                    } else {
+                                                        "Search Hugging Face (GGUF models)"
+                                                    }),
+                                            )
+                                            .when(mlx::is_supported_platform(), |row| {
+                                                let fmt = self.search_format;
+                                                row.child(
+                                                    h_flex()
+                                                        .gap_1()
+                                                        .children([
+                                                            ("All", SearchFormat::All, "hf-fmt-all"),
+                                                            ("GGUF", SearchFormat::Gguf, "hf-fmt-gguf"),
+                                                            ("MLX", SearchFormat::Mlx, "hf-fmt-mlx"),
+                                                        ].into_iter().map(|(lbl, target, id)| {
+                                                            let btn = Button::new(id).xsmall().label(lbl);
+                                                            let btn = if fmt == target { btn.primary() } else { btn.ghost() };
+                                                            btn.on_click(cx.listener(move |this, _, _, cx| {
+                                                                this.search_format = target;
+                                                                if !this.search_input.read(cx).value().trim().is_empty() {
+                                                                    this.run_hf_search(cx);
+                                                                } else {
+                                                                    cx.notify();
+                                                                }
+                                                            }))
+                                                        })),
+                                                )
+                                            }),
+                                    )
+                                    .child(
+                                        h_flex()
+                                            .gap_2()
+                                            .child(div().flex_1().child(Input::new(&self.search_input)))
+                                            .child(
+                                                Button::new("hf-search")
+                                                    .primary()
+                                                    .label(if self.searching {
+                                                        "Searching…"
+                                                    } else {
+                                                        "Search"
+                                                    })
+                                                    .disabled(self.searching)
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.run_hf_search(cx);
+                                                    })),
+                                            ),
+                                    )
+                                    .when_some(self.search_error.clone(), |box_, err| {
+                                        box_.child(
+                                            div()
+                                                .p_2()
+                                                .rounded(px(6.0))
+                                                .bg(p.bad.opacity(0.14))
+                                                .text_color(p.bad)
+                                                .text_xs()
+                                                .child(err),
+                                        )
+                                    })
+                                    .children(self.search_results.iter().enumerate().map(|(i, hit)| {
+                                        let repo = hit.id.clone();
+                                        let checking = self.checking_hf.contains(&repo);
+                                        let checked = self.checked_hf.get(&repo).cloned();
+                                        v_flex()
+                                            .id(("hf-hit", i))
+                                            .p_2()
+                                            .gap_2()
+                                            .rounded(px(8.0))
+                                            .bg(p.panel)
+                                            .border_1()
+                                            .border_color(p.line)
+                                            .child(
+                                                h_flex()
+                                                    .justify_between()
+                                                    .items_center()
+                                                    .gap_2()
+                                                    .child(
+                                                        v_flex()
+                                                            .flex_1()
+                                                            .min_w_0()
+                                                            .child(div().text_sm().truncate().child(hit.id.clone()))
+                                                            .child(
+                                                                h_flex()
+                                                                    .gap_1()
+                                                                    .child(if hit.format == ModelFormat::Mlx {
+                                                                        Tag::primary().small().child("MLX")
+                                                                    } else {
+                                                                        Tag::secondary().small().child("GGUF")
+                                                                    })
+                                                                    .child(Tag::secondary().small().child(format!(
+                                                                        "{} downloads",
+                                                                        hit.downloads
+                                                                    )))
+                                                                    .child(Tag::secondary().small().child(format!(
+                                                                        "{} likes",
+                                                                        hit.likes
+                                                                    ))),
+                                                            ),
+                                                    )
+                                                    .child(match &checked {
+                                                        Some(Ok((model, Some(_)))) => {
+                                                            self.render_model_action(
+                                                                "hf-dl",
+                                                                i,
+                                                                model,
+                                                                &installed,
+                                                                &loaded,
+                                                                cx,
+                                                            )
+                                                        }
+                                                        Some(Ok((_, None))) => Tag::secondary()
+                                                            .small()
+                                                            .child("Too large")
+                                                            .into_any_element(),
+                                                        _ => {
+                                                            let repo_btn = repo.clone();
+                                                            Button::new(("hf-check", i))
+                                                                .small()
+                                                                .disabled(checking)
+                                                                .label(if checking {
+                                                                    "Checking…"
+                                                                } else {
+                                                                    "Check fit"
+                                                                })
+                                                                .on_click(cx.listener(
+                                                                    move |this, _, _, cx| {
+                                                                        this.check_hf_repo(
+                                                                            repo_btn.clone(),
+                                                                            cx,
+                                                                        );
+                                                                    },
+                                                                ))
+                                                                .into_any_element()
+                                                        }
+                                                    }),
+                                            )
+                                            .when_some(checked, |row, res| match res {
+                                                Ok((model, Some(fit))) => row.child(
+                                                    div().text_xs().text_color(p.muted).child(
+                                                        format!(
+                                                            "{} · {} download · {}k context (~{} in memory)",
+                                                            model.quant.label,
+                                                            gib(model.quant.size),
+                                                            fit.context / 1024,
+                                                            gib(fit.required)
+                                                        ),
+                                                    ),
+                                                ),
+                                                Ok((model, None)) => row.child(
+                                                    div().text_xs().text_color(p.warn).child(
+                                                        format!(
+                                                            "{} ({}) is too large for this machine's memory budget.",
+                                                            model.quant.label,
+                                                            gib(model.quant.size)
+                                                        ),
+                                                    ),
+                                                ),
+                                                Err(err) => row.child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(p.bad)
+                                                        .child(err),
+                                                ),
+                                            })
+                                    })),
+                            )
+                        }),
+                )
+            })
+            .when(self.model_filter == 1, |col| {
+                let discovery = self.backend.app.discovery.lock_or_recover();
+                let found_gguf = discovery.models.iter().filter(|m| !m.model.format.is_mlx()).count();
+                let found_mlx = discovery.models.iter().filter(|m| m.model.format.is_mlx()).count();
+                drop(discovery);
+                let mlx_status = self.mlx_status.clone();
+                let (use_other, save_convs, idle_unload) = {
+                    let s = self.backend.app.settings.lock_or_recover();
+                    (s.use_other_apps, s.save_conversations, s.idle_unload_minutes)
+                };
+                let conv_summary = &self.conv_summary;
+
+                col.child(
+                    div()
+                        .text_lg()
+                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                        .child("On this Mac"),
+                )
+                .when(installed.is_empty(), |box_| {
+                    box_.child(
+                        div()
+                            .text_sm()
+                            .text_color(p.muted)
+                            .child("No local GGUF or MLX models found yet. Pick one from Suggested or search Hugging Face to download."),
+                    )
+                })
+                .children(installed.iter().enumerate().map(|(i, m)| {
+                    let mid = m.id.clone();
+                    let mname = m.model.name.clone();
+                    let loaded_entry = loaded.iter().find(|l| l.id == m.id);
+                    let is_loaded = loaded_entry.is_some_and(|l| !matches!(l.state, LoadState::Failed { .. }));
+                    let fits = self.backend.app.fit(&m.model).is_some();
+                    let removable = m.source == Source::App;
+                    let confirming_del = self.confirm_delete_model.as_deref() == Some(m.id.as_str());
+
+                    let state_badge = match loaded_entry.map(|l| &l.state) {
+                        Some(LoadState::Running { context }) => {
+                            Some((format!("Running ({}k)", context / 1024), p.good))
+                        }
+                        Some(LoadState::Loading { progress, stage }) => {
+                            let text = match (stage, progress) {
+                                (Some(st), Some(f)) => format!("{st} ({:.0}%)", f * 100.0),
+                                (Some(st), None) => st.clone(),
+                                (None, Some(f)) => format!("Loading… {:.0}%", f * 100.0),
+                                (None, None) => "Loading…".into(),
+                            };
+                            Some((text, p.accent))
+                        }
+                        Some(LoadState::Failed { error }) => Some((format!("Failed: {error}"), p.bad)),
+                        None => None,
+                    };
+
+                    v_flex()
+                        .p_3()
+                        .gap_2()
+                        .rounded(px(10.0))
+                        .bg(p.panel)
+                        .border_1()
+                        .border_color(p.line)
+                        .child(
+                            h_flex()
+                                .gap_3()
+                                .items_center()
+                                .child(
+                                    v_flex()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .gap_1()
+                                        .child(
+                                            div()
+                                                .text_sm()
+                                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                .child(format!(
+                                                    "{}{}",
+                                                    m.model.name,
+                                                    if is_loaded { " ●" } else { "" }
+                                                )),
+                                        )
+                                        .child(
+                                            h_flex()
+                                                .flex_wrap()
+                                                .gap_1()
+                                                .when(m.model.format.is_mlx(), |tags| {
+                                                    tags.child(Tag::primary().small().child("MLX"))
+                                                })
+                                                .child(Tag::secondary().small().child(format!(
+                                                    "{} · {}",
+                                                    m.model.quant.label,
+                                                    gib(m.model.quant.size)
+                                                )))
+                                                .when(m.source == Source::App, |tags| {
+                                                    tags.child(
+                                                        Tag::secondary()
+                                                            .small()
+                                                            .child("Downloaded by app"),
+                                                    )
+                                                })
+                                                .when(m.source != Source::App, |tags| {
+                                                    tags.child(
+                                                        Tag::success()
+                                                            .small()
+                                                            .child(format!("from {}", m.source.label())),
+                                                    )
+                                                }),
+                                        )
+                                        .when_some(state_badge, |col, (text, color)| {
+                                            col.child(div().text_xs().text_color(color).child(text))
+                                        }),
+                                )
+                                .child(
+                                    h_flex()
+                                        .gap_2()
+                                        .child(if is_loaded {
+                                            let mid_u = mid.clone();
+                                            Button::new(("local-unload", i))
+                                                .small()
+                                                .label("Unload")
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.dispatch_unload(Some(mid_u.clone()), cx);
+                                                }))
+                                        } else {
+                                            let mid_l = mid.clone();
+                                            let mname_l = mname.clone();
+                                            Button::new(("local-load", i))
+                                                .primary()
+                                                .small()
+                                                .disabled(!fits)
+                                                .label(if fits { "Load" } else { "Too large" })
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.request_load_model(
+                                                        mid_l.clone(),
+                                                        mname_l.clone(),
+                                                        cx,
+                                                    );
+                                                }))
+                                        })
+                                        .when(removable && !confirming_del, |row| {
+                                            let mid_d = mid.clone();
+                                            row.child(
+                                                Button::new(("local-del", i))
+                                                    .ghost()
+                                                    .small()
+                                                    .disabled(is_loaded)
+                                                    .icon(IconName::Trash)
+                                                    .tooltip(if is_loaded {
+                                                        "Unload the model first to delete it"
+                                                    } else {
+                                                        "Delete downloaded model from disk"
+                                                    })
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.confirm_delete_model = Some(mid_d.clone());
+                                                        cx.notify();
+                                                    })),
+                                            )
+                                        })
+                                        .when(!removable, |row| {
+                                            let reveal_path =
+                                                m.entry_path().unwrap_or_else(|| m.dir.clone());
+                                            let source_label = m.source.label();
+                                            row.child(
+                                                Button::new(("local-reveal", i))
+                                                    .ghost()
+                                                    .small()
+                                                    .icon(IconName::FolderOpen)
+                                                    .tooltip(format!(
+                                                        "Managed by {source_label} — reveal in Finder to remove"
+                                                    ))
+                                                    .on_click(move |_, _, _| {
+                                                        let _ = std::process::Command::new("/usr/bin/open")
+                                                            .arg("-R")
+                                                            .arg(&reveal_path)
+                                                            .spawn();
+                                                    }),
+                                            )
+                                        }),
+                                ),
+                        )
+                        .when(confirming_del, |card| {
+                            let mid_d = mid.clone();
+                            card.child(
+                                h_flex()
+                                    .p_2()
+                                    .gap_2()
+                                    .items_center()
+                                    .rounded(px(6.0))
+                                    .bg(p.bad.opacity(0.12))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .text_xs()
+                                            .child(format!("Delete {mname} from disk?")),
+                                    )
+                                    .child(
+                                        Button::new(("confirm-del-model", i))
+                                            .danger()
+                                            .small()
+                                            .label("Delete")
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.confirm_delete_model = None;
+                                                if let Err(e) = this.backend.app.delete_model(&mid_d) {
+                                                    this.set_notice(format!("{e:#}"), true, cx);
+                                                } else {
+                                                    cx.notify();
+                                                }
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new(("cancel-del-model", i))
+                                            .small()
+                                            .label("Cancel")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.confirm_delete_model = None;
+                                                cx.notify();
+                                            })),
+                                    ),
+                            )
+                        })
+                }))
+                // Other apps discovery settings
+                .child(
+                    v_flex()
+                        .p_3()
+                        .gap_2()
+                        .rounded(px(10.0))
+                        .bg(p.panel)
+                        .border_1()
+                        .border_color(p.line)
+                        .child(
+                            h_flex()
+                                .justify_between()
+                                .items_center()
+                                .child(
+                                    Checkbox::new("use-other-apps")
+                                        .checked(use_other)
+                                        .label("Use models other apps already downloaded (LM Studio, Ollama, oMLX, HF cache)")
+                                        .on_click(cx.listener(|this, checked, _, cx| {
+                                            this.backend.app.settings.lock_or_recover().use_other_apps = *checked;
+                                            if let Err(e) = this.backend.app.save_settings() {
+                                                this.set_notice(format!("{e:#}"), true, cx);
+                                                return;
+                                            }
+                                            this.trigger_rescan(cx);
+                                        })),
+                                )
+                                .child(
+                                    Button::new("rescan-models")
+                                        .small()
+                                        .disabled(self.rescanning)
+                                        .label(if self.rescanning { "Scanning…" } else { "Rescan" })
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.trigger_rescan(cx);
+                                        })),
+                                ),
+                        )
+                        .child(div().text_xs().text_color(p.muted).child(format!(
+                            "Found {found_gguf} usable GGUF models and {found_mlx} usable MLX models from other apps."
+                        ))),
+                )
+                // Apple Silicon MLX runtime card
+                .when(mlx::is_supported_platform(), |box_| {
+                    let installing = self.installing_mlx;
+                    box_.child(
+                        v_flex()
+                            .p_3()
+                            .gap_2()
+                            .rounded(px(10.0))
+                            .bg(p.panel)
+                            .border_1()
+                            .border_color(p.line)
+                            .child(
+                                h_flex()
+                                    .justify_between()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        h_flex()
+                                            .gap_2()
+                                            .items_center()
+                                            .child(
+                                                div()
+                                                    .text_sm()
+                                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                    .child("Apple Silicon MLX runtime"),
+                                            )
+                                            .child(match &mlx_status {
+                                                MlxRuntimeStatus::Ready { label, source, .. } => {
+                                                    Tag::success()
+                                                        .small()
+                                                        .child(format!("Ready · {label} ({source})"))
+                                                }
+                                                MlxRuntimeStatus::NotInstalled { .. } => {
+                                                    Tag::secondary().small().child("Not installed")
+                                                }
+                                                MlxRuntimeStatus::UnsupportedPlatform => {
+                                                    Tag::secondary().small().child("Apple Silicon only")
+                                                }
+                                            }),
+                                    )
+                                    .when(matches!(mlx_status, MlxRuntimeStatus::NotInstalled { .. }), |row| {
+                                        row.child(
+                                            Button::new("install-mlx-runtime")
+                                                .primary()
+                                                .small()
+                                                .disabled(installing)
+                                                .label(if installing {
+                                                    "Installing mlx-lm…"
+                                                } else {
+                                                    "Install MLX runtime"
+                                                })
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.install_mlx_runtime(cx);
+                                                })),
+                                        )
+                                    }),
+                            )
+                            .child(div().text_xs().text_color(p.muted).child(match &mlx_status {
+                                MlxRuntimeStatus::Ready { label, source, .. } => format!(
+                                    "MLX models run offline on Apple Silicon unified memory via {label} ({source}). Set SUPERVISER_MLX_SERVER to override with a custom or native Swift sidecar."
+                                ),
+                                MlxRuntimeStatus::NotInstalled { has_uv, has_python } => {
+                                    if *has_uv {
+                                        "Installs Apple's mlx-lm into an isolated app-managed virtual environment using uv (system Python is untouched).".into()
+                                    } else if *has_python {
+                                        "Installs Apple's mlx-lm into an isolated app-managed virtual environment using python3.".into()
+                                    } else {
+                                        "Install uv (`brew install uv`) or Python 3, or point SUPERVISER_MLX_SERVER at an OpenAI-compatible MLX binary.".into()
+                                    }
+                                }
+                                MlxRuntimeStatus::UnsupportedPlatform => {
+                                    "MLX models require a Mac with Apple Silicon.".into()
+                                }
+                            })),
+                    )
+                })
+                // Saved conversations card
+                .child(
+                    v_flex()
+                        .p_3()
+                        .gap_2()
+                        .rounded(px(10.0))
+                        .bg(p.panel)
+                        .border_1()
+                        .border_color(p.line)
+                        .child(
+                            h_flex()
+                                .justify_between()
+                                .items_center()
+                                .child(
+                                    Checkbox::new("save-conversations")
+                                        .checked(save_convs)
+                                        .label("Save each model's last conversation to disk for instant resume")
+                                        .on_click(cx.listener(|this, checked, _, cx| {
+                                            if let Err(e) = this.backend.app.set_save_conversations(*checked) {
+                                                this.set_notice(format!("{e:#}"), true, cx);
+                                            } else {
+                                                this.refresh_local_storage_info(cx);
+                                                cx.notify();
+                                            }
+                                        })),
+                                )
+                                .when(conv_summary.count > 0, |row| {
+                                    if self.confirm_clear_convs {
+                                        row.child(
+                                            h_flex()
+                                                .gap_1p5()
+                                                .child(
+                                                    Button::new("confirm-clear-convs")
+                                                        .danger()
+                                                        .small()
+                                                        .label("Confirm clear")
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            this.confirm_clear_convs = false;
+                                                            this.backend.app.conversations.clear();
+                                                            this.refresh_local_storage_info(cx);
+                                                            this.set_notice(
+                                                                "Cleared saved model conversations.",
+                                                                false,
+                                                                cx,
+                                                            );
+                                                        })),
+                                                )
+                                                .child(
+                                                    Button::new("cancel-clear-convs")
+                                                        .ghost()
+                                                        .small()
+                                                        .label("Cancel")
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            this.confirm_clear_convs = false;
+                                                            cx.notify();
+                                                        })),
+                                                ),
+                                        )
+                                    } else {
+                                        row.child(
+                                            Button::new("clear-convs")
+                                                .small()
+                                                .label("Clear saved")
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.confirm_clear_convs = true;
+                                                    cx.notify();
+                                                })),
+                                        )
+                                    }
+                                }),
+                        )
+                        .child(div().text_xs().text_color(p.muted).child(if conv_summary.count > 0 {
+                            format!(
+                                "{} saved ({} on disk, limit {}).",
+                                conv_summary.count,
+                                gib(conv_summary.bytes),
+                                gib(conv_summary.limit)
+                            )
+                        } else {
+                            "No saved model conversations on disk yet.".into()
+                        })),
+                )
+                // Idle auto-unload card
+                .child(
+                    v_flex()
+                        .p_3()
+                        .gap_2()
+                        .rounded(px(10.0))
+                        .bg(p.panel)
+                        .border_1()
+                        .border_color(p.line)
+                        .child(
+                            h_flex()
+                                .justify_between()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                        .child("Auto-unload idle models"),
+                                )
+                                .child(
+                                    h_flex().gap_1().children(
+                                        [
+                                            (None, "Never"),
+                                            (Some(15u32), "15m"),
+                                            (Some(30), "30m"),
+                                            (Some(60), "1h"),
+                                            (Some(120), "2h"),
+                                        ]
+                                        .into_iter()
+                                        .enumerate()
+                                        .map(|(ix, (mins, label))| {
+                                            let selected = idle_unload == mins;
+                                            let mut btn = Button::new(("idle-unload", ix))
+                                                .small()
+                                                .label(label);
+                                            if selected {
+                                                btn = btn.primary();
+                                            }
+                                            btn.on_click(cx.listener(move |this, _, _, cx| {
+                                                if let Err(e) =
+                                                    this.backend.app.set_idle_unload_minutes(mins)
+                                                {
+                                                    this.set_notice(format!("{e:#}"), true, cx);
+                                                } else {
+                                                    cx.notify();
+                                                }
+                                            }))
+                                        }),
+                                    ),
+                                ),
+                        )
+                        .child(
+                            div().text_xs().text_color(p.muted).child(match idle_unload {
+                                Some(m) => format!(
+                                    "Unloads any model with no active requests or running chats after {m} minutes to free memory (conversations are saved first when enabled above)."
+                                ),
+                                None => "Models stay loaded in memory until you unload them manually or load another model that needs room.".into(),
+                            }),
+                        ),
+                )
+            })
+            .child(self.render_hf_token_card(cx))
+    }
+
+    fn render_hf_token_card(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let is_dark = cx.theme().mode == ThemeMode::Dark;
+        let p = palette(is_dark);
+        let hf_token_set = self.connect_info.hf_token_set;
+
+        v_flex()
+            .p_3()
+            .gap_2()
+            .rounded(px(10.0))
+            .bg(p.panel)
+            .border_1()
+            .border_color(p.line)
+            .child(
+                h_flex()
+                    .justify_between()
+                    .items_center()
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                            .child("Hugging Face token (optional, for gated models)"),
+                    )
+                    .child(
+                        Tag::secondary()
+                            .small()
+                            .child(if hf_token_set { "Saved in Keychain" } else { "Not set" }),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child(div().flex_1().child(Input::new(&self.hf_token_input)))
+                    .child(
+                        Button::new("save-hf-token")
+                            .primary()
+                            .small()
+                            .label("Save")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.save_hf_token(window, cx);
+                            })),
+                    )
+                    .when(hf_token_set, |row| {
+                        row.child(
+                            Button::new("clear-hf-token")
+                                .small()
+                                .label("Clear")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    match secrets::set_hf_token(None) {
+                                        Ok(()) => {
+                                            this.connect_info.hf_token_set = false;
+                                            this.set_notice("Removed Hugging Face token.", false, cx);
+                                        }
+                                        Err(e) => this.set_notice(format!("{e:#}"), true, cx),
+                                    }
+                                })),
+                        )
+                    }),
+            )
+    }
+}

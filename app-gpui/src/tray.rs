@@ -10,7 +10,7 @@ use superviser_guard::Verdict;
 use tokio::sync::mpsc;
 use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
 
-use crate::backend::Backend;
+use crate::backend::{Backend, MutexExt};
 use crate::settings::SettingsTab;
 
 const MAX_TRAY_PROJECTS: usize = 8;
@@ -130,8 +130,7 @@ fn build_menu(app: &App) -> Result<Menu> {
         .any(|m| !matches!(m.state, LoadState::Failed { .. }));
     let blocked = app
         .events
-        .lock()
-        .unwrap()
+        .lock_or_recover()
         .iter()
         .filter(|e| matches!(e.verdict, Verdict::Blocked | Verdict::Flagged))
         .count();
@@ -228,7 +227,7 @@ fn build_menu(app: &App) -> Result<Menu> {
 
     match mode {
         AppMode::Chat => {
-            let projects = app.settings.lock().unwrap().projects.clone();
+            let projects = app.settings.lock_or_recover().projects.clone();
             let chat_items: Vec<MenuItem> = projects
                 .iter()
                 .take(MAX_TRAY_PROJECTS)

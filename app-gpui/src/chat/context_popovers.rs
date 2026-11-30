@@ -39,7 +39,7 @@ impl ChatWindow {
         {
             return Some(running.id);
         }
-        if let Some(last) = backend.app.settings.lock().unwrap().last_model.clone()
+        if let Some(last) = backend.app.settings.lock_or_recover().last_model.clone()
             && fit_ids.contains(&last)
         {
             return Some(last);
@@ -1150,7 +1150,7 @@ impl ChatWindow {
     }
 
     pub(super) fn rebuild_project_select(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let projects = self.backend.app.settings.lock().unwrap().projects.clone();
+        let projects = self.backend.app.settings.lock_or_recover().projects.clone();
         let prev = self.selected_project.clone();
         if self
             .selected_project

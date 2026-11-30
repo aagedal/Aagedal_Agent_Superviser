@@ -993,4 +993,29 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn reads_tail_of_large_logs_and_cleans_stale_pid_files() {
+        let dir = std::env::temp_dir().join(format!("superviser-rt-tail-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let log = dir.join("server.log");
+        let body = format!("{}TAIL_MARKER\n", "x".repeat(2048));
+        std::fs::write(&log, &body).unwrap();
+        let tail = read_log_tail(&log, 64).unwrap();
+        assert!(tail.len() <= 64);
+        assert!(tail.ends_with("TAIL_MARKER\n"));
+
+        // Non-existent / unrelated PID files are removed without touching unrelated processes.
+        let run_dir = dir.join("run");
+        std::fs::create_dir_all(&run_dir).unwrap();
+        std::fs::write(run_dir.join("stale.pid"), "99999999\n19999").unwrap();
+        std::fs::write(run_dir.join("cur.pid"), format!("{}\n19999", std::process::id())).unwrap();
+        stop_leftovers(&run_dir, "nonexistent-marker");
+        assert!(!run_dir.join("stale.pid").exists());
+        assert!(!run_dir.join("cur.pid").exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

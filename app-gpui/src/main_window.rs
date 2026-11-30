@@ -20,7 +20,7 @@ use gpui_kit::{
 use superviser_backend::{AppEvent, AppMode, LoadState, ReasoningLevel};
 use superviser_guard::Verdict;
 
-use crate::backend::Backend;
+use crate::backend::{Backend, MutexExt};
 use crate::chat::ChatWindow;
 use crate::settings::{SettingsTab, SettingsWindow};
 use crate::theme::palette;
@@ -765,8 +765,7 @@ impl MainWindow {
             .backend
             .app
             .events
-            .lock()
-            .unwrap()
+            .lock_or_recover()
             .iter()
             .filter(|e| matches!(e.verdict, Verdict::Blocked | Verdict::Flagged))
             .count();

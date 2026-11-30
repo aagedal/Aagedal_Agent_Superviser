@@ -52,7 +52,7 @@ impl ChatWindow {
     }
 
     pub(super) fn refresh_sessions(&mut self, cx: &mut Context<Self>) {
-        let projects = self.backend.app.settings.lock().unwrap().projects.clone();
+        let projects = self.backend.app.settings.lock_or_recover().projects.clone();
         if projects.is_empty() {
             self.sessions.clear();
             self.archived.clear();
@@ -718,61 +718,26 @@ impl ChatWindow {
         let text = raw.trim().to_string();
 
         // Handle local slash commands even while busy (plan/check toggles, skills panel / creator, compact, fork).
-        if let Some(after_slash) = text.strip_prefix('/') {
-            let (cmd_raw, rest) = match after_slash.split_once(char::is_whitespace) {
-                Some((c, r)) => (c.trim(), r.trim()),
-                None => (after_slash.trim(), ""),
-            };
-            let cmd = cmd_raw.to_ascii_lowercase();
-            if matches!(cmd.as_str(), "plan" | "readonly") {
-                self.composer
-                    .update(cx, |state, cx| state.set_value("", window, cx));
-                self.show_slash_menu = false;
-                self.toggle_plan_mode(cx);
-                return;
+        if let Some(local_cmd) = parse_local_slash_command(&text) {
+            self.composer
+                .update(cx, |state, cx| state.set_value("", window, cx));
+            self.show_slash_menu = false;
+            match local_cmd {
+                LocalSlashCommand::Plan => self.toggle_plan_mode(cx),
+                LocalSlashCommand::Check => self.toggle_post_edit_check(cx),
+                LocalSlashCommand::Compact => self.compact_current_chat(window, cx),
+                LocalSlashCommand::Fork => self.fork_at(usize::MAX, window, cx),
+                LocalSlashCommand::NewSkill { name_hint, goal_hint } => {
+                    self.open_skill_editor(None, &name_hint, &goal_hint, window, cx);
+                }
+                LocalSlashCommand::Skills { open_always } => {
+                    self.refresh_skills();
+                    self.show_skills_panel = !self.show_skills_panel || open_always;
+                    self.skill_editor = None;
+                    cx.notify();
+                }
             }
-            if matches!(cmd.as_str(), "check" | "verify") {
-                self.composer
-                    .update(cx, |state, cx| state.set_value("", window, cx));
-                self.show_slash_menu = false;
-                self.toggle_post_edit_check(cx);
-                return;
-            }
-            if matches!(cmd.as_str(), "compact" | "summarize") {
-                self.composer
-                    .update(cx, |state, cx| state.set_value("", window, cx));
-                self.show_slash_menu = false;
-                self.compact_current_chat(window, cx);
-                return;
-            }
-            if matches!(cmd.as_str(), "fork" | "branch") {
-                self.composer
-                    .update(cx, |state, cx| state.set_value("", window, cx));
-                self.show_slash_menu = false;
-                self.fork_at(usize::MAX, window, cx);
-                return;
-            }
-            if matches!(cmd.as_str(), "new-skill" | "create-skill" | "skill-create") {
-                self.composer
-                    .update(cx, |state, cx| state.set_value("", window, cx));
-                self.show_slash_menu = false;
-                let (name_hint, goal_hint) = match rest.split_once(char::is_whitespace) {
-                    Some((n, g)) => (n.trim(), g.trim()),
-                    None => (rest, ""),
-                };
-                self.open_skill_editor(None, name_hint, goal_hint, window, cx);
-                return;
-            }
-            if cmd == "skills" || cmd.is_empty() {
-                self.composer
-                    .update(cx, |state, cx| state.set_value("", window, cx));
-                self.show_slash_menu = false;
-                self.refresh_skills();
-                self.show_skills_panel = !self.show_skills_panel || !cmd.is_empty();
-                self.skill_editor = None;
-                cx.notify();
-                return;
-            }
+            return;
         }
 
         if self.compacting {
@@ -1024,7 +989,7 @@ impl ChatWindow {
                             Some(s) => s,
                             None => eng.new_session().await.map_err(|e| format!("{e:#}"))?,
                         };
-                        let include_paths = app.settings.lock().unwrap().include_image_paths;
+                        let include_paths = app.settings.lock_or_recover().include_image_paths;
                         let path_note = include_paths
                             .then(|| attachments::format_image_paths_note(&raw_images, Some(&proj)))
                             .flatten();
@@ -1590,5 +1555,77 @@ impl ChatWindow {
         }
         self.post_edit_check_override = Some(!currently_on);
         cx.notify();
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum LocalSlashCommand {
+    Plan,
+    Check,
+    Compact,
+    Fork,
+    NewSkill { name_hint: String, goal_hint: String },
+    Skills { open_always: bool },
+}
+
+pub(super) fn parse_local_slash_command(text: &str) -> Option<LocalSlashCommand> {
+    let after_slash = text.trim().strip_prefix('/')?;
+    let (cmd_raw, rest) = match after_slash.split_once(char::is_whitespace) {
+        Some((c, r)) => (c.trim(), r.trim()),
+        None => (after_slash.trim(), ""),
+    };
+    let cmd = cmd_raw.to_ascii_lowercase();
+    match cmd.as_str() {
+        "plan" | "readonly" => Some(LocalSlashCommand::Plan),
+        "check" | "verify" => Some(LocalSlashCommand::Check),
+        "compact" | "summarize" => Some(LocalSlashCommand::Compact),
+        "fork" | "branch" => Some(LocalSlashCommand::Fork),
+        "new-skill" | "create-skill" | "skill-create" => {
+            let (name_hint, goal_hint) = match rest.split_once(char::is_whitespace) {
+                Some((n, g)) => (n.trim(), g.trim()),
+                None => (rest, ""),
+            };
+            Some(LocalSlashCommand::NewSkill {
+                name_hint: name_hint.to_string(),
+                goal_hint: goal_hint.to_string(),
+            })
+        }
+        "skills" => Some(LocalSlashCommand::Skills { open_always: true }),
+        "" => Some(LocalSlashCommand::Skills { open_always: false }),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_all_local_slash_commands_and_ignores_skills_or_plain_text() {
+        assert_eq!(parse_local_slash_command("/plan"), Some(LocalSlashCommand::Plan));
+        assert_eq!(parse_local_slash_command("/READONLY"), Some(LocalSlashCommand::Plan));
+        assert_eq!(parse_local_slash_command("/check"), Some(LocalSlashCommand::Check));
+        assert_eq!(parse_local_slash_command("/verify"), Some(LocalSlashCommand::Check));
+        assert_eq!(parse_local_slash_command("/compact"), Some(LocalSlashCommand::Compact));
+        assert_eq!(parse_local_slash_command("/summarize"), Some(LocalSlashCommand::Compact));
+        assert_eq!(parse_local_slash_command("/fork"), Some(LocalSlashCommand::Fork));
+        assert_eq!(parse_local_slash_command("/branch"), Some(LocalSlashCommand::Fork));
+        assert_eq!(
+            parse_local_slash_command("/new-skill lint check rust clippy"),
+            Some(LocalSlashCommand::NewSkill {
+                name_hint: "lint".into(),
+                goal_hint: "check rust clippy".into(),
+            })
+        );
+        assert_eq!(
+            parse_local_slash_command("/skills"),
+            Some(LocalSlashCommand::Skills { open_always: true })
+        );
+        assert_eq!(
+            parse_local_slash_command("/"),
+            Some(LocalSlashCommand::Skills { open_always: false })
+        );
+        assert_eq!(parse_local_slash_command("/my-custom-skill arg"), None);
+        assert_eq!(parse_local_slash_command("hello world"), None);
     }
 }

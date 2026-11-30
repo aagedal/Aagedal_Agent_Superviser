@@ -45,7 +45,7 @@ use superviser_core::project::Approvals;
 use superviser_core::sandbox::Isolation;
 use entropy::Chat;
 
-use crate::backend::Backend;
+use crate::backend::{Backend, MutexExt};
 use crate::settings::SettingsTab;
 use crate::theme::palette;
 use crate::windows::{choose_project_folder, open_project_settings, open_settings, open_setup};
@@ -213,7 +213,7 @@ impl ChatWindow {
         let focus_handle = cx.focus_handle();
         let engine = ChatEngine::Builtin;
 
-        let projects = backend.app.settings.lock().unwrap().projects.clone();
+        let projects = backend.app.settings.lock_or_recover().projects.clone();
         let selected_project = initial_project
             .filter(|id| projects.iter().any(|p| &p.id == id))
             .or_else(|| projects.first().map(|p| p.id.clone()));
@@ -646,7 +646,7 @@ impl Render for ChatWindow {
             && composer_has_content;
 
         let judge_loading = matches!(
-            *self.backend.app.judge_status.lock().unwrap(),
+            *self.backend.app.judge_status.lock_or_recover(),
             JudgeStatus::Loading
         );
         let waiting_for_user = self
@@ -2096,8 +2096,7 @@ impl Render for ChatWindow {
                                             .backend
                                             .app
                                             .settings
-                                            .lock()
-                                            .unwrap()
+                                            .lock_or_recover()
                                             .include_image_paths;
                                         strip.child(
                                             h_flex()

@@ -996,6 +996,47 @@ mod tests {
         let after = status(&dir).await;
         assert_eq!(after.dirty_count(), 0);
 
+        // Modify tracked file and add an untracked file, then check working_tree_diff.
+        std::fs::write(dir.join("hello.txt"), "hello world\n").unwrap();
+        std::fs::write(dir.join("extra.txt"), "line1\nline2\n").unwrap();
+        let report = working_tree_diff(&dir).await.unwrap();
+        assert_eq!(report.files.len(), 2);
+        assert!(report.files.iter().any(|f| f.path == "hello.txt" && f.added == 1 && f.removed == 1));
+        assert!(report.files.iter().any(|f| f.path == "extra.txt" && f.added == 2 && f.removed == 0));
+
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parses_multi_file_unified_diff_add_modify_delete() {
+        let patch = "\
+diff --git a/src/lib.rs b/src/lib.rs
+index 111..222 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -1,2 +1,3 @@
+ fn a() {}
+-fn old() {}
++fn new() {}
++fn extra() {}
+diff --git a/old.txt b/old.txt
+deleted file mode 100644
+--- a/old.txt
++++ /dev/null
+@@ -1 +0,0 @@
+-bye
+diff --git a/new.txt b/new.txt
+new file mode 100644
+--- /dev/null
++++ b/new.txt
+@@ -0,0 +1 @@
++hi
+";
+        let report = parse_unified_diff(patch);
+        assert_eq!(report.files.len(), 3);
+        assert_eq!((report.files[0].path.as_str(), report.files[0].added, report.files[0].removed), ("src/lib.rs", 2, 1));
+        assert_eq!((report.files[1].path.as_str(), report.files[1].added, report.files[1].removed), ("old.txt", 0, 1));
+        assert_eq!((report.files[2].path.as_str(), report.files[2].added, report.files[2].removed), ("new.txt", 1, 0));
+        assert_eq!((report.total_added, report.total_removed), (3, 2));
     }
 }

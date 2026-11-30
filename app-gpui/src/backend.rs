@@ -1,7 +1,19 @@
 //! GPUI host around the shared `superviser-backend` runtime and a Tokio executor.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::sync::atomic::{AtomicBool, Ordering};
+
+/// Extension trait to acquire a mutex on the UI thread without panicking if a background
+/// worker thread ever poisoned it.
+pub(crate) trait MutexExt<T> {
+    fn lock_or_recover(&self) -> MutexGuard<'_, T>;
+}
+
+impl<T> MutexExt<T> for Mutex<T> {
+    fn lock_or_recover(&self) -> MutexGuard<'_, T> {
+        self.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
 
 use anyhow::Result;
 use superviser_backend::App;

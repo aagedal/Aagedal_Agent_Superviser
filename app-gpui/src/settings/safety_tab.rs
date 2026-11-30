@@ -1,0 +1,501 @@
+//! Settings → Safety tab (decision judge, image attachment paths, filterable guard call feed).
+
+use super::*;
+
+impl SettingsWindow {
+    pub(super) fn render_safety_tab(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let is_dark = cx.theme().mode == ThemeMode::Dark;
+        let p = palette(is_dark);
+        let mode = self.backend.app.mode();
+        let events: Vec<_> = self
+            .backend
+            .app
+            .events
+            .lock_or_recover()
+            .iter()
+            .cloned()
+            .collect();
+        let (judge_on, judge_fail_closed, include_image_paths) = {
+            let s = self.backend.app.settings.lock_or_recover();
+            (s.judge, s.judge_fail_closed, s.include_image_paths)
+        };
+        let judge_model = self.backend.app.catalog.judge.clone();
+        let judge_installed = self.backend.app.judge_installed().is_some();
+        let judge_fits = self.backend.app.judge_fits();
+        let judge_downloading = self.downloads.contains_key(JUDGE_DOWNLOAD);
+        let judge_status = self.backend.app.judge_status.lock_or_recover().clone();
+        let judge_mem = judge_model
+            .as_ref()
+            .map_or(0, |j| j.judge_required());
+        let (judge_status_label, judge_status_color) = match &judge_status {
+            JudgeStatus::Idle => (
+                if judge_on {
+                    "Idle (starts when a chat model loads)".to_string()
+                } else {
+                    "Off".to_string()
+                },
+                p.muted,
+            ),
+            JudgeStatus::Loading => ("Loading d3-mini…".into(), p.accent),
+            JudgeStatus::Running => ("Running".into(), p.good),
+            JudgeStatus::Failed { error } => (format!("Failed: {error}"), p.bad),
+        };
+
+        v_flex()
+            .gap_3()
+            .child(
+                div()
+                    .text_lg()
+                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                    .child("Safety"),
+            )
+            .child(div().text_sm().text_color(p.muted).child(
+                "The guard checks every tool call the model makes before the agent runs it. High-risk calls are blocked immediately; suspicious (WARN) calls can optionally be reviewed by the local d3-mini decision judge.",
+            ))
+            .child(
+                v_flex()
+                    .p_3()
+                    .gap_2()
+                    .rounded(px(10.0))
+                    .bg(p.panel)
+                    .border_1()
+                    .border_color(p.line)
+                    .child(
+                        h_flex()
+                            .justify_between()
+                            .items_center()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                    .child("Decision judge (d3-mini)"),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(judge_status_color)
+                                    .child(judge_status_label),
+                            ),
+                    )
+                    .child(div().text_xs().text_color(p.muted).child(if judge_fits {
+                        format!(
+                            "Uses about {} of memory beside your chat model when running.",
+                            gib(judge_mem)
+                        )
+                    } else {
+                        "This Mac does not have enough memory to run the judge beside a chat model."
+                            .into()
+                    }))
+                    .when(judge_fits && !judge_installed, |card| {
+                        let dl_size = judge_model
+                            .as_ref()
+                            .map_or(0, |m| m.quant.size);
+                        card.child(
+                            h_flex().gap_2().child(
+                                Button::new("dl-judge")
+                                    .primary()
+                                    .small()
+                                    .disabled(judge_downloading)
+                                    .label(if judge_downloading {
+                                        "Downloading safety check model…"
+                                    } else {
+                                        "Download safety check model"
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        if let Err(e) = this.backend.start_download_judge() {
+                                            this.set_notice(e, true, cx);
+                                        } else {
+                                            cx.notify();
+                                        }
+                                    })),
+                            )
+                            .child(div().text_xs().text_color(p.muted).child(gib(dl_size))),
+                        )
+                    })
+                    .child(
+                        Checkbox::new("judge-enabled")
+                            .checked(judge_on)
+                            .disabled(!judge_fits || !judge_installed)
+                            .label("Check WARN calls with the decision judge")
+                            .on_click(cx.listener(move |this, checked, _, cx| {
+                                let enable = *checked;
+                                let (tx, rx) = tokio::sync::oneshot::channel();
+                                let app = this.backend.app.clone();
+                                this.backend.tokio.spawn(async move {
+                                    let res = app
+                                        .set_judge(enable, judge_fail_closed)
+                                        .await
+                                        .map_err(|e| format!("{e:#}"));
+                                    let _ = tx.send(res);
+                                });
+                                cx.spawn(async move |this, cx| {
+                                    if let Ok(Err(e)) = rx.await {
+                                        let _ = this.update(cx, |this, cx| {
+                                            this.set_notice(e, true, cx);
+                                        });
+                                    }
+                                })
+                                .detach();
+                            })),
+                    )
+                    .child(
+                        Checkbox::new("judge-fail-closed")
+                            .checked(judge_fail_closed)
+                            .disabled(!judge_on)
+                            .label("Block the call if the judge doesn't answer within 30 seconds")
+                            .on_click(cx.listener(move |this, checked, _, cx| {
+                                let fc = *checked;
+                                let (tx, rx) = tokio::sync::oneshot::channel();
+                                let app = this.backend.app.clone();
+                                this.backend.tokio.spawn(async move {
+                                    let res = app
+                                        .set_judge(judge_on, fc)
+                                        .await
+                                        .map_err(|e| format!("{e:#}"));
+                                    let _ = tx.send(res);
+                                });
+                                cx.spawn(async move |this, cx| {
+                                    if let Ok(Err(e)) = rx.await {
+                                        let _ = this.update(cx, |this, cx| {
+                                            this.set_notice(e, true, cx);
+                                        });
+                                    }
+                                })
+                                .detach();
+                            })),
+                    ),
+            )
+            .when(mode == AppMode::Chat, |col| {
+                col.child(
+                    v_flex()
+                        .p_3()
+                        .gap_2()
+                        .rounded(px(10.0))
+                        .bg(p.panel)
+                        .border_1()
+                        .border_color(p.line)
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                .child("Image attachments"),
+                        )
+                        .child(
+                            Checkbox::new("include-image-paths")
+                                .checked(include_image_paths)
+                                .label("Share local file paths for dragged & dropped images")
+                                .on_click(cx.listener(|this, checked, _, cx| {
+                                    if let Err(e) =
+                                        this.backend.app.set_include_image_paths(*checked)
+                                    {
+                                        this.set_notice(format!("{e:#}"), true, cx);
+                                    } else {
+                                        cx.notify();
+                                    }
+                                })),
+                        )
+                        .child(div().text_xs().text_color(p.muted).child(
+                            "Includes the file path alongside dragged-and-dropped images so the agent can inspect metadata (EXIF, dimensions) or run local image tools inside the sandbox. Turn off to send only image pixels.",
+                        )),
+                )
+            })
+            .child({
+                let total_count = events.len();
+                let blocked_count = events
+                    .iter()
+                    .filter(|e| matches!(e.verdict, Verdict::Blocked | Verdict::Flagged))
+                    .count();
+                let warn_count = events
+                    .iter()
+                    .filter(|e| matches!(e.verdict, Verdict::Suspicious))
+                    .count();
+                let pass_count = events
+                    .iter()
+                    .filter(|e| matches!(e.verdict, Verdict::Passed))
+                    .count();
+                let query = self
+                    .safety_search_input
+                    .read(cx)
+                    .value()
+                    .trim()
+                    .to_ascii_lowercase();
+                let filtered: Vec<_> = events
+                    .iter()
+                    .filter(|ev| self.safety_verdict_filter.matches(ev.verdict))
+                    .filter(|ev| {
+                        query.is_empty()
+                            || ev.tool.to_ascii_lowercase().contains(&query)
+                            || ev.summary.to_ascii_lowercase().contains(&query)
+                            || ev
+                                .reason
+                                .as_deref()
+                                .is_some_and(|r| r.to_ascii_lowercase().contains(&query))
+                            || ev
+                                .project
+                                .as_deref()
+                                .is_some_and(|pr| pr.to_ascii_lowercase().contains(&query))
+                            || ev.model.to_ascii_lowercase().contains(&query)
+                    })
+                    .cloned()
+                    .collect();
+                let filter_pill = |id: &'static str,
+                                   label: String,
+                                   target: SafetyFilter,
+                                   active: bool,
+                                   cx: &mut Context<Self>| {
+                    Button::new(id)
+                        .xsmall()
+                        .when(active, |b| b.primary())
+                        .when(!active, |b| b.ghost())
+                        .label(label)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.safety_verdict_filter = target;
+                            cx.notify();
+                        }))
+                };
+                v_flex()
+                    .gap_2()
+                    .child(
+                        h_flex()
+                            .justify_between()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                    .child(format!("Recent tool calls ({total_count})")),
+                            )
+                            .child(
+                                h_flex()
+                                    .gap_1p5()
+                                    .items_center()
+                                    .when(total_count > 0, |row| {
+                                        row.child(
+                                            Button::new("clear-guard-feed")
+                                                .ghost()
+                                                .xsmall()
+                                                .label("Clear feed")
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.expanded_guard_call = None;
+                                                    this.backend.app.clear_events();
+                                                    cx.notify();
+                                                })),
+                                        )
+                                    })
+                                    .child(
+                                        Button::new("open-logs-folder")
+                                            .ghost()
+                                            .xsmall()
+                                            .icon(IconName::FolderOpen)
+                                            .label("Logs")
+                                            .on_click(|_, _, cx| {
+                                                open_logs_folder(cx);
+                                            }),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .flex_wrap()
+                            .child(
+                                h_flex()
+                                    .gap_1()
+                                    .child(filter_pill(
+                                        "safety-filter-all",
+                                        format!("All ({total_count})"),
+                                        SafetyFilter::All,
+                                        self.safety_verdict_filter == SafetyFilter::All,
+                                        cx,
+                                    ))
+                                    .child(filter_pill(
+                                        "safety-filter-blocked",
+                                        format!("Blocked ({blocked_count})"),
+                                        SafetyFilter::Blocked,
+                                        self.safety_verdict_filter == SafetyFilter::Blocked,
+                                        cx,
+                                    ))
+                                    .child(filter_pill(
+                                        "safety-filter-warn",
+                                        format!("Warn ({warn_count})"),
+                                        SafetyFilter::Warn,
+                                        self.safety_verdict_filter == SafetyFilter::Warn,
+                                        cx,
+                                    ))
+                                    .child(filter_pill(
+                                        "safety-filter-pass",
+                                        format!("Pass ({pass_count})"),
+                                        SafetyFilter::Passed,
+                                        self.safety_verdict_filter == SafetyFilter::Passed,
+                                        cx,
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(180.0))
+                                    .child(Input::new(&self.safety_search_input).small()),
+                            ),
+                    )
+                    .when(filtered.is_empty(), |box_| {
+                        box_.child(
+                            div()
+                                .text_sm()
+                                .text_color(p.muted)
+                                .child(if total_count == 0 {
+                                    match mode {
+                                        AppMode::Chat => {
+                                            "No tool calls recorded yet. Calls made by the chat agent appear here live."
+                                        }
+                                        AppMode::Server => {
+                                            "No tool calls recorded yet. Calls made by external harnesses through the local API appear here live."
+                                        }
+                                    }
+                                } else {
+                                    "No tool calls match the current filter."
+                                }),
+                        )
+                    })
+                    .children(filtered.iter().take(100).enumerate().map(|(i, ev)| {
+                        let (label, color) = match ev.verdict {
+                            Verdict::Passed => ("PASS", p.good),
+                            Verdict::Suspicious => ("WARN", p.warn),
+                            Verdict::Flagged => ("FLAG", p.warn),
+                            Verdict::Blocked => ("BLOCK", p.bad),
+                        };
+                        let key = (ev.journal_id, ev.time.to_bits());
+                        let is_open = self.expanded_guard_call == Some(key);
+                        let ts = format_event_time(ev.time);
+                        let judge_note = ev.judge.as_ref().map(|j| format!("Judge: {j}"));
+                        v_flex()
+                            .id(("call-row", i))
+                            .cursor_pointer()
+                            .py_2()
+                            .px_1()
+                            .gap_1()
+                            .rounded(px(6.0))
+                            .border_b_1()
+                            .border_color(p.line)
+                            .hover(|s| s.bg(p.chip.opacity(0.45)))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if this.expanded_guard_call == Some(key) {
+                                    this.expanded_guard_call = None;
+                                } else {
+                                    this.expanded_guard_call = Some(key);
+                                }
+                                cx.notify();
+                            }))
+                            .child(
+                                h_flex()
+                                    .gap_2p5()
+                                    .items_start()
+                                    .child(
+                                        div()
+                                            .w(px(48.0))
+                                            .flex_shrink_0()
+                                            .text_xs()
+                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                            .text_color(color)
+                                            .child(label),
+                                    )
+                                    .child(
+                                        v_flex()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .gap_0p5()
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .child(format!("{}: {}", ev.tool, ev.summary)),
+                                            )
+                                            .when_some(ev.reason.clone(), |col, reason| {
+                                                col.child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(p.muted)
+                                                        .child(reason),
+                                                )
+                                            }),
+                                    )
+                                    .child(
+                                        h_flex()
+                                            .flex_shrink_0()
+                                            .gap_1p5()
+                                            .items_center()
+                                            .when_some(ev.project.clone(), |r, proj| {
+                                                r.child(
+                                                    div()
+                                                        .px_1p5()
+                                                        .py(px(1.0))
+                                                        .rounded(px(4.0))
+                                                        .bg(p.chip)
+                                                        .text_size(px(10.0))
+                                                        .text_color(p.muted)
+                                                        .child(proj),
+                                                )
+                                            })
+                                            .child(
+                                                div()
+                                                    .text_size(px(10.0))
+                                                    .font_family("Menlo")
+                                                    .text_color(p.muted)
+                                                    .child(ts),
+                                            ),
+                                    ),
+                            )
+                            .when(is_open, |card| {
+                                card.child(
+                                    v_flex()
+                                        .ml(px(56.0))
+                                        .mt_1()
+                                        .p_2()
+                                        .gap_1()
+                                        .rounded(px(6.0))
+                                        .bg(p.panel)
+                                        .border_1()
+                                        .border_color(p.line)
+                                        .text_xs()
+                                        .text_color(p.muted)
+                                        .when(!ev.model.is_empty(), |c| {
+                                            c.child(format!("Model: {}", ev.model))
+                                        })
+                                        .when(!ev.signals.is_empty(), |c| {
+                                            c.child(format!("Signals: {}", ev.signals.join(", ")))
+                                        })
+                                        .when_some(judge_note, |c, note| c.child(note))
+                                        .when_some(ev.journal_id, |c, jid| {
+                                            c.child(format!(
+                                                "Journal entry #{jid} (guard/calls.jsonl)"
+                                            ))
+                                        }),
+                                )
+                            })
+                    }))
+                    .when(filtered.len() > 100, |col| {
+                        col.child(
+                            div()
+                                .pt_2()
+                                .text_xs()
+                                .text_color(p.muted)
+                                .child(format!(
+                                    "Showing the 100 most recent of {} matching tool calls.",
+                                    filtered.len()
+                                )),
+                        )
+                    })
+                    .child(
+                        div()
+                            .pt_3()
+                            .text_xs()
+                            .text_color(p.muted)
+                            .child(format!(
+                                "Agent Superviser v{}",
+                                env!("CARGO_PKG_VERSION")
+                            )),
+                    )
+            })
+    }
+
+}

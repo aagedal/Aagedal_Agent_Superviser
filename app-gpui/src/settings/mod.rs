@@ -1,0 +1,1607 @@
+//! Settings & Server window wired end-to-end to `superviser-backend`:
+//! - Mode switcher in header (`Chat` | `Server`)
+//! - Chat mode tabs: Models, Projects, Safety
+//! - Server mode tabs: Models, Connect, Safety (with live server & guard status strip)
+//! - Global active download progress bar with ETA and Cancel
+//! - Models tab: Suggested picks, full catalog + HF search (Check fit + Download), On this Mac
+//!   (Load / Unload / Room-check / Delete / Other apps rescan / Saved conversations), HF token
+//! - Projects tab (Chat mode): New project, Chat, inline Project editor (isolation,
+//!   related folders, internet, allowed hosts, tool groups, approvals, blocked programs, MCP off), Delete
+//! - Safety tab: real d3-mini judge download & toggle (with fail-closed), image attachment paths (Chat mode),
+//!   and live guard call feed
+//! - Connect tab (Server mode): guard URL/model/API key + Regenerate, external harness setup guides
+
+use std::collections::{HashMap, HashSet};
+mod connect_tab;
+mod models_tab;
+mod projects_tab;
+mod safety_tab;
+
+use std::sync::Arc;
+use std::time::Instant;
+
+use gpui_kit::assets::IconName;
+use gpui_kit::component::Icon;
+use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::checkbox::Checkbox;
+use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::popover::Popover;
+use gpui_kit::component::scroll::ScrollableElement;
+use gpui_kit::component::tab::{Tab, TabBar};
+use gpui_kit::component::tag::Tag;
+use gpui_kit::component::theme::{ActiveTheme, ThemeMode};
+use gpui_kit::component::{Disableable, Sizable, h_flex, v_flex};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::{
+    Anchor, App, AppContext, ClipboardItem, Context, Entity, FocusHandle, Focusable,
+    InteractiveElement, IntoElement, KeyDownEvent, ParentElement, Render, ScrollHandle,
+    StatefulInteractiveElement, Styled, Subscription, Window, div, px,
+};
+use superviser_backend::files;
+use superviser_backend::{AppEvent, AppMode, DownloadEvent, JUDGE_DOWNLOAD, JudgeStatus, LoadState};
+use superviser_core::catalog::{Catalog, CatalogModel, Fit, ModelFormat, Role};
+use superviser_core::connect::{self, AutoSetupHarness};
+use superviser_core::hub::{SearchFormat, SearchHit};
+use superviser_core::installed::{self, Source};
+use superviser_core::mlx::{self, MlxRuntimeStatus};
+use superviser_core::project::{Approvals, Folder, Project, SUGGESTED_PROGRAMS, TOOL_GROUPS};
+use superviser_core::sandbox::{self, Isolation, Network};
+use superviser_core::{opencode, runtime, secrets};
+use superviser_guard::Verdict;
+
+use crate::backend::{Backend, MutexExt};
+use crate::setup::format_eta;
+use crate::theme::{gib, palette, whole_gib};
+use crate::windows::{
+    choose_folder, choose_project_folder, close_settings_overlay, open_chat, open_logs_folder,
+    open_setup,
+};
+use crate::{
+    Dismiss, FocusSearch, NextTab, PrevTab, SelectTab1, SelectTab2, SelectTab3,
+    ToggleShortcutsHelp,
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettingsTab {
+    Models,
+    Projects,
+    Safety,
+    Connect,
+}
+
+impl SettingsTab {
+    pub fn for_mode(mode: AppMode) -> &'static [Self] {
+        match mode {
+            AppMode::Chat => &[Self::Models, Self::Projects, Self::Safety],
+            AppMode::Server => &[Self::Models, Self::Connect, Self::Safety],
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Models => "Models",
+            Self::Projects => "Projects",
+            Self::Safety => "Safety",
+            Self::Connect => "Connect",
+        }
+    }
+
+    pub fn coerce_for_mode(self, mode: AppMode) -> Self {
+        let tabs = Self::for_mode(mode);
+        if tabs.contains(&self) {
+            self
+        } else {
+            match (mode, self) {
+                (AppMode::Server, Self::Projects) => Self::Connect,
+                _ => Self::Models,
+            }
+        }
+    }
+}
+
+struct PendingLoad {
+    model_id: String,
+    model_name: String,
+    unload_ids: Vec<String>,
+    unload_names: Vec<String>,
+}
+
+struct ProjectEditor {
+    project: Project,
+    name_input: Entity<InputState>,
+    hosts_input: Entity<InputState>,
+    programs_input: Entity<InputState>,
+    /// Cached per-project isolation probe (computed off the UI thread).
+    isolation_choices: Vec<sandbox::Choice>,
+    /// Cached OpenCode MCP server names (read off the UI thread).
+    mcp_servers: Vec<String>,
+    _subs: Vec<Subscription>,
+}
+
+/// Cached Connect-tab environment & keychain state so `render()` never spawns
+/// subprocesses or hits macOS Keychain on every frame.
+#[derive(Clone)]
+struct ConnectInfo {
+    llama_ver: String,
+    api_key: String,
+    hf_token_set: bool,
+    harnesses: Vec<(sandbox::ExternalHarness, bool)>,
+    configured_harnesses: HashSet<AutoSetupHarness>,
+}
+
+impl Default for ConnectInfo {
+    fn default() -> Self {
+        Self {
+            llama_ver: "Checking llama-server…".into(),
+            api_key: "(loading…)".into(),
+            hf_token_set: false,
+            harnesses: sandbox::ExternalHarness::ALL
+                .iter()
+                .map(|&h| (h, h == sandbox::ExternalHarness::Shell))
+                .collect(),
+            configured_harnesses: HashSet::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SafetyFilter {
+    All,
+    Blocked,
+    Warn,
+    Passed,
+}
+
+impl SafetyFilter {
+    fn matches(self, v: Verdict) -> bool {
+        match self {
+            Self::All => true,
+            Self::Blocked => matches!(v, Verdict::Blocked | Verdict::Flagged),
+            Self::Warn => matches!(v, Verdict::Suspicious),
+            Self::Passed => matches!(v, Verdict::Passed),
+        }
+    }
+}
+
+fn format_event_time(epoch_secs: f64) -> String {
+    let secs = epoch_secs.max(0.0) as u64;
+    let h = (secs / 3600) % 24;
+    let m = (secs / 60) % 60;
+    let s = secs % 60;
+    format!("{h:02}:{m:02}:{s:02} UTC")
+}
+
+pub struct SettingsWindow {
+    backend: Arc<Backend>,
+    focus_handle: FocusHandle,
+    scroll_handle: ScrollHandle,
+    active_tab: SettingsTab,
+    model_filter: usize, // 0 = Suggested, 1 = On this Mac
+    search_input: Entity<InputState>,
+    hf_token_input: Entity<InputState>,
+    safety_search_input: Entity<InputState>,
+    safety_verdict_filter: SafetyFilter,
+    expanded_guard_call: Option<(Option<u64>, u64)>,
+    searching: bool,
+    search_format: SearchFormat,
+    search_results: Vec<SearchHit>,
+    search_error: Option<String>,
+    installing_mlx: bool,
+    mlx_status: MlxRuntimeStatus,
+    conv_summary: superviser_core::conversations::Summary,
+    last_progress_notify: Instant,
+    checking_hf: HashSet<String>,
+    checked_hf: HashMap<String, Result<(CatalogModel, Option<Fit>), String>>,
+    downloads: HashMap<String, (DownloadEvent, Instant)>,
+    pending_load: Option<PendingLoad>,
+    confirm_delete_model: Option<String>,
+    confirm_delete_project: Option<String>,
+    confirm_clear_convs: bool,
+    confirm_regen_key: bool,
+    editing_project: Option<ProjectEditor>,
+    connect_info: ConnectInfo,
+    connect_project: Option<String>,
+    expanded_guide: Option<&'static str>,
+    setting_up_harness: Option<AutoSetupHarness>,
+    notice: Option<(String, bool)>, // (message, is_error)
+    rescanning: bool,
+    reveal_key: bool,
+    copied_field: Option<&'static str>,
+    show_all_models: bool,
+    show_shortcuts_help: bool,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl Focusable for SettingsWindow {
+    fn focus_handle(&self, _cx: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl SettingsWindow {
+    pub fn new(
+        backend: Arc<Backend>,
+        initial_tab: SettingsTab,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let focus_handle = cx.focus_handle();
+        focus_handle.focus(window, cx);
+        let search_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("e.g. unsloth coder"));
+        let hf_token_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("hf_… (stored in macOS Keychain)")
+                .masked(true)
+        });
+        let safety_search_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("Filter by tool, command, reason, or project…")
+        });
+
+        let sub = cx.subscribe_in(
+            &search_input,
+            window,
+            |this, _, event: &InputEvent, _window, cx| {
+                if let InputEvent::PressEnter { .. } = event {
+                    this.run_hf_search(cx);
+                }
+            },
+        );
+        let hf_sub = cx.subscribe_in(
+            &hf_token_input,
+            window,
+            |this, _, event: &InputEvent, window, cx| {
+                if let InputEvent::PressEnter { .. } = event {
+                    this.save_hf_token(window, cx);
+                }
+            },
+        );
+        let safety_sub = cx.subscribe_in(
+            &safety_search_input,
+            window,
+            |_this, _, event: &InputEvent, _window, cx| {
+                if matches!(event, InputEvent::Change) {
+                    cx.notify();
+                }
+            },
+        );
+
+        let mut downloads = HashMap::new();
+        for dl in backend.app.active_downloads() {
+            downloads.insert(dl.id.clone(), (dl, Instant::now()));
+        }
+
+        // Live updates from shared backend EventBus.
+        let mut rx = backend.app.bus.subscribe();
+        cx.spawn(async move |this, cx| {
+            while let Some(event) = rx.recv().await {
+                let _ = this.update(cx, |this, cx| match event {
+                    AppEvent::Download(dl) => {
+                        let terminal = dl.finished || dl.error.is_some();
+                        if terminal {
+                            this.downloads.remove(&dl.id);
+                            if let Some(err) = dl.error {
+                                this.notice = Some((format!("{}: {err}", dl.name), true));
+                            } else {
+                                this.notice = Some((format!("Downloaded {}.", dl.name), false));
+                            }
+                            this.last_progress_notify = Instant::now();
+                            cx.notify();
+                        } else {
+                            let started = this
+                                .downloads
+                                .get(&dl.id)
+                                .map(|(_, t)| *t)
+                                .unwrap_or_else(Instant::now);
+                            this.downloads.insert(dl.id.clone(), (dl, started));
+                            if this.last_progress_notify.elapsed().as_millis() >= 100 {
+                                this.last_progress_notify = Instant::now();
+                                cx.notify();
+                            }
+                        }
+                    }
+                    AppEvent::LoadProgress { .. } => {
+                        if this.last_progress_notify.elapsed().as_millis() >= 100 {
+                            this.last_progress_notify = Instant::now();
+                            cx.notify();
+                        }
+                    }
+                    AppEvent::Mode(mode) => {
+                        this.on_mode_changed(mode, cx);
+                    }
+                    AppEvent::Status(_) | AppEvent::Discovery => {
+                        this.refresh_local_storage_info(cx);
+                        cx.notify();
+                    }
+                    AppEvent::GuardCall(_)
+                    | AppEvent::Projects
+                    | AppEvent::Judge
+                    | AppEvent::Reasoning => {
+                        cx.notify();
+                    }
+                    AppEvent::Acp(_) | AppEvent::Chat(_) | AppEvent::Subagent(_) => {}
+                });
+            }
+        })
+        .detach();
+
+        let mode = backend.app.mode();
+        let mut this = Self {
+            backend,
+            focus_handle,
+            scroll_handle: ScrollHandle::new(),
+            active_tab: initial_tab.coerce_for_mode(mode),
+            model_filter: 0,
+            search_input,
+            hf_token_input,
+            safety_search_input,
+            safety_verdict_filter: SafetyFilter::All,
+            expanded_guard_call: None,
+            searching: false,
+            search_format: SearchFormat::All,
+            search_results: Vec::new(),
+            search_error: None,
+            installing_mlx: false,
+            mlx_status: if mlx::is_supported_platform() {
+                MlxRuntimeStatus::NotInstalled { has_uv: false, has_python: false }
+            } else {
+                MlxRuntimeStatus::UnsupportedPlatform
+            },
+            conv_summary: superviser_core::conversations::Summary { count: 0, bytes: 0, limit: 0 },
+            last_progress_notify: Instant::now(),
+            checking_hf: HashSet::new(),
+            checked_hf: HashMap::new(),
+            downloads,
+            pending_load: None,
+            confirm_delete_model: None,
+            confirm_delete_project: None,
+            confirm_clear_convs: false,
+            confirm_regen_key: false,
+            editing_project: None,
+            connect_info: ConnectInfo::default(),
+            connect_project: None,
+            expanded_guide: None,
+            setting_up_harness: None,
+            notice: None,
+            rescanning: false,
+            reveal_key: false,
+            copied_field: None,
+            show_all_models: false,
+            show_shortcuts_help: false,
+            _subscriptions: vec![sub, hf_sub, safety_sub],
+        };
+        this.refresh_connect_info(cx);
+        this.refresh_local_storage_info(cx);
+        this
+    }
+
+    fn refresh_local_storage_info(&mut self, cx: &mut Context<Self>) {
+        let app = self.backend.app.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.backend.tokio.spawn(async move {
+            let res = tokio::task::spawn_blocking(move || {
+                (app.mlx_runtime_status(), app.conversations.summary())
+            })
+            .await;
+            if let Ok(pair) = res {
+                let _ = tx.send(pair);
+            }
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok((mlx_status, conv_summary)) = rx.await {
+                let _ = this.update(cx, |this, cx| {
+                    this.mlx_status = mlx_status;
+                    this.conv_summary = conv_summary;
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn refresh_connect_info(&mut self, cx: &mut Context<Self>) {
+        let paths = self.backend.app.paths.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.backend.tokio.spawn(async move {
+            let info = tokio::task::spawn_blocking(move || ConnectInfo {
+                llama_ver: runtime::find_llama_server()
+                    .map(|path| format!("llama-server found at {}", path.display()))
+                    .unwrap_or_else(|| "llama-server not found on PATH.".into()),
+                api_key: secrets::local_api_key(&paths)
+                    .unwrap_or_else(|_| "(not generated yet)".into()),
+                hf_token_set: secrets::hf_token().is_some(),
+                harnesses: sandbox::ExternalHarness::ALL
+                    .iter()
+                    .map(|&h| (h, h.installed()))
+                    .collect(),
+                configured_harnesses: AutoSetupHarness::ALL
+                    .iter()
+                    .copied()
+                    .filter(|&h| connect::is_configured(h))
+                    .collect(),
+            })
+            .await;
+            if let Ok(info) = info {
+                let _ = tx.send(info);
+            }
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(info) = rx.await {
+                let _ = this.update(cx, |this, cx| {
+                    this.connect_info = info;
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn launch_project_harness(
+        &mut self,
+        project_id: String,
+        harness: sandbox::ExternalHarness,
+        cx: &mut Context<Self>,
+    ) {
+        let app = self.backend.app.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.backend.tokio.spawn(async move {
+            let res = tokio::task::spawn_blocking(move || {
+                app.open_project_with(&project_id, harness)
+                    .map(|_| harness.label())
+                    .map_err(|e| format!("{e:#}"))
+            })
+            .await
+            .unwrap_or_else(|e| Err(format!("launch task failed: {e}")));
+            let _ = tx.send(res);
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(res) = rx.await {
+                let _ = this.update(cx, |this, cx| match res {
+                    Ok(label) => {
+                        this.set_notice(format!("Opened {label} in a sandboxed Terminal window."), false, cx);
+                    }
+                    Err(e) => {
+                        this.set_notice(e, true, cx);
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn auto_setup_harness(&mut self, harness: AutoSetupHarness, cx: &mut Context<Self>) {
+        if self.setting_up_harness.is_some() {
+            return;
+        }
+        self.setting_up_harness = Some(harness);
+        self.notice = None;
+        cx.notify();
+
+        let app = self.backend.app.clone();
+        let project_id = self.connect_project.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.backend.tokio.spawn(async move {
+            let res = tokio::task::spawn_blocking(move || {
+                app.auto_setup_harness(harness, project_id.as_deref())
+                    .map(|r| r.summary)
+                    .map_err(|e| format!("{e:#}"))
+            })
+            .await
+            .unwrap_or_else(|e| Err(format!("auto-setup task failed: {e}")));
+            let _ = tx.send(res);
+        });
+
+        cx.spawn(async move |this, cx| {
+            if let Ok(res) = rx.await {
+                let _ = this.update(cx, |this, cx| {
+                    this.setting_up_harness = None;
+                    match res {
+                        Ok(summary) => {
+                            this.connect_info.configured_harnesses.insert(harness);
+                            this.set_notice(summary, false, cx);
+                            this.refresh_connect_info(cx);
+                        }
+                        Err(err) => {
+                            this.set_notice(err, true, cx);
+                        }
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub fn set_tab(&mut self, tab: SettingsTab, cx: &mut Context<Self>) {
+        let mode = self.backend.app.mode();
+        let next = tab.coerce_for_mode(mode);
+        let switched_to_connect = next == SettingsTab::Connect && self.active_tab != SettingsTab::Connect;
+        self.active_tab = next;
+        if switched_to_connect {
+            self.refresh_connect_info(cx);
+        }
+        cx.notify();
+    }
+
+    fn select_tab_index(&mut self, ix: usize, cx: &mut Context<Self>) {
+        let tabs = SettingsTab::for_mode(self.backend.app.mode());
+        if let Some(&tab) = tabs.get(ix) {
+            self.set_tab(tab, cx);
+        }
+    }
+
+    fn cycle_tab(&mut self, delta: isize, cx: &mut Context<Self>) {
+        let tabs = SettingsTab::for_mode(self.backend.app.mode());
+        let cur_ix = tabs
+            .iter()
+            .position(|&t| t == self.active_tab)
+            .unwrap_or(0) as isize;
+        let len = tabs.len() as isize;
+        let next_ix = ((cur_ix + delta).rem_euclid(len)) as usize;
+        self.set_tab(tabs[next_ix], cx);
+    }
+
+    pub fn on_mode_changed(&mut self, mode: AppMode, cx: &mut Context<Self>) {
+        self.active_tab = self.active_tab.coerce_for_mode(mode);
+        if mode == AppMode::Server {
+            self.editing_project = None;
+            self.confirm_delete_project = None;
+            self.refresh_connect_info(cx);
+        }
+        cx.notify();
+    }
+
+    pub fn open_project_settings(
+        &mut self,
+        project_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.backend.app.mode() != AppMode::Chat {
+            return;
+        }
+        self.active_tab = SettingsTab::Projects;
+        if let Some(proj) = self.backend.app.project(project_id) {
+            self.start_editing_project(proj, window, cx);
+        } else {
+            cx.notify();
+        }
+    }
+
+    fn save_hf_token(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let val = self.hf_token_input.read(cx).value().trim().to_string();
+        if val.is_empty() {
+            return;
+        }
+        match secrets::set_hf_token(Some(&val)) {
+            Ok(()) => {
+                self.hf_token_input.update(cx, |s, cx| {
+                    s.set_value("", window, cx);
+                });
+                self.connect_info.hf_token_set = true;
+                self.set_notice("Saved Hugging Face token to Keychain.", false, cx);
+            }
+            Err(e) => self.set_notice(format!("{e:#}"), true, cx),
+        }
+    }
+
+    fn is_text_input_focused(&self, window: &Window, cx: &App) -> bool {
+        if self.search_input.read(cx).focus_handle(cx).is_focused(window)
+            || self
+                .hf_token_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+        {
+            return true;
+        }
+        if let Some(ed) = &self.editing_project {
+            return ed.name_input.read(cx).focus_handle(cx).is_focused(window)
+                || ed.hosts_input.read(cx).focus_handle(cx).is_focused(window)
+                || ed
+                    .programs_input
+                    .read(cx)
+                    .focus_handle(cx)
+                    .is_focused(window);
+        }
+        false
+    }
+
+    fn scroll_by_pages(&self, delta_pages: f32) {
+        let bounds = self.scroll_handle.bounds();
+        let step = (bounds.size.height * 0.8).max(px(160.0)) * delta_pages;
+        let cur = self.scroll_handle.offset();
+        let max = self.scroll_handle.max_offset();
+        let next_y = (cur.y - step).clamp(-max.y, px(0.0));
+        self.scroll_handle.set_offset(gpui_kit::point(cur.x, next_y));
+    }
+
+    fn handle_capture_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let key = event.keystroke.key.as_str();
+        let mods = &event.keystroke.modifiers;
+        if (mods.platform || mods.control)
+            && (key == "s" || key == "enter")
+            && self.editing_project.is_some()
+        {
+            cx.stop_propagation();
+            self.save_editing_project(cx);
+        }
+    }
+
+    pub fn focus(&self, window: &mut Window, cx: &mut Context<Self>) {
+        self.focus_handle.focus(window, cx);
+    }
+
+    fn handle_dismiss(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.show_shortcuts_help {
+            self.show_shortcuts_help = false;
+            cx.notify();
+        } else if self.confirm_delete_model.take().is_some()
+            || self.confirm_delete_project.take().is_some()
+            || self.pending_load.take().is_some()
+            || self.editing_project.take().is_some()
+            || self.notice.take().is_some()
+        {
+            self.focus_handle.focus(window, cx);
+            cx.notify();
+        } else if self.backend.app.mode() == AppMode::Chat {
+            close_settings_overlay(cx);
+        }
+    }
+
+    fn handle_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let key = event.keystroke.key.as_str();
+        let mods = &event.keystroke.modifiers;
+        if !mods.platform && !mods.control && !mods.alt && !self.is_text_input_focused(window, cx) {
+            match key {
+                "pageup" => {
+                    self.scroll_by_pages(-1.0);
+                    cx.stop_propagation();
+                }
+                "pagedown" => {
+                    self.scroll_by_pages(1.0);
+                    cx.stop_propagation();
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn set_notice(&mut self, msg: impl Into<String>, is_error: bool, cx: &mut Context<Self>) {
+        self.notice = Some((msg.into(), is_error));
+        cx.notify();
+    }
+
+    fn run_hf_search(&mut self, cx: &mut Context<Self>) {
+        let query = self.search_input.read(cx).value().trim().to_string();
+        if query.is_empty() || self.searching {
+            return;
+        }
+        self.searching = true;
+        self.search_error = None;
+        cx.notify();
+
+        let rx = self.backend.search_hf(query, self.search_format);
+        cx.spawn(async move |this, cx| {
+            let result = rx.await.unwrap_or_else(|_| Err("search cancelled".into()));
+            let _ = this.update(cx, |this, cx| {
+                this.searching = false;
+                match result {
+                    Ok(hits) => this.search_results = hits,
+                    Err(e) => {
+                        this.search_results.clear();
+                        this.search_error = Some(e);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn install_mlx_runtime(&mut self, cx: &mut Context<Self>) {
+        if self.installing_mlx {
+            return;
+        }
+        self.installing_mlx = true;
+        self.notice = None;
+        cx.notify();
+        let rx = self.backend.install_mlx_runtime();
+        cx.spawn(async move |this, cx| {
+            let result = rx.await.unwrap_or_else(|_| Err("install cancelled".into()));
+            let _ = this.update(cx, |this, cx| {
+                this.installing_mlx = false;
+                match result {
+                    Ok(status) => {
+                        let msg = match &status {
+                            MlxRuntimeStatus::Ready { label, source, .. } => {
+                                format!("MLX runtime ready ({label} via {source}).")
+                            }
+                            _ => "MLX runtime installation finished.".into(),
+                        };
+                        this.mlx_status = status;
+                        this.set_notice(msg, false, cx);
+                    }
+                    Err(e) => {
+                        this.set_notice(format!("MLX runtime install failed: {e}"), true, cx);
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn check_hf_repo(&mut self, repo: String, cx: &mut Context<Self>) {
+        if !self.checking_hf.insert(repo.clone()) {
+            return;
+        }
+        cx.notify();
+        let rx = self.backend.check_model(repo.clone());
+        cx.spawn(async move |this, cx| {
+            let res = rx.await.unwrap_or_else(|_| Err("check cancelled".into()));
+            let _ = this.update(cx, |this, cx| {
+                this.checking_hf.remove(&repo);
+                this.checked_hf.insert(repo, res);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn start_download(&mut self, model: CatalogModel, cx: &mut Context<Self>) {
+        match self.backend.start_download_model(model) {
+            Ok(_) => {
+                self.notice = None;
+            }
+            Err(e) => {
+                self.notice = Some((e, true));
+            }
+        }
+        cx.notify();
+    }
+
+    fn request_load_model(&mut self, model_id: String, model_name: String, cx: &mut Context<Self>) {
+        match self.backend.app.room_for(&model_id) {
+            Ok(room) if room.fits => {
+                self.dispatch_load(model_id, Vec::new(), cx);
+            }
+            Ok(room) => {
+                let loaded = self.backend.app.models();
+                let unload_names: Vec<String> = room
+                    .unload
+                    .iter()
+                    .map(|id| {
+                        loaded
+                            .iter()
+                            .find(|m| &m.id == id)
+                            .map(|m| m.name.clone())
+                            .unwrap_or_else(|| id.clone())
+                    })
+                    .collect();
+                self.pending_load = Some(PendingLoad {
+                    model_id,
+                    model_name,
+                    unload_ids: room.unload,
+                    unload_names,
+                });
+                cx.notify();
+            }
+            Err(e) => {
+                self.set_notice(format!("{e:#}"), true, cx);
+            }
+        }
+    }
+
+    fn dispatch_load(
+        &mut self,
+        model_id: String,
+        unload_first: Vec<String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.pending_load = None;
+        self.notice = None;
+        let rx = self.backend.load_model(model_id, unload_first);
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            if let Ok(Err(err)) = rx.await {
+                let _ = this.update(cx, |this, cx| {
+                    this.notice = Some((err, true));
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn dispatch_unload(&mut self, model_id: Option<String>, cx: &mut Context<Self>) {
+        let rx = self.backend.unload_model(model_id);
+        cx.spawn(async move |this, cx| {
+            let _ = rx.await;
+            let _ = this.update(cx, |_, cx| cx.notify());
+        })
+        .detach();
+    }
+
+    fn trigger_rescan(&mut self, cx: &mut Context<Self>) {
+        if self.rescanning {
+            return;
+        }
+        self.rescanning = true;
+        cx.notify();
+        let app = self.backend.app.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.backend.tokio.spawn(async move {
+            let _ = tokio::task::spawn_blocking(move || app.rescan_and_notify()).await;
+            let _ = tx.send(());
+        });
+        cx.spawn(async move |this, cx| {
+            let _ = rx.await;
+            let _ = this.update(cx, |this, cx| {
+                this.rescanning = false;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn start_editing_project(
+        &mut self,
+        project: Project,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let name_val = project.name.clone();
+        let hosts_val = project.allowed_hosts.join(", ");
+        let programs_val = project.blocked_programs.join(", ");
+
+        let name_input = cx.new(|cx| {
+            let mut s = InputState::new(window, cx).placeholder("Project name");
+            s.set_value(name_val, window, cx);
+            s
+        });
+        let hosts_input = cx.new(|cx| {
+            let mut s = InputState::new(window, cx).placeholder("e.g. docs.rs, crates.io");
+            s.set_value(hosts_val, window, cx);
+            s
+        });
+        let programs_input = cx.new(|cx| {
+            let mut s = InputState::new(window, cx).placeholder("e.g. ssh, docker, sudo");
+            s.set_value(programs_val, window, cx);
+            s
+        });
+
+        let hosts_for_name = hosts_input.clone();
+        let name_sub = cx.subscribe_in(
+            &name_input,
+            window,
+            move |_this, _, event: &InputEvent, window, cx| {
+                if let InputEvent::PressEnter { .. } = event {
+                    hosts_for_name.update(cx, |s, cx| s.focus(window, cx));
+                }
+            },
+        );
+        let programs_for_hosts = programs_input.clone();
+        let hosts_sub = cx.subscribe_in(
+            &hosts_input,
+            window,
+            move |_this, _, event: &InputEvent, window, cx| {
+                if let InputEvent::PressEnter { .. } = event {
+                    programs_for_hosts.update(cx, |s, cx| s.focus(window, cx));
+                }
+            },
+        );
+        let programs_sub = cx.subscribe_in(
+            &programs_input,
+            window,
+            |this, _, event: &InputEvent, _window, cx| {
+                if let InputEvent::PressEnter { .. } = event {
+                    this.save_editing_project(cx);
+                }
+            },
+        );
+
+        name_input.update(cx, |s, cx| s.focus(window, cx));
+
+        let project_id = project.id.clone();
+        let main_dir = project.main().to_path_buf();
+        let initial_choices = vec![
+            sandbox::Choice {
+                isolation: Isolation::MacosSandbox,
+                label: "macOS sandbox",
+                unavailable: None,
+                setup: None,
+            },
+            sandbox::Choice {
+                isolation: Isolation::LinuxVm,
+                label: "Linux VM",
+                unavailable: (project.isolation != Isolation::LinuxVm)
+                    .then(|| "Checking availability…".to_string()),
+                setup: None,
+            },
+        ];
+
+        self.editing_project = Some(ProjectEditor {
+            project,
+            name_input,
+            hosts_input,
+            programs_input,
+            isolation_choices: initial_choices,
+            mcp_servers: Vec::new(),
+            _subs: vec![name_sub, hosts_sub, programs_sub],
+        });
+        self.confirm_delete_project = None;
+        cx.notify();
+
+        // Probe sandbox choices and OpenCode MCP servers off the UI thread once per edit session.
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.backend.tokio.spawn(async move {
+            let res = tokio::task::spawn_blocking(move || {
+                let choices = sandbox::choices(&main_dir);
+                let mcp_servers: Vec<String> = opencode::mcp_servers()
+                    .into_iter()
+                    .map(|s| s.name)
+                    .collect();
+                (choices, mcp_servers)
+            })
+            .await;
+            if let Ok(res) = res {
+                let _ = tx.send(res);
+            }
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok((choices, mcp_servers)) = rx.await {
+                let _ = this.update(cx, |this, cx| {
+                    if let Some(ed) = &mut this.editing_project
+                        && ed.project.id == project_id
+                    {
+                        ed.isolation_choices = choices;
+                        ed.mcp_servers = mcp_servers;
+                        cx.notify();
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn save_editing_project(&mut self, cx: &mut Context<Self>) {
+        let Some(editor) = self.editing_project.take() else {
+            return;
+        };
+        let mut project = editor.project;
+        project.name = editor.name_input.read(cx).value().trim().to_string();
+        project.allowed_hosts = split_tokens(&editor.hosts_input.read(cx).value());
+        project.blocked_programs = split_tokens(&editor.programs_input.read(cx).value());
+
+        match self.backend.app.save_project(project) {
+            Ok(saved) => {
+                self.set_notice(format!("Saved {}.", saved.name), false, cx);
+            }
+            Err(e) => {
+                self.set_notice(format!("{e:#}"), true, cx);
+            }
+        }
+    }
+
+    pub fn show_notice(&mut self, msg: String, is_error: bool, cx: &mut Context<Self>) {
+        self.set_notice(msg, is_error, cx);
+    }
+
+    fn copy_text(&mut self, field: &'static str, text: String, cx: &mut Context<Self>) {
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        self.copied_field = Some(field);
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_secs(2))
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.copied_field == Some(field) {
+                    this.copied_field = None;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn info_popover(
+        &self,
+        id: impl Into<gpui_kit::ElementId>,
+        model: &CatalogModel,
+        fit: Option<&Fit>,
+        cx: &App,
+    ) -> impl IntoElement {
+        let is_dark = cx.theme().mode == ThemeMode::Dark;
+        let p = palette(is_dark);
+        let title = model.name.clone();
+        let desc = model.description.clone();
+        let quant = format!("{}, {} download", model.quant.label, gib(model.quant.size));
+        let context = fit
+            .map(|f| format!("{}k tokens", f.context / 1024))
+            .unwrap_or_else(|| "Too large for this machine".into());
+        let mem = fit
+            .map(|f| format!("about {} while running", gib(f.required)))
+            .unwrap_or_else(|| "—".into());
+
+        let id: gpui_kit::ElementId = id.into();
+        let btn_id = gpui_kit::ElementId::Name(format!("info-btn-{id:?}").into());
+        Popover::new(id)
+            .anchor(Anchor::TopRight)
+            .trigger(Button::new(btn_id).small().label("i"))
+            .content(move |_, _, _| {
+                v_flex()
+                    .w(px(300.0))
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                            .child(title.clone()),
+                    )
+                    .when(!desc.is_empty(), |box_| {
+                        box_.child(div().text_xs().text_color(p.muted).child(desc.clone()))
+                    })
+                    .child(
+                        v_flex()
+                            .gap_1()
+                            .text_xs()
+                            .child(format!("File: {quant}"))
+                            .child(format!("Context: {context}"))
+                            .child(format!("Memory: {mem}")),
+                    )
+            })
+    }
+
+    fn render_download_bar(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        if self.downloads.is_empty() {
+            return None;
+        }
+        let is_dark = cx.theme().mode == ThemeMode::Dark;
+        let p = palette(is_dark);
+        let mut active: Vec<(DownloadEvent, Instant)> = self.downloads.values().cloned().collect();
+        active.sort_by(|a, b| a.0.name.cmp(&b.0.name));
+
+        Some(
+            v_flex()
+                .flex_shrink_0()
+                .px_5()
+                .py_2()
+                .gap_2()
+                .bg(p.panel)
+                .border_b_1()
+                .border_color(p.line)
+                .children(active.into_iter().enumerate().map(|(i, (dl, started))| {
+                    let pct = if dl.total > 0 {
+                        ((dl.done as f64 / dl.total as f64) * 100.0).clamp(0.0, 100.0)
+                    } else {
+                        0.0
+                    };
+                    let eta = format_eta(dl.done, dl.total, started);
+                    let dl_id = dl.id.clone();
+                    v_flex()
+                        .gap_1()
+                        .child(
+                            h_flex()
+                                .justify_between()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                        .child(format!(
+                                            "Downloading {} — {} / {} ({:.0}%){eta}",
+                                            dl.name,
+                                            gib(dl.done),
+                                            gib(dl.total),
+                                            pct
+                                        )),
+                                )
+                                .child(
+                                    Button::new(("cancel-dl", i))
+                                        .small()
+                                        .label("Cancel")
+                                        .on_click(cx.listener(move |this, _, _, _| {
+                                            this.backend.app.cancel_download(&dl_id);
+                                        })),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .h(px(5.0))
+                                .rounded_full()
+                                .bg(p.chip)
+                                .overflow_hidden()
+                                .child(
+                                    div()
+                                        .h_full()
+                                        .w(gpui_kit::relative((pct / 100.0) as f32))
+                                        .bg(p.accent),
+                                ),
+                        )
+                })),
+        )
+    }
+
+    fn render_loading_bar(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        let loading: Vec<(String, String, f32, String)> = self
+            .backend
+            .app
+            .models()
+            .into_iter()
+            .filter_map(|m| match m.state {
+                LoadState::Loading { progress, stage } => Some((
+                    m.id,
+                    m.name,
+                    progress.unwrap_or(0.04).clamp(0.02, 0.99),
+                    stage.unwrap_or_else(|| "Loading model…".into()),
+                )),
+                _ => None,
+            })
+            .collect();
+        if loading.is_empty() {
+            return None;
+        }
+        let is_dark = cx.theme().mode == ThemeMode::Dark;
+        let p = palette(is_dark);
+        Some(
+            v_flex()
+                .flex_shrink_0()
+                .px_5()
+                .py_2()
+                .gap_2()
+                .bg(p.panel)
+                .border_b_1()
+                .border_color(p.line)
+                .children(loading.into_iter().enumerate().map(|(i, (mid, name, frac, stage))| {
+                    v_flex()
+                        .gap_1()
+                        .child(
+                            h_flex()
+                                .justify_between()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                        .child(format!(
+                                            "Loading {name} — {stage} ({:.0}%)",
+                                            frac * 100.0
+                                        )),
+                                )
+                                .child(
+                                    Button::new(("cancel-load", i))
+                                        .small()
+                                        .label("Cancel")
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.dispatch_unload(Some(mid.clone()), cx);
+                                        })),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .h(px(5.0))
+                                .rounded_full()
+                                .bg(p.chip)
+                                .overflow_hidden()
+                                .child(
+                                    div()
+                                        .h_full()
+                                        .w(gpui_kit::relative(frac))
+                                        .bg(p.accent),
+                                ),
+                        )
+                })),
+        )
+    }
+
+    fn render_model_action(
+        &self,
+        key_prefix: &'static str,
+        idx: usize,
+        catalog_model: &CatalogModel,
+        installed: &[installed::InstalledModel],
+        loaded: &[superviser_backend::LoadedModel],
+        cx: &mut Context<Self>,
+    ) -> gpui_kit::AnyElement {
+        let catalog_id = installed::model_id(catalog_model);
+        let local_match = installed
+            .iter()
+            .find(|m| m.id == catalog_id || m.model.repo.eq_ignore_ascii_case(&catalog_model.repo));
+        let is_downloading = self.downloads.contains_key(&catalog_id);
+
+        if let Some(local) = local_match {
+            let loaded_entry = loaded.iter().find(|l| l.id == local.id);
+            let lid = local.id.clone();
+            let lname = local.model.name.clone();
+            let removable = local.source == Source::App;
+            let confirming_del = self.confirm_delete_model.as_deref() == Some(local.id.as_str());
+            match loaded_entry.map(|l| &l.state) {
+                Some(LoadState::Running { context }) => h_flex()
+                    .gap_2()
+                    .items_center()
+                    .child(Tag::success().small().child(format!("Running ({}k)", context / 1024)))
+                    .child(
+                        Button::new((key_prefix, idx))
+                            .small()
+                            .label("Unload")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.dispatch_unload(Some(lid.clone()), cx);
+                            })),
+                    )
+                    .when(removable, |row| {
+                        row.child(
+                            Button::new(gpui_kit::SharedString::from(format!("{key_prefix}-del-dis-{idx}")))
+                                .ghost()
+                                .small()
+                                .disabled(true)
+                                .icon(IconName::Trash)
+                                .tooltip("Unload the model first to delete it"),
+                        )
+                    })
+                    .into_any_element(),
+                Some(LoadState::Loading { progress, .. }) => {
+                    let label = match progress {
+                        Some(f) => format!("Loading… {:.0}%", f * 100.0),
+                        None => "Loading…".into(),
+                    };
+                    h_flex()
+                        .gap_2()
+                        .items_center()
+                        .child(Tag::secondary().small().child(label))
+                        .child(
+                            Button::new((key_prefix, idx))
+                                .small()
+                                .label("Cancel")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.dispatch_unload(Some(lid.clone()), cx);
+                                })),
+                        )
+                        .into_any_element()
+                }
+                _ if removable && confirming_del => {
+                    let lid_del = lid.clone();
+                    h_flex()
+                        .gap_1p5()
+                        .items_center()
+                        .child(
+                            Button::new(gpui_kit::SharedString::from(format!("{key_prefix}-del-yes-{idx}")))
+                                .danger()
+                                .small()
+                                .label("Delete")
+                                .tooltip(format!("Delete {lname} from disk"))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.confirm_delete_model = None;
+                                    if let Err(e) = this.backend.app.delete_model(&lid_del) {
+                                        this.set_notice(format!("{e:#}"), true, cx);
+                                    } else {
+                                        cx.notify();
+                                    }
+                                })),
+                        )
+                        .child(
+                            Button::new(gpui_kit::SharedString::from(format!("{key_prefix}-del-no-{idx}")))
+                                .small()
+                                .label("Cancel")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.confirm_delete_model = None;
+                                    cx.notify();
+                                })),
+                        )
+                        .into_any_element()
+                }
+                _ => {
+                    let lid_del = lid.clone();
+                    h_flex()
+                        .gap_1p5()
+                        .items_center()
+                        .child(
+                            Button::new((key_prefix, idx))
+                                .primary()
+                                .small()
+                                .label("Start")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.request_load_model(lid.clone(), lname.clone(), cx);
+                                })),
+                        )
+                        .when(removable, |row| {
+                            row.child(
+                                Button::new(gpui_kit::SharedString::from(format!("{key_prefix}-del-{idx}")))
+                                    .ghost()
+                                    .small()
+                                    .icon(IconName::Trash)
+                                    .tooltip("Delete downloaded model from disk")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.confirm_delete_model = Some(lid_del.clone());
+                                        cx.notify();
+                                    })),
+                            )
+                        })
+                        .into_any_element()
+                }
+            }
+        } else if is_downloading {
+            Tag::secondary()
+                .small()
+                .child("Downloading…")
+                .into_any_element()
+        } else {
+            let model_clone = catalog_model.clone();
+            Button::new((key_prefix, idx))
+                .small()
+                .label(format!("Download ({})", whole_gib(catalog_model.quant.size)))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.start_download(model_clone.clone(), cx);
+                }))
+                .into_any_element()
+        }
+    }
+
+}
+
+impl Render for SettingsWindow {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let is_dark = cx.theme().mode == ThemeMode::Dark;
+        let p = palette(is_dark);
+        let mode = self.backend.app.mode();
+        let tabs = SettingsTab::for_mode(mode);
+        let active_tab = self.active_tab.coerce_for_mode(mode);
+        let selected_ix = tabs.iter().position(|&t| t == active_tab).unwrap_or(0);
+
+        let mut tab_bar = TabBar::new("settings-tabs")
+            .underline()
+            .selected_index(selected_ix)
+            .on_click(cx.listener(|this, ix, _, cx| {
+                this.select_tab_index(*ix, cx);
+            }));
+        for tab in tabs {
+            tab_bar = tab_bar.child(Tab::new().label(tab.label()));
+        }
+
+        v_flex()
+            .size_full()
+            .bg(p.bg)
+            .text_color(p.text)
+            .track_focus(&self.focus_handle)
+            .key_context("SettingsWindow")
+            .on_action(cx.listener(|this, _: &SelectTab1, _, cx| {
+                this.select_tab_index(0, cx);
+            }))
+            .on_action(cx.listener(|this, _: &SelectTab2, _, cx| {
+                this.select_tab_index(1, cx);
+            }))
+            .on_action(cx.listener(|this, _: &SelectTab3, _, cx| {
+                this.select_tab_index(2, cx);
+            }))
+            .on_action(cx.listener(|this, _: &PrevTab, _, cx| {
+                this.cycle_tab(-1, cx);
+            }))
+            .on_action(cx.listener(|this, _: &NextTab, _, cx| {
+                this.cycle_tab(1, cx);
+            }))
+            .on_action(cx.listener(|this, _: &FocusSearch, window, cx| {
+                this.active_tab = SettingsTab::Models;
+                this.model_filter = 0;
+                this.show_all_models = true;
+                this.search_input.update(cx, |s, cx| s.focus(window, cx));
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &ToggleShortcutsHelp, _, cx| {
+                this.show_shortcuts_help = !this.show_shortcuts_help;
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &Dismiss, window, cx| {
+                this.handle_dismiss(window, cx);
+            }))
+            .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                this.handle_capture_key_down(ev, window, cx);
+            }))
+            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                this.handle_key_down(ev, window, cx);
+            }))
+            // Mode-scoped navigation tabs
+            .child(
+                h_flex()
+                    .flex_shrink_0()
+                    .px_4()
+                    .pt_2()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .bg(p.panel)
+                    .border_b_1()
+                    .border_color(p.line)
+                    .child(tab_bar)
+                    .child(
+                        h_flex()
+                            .flex_shrink_0()
+                            .gap_2()
+                            .pb_1()
+                            .items_center()
+                            .child(
+                                Button::new("nav-setup")
+                                    .ghost()
+                                    .small()
+                                    .label("Setup guide")
+                                    .on_click(|_, _, cx| open_setup(cx)),
+                            )
+                            .when(mode == AppMode::Chat, |row| {
+                                row.child(
+                                    Button::new("close-settings-overlay")
+                                        .small()
+                                        .label("Done")
+                                        .tooltip("Close settings (Esc)")
+                                        .on_click(|_, _, cx| close_settings_overlay(cx)),
+                                )
+                            }),
+                    ),
+            )
+            .when_some(self.render_download_bar(cx), |col, bar| col.child(bar))
+            .when_some(self.render_loading_bar(cx), |col, bar| col.child(bar))
+            .when_some(self.notice.clone(), |col, (msg, is_error)| {
+                let color = if is_error { p.bad } else { p.good };
+                col.child(
+                    h_flex()
+                        .flex_shrink_0()
+                        .px_5()
+                        .py_2()
+                        .gap_2()
+                        .items_center()
+                        .justify_between()
+                        .bg(color.opacity(0.14))
+                        .border_b_1()
+                        .border_color(p.line)
+                        .text_color(color)
+                        .text_xs()
+                        .child(div().flex_1().child(msg))
+                        .child(
+                            Button::new("dismiss-notice")
+                                .ghost()
+                                .small()
+                                .label("Dismiss")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.notice = None;
+                                    cx.notify();
+                                })),
+                        ),
+                )
+            })
+            .when(self.show_shortcuts_help, |col| {
+                let shortcuts_text = match mode {
+                    AppMode::Chat => {
+                        "Shortcuts: ⌘1–3 switch tabs · ⌃Tab / ⌘⇧[ ] cycle tabs · ⌘F search models · ⌘S / ⌘↵ save project · Esc dismiss · Tab / ⇧Tab move focus"
+                    }
+                    AppMode::Server => {
+                        "Shortcuts: ⌘1–3 switch tabs · ⌃Tab / ⌘⇧[ ] cycle tabs · ⌘F search models · Esc dismiss · Tab / ⇧Tab move focus"
+                    }
+                };
+                col.child(
+                    h_flex()
+                        .flex_shrink_0()
+                        .px_5()
+                        .py_2()
+                        .gap_3()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_between()
+                        .bg(p.panel)
+                        .border_b_1()
+                        .border_color(p.accent)
+                        .text_xs()
+                        .child(div().text_color(p.muted).child(shortcuts_text))
+                        .child(
+                            Button::new("close-settings-shortcuts")
+                                .ghost()
+                                .xsmall()
+                                .label("Close")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.show_shortcuts_help = false;
+                                    cx.notify();
+                                })),
+                        ),
+                )
+            })
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .child(
+                        div()
+                            .id("settings-scroll")
+                            .track_scroll(&self.scroll_handle)
+                            .size_full()
+                            .overflow_y_scrollbar()
+                            .child(v_flex().w_full().p_5().child(match active_tab {
+                                SettingsTab::Models => self.render_models_tab(cx).into_any_element(),
+                                SettingsTab::Projects => {
+                                    self.render_projects_tab(cx).into_any_element()
+                                }
+                                SettingsTab::Safety => self.render_safety_tab(cx).into_any_element(),
+                                SettingsTab::Connect => {
+                                    self.render_connect_tab(cx).into_any_element()
+                                }
+                            })),
+                    ),
+            )
+    }
+}
+
+fn split_tokens(input: &str) -> Vec<String> {
+    input
+        .split([',', '\n', ' '])
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn settings_tabs_match_active_mode() {
+        assert_eq!(
+            SettingsTab::for_mode(AppMode::Chat),
+            &[SettingsTab::Models, SettingsTab::Projects, SettingsTab::Safety]
+        );
+        assert_eq!(
+            SettingsTab::for_mode(AppMode::Server),
+            &[SettingsTab::Models, SettingsTab::Connect, SettingsTab::Safety]
+        );
+    }
+
+    #[test]
+    fn settings_tab_coercion_across_modes() {
+        assert_eq!(
+            SettingsTab::Connect.coerce_for_mode(AppMode::Chat),
+            SettingsTab::Models
+        );
+        assert_eq!(
+            SettingsTab::Projects.coerce_for_mode(AppMode::Server),
+            SettingsTab::Connect
+        );
+        assert_eq!(
+            SettingsTab::Safety.coerce_for_mode(AppMode::Chat),
+            SettingsTab::Safety
+        );
+        assert_eq!(
+            SettingsTab::Safety.coerce_for_mode(AppMode::Server),
+            SettingsTab::Safety
+        );
+    }
+
+    #[test]
+    fn safety_filter_matches_expected_verdicts() {
+        assert!(SafetyFilter::All.matches(Verdict::Passed));
+        assert!(SafetyFilter::All.matches(Verdict::Blocked));
+        assert!(SafetyFilter::Blocked.matches(Verdict::Blocked));
+        assert!(SafetyFilter::Blocked.matches(Verdict::Flagged));
+        assert!(!SafetyFilter::Blocked.matches(Verdict::Suspicious));
+        assert!(SafetyFilter::Warn.matches(Verdict::Suspicious));
+        assert!(!SafetyFilter::Warn.matches(Verdict::Passed));
+        assert!(SafetyFilter::Passed.matches(Verdict::Passed));
+        assert!(!SafetyFilter::Passed.matches(Verdict::Blocked));
+    }
+
+    #[test]
+    fn formats_utc_event_timestamps() {
+        assert_eq!(format_event_time(0.0), "00:00:00 UTC");
+        assert_eq!(format_event_time(3661.0), "01:01:01 UTC");
+        assert_eq!(format_event_time(86_399.0), "23:59:59 UTC");
+    }
+}
