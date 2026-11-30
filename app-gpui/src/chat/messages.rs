@@ -331,9 +331,106 @@ impl ChatWindow {
         let is_dark = cx.theme().mode == ThemeMode::Dark;
         let p = palette(is_dark);
         let proj = self
-            .selected_project
+            .filter_project
             .as_deref()
-            .and_then(|id| self.backend.app.project(id));
+            .or(self.selected_project.as_deref())
+            .and_then(|id| self.backend.app.project(id))
+            .or_else(|| {
+                self.selected_project
+                    .as_deref()
+                    .and_then(|id| self.backend.app.project(id))
+            });
+
+        // No chat tab open yet (startup, engine/model switch, or after closing a chat):
+        // ask the user whether to start a new chat in the current project or set up a new project.
+        if !self.draft_open && self.active_session.is_none() {
+            let has_proj = proj.is_some();
+            let has_existing_chats = !self.sessions.is_empty();
+            let title = if has_proj {
+                "Start a chat or open an existing one"
+            } else {
+                "Set up a project to get started"
+            };
+            let subtitle = match (&proj, has_existing_chats) {
+                (Some(pr), true) => format!(
+                    "Select a chat from the sidebar, start a new chat in {}, or set up a new project.",
+                    pr.name
+                ),
+                (Some(pr), false) => format!(
+                    "Start a new chat in {} or set up a new project folder.",
+                    pr.name
+                ),
+                (None, _) => {
+                    "Choose a project folder so the agent knows where it may work.".to_string()
+                }
+            };
+            return v_flex()
+                .mt(px(96.0))
+                .mx_auto()
+                .max_w(px(500.0))
+                .items_center()
+                .gap_3()
+                .child(
+                    div()
+                        .text_base()
+                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                        .child(title),
+                )
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(p.muted)
+                        .text_center()
+                        .child(subtitle),
+                )
+                .child(
+                    h_flex()
+                        .flex_wrap()
+                        .justify_center()
+                        .gap_2()
+                        .mt_2()
+                        .when_some(proj, |row, pr| {
+                            let pid = pr.id.clone();
+                            row.child(
+                                Button::new("empty-start-new-chat")
+                                    .primary()
+                                    .small()
+                                    .label(format!("New chat in {}", pr.name))
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.start_new_chat_in_project(pid.clone(), window, cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("empty-setup-new-proj")
+                                    .small()
+                                    .label("Set up a new project…")
+                                    .on_click(|_, _, cx| {
+                                        choose_project_folder(
+                                            "Choose a folder for the agent to work in",
+                                            true,
+                                            cx,
+                                        );
+                                    }),
+                            )
+                        })
+                        .when(!has_proj, |row| {
+                                row.child(
+                                    Button::new("empty-new-proj")
+                                        .primary()
+                                        .small()
+                                        .label("Set up a new project…")
+                                        .on_click(|_, _, cx| {
+                                            choose_project_folder(
+                                                "Choose a folder for the agent to work in",
+                                                true,
+                                                cx,
+                                            );
+                                        }),
+                                )
+                            },
+                        ),
+                );
+        }
 
         let title = proj
             .as_ref()
@@ -2020,7 +2117,7 @@ impl ChatWindow {
             && self.selected_project.as_deref() == Some(s.project_id.as_str());
         let focus_handle = self
             .session_focus_handles
-            .get(&s.id)
+            .get(&(s.project_id.clone(), s.id.clone()))
             .cloned()
             .unwrap_or_else(|| {
                 window
@@ -2113,11 +2210,11 @@ impl ChatWindow {
                     }
                     "up" => {
                         cx.stop_propagation();
-                        this.focus_adjacent_session_row(&sid_key, -1, window, cx);
+                        this.focus_adjacent_session_row(&pid_key, &sid_key, -1, window, cx);
                     }
                     "down" => {
                         cx.stop_propagation();
-                        this.focus_adjacent_session_row(&sid_key, 1, window, cx);
+                        this.focus_adjacent_session_row(&pid_key, &sid_key, 1, window, cx);
                     }
                     "home" => {
                         cx.stop_propagation();

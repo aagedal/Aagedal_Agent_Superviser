@@ -4,16 +4,24 @@ use super::*;
 
 impl ChatWindow {
     pub fn focus_composer(&self, window: &mut Window, cx: &mut Context<Self>) {
-        self.composer.update(cx, |s, cx| s.focus(window, cx));
+        if self.active_session.is_some() || self.draft_open {
+            self.composer.update(cx, |s, cx| s.focus(window, cx));
+        } else {
+            self.focus_handle.focus(window, cx);
+        }
     }
 
     pub(super) fn sync_session_focus_handles(&mut self, cx: &mut Context<Self>) {
-        let valid: HashSet<&str> = self.sessions.iter().map(|s| s.id.as_str()).collect();
+        let valid: HashSet<(&str, &str)> = self
+            .sessions
+            .iter()
+            .map(|s| (s.project_id.as_str(), s.id.as_str()))
+            .collect();
         self.session_focus_handles
-            .retain(|id, _| valid.contains(id.as_str()));
+            .retain(|(pid, id), _| valid.contains(&(pid.as_str(), id.as_str())));
         for s in &self.sessions {
             self.session_focus_handles
-                .entry(s.id.clone())
+                .entry((s.project_id.clone(), s.id.clone()))
                 .or_insert_with(|| cx.focus_handle());
         }
     }
@@ -106,6 +114,7 @@ impl ChatWindow {
 
     pub(super) fn focus_adjacent_session_row(
         &self,
+        current_pid: &str,
         current_id: &str,
         delta: isize,
         window: &mut Window,
@@ -115,12 +124,19 @@ impl ChatWindow {
         if visible.is_empty() {
             return;
         }
-        let Some(cur) = visible.iter().position(|s| s.id == current_id) else {
+        let Some(cur) = visible
+            .iter()
+            .position(|s| s.project_id == current_pid && s.id == current_id)
+        else {
             return;
         };
         let len = visible.len() as isize;
         let next = ((cur as isize + delta).rem_euclid(len)) as usize;
-        if let Some(fh) = self.session_focus_handles.get(&visible[next].id) {
+        let target = &visible[next];
+        if let Some(fh) = self
+            .session_focus_handles
+            .get(&(target.project_id.clone(), target.id.clone()))
+        {
             fh.focus(window, cx);
         }
     }
@@ -129,7 +145,9 @@ impl ChatWindow {
         let visible = self.visible_sessions(cx);
         let target = if first { visible.first() } else { visible.last() };
         if let Some(s) = target
-            && let Some(fh) = self.session_focus_handles.get(&s.id)
+            && let Some(fh) = self
+                .session_focus_handles
+                .get(&(s.project_id.clone(), s.id.clone()))
         {
             fh.focus(window, cx);
         }
@@ -897,7 +915,9 @@ impl ChatWindow {
         } else {
             self.show_chat(None, window, cx);
         }
+        self.draft_open = true;
         self.focus_composer(window, cx);
+        cx.notify();
     }
 
 }

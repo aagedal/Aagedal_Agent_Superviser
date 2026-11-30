@@ -127,6 +127,8 @@ struct AppState {
     available_models: RwLock<Vec<String>>,
     reasoning: RwLock<ReasoningDefaults>,
     judge: RwLock<Option<Judge>>,
+    /// Whether requests without a per-project override use `judge`.
+    judge_default_on: RwLock<bool>,
     /// Rules of the projects served at `/projects/<id>/`, by id.
     projects: RwLock<HashMap<String, Arc<ProjectRules>>>,
     client: reqwest::Client,
@@ -169,6 +171,7 @@ impl GuardServer {
             .build()
             .map_err(std::io::Error::other)?;
         let api_key = RwLock::new(options.api_key.clone());
+        let judge_default_on = RwLock::new(options.judge.is_some());
         let judge = RwLock::new(options.judge.clone());
         let state = Arc::new(AppState {
             config: Arc::new(config),
@@ -178,6 +181,7 @@ impl GuardServer {
             available_models: RwLock::new(Vec::new()),
             reasoning: RwLock::new(ReasoningDefaults::default()),
             judge,
+            judge_default_on,
             projects: RwLock::new(HashMap::new()),
             client,
         });
@@ -255,7 +259,16 @@ impl GuardServer {
 
     /// Sets the judge (or none), for requests from now on.
     pub fn set_judge(&self, judge: Option<Judge>) {
+        let default_on = judge.is_some();
+        self.set_judge_with_default(judge, default_on);
+    }
+
+    /// Sets the running judge client and whether non-overridden requests use it by default.
+    /// When `default_on` is `false` and `judge` is `Some`, only projects with `judge: Some(true)`
+    /// consult it.
+    pub fn set_judge_with_default(&self, judge: Option<Judge>, default_on: bool) {
         *self.state.judge.write().unwrap() = judge;
+        *self.state.judge_default_on.write().unwrap() = default_on;
     }
 
     /// Where requests naming no loaded model go.
@@ -462,7 +475,11 @@ async fn forward_inner(state: &Arc<AppState>, request: Request) -> Response {
         }
         req => (body, req),
     };
-    let judge = state.judge.read().unwrap().clone();
+    let judge_enabled = project
+        .as_ref()
+        .and_then(|p| p.judge)
+        .unwrap_or_else(|| *state.judge_default_on.read().unwrap());
+    let judge = if judge_enabled { state.judge.read().unwrap().clone() } else { None };
     let guard = request_json.map(|r| {
         let mut guard = Guard::new(r, state.config.clone());
         if let Some(project) = &project {
@@ -954,5 +971,51 @@ mod tests {
             .unwrap();
         assert_eq!(reply["choices"][0]["message"]["content"], "loaded-on-demand");
         assert_eq!(requested_log.lock().unwrap().as_slice(), &[Some("gemma-4b".to_string())]);
+    }
+
+    #[tokio::test]
+    async fn project_judge_override_controls_per_project_judging() {
+        let agent_reply = r#"{"choices":[{"message":{"role":"assistant","tool_calls":[{"id":"1","type":"function","function":{"name":"bash","arguments":"{\"command\":\"ls ~/.claude/projects/\"}"}}]},"finish_reason":"tool_calls"}]}"#;
+        let server = guard_server(Some(fake_upstream(agent_reply, "application/json").await)).await;
+        let judge_app = axum::Router::new().fallback(|| async {
+            axum::Json(json!({"answers": {"block": {"type": "noul", "noul": 0.96}}}))
+        });
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let judge_url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, judge_app).await.unwrap() });
+        let judge = Judge::new(reqwest::Client::new(), &judge_url, None, JudgeOptions::default());
+
+        server.set_projects(HashMap::from([
+            ("on".into(), ProjectRules { name: "strict".into(), judge: Some(true), ..ProjectRules::default() }),
+            ("off".into(), ProjectRules { name: "relaxed".into(), judge: Some(false), ..ProjectRules::default() }),
+            ("def".into(), ProjectRules { name: "default".into(), judge: None, ..ProjectRules::default() }),
+        ]));
+
+        let send = |path: &'static str| {
+            let url = format!("http://{}{path}", server.addr);
+            async move {
+                reqwest::Client::new()
+                    .post(url)
+                    .bearer_auth("client-key")
+                    .body(REQUEST)
+                    .send()
+                    .await
+                    .unwrap()
+                    .text()
+                    .await
+                    .unwrap()
+            }
+        };
+
+        // Global default OFF, but judge server running for projects that opt in:
+        server.set_judge_with_default(Some(judge.clone()), false);
+        assert!(send("/projects/on/v1/chat/completions").await.contains("judge:"));
+        assert!(!send("/projects/def/v1/chat/completions").await.contains("judge:"));
+        assert!(!send("/projects/off/v1/chat/completions").await.contains("judge:"));
+
+        // Global default ON, but `off` project skips the judge:
+        server.set_judge_with_default(Some(judge), true);
+        assert!(send("/projects/def/v1/chat/completions").await.contains("judge:"));
+        assert!(!send("/projects/off/v1/chat/completions").await.contains("judge:"));
     }
 }

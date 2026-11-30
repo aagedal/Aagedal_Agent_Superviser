@@ -211,6 +211,14 @@ impl MainWindow {
         cx.notify();
     }
 
+    pub fn open_chat_antigravity(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.settings_overlay_open = false;
+        self.chat.update(cx, |view, cx| {
+            view.use_antigravity(window, cx);
+        });
+        cx.notify();
+    }
+
     pub fn open_settings_view(
         &mut self,
         tab: Option<SettingsTab>,
@@ -225,6 +233,7 @@ impl MainWindow {
             if let Some(t) = tab {
                 view.set_tab(t, cx);
             }
+            view.refresh_antigravity_auth(cx);
             view.focus(window, cx);
         });
         cx.notify();
@@ -240,7 +249,10 @@ impl MainWindow {
             self.close_settings_overlay(window, cx);
         } else {
             self.settings_overlay_open = true;
-            self.settings.update(cx, |view, cx| view.focus(window, cx));
+            self.settings.update(cx, |view, cx| {
+                view.refresh_antigravity_auth(cx);
+                view.focus(window, cx);
+            });
             cx.notify();
         }
     }
@@ -952,18 +964,23 @@ impl Render for MainWindow {
                         body.child(
                             h_flex()
                                 .id("settings-overlay-backdrop")
+                                .occlude()
                                 .absolute()
                                 .inset_0()
                                 .p_5()
                                 .items_center()
                                 .justify_center()
                                 .bg(hsla(0.0, 0.0, 0.0, if is_dark { 0.56 } else { 0.32 }))
+                                .on_scroll(|_, _, cx| {
+                                    cx.stop_propagation();
+                                })
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.close_settings_overlay(window, cx);
                                 }))
                                 .child(
                                     v_flex()
                                         .id("settings-overlay-sheet")
+                                        .occlude()
                                         .w_full()
                                         .max_w(px(940.0))
                                         .h_full()

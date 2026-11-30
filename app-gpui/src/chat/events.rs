@@ -99,6 +99,68 @@ impl ChatWindow {
                 self.scroll_if_following();
                 cx.notify();
             }
+            AcpEvent::GuardBlocked {
+                project,
+                session,
+                tool_call_id,
+                notice,
+            } => {
+                self.clear_pending_approval(&session, &tool_call_id);
+                if self.selected_project.as_deref() != Some(project.as_str())
+                    || self.active_session.as_deref() != Some(session.as_str())
+                {
+                    cx.notify();
+                    return;
+                }
+                for block in &mut self.blocks {
+                    if let ChatBlock::ToolCall(tc) = block
+                        && tc.call_id == tool_call_id
+                    {
+                        tc.approval = None;
+                        tc.status = "blocked by guard".into();
+                    }
+                }
+                self.blocks.push(ChatBlock::StatusNote {
+                    text: notice,
+                    is_error: true,
+                });
+                self.scroll_if_following();
+                cx.notify();
+            }
+            AcpEvent::ModelsUpdated {
+                models,
+                current,
+                ..
+            } => {
+                if self.engine == ChatEngine::Antigravity {
+                    self.antigravity_auth_needed = false;
+                }
+                if !models.is_empty() {
+                    self.antigravity_models = models;
+                }
+                if self.antigravity_model.is_none()
+                    && let Some(cur) = current
+                {
+                    self.antigravity_model = Some(cur);
+                }
+                cx.notify();
+            }
+            AcpEvent::Usage {
+                project,
+                session,
+                used,
+                size,
+                prompt,
+                cached,
+                cache_write,
+            } => {
+                if self.selected_project.as_deref() == Some(project.as_str())
+                    && self.active_session.as_deref() == Some(session.as_str())
+                {
+                    self.apply_acp_usage(used, size, prompt, cached, cache_write);
+                    cx.notify();
+                }
+            }
             AcpEvent::State {
                 project,
                 session,
@@ -106,6 +168,15 @@ impl ChatWindow {
                 stop_reason,
                 error,
             } => {
+                if self.engine == ChatEngine::Antigravity {
+                    if let Some(ref err) = error {
+                        if superviser_backend::acp::is_auth_required_error(err) {
+                            self.antigravity_auth_needed = true;
+                        }
+                    } else if !busy {
+                        self.antigravity_auth_needed = false;
+                    }
+                }
                 if busy {
                     self.done_sessions.remove(&session);
                     let since = *self
@@ -566,18 +637,77 @@ impl ChatWindow {
                 self.upsert_tool_call(update);
             }
             "usage_update" => {
-                let used = update["used"].as_u64().unwrap_or(0);
-                let size = update["size"].as_u64().unwrap_or(0);
-                if size > 0 {
-                    self.usage = Some(UsageTelemetry {
-                        used,
-                        size,
-                        ..Default::default()
-                    });
+                if let Some(u) = superviser_backend::acp::extract_acp_usage(update) {
+                    self.apply_acp_usage(u.used, u.size, u.prompt, u.cached, u.cache_write);
                 }
             }
             _ => {}
         }
+    }
+
+    fn apply_acp_usage(
+        &mut self,
+        used: Option<u64>,
+        size: Option<u64>,
+        prompt: Option<u64>,
+        cached: Option<u64>,
+        cache_write: Option<u64>,
+    ) {
+        let prev = self.usage.unwrap_or_default();
+        let next_size = size.filter(|&s| s > 0).unwrap_or(prev.size);
+        let next_used = used.unwrap_or(prev.used);
+        let has_prompt_stats =
+            prompt.is_some_and(|p| p > 0) || cached.is_some_and(|c| c > 0) || cache_write.is_some_and(|w| w > 0);
+        if next_size == 0 && !has_prompt_stats {
+            return;
+        }
+        let (next_prompt, last_real_prompt, next_cached, next_cache_write, session_prompt, session_cached, session_turns) =
+            if let Some(p) = prompt.filter(|&p| p > 0) {
+                let c = cached.unwrap_or(0);
+                let w = cache_write.unwrap_or(0);
+                (
+                    p,
+                    p,
+                    c,
+                    w,
+                    prev.session_prompt.saturating_add(p),
+                    prev.session_cached.saturating_add(c),
+                    prev.session_turns.saturating_add(1),
+                )
+            } else if has_prompt_stats {
+                (
+                    prev.prompt,
+                    prev.last_real_prompt,
+                    cached.unwrap_or(prev.cached),
+                    cache_write.unwrap_or(prev.cache_write),
+                    prev.session_prompt,
+                    prev.session_cached,
+                    prev.session_turns,
+                )
+            } else {
+                // Context-window-only `usage_update` ({ used, size }): keep prior KV-cache stats intact.
+                (
+                    prev.prompt,
+                    prev.last_real_prompt,
+                    prev.cached,
+                    prev.cache_write,
+                    prev.session_prompt,
+                    prev.session_cached,
+                    prev.session_turns,
+                )
+            };
+        self.usage = Some(UsageTelemetry {
+            used: next_used,
+            size: next_size,
+            prompt: next_prompt,
+            cached: next_cached,
+            cache_write: next_cache_write,
+            estimated: false,
+            last_real_prompt,
+            session_prompt,
+            session_cached,
+            session_turns,
+        });
     }
 
     pub(super) fn apply_builtin_message(

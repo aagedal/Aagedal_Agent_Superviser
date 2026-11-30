@@ -30,6 +30,9 @@ pub struct Policy {
     pub temp_root: PathBuf,
     /// Writable besides the project and temporary folders.
     pub writable: Vec<PathBuf>,
+    /// Explicitly non-writable subpaths (still readable), applied after `writable` so harness
+    /// configs under `~/.config` cannot be modified even when common config directories are allowed.
+    pub write_denied: Vec<PathBuf>,
     /// Neither readable nor writable.
     pub hidden: Vec<PathBuf>,
     /// Readable even inside a hidden folder (the key OpenCode sends the guard).
@@ -57,16 +60,41 @@ const HIDDEN_IN_HOME: &[&str] = &[
     "Library/Application Support/Arc", "Library/Application Support/Microsoft Edge", "Library/Application Support/com.apple.TCC",
 ];
 
-/// Caches and stores package managers and build tools write to.
-const WRITABLE_IN_HOME: &[&str] = &[
-    // OpenCode's own data, state and cache (`opencode debug paths`).
-    ".local/share/opencode", ".local/state/opencode", ".cache",
-    "Library/Caches", ".npm", ".bun", ".pnpm-store", "Library/pnpm", ".yarn", ".cargo/registry", ".cargo/git", "go/pkg/mod",
-    ".gradle", ".m2/repository", ".local/share/uv", ".deno",
+/// Harness runtime state that OpenCode always needs to write.
+const HARNESS_WRITABLE_IN_HOME: &[&str] = &[
+    ".local/share/opencode",
+    ".local/state/opencode",
+];
+
+/// Common package-manager caches, build stores, and non-secret tool config directories under `$HOME`.
+/// Controlled by `Project::allow_common_dirs`. Sensitive subpaths (`.config/gh`, `.config/gcloud`,
+/// `.config/git/credentials`, `.config/opencode`, `.config/entropy`, `.npmrc`, etc.) always stay protected.
+pub const COMMON_CONFIG_DIRS_IN_HOME: &[&str] = &[
+    ".cache",
+    "Library/Caches",
+    ".config",
+    ".npm",
+    ".bun",
+    ".pnpm-store",
+    "Library/pnpm",
+    ".yarn",
+    ".cargo/registry",
+    ".cargo/git",
+    "go/pkg/mod",
+    ".gradle",
+    ".m2/repository",
+    ".local/share/uv",
+    ".deno",
+];
+
+/// Harness config directories under `~/.config` that must remain read-only even when `~/.config` is writable.
+const WRITE_DENIED_IN_HOME: &[&str] = &[
+    ".config/opencode",
+    ".config/entropy",
 ];
 
 /// Programs that start processes outside the sandbox, or read the keychain.
-const BLOCKED_PROGRAMS: &[&str] = &["/usr/bin/open", "/usr/bin/osascript", "/bin/launchctl", "/usr/bin/security"];
+pub const BLOCKED_PROGRAMS: &[&str] = &["/usr/bin/open", "/usr/bin/osascript", "/bin/launchctl", "/usr/bin/security"];
 
 /// Docker's sockets: talking to the daemon can start a container that mounts anything.
 const DOCKER_SOCKETS_IN_HOME: &[&str] = &[".docker/run/docker.sock", ".colima/default/docker.sock", ".orbstack/run/docker.sock", ".rd/docker.sock"];
@@ -93,6 +121,17 @@ fn real(path: &Path) -> PathBuf {
 impl Policy {
     /// The default policy for `project`: the app's state hidden except the guard key.
     pub fn new(project: &Path, paths: &Paths, network: Network) -> anyhow::Result<Self> {
+        Self::new_with_options(project, paths, network, true)
+    }
+
+    /// Like [`Policy::new`], letting the caller control whether common developer caches & config
+    /// directories (`~/.npm`, `~/.cargo`, `~/.cache`, `~/.config`, etc.) are writable.
+    pub fn new_with_options(
+        project: &Path,
+        paths: &Paths,
+        network: Network,
+        allow_common_dirs: bool,
+    ) -> anyhow::Result<Self> {
         let home = directories::BaseDirs::new().map(|d| d.home_dir().to_path_buf()).ok_or_else(|| anyhow::anyhow!("no home folder"))?;
         let temp = real(&std::env::temp_dir());
         // Only climb to the per-user root for macOS's `/private/var/folders/.../T` dir;
@@ -102,7 +141,7 @@ impl Policy {
         } else {
             temp
         };
-        let mut policy = Self::for_home(project, &home, &temp_root, network);
+        let mut policy = Self::for_home_with_options(project, &home, &temp_root, network, allow_common_dirs);
         policy.hidden.push(real(&paths.data));
         // Under Library/Caches, which tools may write: saved conversations hold other
         // projects' chats, and one planted there would be read as a model's context.
@@ -118,11 +157,27 @@ impl Policy {
 
     /// The default rules for a given home and temporary root.
     pub fn for_home(project: &Path, home: &Path, temp_root: &Path, network: Network) -> Self {
+        Self::for_home_with_options(project, home, temp_root, network, true)
+    }
+
+    /// Like [`Policy::for_home`], optionally omitting `COMMON_CONFIG_DIRS_IN_HOME` from writable dirs.
+    pub fn for_home_with_options(
+        project: &Path,
+        home: &Path,
+        temp_root: &Path,
+        network: Network,
+        allow_common_dirs: bool,
+    ) -> Self {
+        let mut writable: Vec<PathBuf> = HARNESS_WRITABLE_IN_HOME.iter().map(|p| real(&home.join(p))).collect();
+        if allow_common_dirs {
+            writable.extend(COMMON_CONFIG_DIRS_IN_HOME.iter().map(|p| real(&home.join(p))));
+        }
         Self {
             project: real(project),
             home: real(home),
             temp_root: real(temp_root),
-            writable: WRITABLE_IN_HOME.iter().map(|p| real(&home.join(p))).collect(),
+            writable,
+            write_denied: WRITE_DENIED_IN_HOME.iter().map(|p| real(&home.join(p))).collect(),
             hidden: HIDDEN_IN_HOME.iter().map(|p| real(&home.join(p))).collect(),
             readable: Vec::new(),
             writable_after_hidden: Vec::new(),
@@ -152,6 +207,9 @@ impl Policy {
         writable.extend(self.writable.iter().cloned());
         let mut out = String::from(";; Generated by Agent Superviser. The last matching rule wins.\n(version 1)\n(allow default)\n");
         out.push_str(&format!("\n;; Writes only where builds and package managers need to.\n(deny file-write*)\n(allow file-write*{})\n", subpaths(&writable)));
+        if !self.write_denied.is_empty() {
+            out.push_str(&format!("\n;; Harness config directories remain read-only.\n(deny file-write*{})\n", subpaths(&self.write_denied)));
+        }
         out.push_str(&format!("\n;; Credentials, other agents' sessions and private data: unreadable and unwritable.\n(deny file-read* file-write*{})\n", subpaths(&self.hidden)));
         if !self.readable.is_empty() {
             out.push_str(&format!("(allow file-read*{})\n", literals(&self.readable)));
@@ -205,7 +263,7 @@ pub const KEPT_ENVIRONMENT: &[&str] = &["HOME", "USER", "LOGNAME", "SHELL", "PAT
 /// Writes the profile for a project (its writable folders, blocked programs and network)
 /// as `sandbox/<stem>.sb`, and returns its path.
 pub fn write_project_profile(paths: &Paths, main: &Path, related: &[Folder], network: Network, blocked_programs: &[String], stem: &str) -> anyhow::Result<PathBuf> {
-    write_project_profile_with_dirs(paths, main, related, network, blocked_programs, &[], stem)
+    write_project_profile_with_options(paths, main, related, network, blocked_programs, true, &[], stem)
 }
 
 /// Like [`write_project_profile`], also carving out `harness_dirs` (isolated per-project config
@@ -219,8 +277,23 @@ pub fn write_project_profile_with_dirs(
     harness_dirs: &[PathBuf],
     stem: &str,
 ) -> anyhow::Result<PathBuf> {
+    write_project_profile_with_options(paths, main, related, network, blocked_programs, true, harness_dirs, stem)
+}
+
+/// Writes a Seatbelt profile with full project folder/cache options and optional harness carve-outs.
+#[allow(clippy::too_many_arguments)]
+pub fn write_project_profile_with_options(
+    paths: &Paths,
+    main: &Path,
+    related: &[Folder],
+    network: Network,
+    blocked_programs: &[String],
+    allow_common_dirs: bool,
+    harness_dirs: &[PathBuf],
+    stem: &str,
+) -> anyhow::Result<PathBuf> {
     anyhow::ensure!(!stem.is_empty() && stem.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')), "bad sandbox profile stem");
-    let mut policy = Policy::new(main, paths, network)?;
+    let mut policy = Policy::new_with_options(main, paths, network, allow_common_dirs)?;
     policy.write_also(related.iter().filter(|f| f.writable).map(|f| f.path.clone()));
     policy.block_programs(blocked_programs);
     for dir in harness_dirs {
@@ -405,7 +478,16 @@ impl Backend for Seatbelt {
         match request.harness {
             ExternalHarness::OpenCode => {
                 let opencode = crate::opencode::binary().ok_or_else(|| anyhow::anyhow!("OpenCode was not found; install it from opencode.ai"))?;
-                let profile = write_project_profile(request.paths, request.project, request.related, request.network, request.blocked_programs, stem)?;
+                let profile = write_project_profile_with_options(
+                    request.paths,
+                    request.project,
+                    request.related,
+                    request.network,
+                    request.blocked_programs,
+                    request.allow_common_dirs,
+                    &[],
+                    stem,
+                )?;
                 // The project's rules, and its path on the guard: OpenCode's global config already
                 // has our provider, so only its address changes (matching its 1.x or 2.x key style).
                 let mut config = request.opencode.clone();
@@ -424,12 +506,14 @@ impl Backend for Seatbelt {
                 })
             }
             ExternalHarness::Shell => {
-                let profile = write_project_profile(
+                let profile = write_project_profile_with_options(
                     request.paths,
                     request.project,
                     request.related,
                     request.network,
                     request.blocked_programs,
+                    request.allow_common_dirs,
+                    &[],
                     &format!("shell-{stem}"),
                 )?;
                 let mut extra_env = vec![
@@ -485,12 +569,13 @@ impl Backend for Seatbelt {
                 let settings_file = pi_dir.join("settings.json");
                 write_private(&models_file, models_json.as_bytes())?;
                 write_private(&settings_file, settings_json.as_bytes())?;
-                let profile = write_project_profile_with_dirs(
+                let profile = write_project_profile_with_options(
                     request.paths,
                     request.project,
                     request.related,
                     request.network,
                     request.blocked_programs,
+                    request.allow_common_dirs,
                     std::slice::from_ref(&pi_dir),
                     &format!("pi-{stem}"),
                 )?;
@@ -526,12 +611,13 @@ impl Backend for Seatbelt {
                 );
                 let config_file = codex_dir.join("config.toml");
                 write_private(&config_file, config_toml.as_bytes())?;
-                let profile = write_project_profile_with_dirs(
+                let profile = write_project_profile_with_options(
                     request.paths,
                     request.project,
                     request.related,
                     request.network,
                     request.blocked_programs,
+                    request.allow_common_dirs,
                     std::slice::from_ref(&codex_dir),
                     &format!("codex-{stem}"),
                 )?;
@@ -558,12 +644,13 @@ impl Backend for Seatbelt {
                 let model = request.model.as_ref().ok_or_else(|| anyhow::anyhow!("Load a model first before launching Claude Code."))?;
                 let claude_dir = request.paths.data.join("sandbox").join(format!("claude-{stem}"));
                 private_dir(&claude_dir)?;
-                let profile = write_project_profile_with_dirs(
+                let profile = write_project_profile_with_options(
                     request.paths,
                     request.project,
                     request.related,
                     request.network,
                     request.blocked_programs,
+                    request.allow_common_dirs,
                     std::slice::from_ref(&claude_dir),
                     &format!("claude-{stem}"),
                 )?;
@@ -721,6 +808,7 @@ mod tests {
             guard_path: "/projects/ab12",
             opencode: &opencode,
             blocked_programs: &["ssh".into()],
+            allow_common_dirs: true,
             harness: ExternalHarness::Shell,
         };
         let prepared = Seatbelt.prepare(&request, "ab12").unwrap();
@@ -737,5 +825,26 @@ mod tests {
         let check = std::process::Command::new("/bin/zsh").arg("-n").arg(&script).status().unwrap();
         assert!(check.success());
         std::fs::remove_dir_all(root).ok();
+    }
+
+    #[test]
+    fn allow_common_dirs_controls_cache_and_config_writes_while_protecting_harness_configs() {
+        let home = Path::new("/Users/a");
+        let strict = Policy::for_home_with_options(Path::new("/Users/a/code/app"), home, Path::new("/private/tmp"), Network::LocalOnly, false);
+        let strict_profile = strict.profile();
+        assert!(!strict_profile.contains("\"/Users/a/.npm\""));
+        assert!(!strict_profile.contains("\"/Users/a/.config\""));
+        assert!(!strict_profile.contains("\"/Users/a/.cache\""));
+
+        let common = Policy::for_home_with_options(Path::new("/Users/a/code/app"), home, Path::new("/private/tmp"), Network::LocalOnly, true);
+        let common_profile = common.profile();
+        let allow_pos = common_profile.find("(allow file-write*").unwrap();
+        let deny_write_pos = common_profile.find(";; Harness config directories remain read-only.").unwrap();
+        let hidden_pos = common_profile.find(";; Credentials, other agents' sessions").unwrap();
+        assert!(common_profile.contains("\"/Users/a/.npm\""));
+        assert!(common_profile.contains("\"/Users/a/.config\""));
+        assert!(common_profile.contains("\"/Users/a/.config/opencode\""));
+        assert!(common_profile.contains("\"/Users/a/.config/entropy\""));
+        assert!(deny_write_pos > allow_pos && hidden_pos > deny_write_pos);
     }
 }

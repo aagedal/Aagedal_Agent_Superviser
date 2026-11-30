@@ -346,6 +346,7 @@ impl ChatWindow {
             if msg_index == 0 {
                 // Rewind to before the very first message: start a fresh chat in this project.
                 self.show_chat(None, window, cx);
+                self.draft_open = true;
                 self.blocks.push(ChatBlock::StatusNote {
                     text: "Restored workspace files to before turn 1 and started a fresh chat.".into(),
                     is_error: false,

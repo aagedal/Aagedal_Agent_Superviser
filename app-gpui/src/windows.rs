@@ -455,6 +455,18 @@ pub fn close_settings_overlay(cx: &mut App) {
     });
 }
 
+pub fn open_chat_antigravity(cx: &mut App) {
+    cx.defer(move |cx| {
+        activate_regular(cx);
+        if let Some((handle, entity)) = cx.global::<AppGlobals>().main_window.clone() {
+            let _ = handle.update(cx, |_, window, cx| {
+                entity.update(cx, |view, cx| view.open_chat_antigravity(window, cx));
+                window.activate_window();
+            });
+        }
+    });
+}
+
 pub fn open_project_settings(project_id: String, cx: &mut App) {
     if cx.global::<AppGlobals>().backend.app.mode() != AppMode::Chat {
         open_settings(None, cx);

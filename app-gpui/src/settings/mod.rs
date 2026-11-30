@@ -5,8 +5,8 @@
 //! - Global active download progress bar with ETA and Cancel
 //! - Models tab: Suggested picks, full catalog + HF search (Check fit + Download), On this Mac
 //!   (Load / Unload / Room-check / Delete / Other apps rescan / Saved conversations), HF token
-//! - Projects tab (Chat mode): New project, Chat, inline Project editor (isolation,
-//!   related folders, internet, allowed hosts, tool groups, approvals, blocked programs, MCP off), Delete
+//! - Projects tab (Chat mode): New project, Chat, Shell, modal Project settings overlay (Folders,
+//!   Capabilities, Safety), Delete
 //! - Safety tab: real d3-mini judge download & toggle (with fail-closed), image attachment paths (Chat mode),
 //!   and live guard call feed
 //! - Connect tab (Server mode): guard URL/model/API key + Regenerate, external harness setup guides
@@ -35,7 +35,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     Anchor, App, AppContext, ClipboardItem, Context, Entity, FocusHandle, Focusable,
     InteractiveElement, IntoElement, KeyDownEvent, ParentElement, Render, ScrollHandle,
-    StatefulInteractiveElement, Styled, Subscription, Window, div, px,
+    StatefulInteractiveElement, Styled, Subscription, Window, div, hsla, px,
 };
 use superviser_backend::files;
 use superviser_backend::{AppEvent, AppMode, DownloadEvent, JUDGE_DOWNLOAD, JudgeStatus, LoadState};
@@ -44,17 +44,20 @@ use superviser_core::connect::{self, AutoSetupHarness};
 use superviser_core::hub::{SearchFormat, SearchHit};
 use superviser_core::installed::{self, Source};
 use superviser_core::mlx::{self, MlxRuntimeStatus};
-use superviser_core::project::{Approvals, Folder, Project, SUGGESTED_PROGRAMS, TOOL_GROUPS};
-use superviser_core::sandbox::{self, Isolation, Network};
-use superviser_core::{opencode, runtime, secrets};
+use superviser_core::project::{
+    Approvals, Folder, Project, ProjectJudge, SUGGESTED_ALLOWED_COMMANDS, SUGGESTED_PROGRAMS,
+    TOOL_GROUPS,
+};
+use superviser_core::sandbox::{self, Isolation, Network, seatbelt};
+use superviser_core::{antigravity, opencode, runtime, secrets};
 use superviser_guard::Verdict;
 
 use crate::backend::{Backend, MutexExt};
 use crate::setup::format_eta;
 use crate::theme::{gib, palette, whole_gib};
 use crate::windows::{
-    choose_folder, choose_project_folder, close_settings_overlay, open_chat, open_logs_folder,
-    open_setup,
+    choose_folder, choose_project_folder, close_settings_overlay, open_chat,
+    open_chat_antigravity, open_logs_folder, open_setup,
 };
 use crate::{
     Dismiss, FocusSearch, NextTab, PrevTab, SelectTab1, SelectTab2, SelectTab3,
@@ -106,16 +109,39 @@ struct PendingLoad {
     unload_names: Vec<String>,
 }
 
-struct ProjectEditor {
-    project: Project,
-    name_input: Entity<InputState>,
-    hosts_input: Entity<InputState>,
-    programs_input: Entity<InputState>,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ProjectEditorTab {
+    Folders,
+    Capabilities,
+    Safety,
+}
+
+impl ProjectEditorTab {
+    pub(super) const ALL: &'static [Self] = &[Self::Folders, Self::Capabilities, Self::Safety];
+
+    pub(super) fn label(self) -> &'static str {
+        match self {
+            Self::Folders => "Folders",
+            Self::Capabilities => "Capabilities",
+            Self::Safety => "Safety",
+        }
+    }
+}
+
+pub(super) struct ProjectEditor {
+    pub(super) project: Project,
+    pub(super) tab: ProjectEditorTab,
+    pub(super) scroll_handle: ScrollHandle,
+    pub(super) show_common_dirs_detail: bool,
+    pub(super) name_input: Entity<InputState>,
+    pub(super) hosts_input: Entity<InputState>,
+    pub(super) allowed_commands_input: Entity<InputState>,
+    pub(super) programs_input: Entity<InputState>,
     /// Cached per-project isolation probe (computed off the UI thread).
-    isolation_choices: Vec<sandbox::Choice>,
+    pub(super) isolation_choices: Vec<sandbox::Choice>,
     /// Cached OpenCode MCP server names (read off the UI thread).
-    mcp_servers: Vec<String>,
-    _subs: Vec<Subscription>,
+    pub(super) mcp_servers: Vec<String>,
+    pub(super) _subs: Vec<Subscription>,
 }
 
 /// Cached Connect-tab environment & keychain state so `render()` never spawns
@@ -125,6 +151,7 @@ struct ConnectInfo {
     llama_ver: String,
     api_key: String,
     hf_token_set: bool,
+    antigravity_installed: bool,
     harnesses: Vec<(sandbox::ExternalHarness, bool)>,
     configured_harnesses: HashSet<AutoSetupHarness>,
 }
@@ -135,6 +162,7 @@ impl Default for ConnectInfo {
             llama_ver: "Checking llama-server…".into(),
             api_key: "(loading…)".into(),
             hf_token_set: false,
+            antigravity_installed: false,
             harnesses: sandbox::ExternalHarness::ALL
                 .iter()
                 .map(|&h| (h, h == sandbox::ExternalHarness::Shell))
@@ -200,6 +228,8 @@ pub struct SettingsWindow {
     confirm_regen_key: bool,
     editing_project: Option<ProjectEditor>,
     connect_info: ConnectInfo,
+    antigravity_auth: antigravity::AuthState,
+    antigravity_checking: bool,
     connect_project: Option<String>,
     expanded_guide: Option<&'static str>,
     setting_up_harness: Option<AutoSetupHarness>,
@@ -359,6 +389,8 @@ impl SettingsWindow {
             confirm_regen_key: false,
             editing_project: None,
             connect_info: ConnectInfo::default(),
+            antigravity_auth: antigravity::AuthState::Unknown,
+            antigravity_checking: false,
             connect_project: None,
             expanded_guide: None,
             setting_up_harness: None,
@@ -410,6 +442,7 @@ impl SettingsWindow {
                 api_key: secrets::local_api_key(&paths)
                     .unwrap_or_else(|_| "(not generated yet)".into()),
                 hf_token_set: secrets::hf_token().is_some(),
+                antigravity_installed: antigravity::installed(),
                 harnesses: sandbox::ExternalHarness::ALL
                     .iter()
                     .map(|&h| (h, h.installed()))
@@ -428,7 +461,57 @@ impl SettingsWindow {
         cx.spawn(async move |this, cx| {
             if let Ok(info) = rx.await {
                 let _ = this.update(cx, |this, cx| {
+                    let installed = info.antigravity_installed;
                     this.connect_info = info;
+                    if !installed {
+                        this.antigravity_auth = antigravity::AuthState::NotInstalled;
+                        this.antigravity_checking = false;
+                    } else if this.antigravity_auth == antigravity::AuthState::Unknown
+                        || this.antigravity_auth == antigravity::AuthState::NotInstalled
+                    {
+                        this.refresh_antigravity_auth(cx);
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub fn refresh_antigravity_auth(&mut self, cx: &mut Context<Self>) {
+        if self.antigravity_checking {
+            return;
+        }
+        // Fast-path: if an Antigravity ACP engine is already running with models loaded, we know
+        // the user is signed in without waiting on a subprocess probe.
+        let (models, _) = self
+            .backend
+            .app
+            .engines
+            .cached_models(superviser_backend::AcpBackend::Antigravity, None);
+        if !models.is_empty() {
+            self.antigravity_auth = antigravity::AuthState::SignedIn;
+            self.antigravity_checking = false;
+            cx.notify();
+            return;
+        }
+        self.antigravity_checking = true;
+        cx.notify();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.backend.tokio.spawn(async move {
+            let auth = tokio::task::spawn_blocking(antigravity::probe_auth)
+                .await
+                .unwrap_or(antigravity::AuthState::Unknown);
+            let _ = tx.send(auth);
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(auth) = rx.await {
+                let _ = this.update(cx, |this, cx| {
+                    this.antigravity_checking = false;
+                    this.antigravity_auth = auth;
+                    if auth != antigravity::AuthState::NotInstalled {
+                        this.connect_info.antigravity_installed = true;
+                    }
                     cx.notify();
                 });
             }
@@ -598,6 +681,11 @@ impl SettingsWindow {
             return ed.name_input.read(cx).focus_handle(cx).is_focused(window)
                 || ed.hosts_input.read(cx).focus_handle(cx).is_focused(window)
                 || ed
+                    .allowed_commands_input
+                    .read(cx)
+                    .focus_handle(cx)
+                    .is_focused(window)
+                || ed
                     .programs_input
                     .read(cx)
                     .focus_handle(cx)
@@ -606,13 +694,50 @@ impl SettingsWindow {
         false
     }
 
+    pub(super) fn launch_antigravity_login(&mut self, cx: &mut Context<Self>) {
+        let paths = self.backend.app.paths.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.backend.tokio.spawn(async move {
+            let res = tokio::task::spawn_blocking(move || antigravity::launch_login(&paths))
+                .await
+                .unwrap_or_else(|e| Err(anyhow::anyhow!("login task failed: {e}")))
+                .map_err(|e| format!("{e:#}"));
+            let _ = tx.send(res);
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(res) = rx.await {
+                let _ = this.update(cx, |this, cx| match res {
+                    Ok(()) => {
+                        this.backend
+                            .app
+                            .engines
+                            .stop_backend(superviser_backend::AcpBackend::Antigravity);
+                        this.set_notice(
+                            "Opened Terminal for Antigravity Google sign-in (`agy acp --login`).",
+                            false,
+                            cx,
+                        );
+                    }
+                    Err(e) => {
+                        this.set_notice(e, true, cx);
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
     fn scroll_by_pages(&self, delta_pages: f32) {
-        let bounds = self.scroll_handle.bounds();
+        let handle = self
+            .editing_project
+            .as_ref()
+            .map_or(&self.scroll_handle, |ed| &ed.scroll_handle);
+        let bounds = handle.bounds();
         let step = (bounds.size.height * 0.8).max(px(160.0)) * delta_pages;
-        let cur = self.scroll_handle.offset();
-        let max = self.scroll_handle.max_offset();
+        let cur = handle.offset();
+        let max = handle.max_offset();
         let next_y = (cur.y - step).clamp(-max.y, px(0.0));
-        self.scroll_handle.set_offset(gpui_kit::point(cur.x, next_y));
+        handle.set_offset(gpui_kit::point(cur.x, next_y));
     }
 
     fn handle_capture_key_down(
@@ -861,6 +986,7 @@ impl SettingsWindow {
     ) {
         let name_val = project.name.clone();
         let hosts_val = project.allowed_hosts.join(", ");
+        let allowed_cmds_val = project.allowed_commands.join(", ");
         let programs_val = project.blocked_programs.join(", ");
 
         let name_input = cx.new(|cx| {
@@ -873,29 +999,44 @@ impl SettingsWindow {
             s.set_value(hosts_val, window, cx);
             s
         });
+        let allowed_commands_input = cx.new(|cx| {
+            let mut s =
+                InputState::new(window, cx).placeholder("e.g. npm test, cargo check, pytest");
+            s.set_value(allowed_cmds_val, window, cx);
+            s
+        });
         let programs_input = cx.new(|cx| {
             let mut s = InputState::new(window, cx).placeholder("e.g. ssh, docker, sudo");
             s.set_value(programs_val, window, cx);
             s
         });
 
-        let hosts_for_name = hosts_input.clone();
         let name_sub = cx.subscribe_in(
             &name_input,
             window,
-            move |_this, _, event: &InputEvent, window, cx| {
-                if let InputEvent::PressEnter { .. } = event {
-                    hosts_for_name.update(cx, |s, cx| s.focus(window, cx));
+            |this, _, event: &InputEvent, _window, cx| {
+                match event {
+                    InputEvent::Change => cx.notify(),
+                    InputEvent::PressEnter { .. } => this.save_editing_project(cx),
+                    _ => {}
                 }
             },
         );
-        let programs_for_hosts = programs_input.clone();
         let hosts_sub = cx.subscribe_in(
             &hosts_input,
             window,
-            move |_this, _, event: &InputEvent, window, cx| {
+            |this, _, event: &InputEvent, _window, cx| {
                 if let InputEvent::PressEnter { .. } = event {
-                    programs_for_hosts.update(cx, |s, cx| s.focus(window, cx));
+                    this.save_editing_project(cx);
+                }
+            },
+        );
+        let allowed_cmds_sub = cx.subscribe_in(
+            &allowed_commands_input,
+            window,
+            |this, _, event: &InputEvent, _window, cx| {
+                if let InputEvent::PressEnter { .. } = event {
+                    this.save_editing_project(cx);
                 }
             },
         );
@@ -908,8 +1049,6 @@ impl SettingsWindow {
                 }
             },
         );
-
-        name_input.update(cx, |s, cx| s.focus(window, cx));
 
         let project_id = project.id.clone();
         let main_dir = project.main().to_path_buf();
@@ -931,12 +1070,16 @@ impl SettingsWindow {
 
         self.editing_project = Some(ProjectEditor {
             project,
+            tab: ProjectEditorTab::Folders,
+            scroll_handle: ScrollHandle::new(),
+            show_common_dirs_detail: false,
             name_input,
             hosts_input,
+            allowed_commands_input,
             programs_input,
             isolation_choices: initial_choices,
             mcp_servers: Vec::new(),
-            _subs: vec![name_sub, hosts_sub, programs_sub],
+            _subs: vec![name_sub, hosts_sub, allowed_cmds_sub, programs_sub],
         });
         self.confirm_delete_project = None;
         cx.notify();
@@ -980,10 +1123,15 @@ impl SettingsWindow {
         let mut project = editor.project;
         project.name = editor.name_input.read(cx).value().trim().to_string();
         project.allowed_hosts = split_tokens(&editor.hosts_input.read(cx).value());
+        project.allowed_commands = split_comma_list(&editor.allowed_commands_input.read(cx).value());
         project.blocked_programs = split_tokens(&editor.programs_input.read(cx).value());
 
         match self.backend.app.save_project(project) {
             Ok(saved) => {
+                let app = self.backend.app.clone();
+                self.backend.tokio.spawn(async move {
+                    app.sync_judge().await;
+                });
                 self.set_notice(format!("Saved {}.", saved.name), false, cx);
             }
             Err(e) => {
@@ -1372,6 +1520,7 @@ impl Render for SettingsWindow {
         }
 
         v_flex()
+            .relative()
             .size_full()
             .bg(p.bg)
             .text_color(p.text)
@@ -1537,6 +1686,9 @@ impl Render for SettingsWindow {
                             })),
                     ),
             )
+            .when_some(self.editing_project.as_ref(), |root, editor| {
+                root.child(self.render_project_editor_overlay(editor, cx))
+            })
     }
 }
 
@@ -1547,6 +1699,17 @@ fn split_tokens(input: &str) -> Vec<String> {
         .filter(|s| !s.is_empty())
         .map(str::to_string)
         .collect()
+}
+
+fn split_comma_list(input: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for part in input.split([',', '\n']) {
+        let normalized = part.split_whitespace().collect::<Vec<_>>().join(" ");
+        if !normalized.is_empty() && !out.contains(&normalized) {
+            out.push(normalized);
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -1603,5 +1766,14 @@ mod tests {
         assert_eq!(format_event_time(0.0), "00:00:00 UTC");
         assert_eq!(format_event_time(3661.0), "01:01:01 UTC");
         assert_eq!(format_event_time(86_399.0), "23:59:59 UTC");
+    }
+
+    #[test]
+    fn splits_comma_separated_command_prefixes() {
+        assert_eq!(
+            split_comma_list(" npm   test , cargo check,\npytest , npm test "),
+            vec!["npm test", "cargo check", "pytest"]
+        );
+        assert!(split_comma_list("  ,  \n ").is_empty());
     }
 }

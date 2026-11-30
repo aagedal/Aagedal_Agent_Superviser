@@ -8,7 +8,18 @@ pub(super) const LONG_CHAT_RATIO: f64 = 0.6;
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum ChatEngine {
     OpenCode,
+    Antigravity,
     Builtin,
+}
+
+impl ChatEngine {
+    pub(super) fn acp_backend(self) -> Option<superviser_backend::AcpBackend> {
+        match self {
+            Self::OpenCode => Some(superviser_backend::AcpBackend::OpenCode),
+            Self::Antigravity => Some(superviser_backend::AcpBackend::Antigravity),
+            Self::Builtin => None,
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

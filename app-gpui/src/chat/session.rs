@@ -93,10 +93,11 @@ impl ChatWindow {
             let mut first_error: Option<String> = None;
 
             match engine {
-                ChatEngine::OpenCode => {
+                ChatEngine::OpenCode | ChatEngine::Antigravity => {
+                    let backend = engine.acp_backend().unwrap_or(AcpBackend::OpenCode);
                     let per_proj = app
                         .engines
-                        .sessions_for_projects(&app, &projects, active_project.as_deref())
+                        .sessions_for_projects_with(&app, backend, &projects, active_project.as_deref())
                         .await;
                     for (pid, res) in per_proj {
                         let Some(proj) = projects.iter().find(|p| p.id == pid) else {
@@ -118,9 +119,14 @@ impl ChatWindow {
                                         raw_title.to_string()
                                     };
                                     let updated_at = parse_session_timestamp(s);
-                                    let model_name = app.chat_model(&pid, &id).and_then(|mid| {
-                                        installed_names.get(&mid).cloned()
-                                    });
+                                    let model_name = if engine == ChatEngine::Antigravity {
+                                        app.chat_model(&pid, &id)
+                                            .filter(|m| !m.is_empty())
+                                            .or_else(|| Some("Antigravity".into()))
+                                    } else {
+                                        app.chat_model(&pid, &id)
+                                            .and_then(|mid| installed_names.get(&mid).cloned())
+                                    };
                                     sessions.push(SessionMeta {
                                         id,
                                         project_id: pid.clone(),
@@ -169,7 +175,8 @@ impl ChatWindow {
             }
 
             let busy_map = match engine {
-                ChatEngine::OpenCode => app.engines.all_busy(),
+                ChatEngine::OpenCode => app.engines.all_busy_for(AcpBackend::OpenCode),
+                ChatEngine::Antigravity => app.engines.all_busy_for(AcpBackend::Antigravity),
                 ChatEngine::Builtin => sessions
                     .iter()
                     .filter_map(|s| {
@@ -191,7 +198,7 @@ impl ChatWindow {
 
             let pending_map: HashMap<String, Vec<superviser_backend::agent::PendingToolApproval>> =
                 match engine {
-                    ChatEngine::OpenCode => HashMap::new(),
+                    ChatEngine::OpenCode | ChatEngine::Antigravity => HashMap::new(),
                     ChatEngine::Builtin => app.chats.all_pending_approvals(),
                 };
 
@@ -214,6 +221,24 @@ impl ChatWindow {
                 this.starting_note = None;
                 this.sessions = sessions;
                 this.archived = archived;
+                if this.engine == ChatEngine::Antigravity {
+                    this.antigravity_auth_needed = err
+                        .as_deref()
+                        .is_some_and(superviser_backend::acp::is_auth_required_error);
+                    let (models, current) = this
+                        .backend
+                        .app
+                        .engines
+                        .cached_models(AcpBackend::Antigravity, this.selected_project.as_deref());
+                    if !models.is_empty() {
+                        this.antigravity_models = models;
+                    }
+                    if this.antigravity_model.is_none()
+                        && let Some(cur) = current
+                    {
+                        this.antigravity_model = Some(cur);
+                    }
+                }
                 this.sessions_error = err;
                 for (sid, since) in busy_map {
                     this.working_since_by_session.entry(sid).or_insert(since);
@@ -244,6 +269,7 @@ impl ChatWindow {
         let mine = self.chat_gen;
         self.send_gen += 1;
         self.active_session = session_id.clone();
+        self.draft_open = false;
         self.active_parent_id = None;
         self.blocks.clear();
         self.clear_file_caches();
@@ -315,7 +341,6 @@ impl ChatWindow {
         }
 
         let (Some(pid), Some(sid)) = (self.selected_project.clone(), session_id) else {
-            self.focus_composer(window, cx);
             cx.notify();
             return;
         };
@@ -332,13 +357,14 @@ impl ChatWindow {
                 Vec<superviser_backend::agent::PendingToolApproval>,
             );
             let res: Result<LoadResult, String> = match engine {
-                ChatEngine::OpenCode => async {
+                ChatEngine::OpenCode | ChatEngine::Antigravity => async {
+                    let backend = engine.acp_backend().unwrap_or(AcpBackend::OpenCode);
                     let proj = app
                         .project(&pid)
                         .ok_or_else(|| "that project no longer exists".to_string())?;
                     let eng = app
                         .engines
-                        .get(&app, &proj)
+                        .get_for(&app, &proj, backend)
                         .await
                         .map_err(|e| format!("{e:#}"))?;
                     if !eng.is_busy(&sid) {
@@ -372,6 +398,9 @@ impl ChatWindow {
                 }
                 match result {
                     Ok((busy_since, maybe_chat, backend_approvals)) => {
+                        if this.engine == ChatEngine::Antigravity {
+                            this.antigravity_auth_needed = false;
+                        }
                         if let Some(since) = busy_since {
                             let remembered = this
                                 .working_since_by_session
@@ -415,6 +444,11 @@ impl ChatWindow {
                         this.jump_to_bottom();
                     }
                     Err(err) => {
+                        if this.engine == ChatEngine::Antigravity
+                            && superviser_backend::acp::is_auth_required_error(&err)
+                        {
+                            this.antigravity_auth_needed = true;
+                        }
                         this.blocks.push(ChatBlock::StatusNote {
                             text: err,
                             is_error: true,
@@ -547,13 +581,14 @@ impl ChatWindow {
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.backend.tokio.spawn(async move {
             let res: Result<(), String> = match engine {
-                ChatEngine::OpenCode => async {
+                ChatEngine::OpenCode | ChatEngine::Antigravity => async {
+                    let backend = engine.acp_backend().unwrap_or(AcpBackend::OpenCode);
                     let proj = app
                         .project(&pid)
                         .ok_or_else(|| "that project no longer exists".to_string())?;
                     let eng = app
                         .engines
-                        .get(&app, &proj)
+                        .get_for(&app, &proj, backend)
                         .await
                         .map_err(|e| format!("{e:#}"))?;
                     eng.delete_session(&chat_id)
@@ -803,10 +838,16 @@ impl ChatWindow {
             (text.clone(), text)
         };
 
-        let (Some(_pid), Some(model_id)) =
-            (self.selected_project.clone(), self.selected_model.clone())
-        else {
+        let Some(_pid) = self.selected_project.clone() else {
             return;
+        };
+        let model_id = if self.engine == ChatEngine::Antigravity {
+            self.antigravity_model.clone().unwrap_or_default()
+        } else {
+            let Some(mid) = self.selected_model.clone() else {
+                return;
+            };
+            mid
         };
 
         if is_steer {
@@ -820,51 +861,53 @@ impl ChatWindow {
             return;
         }
 
-        // Check if model needs room before clearing composer / sending.
-        let loaded = self.backend.app.models();
-        let is_running = loaded
-            .iter()
-            .any(|m| m.id == model_id && matches!(m.state, LoadState::Running { .. }));
-        let is_loading = loaded
-            .iter()
-            .any(|m| m.id == model_id && matches!(m.state, LoadState::Loading { .. }));
+        // Check if a local model needs room before clearing composer / sending.
+        if self.engine != ChatEngine::Antigravity {
+            let loaded = self.backend.app.models();
+            let is_running = loaded
+                .iter()
+                .any(|m| m.id == model_id && matches!(m.state, LoadState::Running { .. }));
+            let is_loading = loaded
+                .iter()
+                .any(|m| m.id == model_id && matches!(m.state, LoadState::Loading { .. }));
 
-        if !is_running && !is_loading {
-            match self.backend.app.room_for(&model_id) {
-                Ok(room) if !room.fits => {
-                    let model_name = self.model_name(&model_id);
-                    let unload_names: Vec<String> = room
-                        .unload
-                        .iter()
-                        .map(|id| {
-                            loaded
-                                .iter()
-                                .find(|m| &m.id == id)
-                                .map(|m| m.name.clone())
-                                .unwrap_or_else(|| id.clone())
-                        })
-                        .collect();
-                    self.pending_send = Some(PendingSend {
-                        display_text,
-                        prompt_text,
-                        images: self.pending_images.clone(),
-                        model_id,
-                        model_name,
-                        unload_ids: room.unload,
-                        unload_names,
-                    });
-                    cx.notify();
-                    return;
+            if !is_running && !is_loading {
+                match self.backend.app.room_for(&model_id) {
+                    Ok(room) if !room.fits => {
+                        let model_name = self.model_name(&model_id);
+                        let unload_names: Vec<String> = room
+                            .unload
+                            .iter()
+                            .map(|id| {
+                                loaded
+                                    .iter()
+                                    .find(|m| &m.id == id)
+                                    .map(|m| m.name.clone())
+                                    .unwrap_or_else(|| id.clone())
+                            })
+                            .collect();
+                        self.pending_send = Some(PendingSend {
+                            display_text,
+                            prompt_text,
+                            images: self.pending_images.clone(),
+                            model_id,
+                            model_name,
+                            unload_ids: room.unload,
+                            unload_names,
+                        });
+                        cx.notify();
+                        return;
+                    }
+                    Err(e) => {
+                        self.blocks.push(ChatBlock::StatusNote {
+                            text: format!("{e:#}"),
+                            is_error: true,
+                        });
+                        cx.notify();
+                        return;
+                    }
+                    Ok(_) => {}
                 }
-                Err(e) => {
-                    self.blocks.push(ChatBlock::StatusNote {
-                        text: format!("{e:#}"),
-                        is_error: true,
-                    });
-                    cx.notify();
-                    return;
-                }
-                Ok(_) => {}
             }
         }
 
@@ -933,35 +976,37 @@ impl ChatWindow {
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.backend.tokio.spawn(async move {
             let res: Result<String, String> = async {
-                // 1. Wait if already loading, or load (unloading LRU models if confirmed).
-                let mut waited = false;
-                while app
-                    .models()
-                    .iter()
-                    .any(|m| m.id == model_id && matches!(m.state, LoadState::Loading { .. }))
-                {
-                    waited = true;
-                    tokio::time::sleep(Duration::from_millis(300)).await;
-                }
-                let is_loaded = app.loaded(&model_id).is_some();
-                if waited && !is_loaded {
-                    let err = app
+                // 1. For local engines, wait if already loading or load (unloading LRU models if confirmed).
+                if engine != ChatEngine::Antigravity {
+                    let mut waited = false;
+                    while app
                         .models()
-                        .into_iter()
-                        .find_map(|m| match m.state {
-                            LoadState::Failed { error } if m.id == model_id => Some(error),
-                            _ => None,
-                        })
-                        .unwrap_or_else(|| "the model failed to load".into());
-                    return Err(format!("Not sent: {err}"));
-                }
-                if !is_loaded {
-                    for old in unload_first {
-                        app.unload_model(Some(&old)).await;
+                        .iter()
+                        .any(|m| m.id == model_id && matches!(m.state, LoadState::Loading { .. }))
+                    {
+                        waited = true;
+                        tokio::time::sleep(Duration::from_millis(300)).await;
                     }
-                    app.load_model(&model_id)
-                        .await
-                        .map_err(|e| format!("{e:#}"))?;
+                    let is_loaded = app.loaded(&model_id).is_some();
+                    if waited && !is_loaded {
+                        let err = app
+                            .models()
+                            .into_iter()
+                            .find_map(|m| match m.state {
+                                LoadState::Failed { error } if m.id == model_id => Some(error),
+                                _ => None,
+                            })
+                            .unwrap_or_else(|| "the model failed to load".into());
+                        return Err(format!("Not sent: {err}"));
+                    }
+                    if !is_loaded {
+                        for old in unload_first {
+                            app.unload_model(Some(&old)).await;
+                        }
+                        app.load_model(&model_id)
+                            .await
+                            .map_err(|e| format!("{e:#}"))?;
+                    }
                 }
 
                 // 2. Unarchive if sending to an archived chat.
@@ -969,8 +1014,36 @@ impl ChatWindow {
                     let _ = app.set_chat_archived(&pid_task, sid, false);
                 }
 
-                // 3. Dispatch to OpenCode ACP or Built-in agent.
+                // 3. Dispatch to OpenCode ACP, Antigravity ACP, or Built-in agent.
                 let target_session = match engine {
+                    ChatEngine::Antigravity => {
+                        let proj = app
+                            .project(&pid_task)
+                            .ok_or_else(|| "that project no longer exists".to_string())?;
+                        let eng = app
+                            .engines
+                            .get_for(&app, &proj, AcpBackend::Antigravity)
+                            .await
+                            .map_err(|e| format!("{e:#}"))?;
+                        let sid = match start_session {
+                            Some(s) => s,
+                            None => eng.new_session().await.map_err(|e| format!("{e:#}"))?,
+                        };
+                        let include_paths = app.settings.lock_or_recover().include_image_paths;
+                        let path_note = include_paths
+                            .then(|| attachments::format_image_paths_note(&raw_images, Some(&proj)))
+                            .flatten();
+                        eng.prompt(
+                            app.bus.clone(),
+                            &sid,
+                            &prompt_text,
+                            &raw_images,
+                            path_note,
+                            &model_id,
+                        )
+                        .map_err(|e| format!("{e:#}"))?;
+                        sid
+                    }
                     ChatEngine::OpenCode => {
                         let (installed_model, _) = app
                             .loaded(&model_id)
@@ -1015,7 +1088,9 @@ impl ChatWindow {
                     )
                     .map_err(|e| format!("{e:#}"))?,
                 };
-                let _ = app.set_chat_model(&pid_task, &target_session, Some(model_id));
+                if !model_id.is_empty() {
+                    let _ = app.set_chat_model(&pid_task, &target_session, Some(model_id));
+                }
                 Ok(target_session)
             }
             .await;
@@ -1043,6 +1118,9 @@ impl ChatWindow {
                 let cancelled = this.send_gen != my_send;
                 match result {
                     Ok(target_session) => {
+                        if this.engine == ChatEngine::Antigravity {
+                            this.antigravity_auth_needed = false;
+                        }
                         if cancelled {
                             this.cancel_remote(&pid, &target_session);
                             this.buffered_events.clear();
@@ -1050,6 +1128,7 @@ impl ChatWindow {
                         }
                         this.archived.remove(&(pid.clone(), target_session.clone()));
                         this.active_session = Some(target_session.clone());
+                        this.draft_open = false;
                         this.subagents = this
                             .backend
                             .app
@@ -1071,6 +1150,11 @@ impl ChatWindow {
                         cx.notify();
                     }
                     Err(err) => {
+                        if this.engine == ChatEngine::Antigravity
+                            && superviser_backend::acp::is_auth_required_error(&err)
+                        {
+                            this.antigravity_auth_needed = true;
+                        }
                         this.buffered_events.clear();
                         // Remove optimistic user bubble and restore unsent text.
                         if user_block_idx < this.blocks.len() {
@@ -1362,14 +1446,36 @@ impl ChatWindow {
         }
     }
 
+    pub(super) fn switch_engine(
+        &mut self,
+        next: ChatEngine,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.engine == next {
+            return;
+        }
+        self.engine = next;
+        self.antigravity_auth_needed = false;
+        self.sessions_error = None;
+        self.pending_send = None;
+        self.show_chat(None, window, cx);
+        self.refresh_sessions(cx);
+        if next == ChatEngine::Antigravity {
+            self.probe_antigravity_auth(cx);
+        }
+        cx.notify();
+    }
+
     pub(super) fn cancel_remote(&self, project_id: &str, session_id: &str) {
         let app = self.backend.app.clone();
         let pid = project_id.to_string();
         let sid = session_id.to_string();
         match self.engine {
-            ChatEngine::OpenCode => {
+            ChatEngine::OpenCode | ChatEngine::Antigravity => {
+                let backend = self.engine.acp_backend().unwrap_or(AcpBackend::OpenCode);
                 self.backend.tokio.spawn(async move {
-                    if let Some(eng) = app.engines.running(&pid).await {
+                    if let Some(eng) = app.engines.running_for(backend, &pid).await {
                         let _ = eng.cancel(&sid).await;
                     }
                 });
@@ -1460,13 +1566,14 @@ impl ChatWindow {
 
         let app = self.backend.app.clone();
         match self.engine {
-            ChatEngine::OpenCode => {
+            ChatEngine::OpenCode | ChatEngine::Antigravity => {
                 let Some(pid) = self.selected_project.clone() else {
                     return;
                 };
+                let backend = self.engine.acp_backend().unwrap_or(AcpBackend::OpenCode);
                 let opt_id = option.option_id;
                 self.backend.tokio.spawn(async move {
-                    if let Some(eng) = app.engines.running(&pid).await {
+                    if let Some(eng) = app.engines.running_for(backend, &pid).await {
                         let _ = eng.answer(&request_id, Some(&opt_id)).await;
                     }
                 });

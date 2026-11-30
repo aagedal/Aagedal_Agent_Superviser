@@ -38,9 +38,10 @@ use superviser_backend::git::{self, DiffReport, GitStatus};
 use superviser_backend::skills::{self, Skill, SkillScope};
 use superviser_backend::subagents::{self, SubagentRecord, SubagentState};
 use superviser_backend::{
-    AcpEvent, AppEvent, ApprovalScope, ChatEvent, JudgeStatus, LoadState, ReasoningLevel,
-    TurnOptions,
+    AcpBackend, AcpEvent, AcpModelOption, AppEvent, ApprovalScope, ChatEvent, JudgeStatus,
+    LoadState, ReasoningLevel, TurnOptions,
 };
+use superviser_core::antigravity;
 use superviser_core::project::Approvals;
 use superviser_core::sandbox::Isolation;
 use entropy::Chat;
@@ -77,8 +78,12 @@ type ProjectFileCache = HashMap<(String, String), Option<files::FileInfo>>;
 pub struct ChatWindow {
     backend: Arc<Backend>,
     focus_handle: FocusHandle,
-    session_focus_handles: HashMap<String, FocusHandle>,
+    session_focus_handles: HashMap<(String, String), FocusHandle>,
     engine: ChatEngine,
+    antigravity_installed: bool,
+    antigravity_models: Vec<AcpModelOption>,
+    antigravity_model: Option<String>,
+    antigravity_auth_needed: bool,
     selected_project: Option<String>,
     filter_project: Option<String>,
     show_projects_popout: bool,
@@ -100,6 +105,9 @@ pub struct ChatWindow {
     sidebar_search: Entity<InputState>,
     _sidebar_search_sub: Subscription,
     active_session: Option<String>,
+    /// `true` only when the user explicitly chose to start a new chat draft (via New chat / ⌘N
+    /// or the empty-state button). Startup and engine/model switching keep this `false`.
+    draft_open: bool,
     active_parent_id: Option<String>,
     blocks: Vec<ChatBlock>,
     builtin_msg_count: usize,
@@ -389,6 +397,10 @@ impl ChatWindow {
             focus_handle,
             session_focus_handles: HashMap::new(),
             engine,
+            antigravity_installed: false,
+            antigravity_models: Vec::new(),
+            antigravity_model: None,
+            antigravity_auth_needed: false,
             selected_project: selected_project.clone(),
             filter_project: None,
             show_projects_popout: false,
@@ -410,6 +422,7 @@ impl ChatWindow {
             sidebar_search,
             _sidebar_search_sub: sidebar_search_sub,
             active_session: None,
+            draft_open: false,
             active_parent_id: None,
             blocks: Vec::new(),
             builtin_msg_count: 0,
@@ -500,12 +513,108 @@ impl ChatWindow {
 
         this.refresh_skills();
         this.refresh_post_edit_check();
+        this.probe_antigravity(cx);
         if selected_project.is_some() {
             this.refresh_workspace_files(cx);
             this.refresh_sessions(cx);
             this.refresh_git(true, cx);
         }
         this
+    }
+
+    fn probe_antigravity(&mut self, cx: &mut Context<Self>) {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.backend.tokio.spawn(async move {
+            let installed = tokio::task::spawn_blocking(antigravity::installed)
+                .await
+                .unwrap_or(false);
+            let _ = tx.send(installed);
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(installed) = rx.await {
+                let _ = this.update(cx, |this, cx| {
+                    this.antigravity_installed = installed;
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub(super) fn launch_antigravity_login(&mut self, cx: &mut Context<Self>) {
+        self.backend.app.engines.stop_backend(AcpBackend::Antigravity);
+        let paths = self.backend.app.paths.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.backend.tokio.spawn(async move {
+            let res = tokio::task::spawn_blocking(move || antigravity::launch_login(&paths))
+                .await
+                .unwrap_or_else(|e| Err(anyhow::anyhow!("login task failed: {e}")))
+                .map_err(|e| format!("{e:#}"));
+            let _ = tx.send(res);
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Err(err)) = rx.await {
+                let _ = this.update(cx, |this, cx| {
+                    this.blocks.push(ChatBlock::StatusNote {
+                        text: format!("Could not launch Antigravity login: {err}"),
+                        is_error: true,
+                    });
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub(super) fn probe_antigravity_auth(&mut self, cx: &mut Context<Self>) {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.backend.tokio.spawn(async move {
+            let auth = tokio::task::spawn_blocking(antigravity::probe_auth)
+                .await
+                .unwrap_or(antigravity::AuthState::Unknown);
+            let _ = tx.send(auth);
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(auth) = rx.await {
+                let _ = this.update(cx, |this, cx| {
+                    if this.engine != ChatEngine::Antigravity {
+                        return;
+                    }
+                    match auth {
+                        antigravity::AuthState::SignedIn => {
+                            this.antigravity_auth_needed = false;
+                            if this
+                                .sessions_error
+                                .as_deref()
+                                .is_some_and(superviser_backend::acp::is_auth_required_error)
+                            {
+                                this.sessions_error = None;
+                            }
+                            cx.notify();
+                        }
+                        antigravity::AuthState::SignedOut => {
+                            this.antigravity_auth_needed = true;
+                            cx.notify();
+                        }
+                        antigravity::AuthState::NotInstalled | antigravity::AuthState::Unknown => {}
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub fn use_antigravity(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.switch_engine(ChatEngine::Antigravity, window, cx);
+    }
+
+    pub(super) fn retry_antigravity_connection(&mut self, cx: &mut Context<Self>) {
+        self.antigravity_auth_needed = false;
+        self.sessions_error = None;
+        self.backend.app.engines.stop_backend(AcpBackend::Antigravity);
+        self.probe_antigravity_auth(cx);
+        self.refresh_sessions(cx);
+        cx.notify();
     }
 
 
@@ -516,20 +625,26 @@ impl ChatWindow {
         let p = palette(is_dark);
         let loaded = self.backend.app.models();
         let context_bd = self.context_breakdown();
-        let selected_is_running = self.selected_model.as_deref().is_some_and(|id| {
-            loaded
-                .iter()
-                .any(|m| m.id == id && matches!(m.state, LoadState::Running { .. }))
-        });
-        let selected_spec_badge = self.selected_model.as_deref().and_then(|id| {
-            loaded.iter().find_map(|m| {
-                if m.id == id && matches!(m.state, LoadState::Running { .. }) {
-                    m.speculative.clone()
-                } else {
-                    None
-                }
+        let is_antigravity = self.engine == ChatEngine::Antigravity;
+        let selected_is_running = !is_antigravity
+            && self.selected_model.as_deref().is_some_and(|id| {
+                loaded
+                    .iter()
+                    .any(|m| m.id == id && matches!(m.state, LoadState::Running { .. }))
+            });
+        let selected_spec_badge = if is_antigravity {
+            None
+        } else {
+            self.selected_model.as_deref().and_then(|id| {
+                loaded.iter().find_map(|m| {
+                    if m.id == id && matches!(m.state, LoadState::Running { .. }) {
+                        m.speculative.clone()
+                    } else {
+                        None
+                    }
+                })
             })
-        });
+        };
 
         h_flex()
             .flex_shrink_0()
@@ -600,6 +715,7 @@ impl Render for ChatWindow {
             )
         });
 
+        let has_open_chat = self.active_session.is_some() || self.draft_open;
         let active_title = self
             .active_session
             .as_deref()
@@ -636,7 +752,8 @@ impl Render for ChatWindow {
             loading_models.iter().find(|(mid, _, _, _)| mid == id).cloned()
         });
         let has_loading_models = !loading_models.is_empty();
-        let has_model = self.selected_model.is_some();
+        let has_model =
+            self.engine == ChatEngine::Antigravity || self.selected_model.is_some();
         let composer_has_content = !self.composer.read(cx).value().trim().is_empty()
             || !self.pending_images.is_empty();
         let can_send = !self.busy
@@ -1159,15 +1276,18 @@ impl Render for ChatWindow {
                                                 .child(err),
                                         )
                                     })
-                                    // Highlighted draft card when composing a brand new chat
-                                    .when(self.active_session.is_none() && search_empty, |col| {
+                                    // Highlighted draft card only when the user explicitly opened a new chat
+                                    .when(self.active_session.is_none() && self.draft_open && search_empty, |col| {
                                         col.when_some(
                                             active_proj_badge.clone(),
                                             |col, (mono, pname, iso, bg, fg)| {
-                                                let draft_model = self
-                                                    .selected_model
-                                                    .as_deref()
-                                                    .map(|id| self.model_name(id));
+                                                let draft_model = if self.engine == ChatEngine::Antigravity {
+                                                    self.selected_model_name()
+                                                } else {
+                                                    self.selected_model
+                                                        .as_deref()
+                                                        .map(|id| self.model_name(id))
+                                                };
                                                 col.child(
                                                     v_flex()
                                                         .flex_shrink_0()
@@ -1396,108 +1516,177 @@ impl Render for ChatWindow {
                     .h_full()
                     .min_w_0()
                     .min_h_0()
-                    // Header
-                    .child(
-                        h_flex()
-                            .flex_shrink_0()
-                            .px_4()
-                            .py_2()
-                            .gap_3()
-                            .items_center()
-                            .justify_between()
-                            .bg(p.panel)
-                            .border_b_1()
-                            .border_color(p.line)
-                            .child(
-                                h_flex()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .gap_2()
-                                    .items_center()
-                                    .when_some(
-                                        active_proj_badge.clone(),
-                                        |row, (mono, pname, _, bg, fg)| {
-                                            row.child(
-                                                h_flex()
-                                                    .flex_shrink_0()
-                                                    .items_center()
-                                                    .gap_1p5()
-                                                    .child(
-                                                        h_flex()
-                                                            .size(px(20.0))
-                                                            .rounded(px(4.0))
-                                                            .items_center()
-                                                            .justify_center()
-                                                            .bg(bg)
-                                                            .text_color(fg)
-                                                            .text_size(px(10.0))
-                                                            .font_weight(
-                                                                gpui_kit::FontWeight::BOLD,
-                                                            )
-                                                            .child(mono),
-                                                    )
-                                                    .child(
-                                                        div()
-                                                            .text_xs()
-                                                            .text_color(p.muted)
-                                                            .child(pname),
-                                                    )
-                                                    .child(
-                                                        div()
-                                                            .text_xs()
-                                                            .text_color(p.muted.opacity(0.6))
-                                                            .child("/"),
-                                                    ),
-                                            )
-                                        },
-                                    )
-                                    .child(
-                                        div()
-                                            .text_sm()
-                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                            .truncate()
-                                            .child(active_title),
-                                    )
-                                    .when_some(self.active_parent_id.clone(), |row, parent_id| {
-                                        let parent_title = self
-                                            .sessions
-                                            .iter()
-                                            .find(|s| s.id == parent_id)
-                                            .map(|s| s.title.clone())
-                                            .unwrap_or_else(|| "parent chat".into());
-                                        row.child(
-                                            Button::new("header-jump-parent")
-                                                .ghost()
-                                                .xsmall()
-                                                .label("↳ Branch")
-                                                .tooltip(format!("Jump back to parent chat: {parent_title}"))
-                                                .on_click(cx.listener(move |this, _, window, cx| {
-                                                    this.show_chat(Some(parent_id.clone()), window, cx);
-                                                })),
+                    // Header (only when a chat tab or explicit new-chat draft is open)
+                    .when(has_open_chat, |col| {
+                        col.child(
+                            h_flex()
+                                .flex_shrink_0()
+                                .px_4()
+                                .py_2()
+                                .gap_3()
+                                .items_center()
+                                .justify_between()
+                                .bg(p.panel)
+                                .border_b_1()
+                                .border_color(p.line)
+                                .child(
+                                    h_flex()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .gap_2()
+                                        .items_center()
+                                        .when_some(
+                                            active_proj_badge.clone(),
+                                            |row, (mono, pname, _, bg, fg)| {
+                                                row.child(
+                                                    h_flex()
+                                                        .flex_shrink_0()
+                                                        .items_center()
+                                                        .gap_1p5()
+                                                        .child(
+                                                            h_flex()
+                                                                .size(px(20.0))
+                                                                .rounded(px(4.0))
+                                                                .items_center()
+                                                                .justify_center()
+                                                                .bg(bg)
+                                                                .text_color(fg)
+                                                                .text_size(px(10.0))
+                                                                .font_weight(
+                                                                    gpui_kit::FontWeight::BOLD,
+                                                                )
+                                                                .child(mono),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .text_xs()
+                                                                .text_color(p.muted)
+                                                                .child(pname),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .text_xs()
+                                                                .text_color(p.muted.opacity(0.6))
+                                                                .child("/"),
+                                                        ),
+                                                )
+                                            },
                                         )
-                                    })
-                                    .when_some(
-                                        header_project_settings,
-                                        |row, (pid, pname, ppath)| {
+                                        .child(
+                                            div()
+                                                .text_sm()
+                                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                .truncate()
+                                                .child(active_title),
+                                        )
+                                        .when_some(self.active_parent_id.clone(), |row, parent_id| {
+                                            let parent_title = self
+                                                .sessions
+                                                .iter()
+                                                .find(|s| s.id == parent_id)
+                                                .map(|s| s.title.clone())
+                                                .unwrap_or_else(|| "parent chat".into());
                                             row.child(
-                                                Button::new("header-project-settings")
+                                                Button::new("header-jump-parent")
                                                     .ghost()
                                                     .xsmall()
-                                                    .icon(IconName::Settings2)
-                                                    .tooltip(format!(
-                                                        "Project settings for {pname} ({ppath})"
-                                                    ))
-                                                    .on_click(move |_, _, cx| {
-                                                        open_project_settings(pid.clone(), cx);
-                                                    }),
+                                                    .label("↳ Branch")
+                                                    .tooltip(format!("Jump back to parent chat: {parent_title}"))
+                                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                                        this.show_chat(Some(parent_id.clone()), window, cx);
+                                                    })),
                                             )
-                                        },
+                                        })
+                                        .when(self.engine == ChatEngine::Antigravity, |row| {
+                                            row.child(
+                                                Tag::secondary()
+                                                    .small()
+                                                    .child("Supervised · agy --sandbox"),
+                                            )
+                                        })
+                                        .when_some(
+                                            header_project_settings,
+                                            |row, (pid, pname, ppath)| {
+                                                row.child(
+                                                    Button::new("header-project-settings")
+                                                        .ghost()
+                                                        .xsmall()
+                                                        .icon(IconName::Settings2)
+                                                        .tooltip(format!(
+                                                            "Project settings for {pname} ({ppath})"
+                                                        ))
+                                                        .on_click(move |_, _, cx| {
+                                                            open_project_settings(pid.clone(), cx);
+                                                        }),
+                                                )
+                                            },
+                                        ),
+                                ),
+                        )
+                    })
+                    // Antigravity Google subscription sign-in prompt when unauthenticated
+                    .when(
+                        self.engine == ChatEngine::Antigravity && self.antigravity_auth_needed,
+                        |col| {
+                            col.child(
+                                h_flex()
+                                    .flex_shrink_0()
+                                    .px_4()
+                                    .py_2()
+                                    .gap_3()
+                                    .items_center()
+                                    .justify_between()
+                                    .bg(p.warn.opacity(0.14))
+                                    .border_b_1()
+                                    .border_color(p.warn)
+                                    .child(
+                                        v_flex()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .gap_0p5()
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                    .child("Sign in to Antigravity to use your Google subscription"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(p.muted)
+                                                    .child("Runs `agy acp --login` in Terminal. After signing in, click Retry."),
+                                            ),
+                                    )
+                                    .child(
+                                        h_flex()
+                                            .gap_1p5()
+                                            .items_center()
+                                            .child(
+                                                Button::new("agy-login-btn")
+                                                    .primary()
+                                                    .xsmall()
+                                                    .label("Log in to Antigravity…")
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.launch_antigravity_login(cx);
+                                                    })),
+                                            )
+                                            .child(
+                                                Button::new("agy-retry-btn")
+                                                    .xsmall()
+                                                    .label("Retry")
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.retry_antigravity_connection(cx);
+                                                    })),
+                                            ),
                                     ),
-                            ),
+                            )
+                        },
                     )
                     // Git bar (Commit, Push, PR) — runs on host outside the sandbox
-                    .when_some(self.git_status.as_ref().filter(|s| s.is_repo), |col, st| {
-                        col.child(self.render_git_bar(st, p, window, cx))
+                    .when(has_open_chat, |col| {
+                        col.when_some(self.git_status.as_ref().filter(|s| s.is_repo), |col, st| {
+                            col.child(self.render_git_bar(st, p, window, cx))
+                        })
                     })
                     .when_some(self.git_panel.as_ref(), |col, panel| {
                         col.child(self.render_git_panel(panel, self.git_status.as_ref(), p, cx))
@@ -2231,7 +2420,8 @@ impl Render for ChatWindow {
                         },
                     )
                     // Composer (unified T3 Code-style card: full-width textarea + bottom paperclip & Send bar)
-                    .child({
+                    .when(has_open_chat, |col| {
+                        col.child({
                         let composer_val = self.composer.read(cx).value();
                         let line_count = composer_val.split('\n').count().clamp(2, 6) as f32;
                         let composer_h = px(line_count * 20.0 + 10.0);
@@ -2498,6 +2688,7 @@ impl Render for ChatWindow {
                                             })
                                     }),
                             )
+                    })
                     }),
             )
             .when(self.show_projects_popout, |root| {
