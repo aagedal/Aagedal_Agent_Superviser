@@ -27,6 +27,7 @@ fn main() -> anyhow::Result<()> {
         guard_path: "/projects/smoke",
         opencode: &opencode,
         blocked_programs: &[],
+        allow_common_dirs: true,
         harness: ExternalHarness::OpenCode,
     };
     let prepared = LinuxVm.prepare(&request, "smoke")?;

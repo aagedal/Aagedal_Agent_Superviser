@@ -126,6 +126,9 @@ pub struct Request<'a> {
     pub opencode: &'a Value,
     /// Programs the project's commands may not run.
     pub blocked_programs: &'a [String],
+    /// Whether common developer cache & non-secret config directories (`~/.npm`, `~/.cargo`,
+    /// `~/.cache`, `~/.config`, etc.) are writable inside the macOS sandbox.
+    pub allow_common_dirs: bool,
     /// Which harness (or interactive shell) to run inside the sandbox.
     pub harness: ExternalHarness,
 }
@@ -314,6 +317,7 @@ pub fn launch(paths: &Paths, launch: &Launch) -> anyhow::Result<Launched> {
         guard_path: &guard_path,
         opencode: &launch.opencode,
         blocked_programs: &project.blocked_programs,
+        allow_common_dirs: project.allow_common_dirs,
         harness: launch.harness,
     };
     let mut prepared = backend.prepare(&request, &stem)?;
@@ -374,6 +378,7 @@ mod tests {
             guard_path: "/projects/ab12",
             opencode: &opencode,
             blocked_programs: &["ssh".into()],
+            allow_common_dirs: true,
             harness: ExternalHarness::OpenCode,
         };
         let prepared = backend.prepare(&request, "test").unwrap();

@@ -15,6 +15,8 @@ pub struct ProjectRules {
     pub blocked_tools: Vec<String>,
     /// Programs its shell commands may not run, by name (`ssh`, `docker`).
     pub blocked_programs: Vec<String>,
+    /// Per-project decision judge override (`None` = global setting, `Some(true)` = on, `Some(false)` = off).
+    pub judge: Option<bool>,
 }
 
 /// Argument keys that hold a shell command.
@@ -106,7 +108,13 @@ mod tests {
     use super::*;
 
     fn rules() -> ProjectRules {
-        ProjectRules { name: "site".into(), allowed_hosts: vec![], blocked_tools: vec!["webfetch".into()], blocked_programs: vec!["ssh".into(), "docker".into()] }
+        ProjectRules {
+            name: "site".into(),
+            allowed_hosts: vec![],
+            blocked_tools: vec!["webfetch".into()],
+            blocked_programs: vec!["ssh".into(), "docker".into()],
+            judge: None,
+        }
     }
 
     #[test]

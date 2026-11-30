@@ -320,12 +320,14 @@ impl Launch {
         let (mut command, vm) = match project.isolation {
             Isolation::MacosSandbox => {
                 let binary = opencode::binary().context("OpenCode isn't bundled with this build and isn't installed")?;
-                let profile = seatbelt::write_project_profile(
+                let profile = seatbelt::write_project_profile_with_options(
                     &app.paths,
                     &self.main,
                     &self.related,
                     project.network,
                     &project.blocked_programs,
+                    project.allow_common_dirs,
+                    &[],
                     &format!("acp-{}", project.id),
                 )?;
                 let mut command = seatbelt::sandboxed(&profile, &self.main, &binary, &["acp"]);
@@ -359,6 +361,7 @@ impl Launch {
                         guard_path: &guard_path,
                         opencode: &config,
                         blocked_programs: &project.blocked_programs,
+                        allow_common_dirs: project.allow_common_dirs,
                         harness: sandbox::ExternalHarness::OpenCode,
                     };
                     Vm::new(&request, &sandbox::stem(&project.id, &main), Use::Chat)

@@ -16,7 +16,7 @@ use superviser_core::hub::Hub;
 use superviser_core::installed::{self, InstalledModel, Source};
 use superviser_core::mlx::{self, MlxRuntimeStatus, MlxServer, MlxServerConfig};
 use superviser_core::paths::{PROTECTED_NAMES, Paths};
-use superviser_core::project::Project;
+use superviser_core::project::{Project, ProjectJudge};
 use superviser_core::runtime::{self, DEFAULT_SPEC_DRAFT_N_MAX, LlamaServer, ModelServer, ServerConfig, Speculative};
 use superviser_core::sandbox::{self, Isolation, Network};
 use superviser_core::{opencode, secrets};
@@ -565,10 +565,16 @@ impl App {
         self.bus.emit(AppEvent::Discovery);
     }
 
+    /// Whether either the global setting or at least one project opts into the decision judge.
+    pub fn judge_wanted(&self) -> bool {
+        let s = self.settings.lock().unwrap();
+        s.judge || s.projects.iter().any(|p| p.judge == ProjectJudge::On)
+    }
+
     /// The memory budgets chat models get: what the judge leaves when it is on.
     pub fn model_hardware(&self) -> Hardware {
         match &self.catalog.judge {
-            Some(judge) if self.settings.lock().unwrap().judge => self.hardware.less(judge.judge_required()),
+            Some(judge) if self.judge_wanted() => self.hardware.less(judge.judge_required()),
             _ => self.hardware.clone(),
         }
     }
@@ -614,11 +620,11 @@ impl App {
     /// Placeholder judge used when the safety judge is enabled with `judge_fail_closed`
     /// but its server crashed or failed to start, so suspicious calls still block instead of failing open.
     fn unavailable_judge(&self, reason: &str) -> Option<Judge> {
-        let (enabled, fail_closed) = {
+        let (wanted, fail_closed) = {
             let s = self.settings.lock().unwrap();
-            (s.judge, s.judge_fail_closed)
+            (s.judge || s.projects.iter().any(|p| p.judge == ProjectJudge::On), s.judge_fail_closed)
         };
-        (enabled && fail_closed).then(|| {
+        (wanted && fail_closed).then(|| {
             Judge::unavailable(
                 reason,
                 JudgeOptions { fail_closed: true, ..JudgeOptions::default() },
@@ -626,22 +632,30 @@ impl App {
         })
     }
 
-    /// Runs the judge while it is on, downloaded and a model is running; stops it otherwise.
-    /// Options changes reach the guard without a restart.
+    /// Runs the judge while it is on (globally or for any project), downloaded and a model is
+    /// running; stops it otherwise. Options changes reach the guard without a restart.
     pub async fn sync_judge(&self) {
         let mut server = self.judge_server.lock().await;
         // Read desired state after acquiring the lock so queued syncs never act on stale settings.
-        let (enabled, fail_closed) = {
+        let (global_on, any_project_on, fail_closed) = {
             let settings = self.settings.lock().unwrap();
-            (settings.judge, settings.judge_fail_closed)
+            (
+                settings.judge,
+                settings.projects.iter().any(|p| p.judge == ProjectJudge::On),
+                settings.judge_fail_closed,
+            )
         };
-        let wanted = if enabled && self.latest_model().is_some() { self.judge_installed() } else { None };
+        let wanted = if (global_on || any_project_on) && self.latest_model().is_some() {
+            self.judge_installed()
+        } else {
+            None
+        };
         let Some(model) = wanted else {
             if let Some(mut old) = server.take() {
                 self.remember_pid("judge", None);
                 old.stop().await;
             }
-            self.set_guard_judge(None);
+            self.set_guard_judge(None, global_on);
             *self.judge_status.lock().unwrap() = JudgeStatus::Idle;
             self.bus.emit(AppEvent::Judge);
             return;
@@ -657,7 +671,7 @@ impl App {
                     tracing::warn!("judge: {e:#}");
                     *server = None;
                     let msg = format!("safety judge failed to start: {e:#}");
-                    self.set_guard_judge(self.unavailable_judge(&msg));
+                    self.set_guard_judge(self.unavailable_judge(&msg), global_on);
                     *self.judge_status.lock().unwrap() = JudgeStatus::Failed { error: format!("{e:#}") };
                     self.bus.emit(AppEvent::Judge);
                     return;
@@ -667,7 +681,7 @@ impl App {
         let options = JudgeOptions { fail_closed, ..JudgeOptions::default() };
         let base = server.as_ref().unwrap().base_url();
         let key = secrets::upstream_api_key(&self.paths).ok();
-        self.set_guard_judge(Some(Judge::new(reqwest::Client::new(), &base, key, options)));
+        self.set_guard_judge(Some(Judge::new(reqwest::Client::new(), &base, key, options)), global_on);
         *self.judge_status.lock().unwrap() = JudgeStatus::Running;
         self.bus.emit(AppEvent::Judge);
     }
@@ -703,9 +717,9 @@ impl App {
         Ok(server)
     }
 
-    fn set_guard_judge(&self, judge: Option<Judge>) {
+    fn set_guard_judge(&self, judge: Option<Judge>, default_on: bool) {
         if let Some(guard) = self.guard.lock().unwrap().as_ref() {
-            guard.set_judge(judge);
+            guard.set_judge_with_default(judge, default_on);
         }
     }
 
@@ -820,6 +834,7 @@ impl App {
                     allowed_hosts: p.allowed_hosts.clone(),
                     blocked_tools: p.blocked_tools(),
                     blocked_programs: p.blocked_programs.clone(),
+                    judge: p.judge.as_override(),
                 };
                 (p.id.clone(), rules)
             })
@@ -1228,8 +1243,9 @@ impl App {
         if judge_died {
             tracing::warn!("watchdog: safety judge server exited unexpectedly");
             self.remember_pid("judge", None);
+            let global_on = self.settings.lock().unwrap().judge;
             let fail_closed_judge = self.unavailable_judge("safety judge server exited unexpectedly");
-            self.set_guard_judge(fail_closed_judge);
+            self.set_guard_judge(fail_closed_judge, global_on);
             *self.judge_status.lock().unwrap() = JudgeStatus::Failed {
                 error: format!(
                     "Safety check model exited unexpectedly (see {})",

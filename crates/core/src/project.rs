@@ -55,6 +55,46 @@ pub enum Approvals {
 /// containers, or act as another user.
 pub const SUGGESTED_PROGRAMS: &[&str] = &["ssh", "scp", "rsync", "sudo", "docker", "kubectl", "terraform", "aws", "gcloud", "gh"];
 
+/// Common build/test/dev command prefixes worth suggesting for a project's allowlist.
+pub const SUGGESTED_ALLOWED_COMMANDS: &[&str] = &[
+    "npm test",
+    "npm run build",
+    "pnpm test",
+    "cargo check",
+    "cargo test",
+    "pytest",
+    "go test",
+    "make",
+];
+
+/// Per-project override for the local decision judge (`d3-mini`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ProjectJudge {
+    /// Follow the global Safety setting.
+    #[default]
+    Default,
+    /// Always check suspicious (WARN) calls with the decision judge for this project.
+    On,
+    /// Skip the decision judge for this project even if globally enabled.
+    Off,
+}
+
+impl ProjectJudge {
+    /// Maps to `Option<bool>` for the guard (`None` = global default, `Some(true)` = on, `Some(false)` = off).
+    pub fn as_override(self) -> Option<bool> {
+        match self {
+            Self::Default => None,
+            Self::On => Some(true),
+            Self::Off => Some(false),
+        }
+    }
+}
+
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Project {
     pub id: String,
@@ -74,6 +114,16 @@ pub struct Project {
     /// Programs its commands may not run, by name.
     #[serde(default)]
     pub blocked_programs: Vec<String>,
+    /// Command prefixes auto-approved for the built-in agent (simple, non-chained commands).
+    #[serde(default)]
+    pub allowed_commands: Vec<String>,
+    /// Allow writing to common package-manager caches and non-secret tool config directories
+    /// (`~/.npm`, `~/.cargo`, `~/.cache`, `~/.config`, etc.) inside the macOS sandbox.
+    #[serde(default = "default_true")]
+    pub allow_common_dirs: bool,
+    /// Per-project override for the `d3-mini` decision judge.
+    #[serde(default)]
+    pub judge: ProjectJudge,
     /// Global OpenCode MCP servers turned off for it.
     #[serde(default)]
     pub mcp_off: Vec<String>,
@@ -97,6 +147,9 @@ impl Project {
             allowed_hosts: Vec::new(),
             tools_off: Vec::new(),
             blocked_programs: Vec::new(),
+            allowed_commands: Vec::new(),
+            allow_common_dirs: true,
+            judge: ProjectJudge::default(),
             mcp_off: Vec::new(),
             approvals: Approvals::default(),
         }
@@ -130,6 +183,7 @@ impl Project {
         self.folders.retain(|f| seen.insert(f.path.clone()));
         self.allowed_hosts = tidy(self.allowed_hosts.iter().map(|h| host(h)));
         self.blocked_programs = tidy(self.blocked_programs.iter().map(|p| p.trim().rsplit('/').next().unwrap_or("").to_string()));
+        self.allowed_commands = tidy(self.allowed_commands.iter().map(|c| c.split_whitespace().collect::<Vec<_>>().join(" ")));
         self.tools_off.retain(|k| TOOL_GROUPS.iter().any(|g| g.key == k));
         self.mcp_off = tidy(self.mcp_off.iter().cloned());
         Ok(self)
@@ -223,6 +277,7 @@ mod tests {
         project.folders.push(Folder { path: "/a/docs".into(), writable: true });
         project.allowed_hosts = vec!["https://Docs.Example.com:443/guide".into(), "*.npmjs.org".into(), "".into(), "docs.example.com".into()];
         project.blocked_programs = vec![" /usr/bin/ssh ".into(), "docker".into(), "ssh".into()];
+        project.allowed_commands = vec!["  npm   test ".into(), "cargo test".into(), "npm test".into(), "  ".into()];
         project.tools_off = vec!["web".into(), "nonsense".into()];
         let project = project.normalized().unwrap();
         assert_eq!(project.name, "site");
@@ -230,9 +285,26 @@ mod tests {
         assert_eq!(project.folders.len(), 2);
         assert_eq!(project.allowed_hosts, ["docs.example.com", "npmjs.org"]);
         assert_eq!(project.blocked_programs, ["ssh", "docker"]);
+        assert_eq!(project.allowed_commands, ["npm test", "cargo test"]);
         assert_eq!(project.tools_off, ["web"]);
         assert!(Project { folders: vec![], ..project.clone() }.normalized().is_err());
         assert!(Project { id: "../x".into(), ..project }.normalized().is_err());
+    }
+
+    #[test]
+    fn deserializes_legacy_project_with_safe_defaults() {
+        let legacy = json!({
+            "id": "abcdef012345",
+            "name": "legacy",
+            "folders": [{ "path": "/a/legacy", "writable": true }]
+        });
+        let parsed: Project = serde_json::from_value(legacy).unwrap();
+        assert!(parsed.allow_common_dirs);
+        assert!(parsed.allowed_commands.is_empty());
+        assert_eq!(parsed.judge, ProjectJudge::Default);
+        assert_eq!(parsed.judge.as_override(), None);
+        assert_eq!(ProjectJudge::On.as_override(), Some(true));
+        assert_eq!(ProjectJudge::Off.as_override(), Some(false));
     }
 
     #[test]

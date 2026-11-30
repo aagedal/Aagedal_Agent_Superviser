@@ -497,12 +497,14 @@ async fn run_project_turn(
     let IsolationRuntime { runner, path_mapper, mut prompt_cfg } = match project.isolation {
         Isolation::MacosSandbox => {
             let runner: Option<Arc<dyn CommandRunner>> = if commands {
-                let profile = seatbelt::write_project_profile(
+                let profile = seatbelt::write_project_profile_with_options(
                     &app.paths,
                     &main,
                     &related,
                     project.network,
                     &project.blocked_programs,
+                    project.allow_common_dirs,
+                    &[],
                     &format!("chat-{}", project.id),
                 )?;
                 Some(Arc::new(SeatbeltRunner { profile, main: main.clone() }))
@@ -634,6 +636,13 @@ async fn run_project_turn(
         );
     }
 
+    let mut approval_rules = entropy_cfg.permissions;
+    for cmd in &project.allowed_commands {
+        if !approval_rules.allow_commands.contains(cmd) {
+            approval_rules.allow_commands.push(cmd.clone());
+        }
+    }
+
     let sink = Arc::new(BusEventSink {
         bus: app.bus.clone(),
         pending_approvals: app.chats.pending_approvals.clone(),
@@ -644,7 +653,7 @@ async fn run_project_turn(
         system_prompt,
         workspace,
         approvals,
-        approval_rules: entropy_cfg.permissions,
+        approval_rules,
         non_interactive: false,
         subagents,
         extra_tools,
