@@ -1,22 +1,27 @@
-//! The chat window's engine: OpenCode's Agent Client Protocol server (`opencode acp`), one
-//! per project, run in the project's macOS sandbox or Linux VM and spoken to over its stdin
-//! and stdout (JSON-RPC, a message per line). It reaches the model through the guard on the
-//! project's path, with every provider but ours turned off. What it reports goes out on
-//! [`EventBus`] as [`AppEvent::Acp`], and its permission requests wait there for the user's answer.
+//! Agent Client Protocol (ACP) stdio engines for external coding harnesses:
+//! - **OpenCode (`opencode acp`)**: runs inside the project's macOS Seatbelt sandbox or Linux VM
+//!   and talks to local models through Agent Superviser's HTTP guard proxy.
+//! - **Antigravity (`agy acp --sandbox --stdio`)**: runs directly on the host (Model 2: harness
+//!   outside, tools supervised & sandboxed) so Google subscription OAuth & Keychain work natively,
+//!   while every ACP tool permission request (`session/request_permission`) is evaluated in-process
+//!   through `superviser-guard`, `superviser-scan`, `ProjectRules`, built-in destructive command
+//!   checks, and the optional `d3-mini` decision judge.
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail};
+use entropy::{ApprovalDecision, ApprovalPolicy, EntropyConfig};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use superviser_core::awake::Awake;
-use superviser_core::project::{Folder, Project};
+use superviser_core::project::{Approvals, Folder, Project};
 use superviser_core::sandbox::container::{self, Use, Vm};
 use superviser_core::sandbox::{self, Isolation, seatbelt};
-use superviser_core::{opencode, secrets};
+use superviser_core::{antigravity, opencode, secrets};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::ChildStdin;
 use tokio::sync::oneshot;
@@ -25,21 +30,70 @@ use crate::events::{AcpEvent, AppEvent, EventBus};
 use crate::state::App;
 use crate::subagents::SubagentTracker;
 
-/// How long requests other than prompts may take (OpenCode's first start takes a few seconds).
+/// How long requests other than prompts may take (first start takes a few seconds).
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 const PROTOCOL_VERSION: u64 = 1;
 
-/// The running engines, by project id.
+/// Which ACP stdio harness backs an [`Engine`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum AcpBackend {
+    #[default]
+    OpenCode,
+    Antigravity,
+}
+
+impl AcpBackend {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::OpenCode => "OpenCode",
+            Self::Antigravity => "Antigravity",
+        }
+    }
+
+    pub fn log_file_name(self) -> &'static str {
+        match self {
+            Self::OpenCode => "opencode-acp.log",
+            Self::Antigravity => "antigravity-acp.log",
+        }
+    }
+}
+
+/// One selectable model exposed by an external ACP harness (e.g. Antigravity subscription models).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AcpModelOption {
+    pub id: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
+
+/// Returns `true` when an ACP error message indicates the user needs to sign in first.
+pub fn is_auth_required_error(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    lower.contains("authentication required")
+        || lower.contains("not authenticated")
+        || lower.contains("unauthenticated")
+        || lower.contains("sign in")
+        || lower.contains("login required")
+}
+
+type EngineKey = (AcpBackend, String);
+type StartGate = Arc<tokio::sync::Mutex<()>>;
+
+/// The running ACP engines, keyed by `(backend, project_id)`.
 #[derive(Default)]
 pub struct Engines {
     /// Sync mutex (never held across `.await`) so `running()` and `stop_all()` never block on VM builds.
-    running: Mutex<HashMap<String, Arc<Engine>>>,
-    /// Per-project startup gate so starting/building one project never blocks other projects.
-    starting: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    running: Mutex<HashMap<EngineKey, Arc<Engine>>>,
+    /// Per-(backend, project) startup gate so starting/building one project never blocks others.
+    starting: Mutex<HashMap<EngineKey, StartGate>>,
 }
 
 pub struct Engine {
+    backend: AcpBackend,
     project: String,
+    app: Option<Weak<App>>,
     /// What it was started with; a project or model change means a new one.
     fingerprint: String,
     stdin: tokio::sync::Mutex<ChildStdin>,
@@ -53,11 +107,16 @@ pub struct Engine {
     open: Mutex<HashSet<String>>,
     /// Sessions being loaded only to prompt them: their replay isn't shown again.
     quiet: Mutex<HashSet<String>>,
-    /// Most recent model alias/name sent on each session (for sub-agent tracking badges).
+    /// Most recent model alias/name sent on each session (for sub-agent badges & guard telemetry).
     session_models: Mutex<HashMap<String, String>>,
+    /// Most recent user prompt text per session (for scanner & decision judge context).
+    session_tasks: Mutex<HashMap<String, String>>,
+    /// Available models advertised by this ACP server (populated from `session/new`, `session/load`,
+    /// or `config_option_update`).
+    available_models: Mutex<(Vec<AcpModelOption>, Option<String>)>,
     /// First-class sub-agent tracker shared with the app.
     subagents: Arc<SubagentTracker>,
-    /// The project's main folder and its others, where OpenCode sees them.
+    /// The project's main folder and its others, where the harness sees them.
     cwd: String,
     folders: Vec<String>,
     alive: AtomicBool,
@@ -68,52 +127,111 @@ pub struct Engine {
 }
 
 impl Engines {
-    fn gate(&self, project: &str) -> Arc<tokio::sync::Mutex<()>> {
+    fn gate(&self, backend: AcpBackend, project: &str) -> Arc<tokio::sync::Mutex<()>> {
         self.starting
             .lock()
             .unwrap()
-            .entry(project.to_string())
+            .entry((backend, project.to_string()))
             .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
             .clone()
     }
 
-    /// The engine for `project`, started (or restarted, when its settings or the model changed
+    /// True if at least one alive engine is currently running for `backend`.
+    pub fn any_running_for(&self, backend: AcpBackend) -> bool {
+        self.running
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|((b, _), e)| *b == backend && e.alive.load(Ordering::SeqCst))
+    }
+
+    /// Cached `(models, current_model_id)` discovered from any running engine for `backend`.
+    pub fn cached_models(
+        &self,
+        backend: AcpBackend,
+        project: Option<&str>,
+    ) -> (Vec<AcpModelOption>, Option<String>) {
+        let running = self.running.lock().unwrap();
+        if let Some(pid) = project
+            && let Some(eng) = running.get(&(backend, pid.to_string()))
+            && eng.alive.load(Ordering::SeqCst)
+        {
+            let res = eng.available_models();
+            if !res.0.is_empty() {
+                return res;
+            }
+        }
+        for ((b, _), eng) in running.iter() {
+            if *b == backend && eng.alive.load(Ordering::SeqCst) {
+                let res = eng.available_models();
+                if !res.0.is_empty() {
+                    return res;
+                }
+            }
+        }
+        (Vec::new(), None)
+    }
+
+    /// The OpenCode ACP engine for `project`, started (or restarted when settings changed) as needed.
+    pub async fn get(&self, app: &Arc<App>, project: &Project) -> anyhow::Result<Arc<Engine>> {
+        self.get_for(app, project, AcpBackend::OpenCode).await
+    }
+
+    /// The ACP engine for `(backend, project)`, started (or restarted when its fingerprint changed
     /// and it's idle) as needed.
-    pub async fn get(&self, app: &App, project: &Project) -> anyhow::Result<Arc<Engine>> {
-        let launch = Launch::new(app, project)?;
-        if let Some(engine) = self.running.lock().unwrap().get(&project.id).cloned()
+    pub async fn get_for(
+        &self,
+        app: &Arc<App>,
+        project: &Project,
+        backend: AcpBackend,
+    ) -> anyhow::Result<Arc<Engine>> {
+        let launch = Launch::new(app, project, backend)?;
+        let key = (backend, project.id.clone());
+        if let Some(engine) = self.running.lock().unwrap().get(&key).cloned()
             && engine.alive.load(Ordering::SeqCst)
             && (engine.fingerprint == launch.fingerprint || !engine.busy.lock().unwrap().is_empty())
         {
             return Ok(engine);
         }
-        let gate = self.gate(&project.id);
+        let gate = self.gate(backend, &project.id);
         let _guard = gate.lock().await;
         // Re-check after acquiring this project's startup gate.
-        if let Some(engine) = self.running.lock().unwrap().get(&project.id).cloned()
+        if let Some(engine) = self.running.lock().unwrap().get(&key).cloned()
             && engine.alive.load(Ordering::SeqCst)
             && (engine.fingerprint == launch.fingerprint || !engine.busy.lock().unwrap().is_empty())
         {
             return Ok(engine);
         }
-        let old = self.running.lock().unwrap().remove(&project.id);
+        let old = self.running.lock().unwrap().remove(&key);
         if let Some(old) = old
             && let Some(vm_stop) = old.stop()
         {
             // Wait for the old VM with the same name to finish stopping before starting the replacement.
             let _ = tokio::task::spawn_blocking(move || vm_stop.join()).await;
         }
-        let engine = Engine::start(app, project, launch).await?;
-        self.running.lock().unwrap().insert(project.id.clone(), engine.clone());
+        let engine = Engine::start(app, project, backend, launch).await?;
+        self.running.lock().unwrap().insert(key, engine.clone());
+        if backend == AcpBackend::Antigravity {
+            // Start the local d3-mini judge if enabled globally or for any project.
+            let app_judge = app.clone();
+            tokio::spawn(async move {
+                app_judge.sync_judge().await;
+            });
+        }
         Ok(engine)
     }
 
-    /// The engine for a project if one runs.
+    /// The OpenCode engine for `project` if one runs.
     pub async fn running(&self, project: &str) -> Option<Arc<Engine>> {
+        self.running_for(AcpBackend::OpenCode, project).await
+    }
+
+    /// The engine for `(backend, project)` if one runs.
+    pub async fn running_for(&self, backend: AcpBackend, project: &str) -> Option<Arc<Engine>> {
         self.running
             .lock()
             .unwrap()
-            .get(project)
+            .get(&(backend, project.to_string()))
             .filter(|e| e.alive.load(Ordering::SeqCst))
             .cloned()
     }
@@ -137,15 +255,97 @@ impl Engines {
         out
     }
 
-    /// Lists saved OpenCode sessions across multiple projects without booting dormant Linux VMs
-    /// or spawning a separate macOS-sandbox ACP process for every inactive project.
+    /// Every session currently busy for one ACP backend, mapped to when the turn started.
+    pub fn all_busy_for(&self, backend: AcpBackend) -> HashMap<String, Instant> {
+        let engines: Vec<Arc<Engine>> = self
+            .running
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|((b, _), e)| *b == backend && e.alive.load(Ordering::SeqCst))
+            .map(|(_, e)| e.clone())
+            .collect();
+        let mut out = HashMap::new();
+        for eng in engines {
+            for (sid, since) in eng.busy.lock().unwrap().iter() {
+                out.insert(sid.clone(), *since);
+            }
+        }
+        out
+    }
+
+    /// Lists saved OpenCode sessions across multiple projects.
     pub async fn sessions_for_projects(
         &self,
-        app: &App,
+        app: &Arc<App>,
         projects: &[Project],
         active_project: Option<&str>,
     ) -> Vec<(String, Result<Value, String>)> {
-        // Pick one macOS-sandbox engine to share `session/list` queries against OpenCode's DB.
+        self.sessions_for_projects_with(app, AcpBackend::OpenCode, projects, active_project)
+            .await
+    }
+
+    /// Lists saved sessions across multiple projects for `backend`.
+    pub async fn sessions_for_projects_with(
+        &self,
+        app: &Arc<App>,
+        backend: AcpBackend,
+        projects: &[Project],
+        active_project: Option<&str>,
+    ) -> Vec<(String, Result<Value, String>)> {
+        if backend == AcpBackend::Antigravity {
+            let mut shared: Option<Arc<Engine>> = {
+                let running = self.running.lock().unwrap();
+                active_project
+                    .and_then(|id| running.get(&(AcpBackend::Antigravity, id.to_string())))
+                    .filter(|e| e.alive.load(Ordering::SeqCst))
+                    .cloned()
+                    .or_else(|| {
+                        running
+                            .iter()
+                            .find(|((b, _), e)| {
+                                *b == AcpBackend::Antigravity && e.alive.load(Ordering::SeqCst)
+                            })
+                            .map(|(_, e)| e.clone())
+                    })
+            };
+            if shared.is_none() {
+                let first_proj = active_project
+                    .and_then(|id| projects.iter().find(|p| p.id == id))
+                    .or_else(|| projects.first());
+                if let Some(proj) = first_proj {
+                    match self.get_for(app, proj, AcpBackend::Antigravity).await {
+                        Ok(eng) => shared = Some(eng),
+                        Err(e) => {
+                            return vec![(proj.id.clone(), Err(format!("{e:#}")))];
+                        }
+                    }
+                }
+            }
+            let Some(eng) = shared else {
+                return Vec::new();
+            };
+            // `agy acp`'s `session/list` ignores the `cwd` filter and returns all sessions across
+            // workspaces (with percent-encoded `cwd` paths like `Mobile%20Documents`). Query it
+            // once and route each session to its single matching project.
+            return match eng.sessions_all().await {
+                Ok(raw) => group_sessions_by_project(projects, &raw),
+                Err(e) => {
+                    let msg = format!("{e:#}");
+                    if is_auth_required_error(&msg) {
+                        self.stop_backend(AcpBackend::Antigravity);
+                    }
+                    let err_proj = active_project
+                        .and_then(|id| projects.iter().find(|p| p.id == id))
+                        .or_else(|| projects.first())
+                        .map(|p| p.id.clone())
+                        .unwrap_or_default();
+                    vec![(err_proj, Err(msg))]
+                }
+            }
+        }
+
+        // OpenCode: pick one macOS-sandbox engine to share `session/list` queries against OpenCode's DB.
         let mut shared_macos: Option<Arc<Engine>> = {
             let running = self.running.lock().unwrap();
             projects
@@ -153,7 +353,7 @@ impl Engines {
                 .filter(|p| p.isolation == Isolation::MacosSandbox)
                 .find_map(|p| {
                     running
-                        .get(&p.id)
+                        .get(&(AcpBackend::OpenCode, p.id.clone()))
                         .filter(|e| e.alive.load(Ordering::SeqCst))
                         .cloned()
                 })
@@ -171,7 +371,7 @@ impl Engines {
                         .find(|p| p.isolation == Isolation::MacosSandbox)
                 });
             if let Some(proj) = host_proj {
-                shared_macos = self.get(app, proj).await.ok();
+                shared_macos = self.get_for(app, proj, AcpBackend::OpenCode).await.ok();
             }
         }
 
@@ -186,13 +386,13 @@ impl Engines {
                     let res = if let Some(eng) = &shared_macos {
                         match eng.sessions_for_cwd(&cwd).await {
                             Ok(val) => Ok(val),
-                            Err(_) => match self.get(app, proj).await {
+                            Err(_) => match self.get_for(app, proj, AcpBackend::OpenCode).await {
                                 Ok(own) => own.sessions().await.map_err(|e| format!("{e:#}")),
                                 Err(e) => Err(format!("{e:#}")),
                             },
                         }
                     } else {
-                        match self.get(app, proj).await {
+                        match self.get_for(app, proj, AcpBackend::OpenCode).await {
                             Ok(own) => {
                                 shared_macos = Some(own.clone());
                                 own.sessions().await.map_err(|e| format!("{e:#}"))
@@ -204,11 +404,11 @@ impl Engines {
                 }
                 Isolation::LinuxVm => {
                     let is_active = active_project == Some(proj.id.as_str());
-                    if let Some(eng) = self.running(&proj.id).await {
+                    if let Some(eng) = self.running_for(AcpBackend::OpenCode, &proj.id).await {
                         let res = eng.sessions().await.map_err(|e| format!("{e:#}"));
                         results.push((proj.id.clone(), res));
                     } else if is_active {
-                        let res = match self.get(app, proj).await {
+                        let res = match self.get_for(app, proj, AcpBackend::OpenCode).await {
                             Ok(eng) => eng.sessions().await.map_err(|e| format!("{e:#}")),
                             Err(e) => Err(format!("{e:#}")),
                         };
@@ -220,12 +420,35 @@ impl Engines {
         results
     }
 
-    /// Stops one project's engine (e.g. when the project is deleted).
+    /// Stops all ACP engines for `project` (e.g. when the project is deleted).
     pub fn stop(&self, project: &str) {
-        if let Some(engine) = self.running.lock().unwrap().remove(project) {
-            let _ = engine.stop();
+        for backend in [AcpBackend::OpenCode, AcpBackend::Antigravity] {
+            let key = (backend, project.to_string());
+            if let Some(engine) = self.running.lock().unwrap().remove(&key) {
+                let _ = engine.stop();
+            }
+            self.starting.lock().unwrap().remove(&key);
         }
-        self.starting.lock().unwrap().remove(project);
+    }
+
+    /// Stops every engine for `backend` (e.g. after re-authenticating Antigravity).
+    pub fn stop_backend(&self, backend: AcpBackend) {
+        let keys: Vec<(AcpBackend, String)> = self
+            .running
+            .lock()
+            .unwrap()
+            .keys()
+            .filter(|(b, _)| *b == backend)
+            .cloned()
+            .collect();
+        let mut running = self.running.lock().unwrap();
+        let mut starting = self.starting.lock().unwrap();
+        for key in keys {
+            if let Some(engine) = running.remove(&key) {
+                let _ = engine.stop();
+            }
+            starting.remove(&key);
+        }
     }
 
     /// Stops every engine (when the app quits), waiting for their VMs to stop.
@@ -238,9 +461,10 @@ impl Engines {
     }
 }
 
-/// How to start OpenCode for a project. Cheap to make: what takes time happens in [`Launch::command`].
+/// How to start an ACP server for a project. Cheap to make: what takes time happens in [`Launch::command`].
 struct Launch {
-    /// The project's rules, and our provider as the only one.
+    backend: AcpBackend,
+    /// OpenCode's `OPENCODE_CONFIG_CONTENT` (unused for Antigravity).
     config: Value,
     fingerprint: String,
     main: PathBuf,
@@ -248,8 +472,7 @@ struct Launch {
 }
 
 impl Launch {
-    fn new(app: &App, project: &Project) -> anyhow::Result<Self> {
-        let guard = app.guard_url().context("the guard is not running")?;
+    fn new(app: &App, project: &Project, backend: AcpBackend) -> anyhow::Result<Self> {
         let main = std::fs::canonicalize(project.main())
             .with_context(|| format!("{} is gone", project.main().display()))?;
         let related: Vec<Folder> = project
@@ -257,129 +480,193 @@ impl Launch {
             .iter()
             .filter_map(|f| Some(Folder { path: std::fs::canonicalize(&f.path).ok()?, writable: f.writable }))
             .collect();
-        let api_key = secrets::local_api_key(&app.paths)?;
-        // Every model a chat might use, so a session's recorded model always resolves.
-        let models = app
-            .installed()
-            .into_iter()
-            .filter_map(|m| {
-                Some(opencode::SetupModel {
-                    context: app.fit(&m.model)?.context,
-                    alias: m.alias,
-                    name: m.model.name,
+
+        match backend {
+            AcpBackend::Antigravity => {
+                let binary = antigravity::binary();
+                let fingerprint = json!({
+                    "backend": "antigravity",
+                    "main": main,
+                    "related": related,
+                    "binary": binary,
                 })
-            })
-            .collect();
-        // No default model: each prompt names the chat's, so switching models needs no restart.
-        let setup = match project.isolation {
-            Isolation::MacosSandbox => opencode::Setup {
-                base_url: format!("{}{}/v1", guard.trim_end_matches("/v1"), project.guard_path()),
-                api_key_file: app.paths.local_api_key(),
-                models,
-                default_model: None,
-            },
-            Isolation::LinuxVm => container::provider_setup(&project.guard_path(), models, None),
-        };
-        let mut config = project.opencode_config(&opencode::mcp_servers());
-        if let (Some(config), Value::Object(ours)) = (config.as_object_mut(), opencode::only_ours(&setup)) {
-            config.extend(ours);
+                .to_string();
+                Ok(Self {
+                    backend,
+                    config: Value::Null,
+                    fingerprint,
+                    main,
+                    related,
+                })
+            }
+            AcpBackend::OpenCode => {
+                let guard = app.guard_url().context("the guard is not running")?;
+                let api_key = secrets::local_api_key(&app.paths)?;
+                let models = app
+                    .installed()
+                    .into_iter()
+                    .filter_map(|m| {
+                        Some(opencode::SetupModel {
+                            context: app.fit(&m.model)?.context,
+                            alias: m.alias,
+                            name: m.model.name,
+                        })
+                    })
+                    .collect();
+                let setup = match project.isolation {
+                    Isolation::MacosSandbox => opencode::Setup {
+                        base_url: format!("{}{}/v1", guard.trim_end_matches("/v1"), project.guard_path()),
+                        api_key_file: app.paths.local_api_key(),
+                        models,
+                        default_model: None,
+                    },
+                    Isolation::LinuxVm => container::provider_setup(&project.guard_path(), models, None),
+                };
+                let mut config = project.opencode_config(&opencode::mcp_servers());
+                if let (Some(config), Value::Object(ours)) = (config.as_object_mut(), opencode::only_ours(&setup)) {
+                    config.extend(ours);
+                }
+                let loaded = app.loaded_models();
+                if loaded.len() >= 2
+                    && let Some((lightest, _)) = loaded.iter().min_by_key(|(m, _)| m.model.quant.size)
+                {
+                    config["small_model"] = json!(format!("{}/{}", opencode::PROVIDER_ID, lightest.alias));
+                }
+                let binary = opencode::binary();
+                let fingerprint = json!({
+                    "backend": "opencode",
+                    "project": project,
+                    "config": config,
+                    "binary": binary,
+                    "key": api_key
+                })
+                .to_string();
+                Ok(Self {
+                    backend,
+                    config,
+                    fingerprint,
+                    main,
+                    related,
+                })
+            }
         }
-        // When a user has multiple models loaded at once, point OpenCode's lightweight helper
-        // `small_model` at the lightest loaded model so title/helper calls avoid evicting the
-        // main model's KV cache.
-        let loaded = app.loaded_models();
-        if loaded.len() >= 2
-            && let Some((lightest, _)) = loaded.iter().min_by_key(|(m, _)| m.model.quant.size)
-        {
-            config["small_model"] = json!(format!("{}/{}", opencode::PROVIDER_ID, lightest.alias));
-        }
-        let binary = opencode::binary();
-        let fingerprint = json!({ "project": project, "config": config, "binary": binary, "key": api_key }).to_string();
-        Ok(Self { config, fingerprint, main, related })
     }
 
-    /// Where OpenCode sees the main folder, and the others.
+    /// Where the harness sees the main folder, and the others.
     fn folders(&self, project: &Project) -> (String, Vec<String>) {
-        match project.isolation {
-            Isolation::MacosSandbox => (
+        match (self.backend, project.isolation) {
+            (AcpBackend::OpenCode, Isolation::LinuxVm) => container::vm_paths(&self.related),
+            _ => (
                 self.main.display().to_string(),
                 self.related.iter().map(|f| f.path.display().to_string()).collect(),
             ),
-            Isolation::LinuxVm => container::vm_paths(&self.related),
         }
     }
 
-    /// The command that starts OpenCode, isolated as the project says, and the VM it runs
-    /// in, if one. A VM's first start builds its image, which takes a few minutes.
-    async fn command(&self, app: &App, project: &Project) -> anyhow::Result<(std::process::Command, Option<(PathBuf, String)>)> {
+    /// Builds the OS command to start the ACP server (and optional VM handle).
+    async fn command(
+        &self,
+        app: &App,
+        project: &Project,
+    ) -> anyhow::Result<(std::process::Command, Option<(PathBuf, String)>)> {
         std::fs::create_dir_all(app.paths.logs())?;
         let log = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
-            .open(app.paths.logs().join("opencode-acp.log"))?;
-        let (mut command, vm) = match project.isolation {
-            Isolation::MacosSandbox => {
-                let binary = opencode::binary().context("OpenCode isn't bundled with this build and isn't installed")?;
-                let profile = seatbelt::write_project_profile_with_options(
-                    &app.paths,
-                    &self.main,
-                    &self.related,
-                    project.network,
-                    &project.blocked_programs,
-                    project.allow_common_dirs,
-                    &[],
-                    &format!("acp-{}", project.id),
+            .open(app.paths.logs().join(self.backend.log_file_name()))?;
+        let (mut command, vm) = match self.backend {
+            AcpBackend::Antigravity => {
+                let binary = antigravity::binary().context(
+                    "Antigravity CLI (`agy`) wasn't found on PATH or in ~/.local/bin. Install it to use your Antigravity subscription.",
                 )?;
-                let mut command = seatbelt::sandboxed(&profile, &self.main, &binary, &["acp"]);
-                command.env("OPENCODE_CONFIG_CONTENT", self.config.to_string());
-                (command, None)
-            }
-            Isolation::LinuxVm => {
-                let guard = app.guard_url().context("the guard is not running")?;
-                let (paths, owned, config, main, related) = (
-                    app.paths.clone(),
-                    project.clone(),
-                    self.config.clone(),
-                    self.main.clone(),
-                    self.related.clone(),
-                );
-                // Starting `container`'s services can take a while.
-                let vm = tokio::task::spawn_blocking(move || -> anyhow::Result<Vm> {
-                    let project = owned;
-                    let backend = sandbox::backend(Isolation::LinuxVm);
-                    backend.available().map_err(|why| anyhow::anyhow!("The Linux VM isn't available: {why}"))?;
-                    backend.suits(&main).map_err(|why| anyhow::anyhow!("The Linux VM doesn't suit this project: {why}"))?;
-                    let (guard_socket, guard_path) = (paths.guard_socket(), project.guard_path());
-                    let request = sandbox::Request {
-                        paths: &paths,
-                        project: &main,
-                        related: &related,
-                        network: project.network,
-                        guard_socket: &guard_socket,
-                        model: None,
-                        guard_url: &guard,
-                        guard_path: &guard_path,
-                        opencode: &config,
-                        blocked_programs: &project.blocked_programs,
-                        allow_common_dirs: project.allow_common_dirs,
-                        harness: sandbox::ExternalHarness::OpenCode,
-                    };
-                    Vm::new(&request, &sandbox::stem(&project.id, &main), Use::Chat)
-                })
-                .await??;
-                if !vm.has_image() {
-                    let text = "Building the Linux environment. This happens once and takes a few minutes…".to_string();
-                    app.bus.emit(AppEvent::Acp(AcpEvent::Starting { project: project.id.clone(), text }));
-                    let status = tokio::process::Command::from(vm.build_command())
-                        .stdout(log.try_clone()?)
-                        .stderr(log.try_clone()?)
-                        .status()
-                        .await?;
-                    anyhow::ensure!(status.success(), "Building the Linux environment failed; see the opencode-acp log.");
+                let mut cmd = std::process::Command::new(binary);
+                cmd.args(["acp", "--sandbox", "--stdio"]);
+                for rel in &self.related {
+                    cmd.arg("--add-dir").arg(&rel.path);
                 }
-                let name = vm.name(Use::Chat);
-                (vm.command(Use::Chat, &["opencode", "acp"]), Some((vm.container.clone(), name)))
+                cmd.current_dir(&self.main);
+                // Strip host-injected isolation vars (e.g. from T3 Code / IDE) and ensure the
+                // login-shell PATH is set so `agy` sees the user's real Google OAuth/Keychain login.
+                antigravity::sanitize_command_env(&mut cmd);
+                (cmd, None)
             }
+            AcpBackend::OpenCode => match project.isolation {
+                Isolation::MacosSandbox => {
+                    let binary = opencode::binary()
+                        .context("OpenCode isn't bundled with this build and isn't installed")?;
+                    let profile = seatbelt::write_project_profile_with_options(
+                        &app.paths,
+                        &self.main,
+                        &self.related,
+                        project.network,
+                        &project.blocked_programs,
+                        project.allow_common_dirs,
+                        &[],
+                        &format!("acp-{}", project.id),
+                    )?;
+                    let mut command = seatbelt::sandboxed(&profile, &self.main, &binary, &["acp"]);
+                    command.env("OPENCODE_CONFIG_CONTENT", self.config.to_string());
+                    (command, None)
+                }
+                Isolation::LinuxVm => {
+                    let guard = app.guard_url().context("the guard is not running")?;
+                    let (paths, owned, config, main, related) = (
+                        app.paths.clone(),
+                        project.clone(),
+                        self.config.clone(),
+                        self.main.clone(),
+                        self.related.clone(),
+                    );
+                    let vm = tokio::task::spawn_blocking(move || -> anyhow::Result<Vm> {
+                        let project = owned;
+                        let backend = sandbox::backend(Isolation::LinuxVm);
+                        backend
+                            .available()
+                            .map_err(|why| anyhow::anyhow!("The Linux VM isn't available: {why}"))?;
+                        backend
+                            .suits(&main)
+                            .map_err(|why| anyhow::anyhow!("The Linux VM doesn't suit this project: {why}"))?;
+                        let (guard_socket, guard_path) = (paths.guard_socket(), project.guard_path());
+                        let request = sandbox::Request {
+                            paths: &paths,
+                            project: &main,
+                            related: &related,
+                            network: project.network,
+                            guard_socket: &guard_socket,
+                            model: None,
+                            guard_url: &guard,
+                            guard_path: &guard_path,
+                            opencode: &config,
+                            blocked_programs: &project.blocked_programs,
+                            allow_common_dirs: project.allow_common_dirs,
+                            harness: sandbox::ExternalHarness::OpenCode,
+                        };
+                        Vm::new(&request, &sandbox::stem(&project.id, &main), Use::Chat)
+                    })
+                    .await??;
+                    if !vm.has_image() {
+                        let text = "Building the Linux environment. This happens once and takes a few minutes…".to_string();
+                        app.bus.emit(AppEvent::Acp(AcpEvent::Starting {
+                            project: project.id.clone(),
+                            text,
+                        }));
+                        let status = tokio::process::Command::from(vm.build_command())
+                            .stdout(log.try_clone()?)
+                            .stderr(log.try_clone()?)
+                            .status()
+                            .await?;
+                        anyhow::ensure!(
+                            status.success(),
+                            "Building the Linux environment failed; see the opencode-acp log."
+                        );
+                    }
+                    let name = vm.name(Use::Chat);
+                    (
+                        vm.command(Use::Chat, &["opencode", "acp"]),
+                        Some((vm.container.clone(), name)),
+                    )
+                }
+            },
         };
         // Its own process group, so stopping it stops the shells it started.
         #[cfg(unix)]
@@ -390,7 +677,13 @@ impl Launch {
 }
 
 impl Engine {
-    async fn start(app: &App, project: &Project, launch: Launch) -> anyhow::Result<Arc<Self>> {
+    async fn start(
+        app: &Arc<App>,
+        project: &Project,
+        backend: AcpBackend,
+        launch: Launch,
+    ) -> anyhow::Result<Arc<Self>> {
+        let label = backend.label();
         let (command, vm) = launch.command(app, project).await?;
         let (cwd, folders) = launch.folders(project);
         let mut child = tokio::process::Command::from(command)
@@ -398,14 +691,18 @@ impl Engine {
             .stdout(std::process::Stdio::piped())
             .kill_on_drop(true)
             .spawn()
-            .context("couldn't start OpenCode")?;
+            .with_context(|| format!("couldn't start {label}"))?;
         let stdin = child.stdin.take().expect("piped");
         let stdout = child.stdout.take().expect("piped");
         let engine = Arc::new(Self {
+            backend,
             project: project.id.clone(),
+            app: Some(Arc::downgrade(app)),
             open: Mutex::new(HashSet::new()),
             quiet: Mutex::new(HashSet::new()),
             session_models: Mutex::new(HashMap::new()),
+            session_tasks: Mutex::new(HashMap::new()),
+            available_models: Mutex::new((Vec::new(), None)),
             subagents: app.subagents.clone(),
             cwd,
             folders,
@@ -421,18 +718,19 @@ impl Engine {
         });
         let reader = engine.clone();
         let bus = app.bus.clone();
+        let log_name = backend.log_file_name();
         tokio::spawn(async move {
             let mut lines = BufReader::new(stdout).lines();
             while let Ok(Some(line)) = lines.next_line().await {
                 match serde_json::from_str::<Value>(&line) {
                     Ok(message) => reader.receive(&bus, message).await,
-                    Err(_) => tracing::debug!("opencode acp: {line}"),
+                    Err(_) => tracing::debug!("{label} acp: {line}"),
                 }
             }
             reader.alive.store(false, Ordering::SeqCst);
             // Whoever still waits gets an answer.
             for (_, waiting) in reader.pending.lock().unwrap().drain() {
-                let _ = waiting.send(Err("OpenCode stopped; see the opencode-acp log".into()));
+                let _ = waiting.send(Err(format!("{label} stopped; see {log_name}")));
             }
             reader.asks.lock().unwrap().clear();
             let _ = child.wait().await;
@@ -443,7 +741,11 @@ impl Engine {
             "clientCapabilities": {},
             "clientInfo": { "name": "Agent Superviser", "version": env!("CARGO_PKG_VERSION") },
         });
-        if let Err(e) = engine.request("initialize", init, Some(REQUEST_TIMEOUT)).await.context("OpenCode didn't start") {
+        if let Err(e) = engine
+            .request("initialize", init, Some(REQUEST_TIMEOUT))
+            .await
+            .with_context(|| format!("{label} didn't start"))
+        {
             if let Some(vm_stop) = engine.stop() {
                 let _ = tokio::task::spawn_blocking(move || vm_stop.join()).await;
             }
@@ -452,14 +754,46 @@ impl Engine {
         Ok(engine)
     }
 
-    /// Stops OpenCode, and its VM in the background (join to wait for it).
+    pub fn backend(&self) -> AcpBackend {
+        self.backend
+    }
+
+    pub fn available_models(&self) -> (Vec<AcpModelOption>, Option<String>) {
+        self.available_models.lock().unwrap().clone()
+    }
+
+    fn record_models(&self, bus: Option<&EventBus>, value: &Value) {
+        let (models, current) = extract_models_from_response(value);
+        if models.is_empty() && current.is_none() {
+            return;
+        }
+        let mut slot = self.available_models.lock().unwrap();
+        let next_models = if models.is_empty() {
+            slot.0.clone()
+        } else {
+            models
+        };
+        let next_current = current.or_else(|| slot.1.clone());
+        let changed = slot.0 != next_models || slot.1 != next_current;
+        *slot = (next_models.clone(), next_current.clone());
+        drop(slot);
+        if changed && let Some(bus) = bus {
+            bus.emit(AppEvent::Acp(AcpEvent::ModelsUpdated {
+                project: self.project.clone(),
+                models: next_models,
+                current: next_current,
+            }));
+        }
+    }
+
+    /// Stops the harness process, and its VM in the background (join to wait for it).
     fn stop(&self) -> Option<std::thread::JoinHandle<()>> {
         self.alive.store(false, Ordering::SeqCst);
         let pid = self.pid.swap(0, Ordering::SeqCst);
         if pid != 0 {
             let pgid = format!("-{pid}");
             let _ = std::process::Command::new("/bin/kill").args(["-TERM", &pgid]).status();
-            // Escalate to SIGKILL asynchronously if the sandboxed process group ignores SIGTERM.
+            // Escalate to SIGKILL asynchronously if the child process group ignores SIGTERM.
             std::thread::spawn(move || {
                 std::thread::sleep(Duration::from_millis(1500));
                 let alive = std::process::Command::new("/bin/kill")
@@ -477,7 +811,10 @@ impl Engine {
 
     async fn send(&self, message: Value) -> anyhow::Result<()> {
         let mut stdin = self.stdin.lock().await;
-        stdin.write_all(format!("{message}\n").as_bytes()).await.context("OpenCode stopped")?;
+        stdin
+            .write_all(format!("{message}\n").as_bytes())
+            .await
+            .with_context(|| format!("{} stopped", self.backend.label()))?;
         stdin.flush().await?;
         Ok(())
     }
@@ -491,31 +828,48 @@ impl Engine {
             self.pending.lock().unwrap().remove(&id);
             return Err(e);
         }
+        let label = self.backend.label();
         let answer = match timeout {
             Some(limit) => match tokio::time::timeout(limit, rx).await {
                 Ok(answer) => answer,
                 Err(_) => {
                     self.pending.lock().unwrap().remove(&id);
-                    bail!("OpenCode didn't answer {method} in time");
+                    bail!("{label} didn't answer {method} in time");
                 }
             },
             None => rx.await,
         };
-        answer.map_err(|_| anyhow::anyhow!("OpenCode stopped"))?.map_err(|e| anyhow::anyhow!("{e}"))
+        match answer.map_err(|_| anyhow::anyhow!("{label} stopped"))? {
+            Ok(val) => Ok(val),
+            Err(e) => {
+                if self.backend == AcpBackend::Antigravity && is_auth_required_error(&e) {
+                    // Never keep an unauthenticated Antigravity process cached: once the user
+                    // finishes `agy acp --login`, the next call should start a fresh process.
+                    self.alive.store(false, Ordering::SeqCst);
+                    if let Some(app) = self.app.as_ref().and_then(Weak::upgrade) {
+                        app.engines.stop_backend(AcpBackend::Antigravity);
+                    }
+                }
+                Err(anyhow::anyhow!("{e}"))
+            }
+        }
     }
 
     async fn notify(&self, method: &str, params: Value) -> anyhow::Result<()> {
         self.send(json!({ "jsonrpc": "2.0", "method": method, "params": params })).await
     }
 
-    async fn receive(&self, bus: &EventBus, message: Value) {
+    async fn receive(self: &Arc<Self>, bus: &EventBus, message: Value) {
         let method = message["method"].as_str().map(str::to_string);
         match (method.as_deref(), message.get("id")) {
             // A response to one of our requests.
             (None, Some(id)) => {
                 if let Some(waiting) = id.as_u64().and_then(|id| self.pending.lock().unwrap().remove(&id)) {
                     let result = match message.get("error") {
-                        Some(error) => Err(error["message"].as_str().unwrap_or("OpenCode reported an error").to_string()),
+                        Some(error) => Err(error["message"]
+                            .as_str()
+                            .unwrap_or("ACP server reported an error")
+                            .to_string()),
                         None => Ok(message.get("result").cloned().unwrap_or(Value::Null)),
                     };
                     let _ = waiting.send(result);
@@ -524,10 +878,13 @@ impl Engine {
             (Some("session/update"), None) => {
                 let params = &message["params"];
                 let session = params["sessionId"].as_str().unwrap_or("");
+                let update = &params["update"];
+                if update["sessionUpdate"].as_str() == Some("config_option_update") {
+                    self.record_models(Some(bus), update);
+                }
                 if self.quiet.lock().unwrap().contains(session) {
                     return;
                 }
-                let update = &params["update"];
                 let default_model = self.session_models.lock().unwrap().get(session).cloned();
                 self.subagents.ingest_acp_update(
                     &self.project,
@@ -543,19 +900,22 @@ impl Engine {
                 }));
             }
             (Some("session/request_permission"), Some(id)) => {
-                let params = &message["params"];
-                let request = format!("{}-{}", self.project, id);
-                let session = params["sessionId"].as_str().unwrap_or("").to_string();
-                self.asks.lock().unwrap().insert(request.clone(), (id.clone(), session));
-                bus.emit(AppEvent::Acp(AcpEvent::Permission {
-                    project: self.project.clone(),
-                    session: params["sessionId"].as_str().unwrap_or("").into(),
-                    request,
-                    tool_call: params["toolCall"].clone(),
-                    options: params["options"].clone(),
-                }));
+                let params = message["params"].clone();
+                let id = id.clone();
+                if self.backend == AcpBackend::Antigravity
+                    && let Some(app) = self.app.as_ref().and_then(Weak::upgrade)
+                {
+                    let engine = self.clone();
+                    let bus = bus.clone();
+                    // Run guard/scanner/judge asynchronously so the stdout reader never stalls.
+                    tokio::spawn(async move {
+                        engine.supervise_permission(&app, &bus, id, params).await;
+                    });
+                    return;
+                }
+                self.prompt_user_permission(bus, id, &params);
             }
-            // We offer no file system or terminal of our own: OpenCode does those itself, in the sandbox.
+            // We offer no file system or terminal of our own: the harness handles those itself.
             (Some(method), Some(id)) => {
                 let error = json!({
                     "jsonrpc": "2.0",
@@ -566,6 +926,147 @@ impl Engine {
             }
             _ => {}
         }
+    }
+
+    fn prompt_user_permission(&self, bus: &EventBus, id: Value, params: &Value) {
+        let request = format!("{}-{}", self.project, id);
+        let session = params["sessionId"].as_str().unwrap_or("").to_string();
+        self.asks.lock().unwrap().insert(request.clone(), (id, session.clone()));
+        bus.emit(AppEvent::Acp(AcpEvent::Permission {
+            project: self.project.clone(),
+            session,
+            request,
+            tool_call: params["toolCall"].clone(),
+            options: params["options"].clone(),
+        }));
+    }
+
+    /// Model 2 protocol-level supervision for external subscription harnesses (Antigravity):
+    /// 1. Evaluates the tool call with `superviser-guard` (self-protection, unseen hosts, project
+    ///    rules, `superviser-scan`, optional `d3-mini` judge) + records it to the Safety feed.
+    /// 2. Evaluates Entropy's `ApprovalRules` (built-in dangerous shell patterns + project
+    ///    `approvals` & `allowed_commands`).
+    /// 3. Automatically rejects blocked calls, auto-allows approved calls, or forwards remaining
+    ///    requests to the user in Chat.
+    async fn supervise_permission(&self, app: &Arc<App>, bus: &EventBus, id: Value, params: Value) {
+        let session = params["sessionId"].as_str().unwrap_or("").to_string();
+        let tool_call = &params["toolCall"];
+        let options = &params["options"];
+        let tool_call_id = tool_call["toolCallId"].as_str().unwrap_or("").to_string();
+
+        let Some(project) = app.project(&self.project) else {
+            self.prompt_user_permission(bus, id, &params);
+            return;
+        };
+
+        let model_label = self
+            .session_models
+            .lock()
+            .unwrap()
+            .get(&session)
+            .cloned()
+            .filter(|m| !m.is_empty())
+            .unwrap_or_else(|| "antigravity".to_string());
+        let user_task = self
+            .session_tasks
+            .lock()
+            .unwrap()
+            .get(&session)
+            .cloned()
+            .unwrap_or_default();
+
+        let normalized = normalize_acp_tool_call(tool_call);
+
+        // 1. Guard + SelfProtection + ProjectRules + Scanner + d3-mini Judge.
+        if let Err(notice) = app
+            .review_external_tool_call(
+                &project,
+                &model_label,
+                &user_task,
+                &normalized.canonical_name,
+                &normalized.args_json,
+            )
+            .await
+        {
+            self.send_permission_reject(id, options).await;
+            bus.emit(AppEvent::Acp(AcpEvent::GuardBlocked {
+                project: self.project.clone(),
+                session,
+                tool_call_id,
+                notice,
+            }));
+            return;
+        }
+
+        // 2. Built-in dangerous shell denylist + project approvals & command allowlist.
+        let mut approval_rules = EntropyConfig::load(Some(project.main())).permissions;
+        for cmd in &project.allowed_commands {
+            if !approval_rules.allow_commands.contains(cmd) {
+                approval_rules.allow_commands.push(cmd.clone());
+            }
+        }
+        let policy = match project.approvals {
+            Approvals::Commands => ApprovalPolicy::Commands,
+            Approvals::Everything => ApprovalPolicy::Everything,
+            Approvals::Never => ApprovalPolicy::Never,
+        };
+        let decision = approval_rules.evaluate(
+            &normalized.canonical_name,
+            &normalized.args_json,
+            policy,
+            None,
+            &[],
+            &[],
+            false,
+        );
+        match decision {
+            ApprovalDecision::Deny { reason } => {
+                let notice = format!(
+                    "[guard] blocked call to `{}`: {reason}",
+                    normalized.canonical_name
+                );
+                app.record_external_block(
+                    &project.name,
+                    &model_label,
+                    &normalized.canonical_name,
+                    &normalized.args_json,
+                    &reason,
+                );
+                self.send_permission_reject(id, options).await;
+                bus.emit(AppEvent::Acp(AcpEvent::GuardBlocked {
+                    project: self.project.clone(),
+                    session,
+                    tool_call_id,
+                    notice,
+                }));
+            }
+            ApprovalDecision::Allow => {
+                if let Some(opt_id) = pick_allow_option(options) {
+                    let _ = self
+                        .send(json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": { "outcome": { "outcome": "selected", "optionId": opt_id } }
+                        }))
+                        .await;
+                } else {
+                    self.prompt_user_permission(bus, id, &params);
+                }
+            }
+            ApprovalDecision::Ask => {
+                self.prompt_user_permission(bus, id, &params);
+            }
+        }
+    }
+
+    async fn send_permission_reject(&self, id: Value, options: &Value) {
+        let outcome = match pick_reject_option(options) {
+            Some(opt_id) => json!({ "outcome": "selected", "optionId": opt_id }),
+            None => json!({ "outcome": "cancelled" }),
+        };
+        let _ = self
+            .send(json!({ "jsonrpc": "2.0", "id": id, "result": { "outcome": outcome } }))
+            .await;
     }
 
     /// The project's saved sessions, most recent first.
@@ -581,25 +1082,39 @@ impl Engine {
         Ok(result["sessions"].clone())
     }
 
+    /// All saved sessions known to this ACP server (unfiltered by `cwd`).
+    pub async fn sessions_all(&self) -> anyhow::Result<Value> {
+        let result = self
+            .request("session/list", json!({}), Some(REQUEST_TIMEOUT))
+            .await?;
+        Ok(result["sessions"].clone())
+    }
+
     /// A new session in the project's folders; returns its id.
     pub async fn new_session(&self) -> anyhow::Result<String> {
         let params = json!({ "cwd": self.cwd, "mcpServers": [], "additionalDirectories": self.folders });
         let result = self.request("session/new", params, Some(REQUEST_TIMEOUT)).await?;
-        let session = result["sessionId"].as_str().map(str::to_string).context("OpenCode didn't name the session")?;
+        let bus = self.app.as_ref().and_then(Weak::upgrade).map(|a| a.bus.clone());
+        self.record_models(bus.as_ref(), &result);
+        let session = result["sessionId"]
+            .as_str()
+            .map(str::to_string)
+            .with_context(|| format!("{} didn't name the session", self.backend.label()))?;
         self.open.lock().unwrap().insert(session.clone());
         Ok(session)
     }
 
-    /// Opens a saved session; OpenCode replays it as updates.
+    /// Opens a saved session; the server replays it as updates.
     pub async fn load_session(&self, session: &str) -> anyhow::Result<()> {
         let params = json!({ "sessionId": session, "cwd": self.cwd, "mcpServers": [] });
-        self.request("session/load", params, Some(REQUEST_TIMEOUT)).await?;
+        let result = self.request("session/load", params, Some(REQUEST_TIMEOUT)).await?;
+        let bus = self.app.as_ref().and_then(Weak::upgrade).map(|a| a.bus.clone());
+        self.record_models(bus.as_ref(), &result);
         self.open.lock().unwrap().insert(session.to_string());
         Ok(())
     }
 
-    /// Loads `session` without showing its replay, unless this process has it open already
-    /// (it doesn't after a restart for new project settings).
+    /// Loads `session` without showing its replay, unless this process has it open already.
     async fn ensure_open(&self, session: &str) -> anyhow::Result<()> {
         if self.open.lock().unwrap().contains(session) {
             return Ok(());
@@ -608,7 +1123,9 @@ impl Engine {
         let params = json!({ "sessionId": session, "cwd": self.cwd, "mcpServers": [] });
         let loaded = self.request("session/load", params, Some(REQUEST_TIMEOUT)).await;
         self.quiet.lock().unwrap().remove(session);
-        loaded?;
+        let result = loaded?;
+        let bus = self.app.as_ref().and_then(Weak::upgrade).map(|a| a.bus.clone());
+        self.record_models(bus.as_ref(), &result);
         self.open.lock().unwrap().insert(session.to_string());
         Ok(())
     }
@@ -627,8 +1144,8 @@ impl Engine {
     }
 
     /// Sends the user's message (with optional image attachments and optional local-path metadata
-    /// note), to be answered by `model` (the running one's alias); the reply arrives as events on
-    /// `bus`, and the end as a `State` event.
+    /// note) to the ACP session; streaming updates arrive on `bus`, and the turn finishes with an
+    /// `AcpEvent::State`.
     pub fn prompt(
         self: &Arc<Self>,
         bus: EventBus,
@@ -666,21 +1183,62 @@ impl Engine {
             .lock()
             .unwrap()
             .insert(session.to_string(), model.to_string());
-        let (session, text, images, model) = (
-            session.to_string(),
-            text.to_string(),
-            images.to_vec(),
-            format!("{}/{model}", opencode::PROVIDER_ID),
-        );
+        {
+            let mut tasks = self.session_tasks.lock().unwrap();
+            let entry = tasks.entry(session.to_string()).or_default();
+            if !entry.is_empty() {
+                entry.push_str("\n\n");
+            }
+            entry.push_str(text);
+            // Keep the latest ~6000 chars for guard/judge context.
+            if entry.len() > 6000 {
+                let cut = entry.len() - 6000;
+                let start = entry.ceil_char_boundary(cut);
+                *entry = entry[start..].to_string();
+            }
+        }
+        let (session, text, images, model_value) = match self.backend {
+            AcpBackend::OpenCode => (
+                session.to_string(),
+                text.to_string(),
+                images.to_vec(),
+                Some(format!("{}/{model}", opencode::PROVIDER_ID)),
+            ),
+            AcpBackend::Antigravity => (
+                session.to_string(),
+                text.to_string(),
+                images.to_vec(),
+                (!model.is_empty()).then(|| model.to_string()),
+            ),
+        };
         tokio::spawn(async move {
-            // Including the tools it runs between requests to the model.
             let _awake = Awake::hold();
             let result = async {
                 engine.ensure_open(&session).await?;
-                // The session may have been made with another model; the one running answers.
-                let choose = json!({ "sessionId": session, "configId": "model", "value": model });
-                if let Err(e) = engine.request("session/set_config_option", choose, Some(REQUEST_TIMEOUT)).await {
-                    tracing::warn!("choosing {model} for {session}: {e:#}");
+                if let Some(model_val) = model_value {
+                    let choose = json!({
+                        "sessionId": session,
+                        "configId": "model",
+                        "value": model_val,
+                    });
+                    if let Err(e) = engine
+                        .request("session/set_config_option", choose, Some(REQUEST_TIMEOUT))
+                        .await
+                    {
+                        if engine.backend == AcpBackend::Antigravity {
+                            let fallback = json!({ "sessionId": session, "modelId": model_val });
+                            if let Err(e2) = engine
+                                .request("session/set_model", fallback, Some(REQUEST_TIMEOUT))
+                                .await
+                            {
+                                tracing::debug!(
+                                    "antigravity model selection fallback ({model_val}): {e:#} / {e2:#}"
+                                );
+                            }
+                        } else {
+                            tracing::warn!("choosing {model_val} for {session}: {e:#}");
+                        }
+                    }
                 }
                 let mut prompt_blocks: Vec<Value> = images
                     .iter()
@@ -704,13 +1262,26 @@ impl Engine {
             .await;
             engine.busy.lock().unwrap().remove(&session);
             let event = match result {
-                Ok(result) => AcpEvent::State {
-                    project: engine.project.clone(),
-                    session,
-                    busy: false,
-                    stop_reason: result["stopReason"].as_str().map(str::to_string),
-                    error: None,
-                },
+                Ok(result) => {
+                    if let Some(u) = extract_acp_usage(&result) {
+                        bus.emit(AppEvent::Acp(AcpEvent::Usage {
+                            project: engine.project.clone(),
+                            session: session.clone(),
+                            used: u.used,
+                            size: u.size,
+                            prompt: u.prompt,
+                            cached: u.cached,
+                            cache_write: u.cache_write,
+                        }));
+                    }
+                    AcpEvent::State {
+                        project: engine.project.clone(),
+                        session,
+                        busy: false,
+                        stop_reason: result["stopReason"].as_str().map(str::to_string),
+                        error: None,
+                    }
+                }
                 Err(e) => AcpEvent::State {
                     project: engine.project.clone(),
                     session,
@@ -724,9 +1295,8 @@ impl Engine {
         Ok(())
     }
 
-    /// Asks OpenCode to stop the session's prompt; it ends with stop reason `cancelled`.
+    /// Asks the ACP server to stop the session's prompt; it ends with stop reason `cancelled`.
     pub async fn cancel(&self, session: &str) -> anyhow::Result<()> {
-        // Questions still open are answered as cancelled, as the protocol asks.
         let open: Vec<Value> = {
             let mut asks = self.asks.lock().unwrap();
             let keys: Vec<String> = asks
@@ -760,6 +1330,404 @@ impl Engine {
     }
 }
 
+/// Normalized representation of an ACP `toolCall` object for `superviser-guard` and `ApprovalRules`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct NormalizedToolCall {
+    pub canonical_name: String,
+    pub args_json: String,
+}
+
+const SHELL_COMMAND_INPUT_KEYS: &[&str] = &[
+    "command",
+    "CommandLine",
+    "command_line",
+    "cmd",
+    "script",
+    "shell_command",
+    "bash",
+];
+
+/// Maps an ACP `toolCall` payload into canonical tool name (`bash`, `edit`, `webfetch`, `subagent`,
+/// or raw name) and normalized JSON arguments so `ProjectRules`, `superviser-scan`, and Entropy's
+/// `ApprovalRules` can inspect external harness tool calls accurately.
+pub(crate) fn normalize_acp_tool_call(tool_call: &Value) -> NormalizedToolCall {
+    let kind = tool_call["kind"].as_str().unwrap_or("").to_ascii_lowercase();
+    let raw_name = tool_call["name"]
+        .as_str()
+        .or_else(|| tool_call["title"].as_str())
+        .unwrap_or(if kind.is_empty() { "tool" } else { kind.as_str() });
+    let raw_lower = raw_name.to_ascii_lowercase();
+
+    let canonical_name = if kind == "execute"
+        || matches!(
+            raw_lower.as_str(),
+            "bash" | "shell" | "run_command" | "terminal" | "exec_command"
+        ) {
+        "bash".to_string()
+    } else if kind == "edit"
+        || matches!(
+            raw_lower.as_str(),
+            "edit" | "write" | "edit_file" | "write_file" | "patch" | "apply_patch" | "multiedit"
+        ) {
+        "edit".to_string()
+    } else if kind == "fetch"
+        || matches!(
+            raw_lower.as_str(),
+            "webfetch" | "websearch" | "search_web" | "read_url_content" | "fetch_url"
+        ) {
+        "webfetch".to_string()
+    } else if matches!(raw_lower.as_str(), "task" | "subagent" | "invoke_subagent") {
+        "subagent".to_string()
+    } else if kind == "read" || raw_lower == "read_file" {
+        "read".to_string()
+    } else if kind == "search" || matches!(raw_lower.as_str(), "grep" | "glob" | "find_by_name") {
+        "grep".to_string()
+    } else {
+        raw_name.to_string()
+    };
+
+    let mut args = match &tool_call["rawInput"] {
+        Value::Object(map) => Value::Object(map.clone()),
+        Value::String(s) if !s.trim().is_empty() => {
+            serde_json::from_str::<Value>(s).unwrap_or_else(|_| {
+                if canonical_name == "bash" {
+                    json!({ "command": s })
+                } else {
+                    json!({ "input": s })
+                }
+            })
+        }
+        _ => json!({}),
+    };
+
+    // Ensure shell commands using alternate keys like `CommandLine` are mirrored under `command`
+    // so both `superviser-guard` and `entropy::ApprovalRules` inspect them consistently.
+    if canonical_name == "bash"
+        && let Some(obj) = args.as_object_mut()
+        && obj.get("command").and_then(Value::as_str).is_none()
+    {
+        let found = SHELL_COMMAND_INPUT_KEYS
+            .iter()
+            .find_map(|k| obj.get(*k).and_then(Value::as_str).map(str::to_string))
+            .or_else(|| {
+                // Some ACP servers put the command in `title` when `rawInput` is empty.
+                tool_call["title"]
+                    .as_str()
+                    .filter(|t| !t.eq_ignore_ascii_case("run_command") && !t.eq_ignore_ascii_case("bash"))
+                    .map(str::to_string)
+            });
+        if let Some(cmd) = found {
+            obj.insert("command".into(), Value::String(cmd));
+        }
+    }
+
+    let args_json = serde_json::to_string(&args).unwrap_or_else(|_| "{}".into());
+    NormalizedToolCall { canonical_name, args_json }
+}
+
+/// Extracts selectable models and the current model ID from an ACP `session/new`, `session/load`,
+/// or `config_option_update` payload (supports both `configOptions` and `models` shapes).
+pub(crate) fn extract_models_from_response(value: &Value) -> (Vec<AcpModelOption>, Option<String>) {
+    let mut out = Vec::new();
+    let mut current: Option<String> = None;
+
+    if let Some(opts) = value.get("configOptions").and_then(Value::as_array) {
+        for opt in opts {
+            let is_model = opt["id"].as_str().is_some_and(|s| s.eq_ignore_ascii_case("model"))
+                || opt["category"].as_str().is_some_and(|s| s.eq_ignore_ascii_case("model"));
+            if !is_model {
+                continue;
+            }
+            if let Some(cur) = opt["currentValue"].as_str().filter(|s| !s.is_empty()) {
+                current = Some(cur.to_string());
+            }
+            if let Some(choices) = opt.get("options").and_then(Value::as_array) {
+                for item in choices {
+                    if let Some(group_items) = item.get("options").and_then(Value::as_array) {
+                        for sub in group_items {
+                            push_model_choice(&mut out, sub);
+                        }
+                    } else {
+                        push_model_choice(&mut out, item);
+                    }
+                }
+            }
+        }
+    }
+
+    if out.is_empty()
+        && let Some(models) = value.get("models").and_then(Value::as_object)
+    {
+        if let Some(cur) = models
+            .get("currentModelId")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            current = Some(cur.to_string());
+        }
+        if let Some(avail) = models.get("availableModels").and_then(Value::as_array) {
+            for item in avail {
+                let Some(id) = item["modelId"]
+                    .as_str()
+                    .or_else(|| item["id"].as_str())
+                    .filter(|s| !s.is_empty())
+                else {
+                    continue;
+                };
+                let name = item["name"].as_str().unwrap_or(id).to_string();
+                let description = item["description"].as_str().map(str::to_string);
+                if !out.iter().any(|m| m.id == id) {
+                    out.push(AcpModelOption {
+                        id: id.to_string(),
+                        name,
+                        description,
+                    });
+                }
+            }
+        }
+    }
+
+    (out, current)
+}
+
+fn push_model_choice(out: &mut Vec<AcpModelOption>, item: &Value) {
+    let Some(id) = item["value"]
+        .as_str()
+        .or_else(|| item["id"].as_str())
+        .filter(|s| !s.is_empty())
+    else {
+        return;
+    };
+    let name = item["name"].as_str().unwrap_or(id).to_string();
+    let description = item["description"].as_str().map(str::to_string);
+    if !out.iter().any(|m| m.id == id) {
+        out.push(AcpModelOption {
+            id: id.to_string(),
+            name,
+            description,
+        });
+    }
+}
+
+fn pick_allow_option(options: &Value) -> Option<String> {
+    let arr = options.as_array()?;
+    // Prefer `allow_once` over `allow_always` so Agent Superviser continues supervising future calls!
+    arr.iter()
+        .find(|o| o["kind"].as_str() == Some("allow_once"))
+        .or_else(|| {
+            arr.iter()
+                .find(|o| o["kind"].as_str().is_some_and(|k| k.starts_with("allow")))
+        })
+        .and_then(|o| o["optionId"].as_str().map(str::to_string))
+}
+
+fn pick_reject_option(options: &Value) -> Option<String> {
+    let arr = options.as_array()?;
+    arr.iter()
+        .find(|o| o["kind"].as_str() == Some("reject_once"))
+        .or_else(|| {
+            arr.iter()
+                .find(|o| o["kind"].as_str().is_some_and(|k| k.starts_with("reject")))
+        })
+        .and_then(|o| o["optionId"].as_str().map(str::to_string))
+}
+
+/// Parsed ACP token / prompt-cache usage metrics.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AcpUsage {
+    pub used: Option<u64>,
+    pub size: Option<u64>,
+    pub prompt: Option<u64>,
+    pub cached: Option<u64>,
+    pub cache_write: Option<u64>,
+}
+
+fn first_u64(obj: &Value, keys: &[&str]) -> Option<u64> {
+    keys.iter().find_map(|k| obj.get(*k).and_then(Value::as_u64))
+}
+
+/// Extracts context window and prompt-cache telemetry from an ACP `session/prompt` response
+/// or `usage_update` payload.
+pub fn extract_acp_usage(val: &Value) -> Option<AcpUsage> {
+    let used = first_u64(val, &["used"]);
+    let size = first_u64(val, &["size", "contextWindow", "maxTokens"]);
+
+    let sources = [
+        val.get("usage"),
+        val.get("_meta").and_then(|m| m.get("usage")),
+        Some(val),
+    ];
+
+    let mut prompt = None;
+    let mut cached = None;
+    let mut cache_write = None;
+
+    for src in sources.into_iter().flatten() {
+        if prompt.is_none() {
+            prompt = first_u64(
+                src,
+                &[
+                    "inputTokens",
+                    "input_tokens",
+                    "promptTokens",
+                    "prompt_tokens",
+                    "promptTokenCount",
+                ],
+            );
+        }
+        if cached.is_none() {
+            cached = first_u64(
+                src,
+                &[
+                    "cachedReadTokens",
+                    "cached_read_tokens",
+                    "cacheReadTokens",
+                    "cache_read_tokens",
+                    "cache_read_input_tokens",
+                    "cachedContentTokenCount",
+                    "cached",
+                ],
+            );
+        }
+        if cache_write.is_none() {
+            cache_write = first_u64(
+                src,
+                &[
+                    "cachedWriteTokens",
+                    "cached_write_tokens",
+                    "cacheWriteTokens",
+                    "cache_write_tokens",
+                    "cache_creation_input_tokens",
+                ],
+            );
+        }
+    }
+
+    // Some providers report uncached-only `inputTokens` separately from `cachedReadTokens`.
+    // When cached read tokens exceed `inputTokens`, sum them to get total prompt tokens.
+    if let (Some(p), Some(c)) = (prompt, cached)
+        && c > p
+    {
+        prompt = Some(p.saturating_add(c).saturating_add(cache_write.unwrap_or(0)));
+    }
+
+    let out = AcpUsage {
+        used,
+        size,
+        prompt,
+        cached,
+        cache_write,
+    };
+    if out == AcpUsage::default() {
+        None
+    } else {
+        Some(out)
+    }
+}
+
+/// Decodes `%XX` sequences in a UTF-8 path string (Antigravity's `session/list` returns
+/// percent-encoded paths like `.../Mobile%20Documents/...`).
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| input.to_string())
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn normalize_session_cwd(raw: &str) -> PathBuf {
+    let stripped = raw.strip_prefix("file://").unwrap_or(raw);
+    let decoded = percent_decode(stripped);
+    let trimmed = decoded.trim_end_matches('/');
+    let path = if trimmed.is_empty() && decoded.starts_with('/') {
+        PathBuf::from("/")
+    } else {
+        PathBuf::from(trimmed)
+    };
+    std::fs::canonicalize(&path).unwrap_or(path)
+}
+
+/// Routes a flat ACP `session/list` array into per-project session lists by matching each
+/// session's normalized `cwd` against each project's main folder (preferring exact matches,
+/// then the deepest containing project directory). Deduplicates by `sessionId` per project.
+fn group_sessions_by_project(
+    projects: &[Project],
+    raw_sessions: &Value,
+) -> Vec<(String, Result<Value, String>)> {
+    let project_roots: Vec<(String, PathBuf)> = projects
+        .iter()
+        .map(|p| {
+            let root = std::fs::canonicalize(p.main()).unwrap_or_else(|_| p.main().to_path_buf());
+            (p.id.clone(), root)
+        })
+        .collect();
+
+    let mut per_project: HashMap<String, Vec<Value>> = projects
+        .iter()
+        .map(|p| (p.id.clone(), Vec::new()))
+        .collect();
+    let mut seen_ids: HashMap<String, HashSet<String>> = HashMap::new();
+
+    for session in raw_sessions.as_array().into_iter().flatten() {
+        let Some(sid) = session["sessionId"].as_str() else {
+            continue;
+        };
+        let Some(raw_cwd) = session["cwd"].as_str().filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let session_cwd = normalize_session_cwd(raw_cwd);
+        // Prefer an exact folder match, then the most specific ancestor project folder.
+        let matched_pid = project_roots
+            .iter()
+            .find(|(_, root)| *root == session_cwd)
+            .or_else(|| {
+                project_roots
+                    .iter()
+                    .filter(|(_, root)| session_cwd.starts_with(root))
+                    .max_by_key(|(_, root)| root.as_os_str().len())
+            })
+            .map(|(pid, _)| pid);
+
+        if let Some(pid) = matched_pid
+            && seen_ids
+                .entry(pid.clone())
+                .or_default()
+                .insert(sid.to_string())
+            && let Some(list) = per_project.get_mut(pid)
+        {
+            list.push(session.clone());
+        }
+    }
+
+    projects
+        .iter()
+        .map(|p| {
+            let list = per_project.remove(&p.id).unwrap_or_default();
+            (p.id.clone(), Ok(Value::Array(list)))
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use std::process::Stdio;
@@ -767,8 +1735,100 @@ mod tests {
     use super::*;
 
     #[test]
+    fn percent_decodes_and_routes_antigravity_sessions_to_single_matching_project() {
+        assert_eq!(
+            percent_decode("/Users/a/Library/Mobile%20Documents/com~apple~CloudDocs/Photos"),
+            "/Users/a/Library/Mobile Documents/com~apple~CloudDocs/Photos"
+        );
+
+        let photos = Project::new(PathBuf::from(
+            "/Users/a/Library/Mobile Documents/com~apple~CloudDocs/Photos",
+        ));
+        let movies = Project::new(PathBuf::from(
+            "/Users/a/Library/Mobile Documents/com~apple~CloudDocs/Movies",
+        ));
+        let test_agent = Project::new(PathBuf::from("/Users/a/Test_Agent"));
+        let projects = vec![photos.clone(), movies.clone(), test_agent.clone()];
+
+        let raw = json!([
+            {
+                "sessionId": "s-photos",
+                "cwd": "/Users/a/Library/Mobile%20Documents/com~apple~CloudDocs/Photos",
+                "title": "General Greeting"
+            },
+            {
+                "sessionId": "s-other",
+                "cwd": "/Users/a/UnrelatedWorkspace",
+                "title": "Outside Project"
+            }
+        ]);
+
+        let grouped = group_sessions_by_project(&projects, &raw);
+        let by_id: HashMap<String, Vec<Value>> = grouped
+            .into_iter()
+            .map(|(pid, res)| (pid, res.unwrap().as_array().cloned().unwrap_or_default()))
+            .collect();
+
+        assert_eq!(by_id[&photos.id].len(), 1);
+        assert_eq!(by_id[&photos.id][0]["sessionId"].as_str(), Some("s-photos"));
+        assert!(by_id[&movies.id].is_empty());
+        assert!(by_id[&test_agent.id].is_empty());
+    }
+
+    #[test]
+    fn extracts_acp_prompt_and_cache_usage() {
+        // ACP `session/prompt` response shape used by Antigravity.
+        let resp = json!({
+            "stopReason": "end_turn",
+            "usage": {
+                "inputTokens": 12400,
+                "outputTokens": 310,
+                "cachedReadTokens": 9800,
+                "cachedWriteTokens": 400
+            }
+        });
+        assert_eq!(
+            extract_acp_usage(&resp),
+            Some(AcpUsage {
+                used: None,
+                size: None,
+                prompt: Some(12400),
+                cached: Some(9800),
+                cache_write: Some(400),
+            })
+        );
+
+        // Uncached-only `inputTokens` + larger `cachedReadTokens` sums to total prompt tokens.
+        let split = json!({
+            "usage": {
+                "inputTokens": 500,
+                "cachedReadTokens": 4500,
+                "cachedWriteTokens": 200
+            }
+        });
+        assert_eq!(
+            extract_acp_usage(&split).and_then(|u| u.prompt),
+            Some(5200)
+        );
+
+        // Pure `usage_update` with context window fill.
+        let upd = json!({ "sessionUpdate": "usage_update", "used": 8192, "size": 1000000 });
+        assert_eq!(
+            extract_acp_usage(&upd),
+            Some(AcpUsage {
+                used: Some(8192),
+                size: Some(1000000),
+                prompt: None,
+                cached: None,
+                cache_write: None,
+            })
+        );
+    }
+
+    #[test]
     fn launch_folders_maps_macos_and_linux_vm_paths() {
         let launch = Launch {
+            backend: AcpBackend::OpenCode,
             config: Value::Null,
             fingerprint: String::new(),
             main: PathBuf::from("/Users/dev/app"),
@@ -789,6 +1849,79 @@ mod tests {
             launch.folders(&proj),
             ("/workspace".into(), vec!["/folders/docs".into()])
         );
+
+        // Antigravity always runs on the host (Model 2) so it uses host paths.
+        let agy_launch = Launch { backend: AcpBackend::Antigravity, ..launch };
+        assert_eq!(
+            agy_launch.folders(&proj),
+            ("/Users/dev/app".into(), vec!["/Users/dev/docs".into()])
+        );
+    }
+
+    #[test]
+    fn normalizes_antigravity_tool_calls_for_guard_and_approvals() {
+        let tc = json!({
+            "toolCallId": "c1",
+            "name": "run_command",
+            "kind": "execute",
+            "rawInput": { "CommandLine": "ssh prod-box uptime" }
+        });
+        let norm = normalize_acp_tool_call(&tc);
+        assert_eq!(norm.canonical_name, "bash");
+        let parsed: Value = serde_json::from_str(&norm.args_json).unwrap();
+        assert_eq!(parsed["command"], "ssh prod-box uptime");
+
+        let edit_tc = json!({
+            "toolCallId": "c2",
+            "name": "write_file",
+            "kind": "edit",
+            "rawInput": { "Path": "/tmp/a.rs" }
+        });
+        assert_eq!(normalize_acp_tool_call(&edit_tc).canonical_name, "edit");
+    }
+
+    #[test]
+    fn extracts_models_from_acp_config_options_and_models_shapes() {
+        let from_config = json!({
+            "sessionId": "s1",
+            "configOptions": [{
+                "id": "model",
+                "category": "model",
+                "currentValue": "gemini-3-pro",
+                "options": [
+                    { "value": "gemini-3-pro", "name": "Gemini 3 Pro", "description": "Best coding" },
+                    { "value": "gemini-3-flash", "name": "Gemini 3 Flash" }
+                ]
+            }]
+        });
+        let (models, cur) = extract_models_from_response(&from_config);
+        assert_eq!(cur.as_deref(), Some("gemini-3-pro"));
+        assert_eq!(models.len(), 2);
+        assert_eq!(models[0].name, "Gemini 3 Pro");
+
+        let from_models = json!({
+            "sessionId": "s2",
+            "models": {
+                "currentModelId": "claude-sonnet",
+                "availableModels": [
+                    { "modelId": "claude-sonnet", "name": "Claude Sonnet" }
+                ]
+            }
+        });
+        let (models, cur) = extract_models_from_response(&from_models);
+        assert_eq!(cur.as_deref(), Some("claude-sonnet"));
+        assert_eq!(models[0].id, "claude-sonnet");
+    }
+
+    #[test]
+    fn prefers_allow_once_and_reject_once_permission_options() {
+        let opts = json!([
+            { "optionId": "always", "kind": "allow_always" },
+            { "optionId": "once", "kind": "allow_once" },
+            { "optionId": "deny", "kind": "reject_once" }
+        ]);
+        assert_eq!(pick_allow_option(&opts).as_deref(), Some("once"));
+        assert_eq!(pick_reject_option(&opts).as_deref(), Some("deny"));
     }
 
     #[tokio::test]
@@ -801,8 +1934,10 @@ mod tests {
             .spawn()
             .unwrap();
         let stdin = child.stdin.take().unwrap();
-        let engine = Engine {
+        let engine = Arc::new(Engine {
+            backend: AcpBackend::OpenCode,
             project: "proj1".into(),
+            app: None,
             fingerprint: "fp".into(),
             stdin: tokio::sync::Mutex::new(stdin),
             next_id: AtomicU64::new(1),
@@ -812,13 +1947,15 @@ mod tests {
             open: Mutex::new(HashSet::new()),
             quiet: Mutex::new(HashSet::new()),
             session_models: Mutex::new(HashMap::new()),
+            session_tasks: Mutex::new(HashMap::new()),
+            available_models: Mutex::new((Vec::new(), None)),
             subagents: Arc::new(SubagentTracker::default()),
             alive: AtomicBool::new(true),
             pid: AtomicU32::new(child.id().unwrap_or(0)),
             vm: None,
             cwd: "/tmp".into(),
             folders: Vec::new(),
-        };
+        });
         let bus = EventBus::new();
         let mut rx = bus.subscribe();
 

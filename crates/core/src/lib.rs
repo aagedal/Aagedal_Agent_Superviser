@@ -2,6 +2,7 @@
 //! downloading them from the Hugging Face Hub, running the inference server, and pointing
 //! coding harnesses at the guard.
 
+pub mod antigravity;
 pub mod awake;
 pub mod catalog;
 pub mod connect;

@@ -92,6 +92,106 @@ impl SettingsWindow {
                         .child(Tab::new().label(local_label)),
                 ),
             )
+            .when(self.backend.app.mode() == AppMode::Chat, |col| {
+                let agy_installed = self.connect_info.antigravity_installed;
+                let agy_auth = self.antigravity_auth;
+                let agy_checking = self.antigravity_checking;
+                let signed_in = agy_auth == antigravity::AuthState::SignedIn;
+                let signed_out = agy_auth == antigravity::AuthState::SignedOut;
+                col.child(
+                    h_flex()
+                        .p_3()
+                        .gap_3()
+                        .items_center()
+                        .justify_between()
+                        .rounded(px(10.0))
+                        .bg(p.panel)
+                        .border_1()
+                        .border_color(p.line)
+                        .child(
+                            v_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .gap_1()
+                                .child(
+                                    h_flex()
+                                        .gap_2()
+                                        .items_center()
+                                        .child(
+                                            div()
+                                                .text_sm()
+                                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                .child("Antigravity (Google subscription)"),
+                                        )
+                                        .child(match (agy_installed, agy_auth, agy_checking) {
+                                            (false, _, _) => Tag::secondary().small().child("agy not found"),
+                                            (_, antigravity::AuthState::SignedIn, _) => {
+                                                Tag::success().small().child("Signed in")
+                                            }
+                                            (_, antigravity::AuthState::SignedOut, _) => {
+                                                Tag::warning().small().child("Sign in required")
+                                            }
+                                            (_, _, true) => {
+                                                Tag::secondary().small().child("Checking sign-in…")
+                                            }
+                                            _ => Tag::success().small().child("agy installed"),
+                                        }),
+                                )
+                                .child(div().text_xs().text_color(p.muted).child(
+                                    if !agy_installed {
+                                        "Install the Antigravity CLI (`agy`) on PATH or in ~/.local/bin to use your Google subscription in Chat."
+                                    } else if signed_out {
+                                        "Sign in with your Google account in Terminal, then click Check again or Use in Chat."
+                                    } else {
+                                        "Runs `agy acp --sandbox` using your Google subscription while Agent Superviser enforces project rules, static checks, and the local judge."
+                                    },
+                                )),
+                        )
+                        .child(
+                            h_flex()
+                                .flex_shrink_0()
+                                .gap_2()
+                                .items_center()
+                                .when(signed_out, |row| {
+                                    row.child(
+                                        Button::new("models-agy-recheck")
+                                            .ghost()
+                                            .small()
+                                            .disabled(agy_checking)
+                                            .label(if agy_checking { "Checking…" } else { "Check again" })
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.refresh_antigravity_auth(cx);
+                                            })),
+                                    )
+                                })
+                                .child(
+                                    Button::new("models-agy-login")
+                                        .small()
+                                        .when(signed_out, |b| b.primary())
+                                        .disabled(!agy_installed)
+                                        .label(if signed_in {
+                                            "Switch account…"
+                                        } else {
+                                            "Log in…"
+                                        })
+                                        .tooltip("Open Terminal and run `agy acp --login`")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.launch_antigravity_login(cx);
+                                        })),
+                                )
+                                .child(
+                                    Button::new("models-agy-chat")
+                                        .small()
+                                        .when(!signed_out, |b| b.primary())
+                                        .disabled(!agy_installed)
+                                        .label("Use in Chat")
+                                        .on_click(|_, _, cx| {
+                                            open_chat_antigravity(cx);
+                                        }),
+                                ),
+                        ),
+                )
+            })
             .when(self.model_filter == 0, |col| {
                 let kind = if hw.unified_memory {
                     "This Mac"

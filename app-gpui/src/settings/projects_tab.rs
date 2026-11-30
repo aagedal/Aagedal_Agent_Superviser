@@ -333,12 +333,17 @@ impl SettingsWindow {
 
         h_flex()
             .id("project-editor-backdrop")
+            .occlude()
             .absolute()
             .inset_0()
-            .p_5()
+            .size_full()
+            .p_4()
             .items_center()
             .justify_center()
             .bg(hsla(0.0, 0.0, 0.0, if is_dark { 0.56 } else { 0.34 }))
+            .on_scroll(|_, _, cx| {
+                cx.stop_propagation();
+            })
             .on_click(cx.listener(|this, _, window, cx| {
                 this.editing_project = None;
                 this.focus_handle.focus(window, cx);
@@ -347,10 +352,12 @@ impl SettingsWindow {
             .child(
                 v_flex()
                     .id("project-editor-sheet")
+                    .occlude()
                     .w_full()
                     .max_w(px(720.0))
                     .h_full()
                     .max_h(px(640.0))
+                    .min_h_0()
                     .rounded(px(12.0))
                     .overflow_hidden()
                     .bg(p.bg)
@@ -418,15 +425,18 @@ impl SettingsWindow {
                     // Scrollable section content
                     .child(
                         div()
+                            .relative()
                             .flex_1()
                             .min_h_0()
                             .w_full()
+                            .overflow_hidden()
                             .child(
                                 div()
                                     .id("project-editor-scroll")
                                     .track_scroll(&editor.scroll_handle)
-                                    .size_full()
-                                    .overflow_y_scrollbar()
+                                    .absolute()
+                                    .inset_0()
+                                    .overflow_y_scroll()
                                     .child(v_flex().w_full().p_5().gap_4().child(match active_tab {
                                         ProjectEditorTab::Folders => {
                                             self.render_project_folders_section(editor, cx).into_any_element()
@@ -438,7 +448,8 @@ impl SettingsWindow {
                                             self.render_project_safety_section(editor, cx).into_any_element()
                                         }
                                     })),
-                            ),
+                            )
+                            .vertical_scrollbar(&editor.scroll_handle),
                     )
                     // Sticky footer
                     .child(

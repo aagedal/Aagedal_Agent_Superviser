@@ -49,15 +49,15 @@ use superviser_core::project::{
     TOOL_GROUPS,
 };
 use superviser_core::sandbox::{self, Isolation, Network, seatbelt};
-use superviser_core::{opencode, runtime, secrets};
+use superviser_core::{antigravity, opencode, runtime, secrets};
 use superviser_guard::Verdict;
 
 use crate::backend::{Backend, MutexExt};
 use crate::setup::format_eta;
 use crate::theme::{gib, palette, whole_gib};
 use crate::windows::{
-    choose_folder, choose_project_folder, close_settings_overlay, open_chat, open_logs_folder,
-    open_setup,
+    choose_folder, choose_project_folder, close_settings_overlay, open_chat,
+    open_chat_antigravity, open_logs_folder, open_setup,
 };
 use crate::{
     Dismiss, FocusSearch, NextTab, PrevTab, SelectTab1, SelectTab2, SelectTab3,
@@ -151,6 +151,7 @@ struct ConnectInfo {
     llama_ver: String,
     api_key: String,
     hf_token_set: bool,
+    antigravity_installed: bool,
     harnesses: Vec<(sandbox::ExternalHarness, bool)>,
     configured_harnesses: HashSet<AutoSetupHarness>,
 }
@@ -161,6 +162,7 @@ impl Default for ConnectInfo {
             llama_ver: "Checking llama-server…".into(),
             api_key: "(loading…)".into(),
             hf_token_set: false,
+            antigravity_installed: false,
             harnesses: sandbox::ExternalHarness::ALL
                 .iter()
                 .map(|&h| (h, h == sandbox::ExternalHarness::Shell))
@@ -226,6 +228,8 @@ pub struct SettingsWindow {
     confirm_regen_key: bool,
     editing_project: Option<ProjectEditor>,
     connect_info: ConnectInfo,
+    antigravity_auth: antigravity::AuthState,
+    antigravity_checking: bool,
     connect_project: Option<String>,
     expanded_guide: Option<&'static str>,
     setting_up_harness: Option<AutoSetupHarness>,
@@ -385,6 +389,8 @@ impl SettingsWindow {
             confirm_regen_key: false,
             editing_project: None,
             connect_info: ConnectInfo::default(),
+            antigravity_auth: antigravity::AuthState::Unknown,
+            antigravity_checking: false,
             connect_project: None,
             expanded_guide: None,
             setting_up_harness: None,
@@ -436,6 +442,7 @@ impl SettingsWindow {
                 api_key: secrets::local_api_key(&paths)
                     .unwrap_or_else(|_| "(not generated yet)".into()),
                 hf_token_set: secrets::hf_token().is_some(),
+                antigravity_installed: antigravity::installed(),
                 harnesses: sandbox::ExternalHarness::ALL
                     .iter()
                     .map(|&h| (h, h.installed()))
@@ -454,7 +461,57 @@ impl SettingsWindow {
         cx.spawn(async move |this, cx| {
             if let Ok(info) = rx.await {
                 let _ = this.update(cx, |this, cx| {
+                    let installed = info.antigravity_installed;
                     this.connect_info = info;
+                    if !installed {
+                        this.antigravity_auth = antigravity::AuthState::NotInstalled;
+                        this.antigravity_checking = false;
+                    } else if this.antigravity_auth == antigravity::AuthState::Unknown
+                        || this.antigravity_auth == antigravity::AuthState::NotInstalled
+                    {
+                        this.refresh_antigravity_auth(cx);
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub fn refresh_antigravity_auth(&mut self, cx: &mut Context<Self>) {
+        if self.antigravity_checking {
+            return;
+        }
+        // Fast-path: if an Antigravity ACP engine is already running with models loaded, we know
+        // the user is signed in without waiting on a subprocess probe.
+        let (models, _) = self
+            .backend
+            .app
+            .engines
+            .cached_models(superviser_backend::AcpBackend::Antigravity, None);
+        if !models.is_empty() {
+            self.antigravity_auth = antigravity::AuthState::SignedIn;
+            self.antigravity_checking = false;
+            cx.notify();
+            return;
+        }
+        self.antigravity_checking = true;
+        cx.notify();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.backend.tokio.spawn(async move {
+            let auth = tokio::task::spawn_blocking(antigravity::probe_auth)
+                .await
+                .unwrap_or(antigravity::AuthState::Unknown);
+            let _ = tx.send(auth);
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(auth) = rx.await {
+                let _ = this.update(cx, |this, cx| {
+                    this.antigravity_checking = false;
+                    this.antigravity_auth = auth;
+                    if auth != antigravity::AuthState::NotInstalled {
+                        this.connect_info.antigravity_installed = true;
+                    }
                     cx.notify();
                 });
             }
@@ -637,13 +694,50 @@ impl SettingsWindow {
         false
     }
 
+    pub(super) fn launch_antigravity_login(&mut self, cx: &mut Context<Self>) {
+        let paths = self.backend.app.paths.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.backend.tokio.spawn(async move {
+            let res = tokio::task::spawn_blocking(move || antigravity::launch_login(&paths))
+                .await
+                .unwrap_or_else(|e| Err(anyhow::anyhow!("login task failed: {e}")))
+                .map_err(|e| format!("{e:#}"));
+            let _ = tx.send(res);
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(res) = rx.await {
+                let _ = this.update(cx, |this, cx| match res {
+                    Ok(()) => {
+                        this.backend
+                            .app
+                            .engines
+                            .stop_backend(superviser_backend::AcpBackend::Antigravity);
+                        this.set_notice(
+                            "Opened Terminal for Antigravity Google sign-in (`agy acp --login`).",
+                            false,
+                            cx,
+                        );
+                    }
+                    Err(e) => {
+                        this.set_notice(e, true, cx);
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
     fn scroll_by_pages(&self, delta_pages: f32) {
-        let bounds = self.scroll_handle.bounds();
+        let handle = self
+            .editing_project
+            .as_ref()
+            .map_or(&self.scroll_handle, |ed| &ed.scroll_handle);
+        let bounds = handle.bounds();
         let step = (bounds.size.height * 0.8).max(px(160.0)) * delta_pages;
-        let cur = self.scroll_handle.offset();
-        let max = self.scroll_handle.max_offset();
+        let cur = handle.offset();
+        let max = handle.max_offset();
         let next_y = (cur.y - step).clamp(-max.y, px(0.0));
-        self.scroll_handle.set_offset(gpui_kit::point(cur.x, next_y));
+        handle.set_offset(gpui_kit::point(cur.x, next_y));
     }
 
     fn handle_capture_key_down(

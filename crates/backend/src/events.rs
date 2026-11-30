@@ -13,17 +13,35 @@ use tokio::sync::mpsc;
 use crate::state::{AppMode, ServerStatus};
 use crate::subagents::SubagentRecord;
 
-/// What a chat window hears from OpenCode over ACP.
+/// What a chat window hears from an ACP harness (OpenCode or Antigravity).
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum AcpEvent {
-    /// A `session/update` from OpenCode, as it sent it.
+    /// A `session/update` from the ACP server, as it sent it.
     Update { project: String, session: String, update: Value },
-    /// OpenCode asks before a call; answer with `Engine::answer`.
+    /// The ACP harness asks before a call; answer with `Engine::answer`.
     Permission { project: String, session: String, request: String, tool_call: Value, options: Value },
+    /// Agent Superviser's guard blocked an ACP tool call before it could run.
+    GuardBlocked { project: String, session: String, tool_call_id: String, notice: String },
+    /// Available subscription models reported by an external ACP harness (e.g. Antigravity).
+    ModelsUpdated {
+        project: String,
+        models: Vec<crate::acp::AcpModelOption>,
+        current: Option<String>,
+    },
+    /// Token and prompt-cache usage reported by an ACP harness (e.g. `session/prompt` result).
+    Usage {
+        project: String,
+        session: String,
+        used: Option<u64>,
+        size: Option<u64>,
+        prompt: Option<u64>,
+        cached: Option<u64>,
+        cache_write: Option<u64>,
+    },
     /// A prompt started or ended.
     State { project: String, session: String, busy: bool, stop_reason: Option<String>, error: Option<String> },
-    /// OpenCode is starting slowly for the project: why.
+    /// The ACP harness is starting slowly for the project: why.
     Starting { project: String, text: String },
 }
 
