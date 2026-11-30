@@ -537,7 +537,7 @@ pub fn find_mlx_runtime(paths: &Paths) -> Option<MlxRuntime> {
         ("mlx_lm.server", MlxBackendKind::MlxLm, Vec::new()),
         ("mlx_lm", MlxBackendKind::MlxLm, vec!["server".to_string()]),
     ] {
-        if let Ok(program) = which::which(bin_name) {
+        if let Some(program) = crate::paths::find_program(bin_name) {
             return Some(MlxRuntime {
                 kind,
                 program,
@@ -547,6 +547,36 @@ pub fn find_mlx_runtime(paths: &Paths) -> Option<MlxRuntime> {
         }
     }
 
+    None
+}
+
+fn find_managed_venv_runtime(paths: &Paths) -> Option<MlxRuntime> {
+    let venv = paths.mlx_venv();
+    let venv_bin = venv.join("bin");
+    for (bin_name, kind, prefix) in [
+        ("vllm-mlx", MlxBackendKind::VllmMlx, Vec::new()),
+        ("mlx_lm.server", MlxBackendKind::MlxLm, Vec::new()),
+        ("mlx_lm", MlxBackendKind::MlxLm, vec!["server".to_string()]),
+    ] {
+        let candidate = venv_bin.join(bin_name);
+        if candidate.is_file() {
+            return Some(MlxRuntime {
+                kind,
+                program: candidate,
+                prefix_args: prefix,
+                source: "managed venv".into(),
+            });
+        }
+    }
+    let venv_python = venv_bin.join("python3");
+    if venv_python.is_file() && venv_has_mlx_lm(&venv) {
+        return Some(MlxRuntime {
+            kind: MlxBackendKind::MlxLm,
+            program: venv_python,
+            prefix_args: vec!["-m".into(), "mlx_lm.server".into()],
+            source: "managed venv".into(),
+        });
+    }
     None
 }
 
@@ -562,8 +592,8 @@ pub fn runtime_status(paths: &Paths) -> MlxRuntimeStatus {
         };
     }
     MlxRuntimeStatus::NotInstalled {
-        has_uv: which::which("uv").is_ok(),
-        has_python: which::which("python3").is_ok(),
+        has_uv: crate::paths::find_program("uv").is_some(),
+        has_python: crate::paths::find_program("python3").is_some(),
     }
 }
 
@@ -573,12 +603,14 @@ pub async fn install_managed_runtime(paths: &Paths) -> anyhow::Result<MlxRuntime
     if !is_supported_platform() {
         bail!("MLX requires a Mac with Apple Silicon.");
     }
+    static INSTALL_LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
+    let _guard = INSTALL_LOCK.get_or_init(|| tokio::sync::Mutex::new(())).lock().await;
     let venv = paths.mlx_venv();
     if let Some(parent) = venv.parent() {
         std::fs::create_dir_all(parent)?;
     }
 
-    if let Ok(uv) = which::which("uv") {
+    if let Some(uv) = crate::paths::find_program("uv") {
         tracing::info!("installing mlx-lm into {} via uv", venv.display());
         let create = tokio::process::Command::new(&uv)
             .args(["venv", "--clear"])
@@ -606,7 +638,7 @@ pub async fn install_managed_runtime(paths: &Paths) -> anyhow::Result<MlxRuntime
                 String::from_utf8_lossy(&install.stderr).trim()
             );
         }
-    } else if let Ok(python) = which::which("python3") {
+    } else if let Some(python) = crate::paths::find_program("python3") {
         tracing::info!("installing mlx-lm into {} via python3 -m venv", venv.display());
         let create = tokio::process::Command::new(&python)
             .args(["-m", "venv", "--clear"])
@@ -636,7 +668,7 @@ pub async fn install_managed_runtime(paths: &Paths) -> anyhow::Result<MlxRuntime
         bail!("Neither `uv` nor `python3` was found on PATH. Install `uv` (`brew install uv`) or Python 3 first.");
     }
 
-    find_mlx_runtime(paths).context("mlx-lm installed, but no mlx_lm.server executable was found in the venv")
+    find_managed_venv_runtime(paths).context("mlx-lm installed, but no mlx_lm.server executable was found in the venv")
 }
 
 #[derive(Debug, Clone)]
@@ -743,7 +775,8 @@ pub struct MlxServer {
     pub port: u16,
     pub alias: String,
     pub context: u64,
-    api_key_file: PathBuf,
+    api_key: Option<String>,
+    client: reqwest::Client,
     log_file: PathBuf,
 }
 
@@ -752,9 +785,13 @@ impl MlxServer {
         if let Some(parent) = config.log_file.parent() {
             std::fs::create_dir_all(parent)?;
         }
+        let api_key = std::fs::read_to_string(&config.api_key_file)
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
         let log = std::fs::File::create(&config.log_file)?;
-        let child = tokio::process::Command::new(&config.runtime.program)
-            .args(args(&config))
+        let mut cmd = tokio::process::Command::new(&config.runtime.program);
+        cmd.args(args(&config))
             // Keep MLX servers strictly offline so they never download unverified weights at runtime.
             .env("HF_HUB_OFFLINE", "1")
             .env("TRANSFORMERS_OFFLINE", "1")
@@ -762,7 +799,17 @@ impl MlxServer {
             .stdin(Stdio::null())
             .stdout(log.try_clone()?)
             .stderr(log)
-            .kill_on_drop(true)
+            .kill_on_drop(true);
+        // Pass the upstream API key via environment (never CLI args, so it stays out of `ps`)
+        // for vllm-mlx / OpenAI-compatible MLX servers that honor `VLLM_API_KEY`.
+        if let Some(key) = &api_key
+            && matches!(config.runtime.kind, MlxBackendKind::VllmMlx)
+        {
+            cmd.env("VLLM_API_KEY", key);
+        }
+        #[cfg(unix)]
+        cmd.process_group(0);
+        let child = cmd
             .spawn()
             .with_context(|| format!("starting {}", config.runtime.program.display()))?;
         Ok(Self {
@@ -771,15 +818,16 @@ impl MlxServer {
             port: config.port,
             alias: config.alias,
             context: config.context,
-            api_key_file: config.api_key_file,
+            api_key,
+            client: reqwest::Client::new(),
             log_file: config.log_file,
         })
     }
 
     fn authorized(&self, request: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
-        match std::fs::read_to_string(&self.api_key_file) {
-            Ok(key) => request.bearer_auth(key.trim()),
-            Err(_) => request,
+        match &self.api_key {
+            Some(key) => request.bearer_auth(key),
+            None => request,
         }
     }
 
@@ -802,7 +850,6 @@ impl MlxServer {
         timeout: Duration,
         mut on_progress: impl FnMut(LoadProgress),
     ) -> anyhow::Result<()> {
-        let client = reqwest::Client::new();
         let health_url = format!("{}/health", self.base_url());
         let models_url = format!("{}/v1/models", self.base_url());
         let start = Instant::now();
@@ -813,13 +860,13 @@ impl MlxServer {
                 bail!("{} exited while loading ({status})", self.kind.label());
             }
             for url in [&health_url, &models_url] {
-                if let Ok(resp) = self.authorized(client.get(url).timeout(Duration::from_secs(2))).send().await
+                if let Ok(resp) = self.authorized(self.client.get(url).timeout(Duration::from_secs(2))).send().await
                     && resp.status().is_success()
                 {
                     return Ok(());
                 }
             }
-            if let Ok(log) = std::fs::read_to_string(&self.log_file) {
+            if let Ok(log) = crate::runtime::read_log_tail(&self.log_file, 128 * 1024) {
                 let mut progress = parse_load_progress(&log);
                 if progress.fraction < last_frac {
                     progress.fraction = last_frac;
@@ -846,7 +893,7 @@ impl MlxServer {
     }
 
     pub async fn stop(&mut self) {
-        let _ = self.child.kill().await;
+        crate::runtime::stop_child_group(&mut self.child).await;
     }
 }
 
@@ -1023,5 +1070,43 @@ mod tests {
         assert_eq!(vllm[0], "serve");
         assert_eq!(vllm[1], "/models/qwen3-4bit");
         assert!(vllm.windows(2).any(|w| w == ["--served-model-name", "qwen3-4bit-mlx"]));
+
+        let custom = args(&MlxServerConfig {
+            runtime: MlxRuntime {
+                kind: MlxBackendKind::Custom,
+                program: "/opt/bin/mlx-server".into(),
+                prefix_args: Vec::new(),
+                source: "SUPERVISER_MLX_SERVER".into(),
+            },
+            ..MlxServerConfig {
+                runtime: MlxRuntime {
+                    kind: MlxBackendKind::Custom,
+                    program: "/opt/bin/mlx-server".into(),
+                    prefix_args: Vec::new(),
+                    source: "SUPERVISER_MLX_SERVER".into(),
+                },
+                model_dir: "/models/qwen3-4bit".into(),
+                alias: "qwen3-4bit-mlx".into(),
+                context: 65536,
+                port: 9001,
+                api_key_file: "/keys/up".into(),
+                log_file: "/logs/mlx.log".into(),
+                sampling: None,
+                kv: KvType::Q8,
+            }
+        });
+        assert!(custom.windows(2).any(|w| w == ["--api-key-file", "/keys/up"]));
+    }
+
+    #[test]
+    fn parses_mlx_load_progress_stages_monotonically() {
+        let p0 = parse_load_progress("");
+        let p1 = parse_load_progress("INFO loading model weights from disk\n");
+        let p2 = parse_load_progress("INFO loading model\nINFO initialized tokenizer\n");
+        let p3 = parse_load_progress("INFO tokenizer ready\nINFO Starting httpd at 127.0.0.1:9001\n");
+        assert!(p0.fraction < p1.fraction);
+        assert!(p1.fraction < p2.fraction);
+        assert!(p2.fraction < p3.fraction);
+        assert!(p3.fraction <= 0.99);
     }
 }

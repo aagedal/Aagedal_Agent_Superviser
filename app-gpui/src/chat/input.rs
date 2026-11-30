@@ -544,15 +544,10 @@ impl ChatWindow {
             return;
         }
 
-        // 1d. Sub-agent directional keyboard navigation (OpenCode / Codex ergonomics):
-        // ⌘⌥↓ open/focus active sub-agent, ⌘⌥[/] cycle siblings, ⌘⌥↑ step back to parent, ⌘⇧K stop.
+        // 1d. Sub-agent sibling cycling & transcript find (keep ⌘⌥↑ / ⌘⌥↓ dedicated to PrevChat / NextChat):
+        // ⌘⌥[/] cycle siblings, ⌘⌥F transcript find; ⌘⇧↓ / ⌘⇧↑ open/step-back sub-agent inspector.
         if (mods.platform || mods.control) && mods.alt && !mods.shift {
             match key {
-                "down" if !self.subagents.is_empty() => {
-                    cx.stop_propagation();
-                    self.open_or_focus_subagent(cx);
-                    return;
-                }
                 "[" if !self.subagents.is_empty() => {
                     cx.stop_propagation();
                     self.cycle_subagent(-1, cx);
@@ -561,11 +556,6 @@ impl ChatWindow {
                 "]" if !self.subagents.is_empty() => {
                     cx.stop_propagation();
                     self.cycle_subagent(1, cx);
-                    return;
-                }
-                "up" if self.inspected_subagent.is_some() => {
-                    cx.stop_propagation();
-                    self.step_back_subagent(window, cx);
                     return;
                 }
                 "f" => {
@@ -577,9 +567,20 @@ impl ChatWindow {
             }
         }
 
-        // 1e. Power-user chat shortcuts: ⌘⇧D diff drawer, ⌘⇧E toggle all tools, ⌘⇧T toggle thinking, ⌘⇧K stop sub-agent.
+        // 1e. Power-user chat shortcuts: ⌘⇧D diff drawer, ⌘⇧E toggle all tools, ⌘⇧T toggle thinking,
+        // ⌘⇧↓ inspect sub-agent, ⌘⇧↑ step back to parent, ⌘⇧K stop sub-agent.
         if (mods.platform || mods.control) && mods.shift && !mods.alt {
             match key {
+                "down" if !self.subagents.is_empty() => {
+                    cx.stop_propagation();
+                    self.open_or_focus_subagent(cx);
+                    return;
+                }
+                "up" if self.inspected_subagent.is_some() => {
+                    cx.stop_propagation();
+                    self.step_back_subagent(window, cx);
+                    return;
+                }
                 "d" => {
                     cx.stop_propagation();
                     self.toggle_diff_drawer(None, cx);
@@ -796,7 +797,7 @@ impl ChatWindow {
     }
 
     pub(super) fn ordered_projects(&self, query: &str) -> Vec<superviser_core::project::Project> {
-        let mut projects = self.backend.app.settings.lock().unwrap().projects.clone();
+        let mut projects = self.backend.app.settings.lock_or_recover().projects.clone();
         if let Some(cur) = self.selected_project.as_deref()
             && let Some(pos) = projects.iter().position(|p| p.id == cur)
         {
@@ -851,7 +852,7 @@ impl ChatWindow {
     }
 
     pub(super) fn open_new_chat_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let has_projects = !self.backend.app.settings.lock().unwrap().projects.is_empty();
+        let has_projects = !self.backend.app.settings.lock_or_recover().projects.is_empty();
         if !has_projects {
             choose_project_folder("Add a project folder", true, cx);
             return;

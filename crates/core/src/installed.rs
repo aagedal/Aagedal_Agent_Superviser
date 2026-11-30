@@ -182,7 +182,65 @@ pub fn remove(paths: &Paths, id: &str) -> anyhow::Result<()> {
     // Only ever delete inside the models directory.
     anyhow::ensure!(model.dir.starts_with(paths.models()), "refusing to delete {}", model.dir.display());
     std::fs::remove_dir_all(&model.dir)?;
+    prune_empty_ancestors(model.dir.parent(), &paths.models());
     Ok(())
+}
+
+/// Removes empty ancestor folders up to (but never including) `stop_at`.
+fn prune_empty_ancestors(mut dir: Option<&Path>, stop_at: &Path) {
+    while let Some(cur) = dir {
+        if cur == stop_at || !cur.starts_with(stop_at) {
+            break;
+        }
+        if std::fs::remove_dir(cur).is_err() {
+            break;
+        }
+        dir = cur.parent();
+    }
+}
+
+/// Removes stale `.part` download files older than `max_age` (and any empty directories left
+/// behind) under `paths.models()` and `paths.judge_model()`. Returns bytes freed.
+pub fn cleanup_stale_partials(paths: &Paths, max_age: std::time::Duration) -> u64 {
+    let mut freed = 0u64;
+    for root in [paths.models(), paths.judge_model()] {
+        if root.is_dir() {
+            freed += cleanup_partials_in(&root, &root, max_age, 0);
+        }
+    }
+    freed
+}
+
+fn cleanup_partials_in(dir: &Path, root: &Path, max_age: std::time::Duration, depth: usize) -> u64 {
+    if depth > 16 {
+        return 0;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else { return 0 };
+    let mut freed = 0u64;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(ft) = entry.file_type() else { continue };
+        if ft.is_dir() {
+            freed += cleanup_partials_in(&path, root, max_age, depth + 1);
+        } else if ft.is_file() && path.extension().is_some_and(|e| e == "part") {
+            let stale = entry
+                .metadata()
+                .ok()
+                .and_then(|m| m.modified().ok())
+                .and_then(|t| t.elapsed().ok())
+                .is_some_and(|age| age >= max_age);
+            if stale {
+                let len = entry.metadata().map_or(0, |m| m.len());
+                if std::fs::remove_file(&path).is_ok() {
+                    freed += len;
+                }
+            }
+        }
+    }
+    if dir != root && !dir.join(MANIFEST).is_file() {
+        let _ = std::fs::remove_dir(dir);
+    }
+    freed
 }
 
 /// Download progress over all of a model's files.
@@ -258,7 +316,7 @@ pub async fn install_to(
         source: Source::App,
         dir: dir.clone(),
     };
-    std::fs::write(dir.join(MANIFEST), serde_json::to_string_pretty(&installed)?)?;
+    crate::paths::write_private(&dir.join(MANIFEST), serde_json::to_string_pretty(&installed)?.as_bytes())?;
     progress(Progress { done: total, total });
     Ok(installed)
 }
@@ -385,7 +443,24 @@ mod tests {
         assert_eq!(listed[0].dir, dir);
         remove(&paths, &installed.id).unwrap();
         assert!(list(&paths).is_empty());
+        assert!(!dir.parent().unwrap().exists(), "empty owner/repo parent dir should be pruned");
         std::fs::remove_dir_all(tmp).unwrap();
+    }
+
+    #[test]
+    fn cleans_up_stale_partial_downloads() {
+        let tmp = std::env::temp_dir().join(format!("superviser-partials-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let paths = Paths::at(&tmp);
+        let stale_dir = paths.models().join("org").join("repo").join("Q4_K_M");
+        std::fs::create_dir_all(&stale_dir).unwrap();
+        std::fs::write(stale_dir.join("model.gguf.part"), vec![0u8; 256]).unwrap();
+        // Zero max_age sweeps immediately and prunes empty incomplete dirs.
+        let freed = cleanup_stale_partials(&paths, std::time::Duration::ZERO);
+        assert_eq!(freed, 256);
+        assert!(!stale_dir.exists());
+        assert!(!paths.models().join("org").exists());
+        let _ = std::fs::remove_dir_all(tmp);
     }
 
     #[test]

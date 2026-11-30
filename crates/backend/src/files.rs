@@ -87,20 +87,35 @@ pub fn project_file(app: &App, project: &str, path: &str) -> Option<FileInfo> {
     })
 }
 
-/// The editors installed, for "Open with" and Default Code Editor settings.
+/// The editors installed, cached for 60s so UI `render()` loops never probe `/Applications` per frame.
 pub fn editors() -> Vec<&'static str> {
-    EDITORS.iter().copied().filter(|name| installed_app(name)).collect()
+    use std::sync::{Mutex, OnceLock};
+    use std::time::{Duration, Instant};
+
+    type EditorsCache = Mutex<Option<(Instant, Vec<&'static str>)>>;
+    static CACHE: OnceLock<EditorsCache> = OnceLock::new();
+    let cell = CACHE.get_or_init(|| Mutex::new(None));
+    let mut guard = cell.lock().unwrap();
+    if let Some((at, list)) = guard.as_ref()
+        && at.elapsed() < Duration::from_secs(60)
+    {
+        return list.clone();
+    }
+    let found: Vec<&'static str> = EDITORS.iter().copied().filter(|name| installed_app(name)).collect();
+    *guard = Some((Instant::now(), found.clone()));
+    found
 }
 
 /// Resolves the effective default code editor: the user's configured preference if installed,
 /// otherwise the first installed editor from [`EDITORS`].
 pub fn resolve_default_editor(configured: Option<&str>) -> Option<&'static str> {
+    let installed = editors();
     if let Some(pref) = configured
-        && let Some(&matched) = EDITORS.iter().find(|&&e| e == pref && installed_app(e))
+        && let Some(&matched) = installed.iter().find(|&&e| e == pref)
     {
         return Some(matched);
     }
-    editors().into_iter().next()
+    installed.into_iter().next()
 }
 
 /// Extracts up to `max` unique existing project files referenced in backticks (for example

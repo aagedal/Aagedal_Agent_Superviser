@@ -710,24 +710,49 @@ impl ChatWindow {
                                                     ),
                                             ),
                                     )
-                                    .children(file.patch.lines().take(600).map(|line| {
-                                        let (bg, fg) = if line.starts_with('+') && !line.starts_with("+++") {
-                                            (p.good.opacity(0.14), p.good)
-                                        } else if line.starts_with('-') && !line.starts_with("---") {
-                                            (p.bad.opacity(0.14), p.bad)
-                                        } else if line.starts_with("@@") {
-                                            (p.accent.opacity(0.12), p.accent)
-                                        } else {
-                                            (p.bg, p.text)
-                                        };
-                                        div()
-                                            .px_1()
-                                            .bg(bg)
-                                            .text_xs()
-                                            .font_family("Menlo")
-                                            .text_color(fg)
-                                            .child(line.to_string())
-                                    })),
+                                    .children({
+                                        const MAX_PATCH_LINES: usize = 600;
+                                        let total_lines = file.patch.lines().count();
+                                        let mut rows: Vec<gpui_kit::AnyElement> = file
+                                            .patch
+                                            .lines()
+                                            .take(MAX_PATCH_LINES)
+                                            .map(|line| {
+                                                let (bg, fg) = if line.starts_with('+') && !line.starts_with("+++") {
+                                                    (p.good.opacity(0.14), p.good)
+                                                } else if line.starts_with('-') && !line.starts_with("---") {
+                                                    (p.bad.opacity(0.14), p.bad)
+                                                } else if line.starts_with("@@") {
+                                                    (p.accent.opacity(0.12), p.accent)
+                                                } else {
+                                                    (p.bg, p.text)
+                                                };
+                                                div()
+                                                    .px_1()
+                                                    .bg(bg)
+                                                    .text_xs()
+                                                    .font_family("Menlo")
+                                                    .text_color(fg)
+                                                    .child(line.to_string())
+                                                    .into_any_element()
+                                            })
+                                            .collect();
+                                        if total_lines > MAX_PATCH_LINES {
+                                            rows.push(
+                                                div()
+                                                    .px_1()
+                                                    .py_1()
+                                                    .text_xs()
+                                                    .text_color(p.muted)
+                                                    .child(format!(
+                                                        "… {} more lines truncated (open file in editor to view full file)",
+                                                        total_lines - MAX_PATCH_LINES
+                                                    ))
+                                                    .into_any_element(),
+                                            );
+                                        }
+                                        rows
+                                    }),
                             )
                         } else {
                             d.child(div().text_xs().text_color(p.muted).child(

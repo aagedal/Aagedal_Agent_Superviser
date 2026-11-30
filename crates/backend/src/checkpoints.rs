@@ -8,11 +8,14 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, bail};
 use serde::{Deserialize, Serialize};
-use superviser_core::paths::write_private;
+use superviser_core::paths::{find_program, write_private};
+
+static TMP_INDEX_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// A workspace snapshot captured right before a user turn at `msg_index`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -29,7 +32,9 @@ struct ChatCheckpoints {
     checkpoints: Vec<TurnCheckpoint>,
 }
 
-/// Persists per-chat turn checkpoints under `<data_dir>/checkpoints/<project>/<chat>.json`.
+/// Persists per-chat turn checkpoints under `<data_dir>/checkpoints/<project>/<chat>.json`,
+/// pinning each tree object under `refs/superviser/checkpoints/<project>/<chat>/<msg_index>`
+/// so `git gc` never prunes active checkpoints.
 pub struct CheckpointStore {
     root: PathBuf,
     lock: Mutex<()>,
@@ -44,6 +49,18 @@ impl CheckpointStore {
         self.root
             .join(sanitize_segment(project_id))
             .join(format!("{}.json", sanitize_segment(chat_id)))
+    }
+
+    fn project_dir(&self, project_id: &str) -> PathBuf {
+        self.root.join(sanitize_segment(project_id))
+    }
+
+    fn ref_name(project_id: &str, chat_id: &str, msg_index: usize) -> String {
+        format!(
+            "refs/superviser/checkpoints/{}/{}/{msg_index}",
+            sanitize_segment(project_id),
+            sanitize_segment(chat_id)
+        )
     }
 
     fn load_unlocked(&self, project_id: &str, chat_id: &str) -> ChatCheckpoints {
@@ -77,6 +94,7 @@ impl CheckpointStore {
         let Some(tree_sha) = snapshot_git_tree(project_root)? else {
             return Ok(None);
         };
+        pin_git_ref(project_root, &Self::ref_name(project_id, chat_id, msg_index), &tree_sha);
         let cp = TurnCheckpoint {
             msg_index,
             tree_sha,
@@ -112,8 +130,8 @@ impl CheckpointStore {
     }
 
     /// Restores the working tree of `project_root` to the checkpoint recorded for `msg_index`.
-    /// Removes untracked non-ignored files that did not exist in the checkpoint and restores
-    /// modified/deleted files from the checkpoint tree, without touching `.git/` or ignored paths.
+    /// Removes untracked non-ignored files (and empty dirs) created after the checkpoint, restores
+    /// modified/deleted files from the checkpoint tree, and prunes later checkpoints.
     pub fn restore(
         &self,
         project_root: &Path,
@@ -130,11 +148,68 @@ impl CheckpointStore {
                 .with_context(|| format!("no workspace checkpoint saved for turn {msg_index}"))?
         };
         restore_git_tree(project_root, &cp.tree_sha)?;
+        let dropped: Vec<usize> = {
+            let _guard = self.lock.lock().unwrap();
+            let mut data = self.load_unlocked(project_id, chat_id);
+            let mut removed = Vec::new();
+            data.checkpoints.retain(|c| {
+                let keep = c.msg_index <= msg_index;
+                if !keep {
+                    removed.push(c.msg_index);
+                }
+                keep
+            });
+            let _ = self.save_unlocked(project_id, chat_id, &data);
+            removed
+        };
+        for idx in dropped {
+            delete_git_ref(project_root, &Self::ref_name(project_id, chat_id, idx));
+        }
         Ok(cp)
     }
 
+    /// Deletes persisted checkpoints and any pinned Git refs for a deleted chat.
+    pub fn delete_chat(&self, project_root: Option<&Path>, project_id: &str, chat_id: &str) {
+        let indices: Vec<usize> = {
+            let _guard = self.lock.lock().unwrap();
+            let data = self.load_unlocked(project_id, chat_id);
+            let _ = std::fs::remove_file(self.path(project_id, chat_id));
+            data.checkpoints.into_iter().map(|c| c.msg_index).collect()
+        };
+        if let Some(root) = project_root
+            && is_git_repo(root)
+        {
+            for idx in indices {
+                delete_git_ref(root, &Self::ref_name(project_id, chat_id, idx));
+            }
+        }
+    }
+
+    /// Deletes all persisted checkpoints and pinned Git refs for a deleted project.
+    pub fn delete_project(&self, project_root: Option<&Path>, project_id: &str) {
+        let dir = self.project_dir(project_id);
+        {
+            let _guard = self.lock.lock().unwrap();
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+        if let Some(root) = project_root
+            && is_git_repo(root)
+        {
+            let prefix = format!("refs/superviser/checkpoints/{}/", sanitize_segment(project_id));
+            if let Ok(out) = git_cmd(root)
+                .args(["for-each-ref", "--format=%(refname)", &prefix])
+                .output()
+                && out.status.success()
+            {
+                for refname in String::from_utf8_lossy(&out.stdout).lines().map(str::trim).filter(|s| !s.is_empty()) {
+                    delete_git_ref(root, refname);
+                }
+            }
+        }
+    }
+
     /// Computes a unified diff between this chat's earliest checkpoint tree and the current
-    /// working tree (including newly created untracked files).
+    /// working tree (including newly created untracked files) without writing orphan tree objects.
     pub fn diff_since_chat_start(
         &self,
         project_root: &Path,
@@ -151,13 +226,30 @@ impl CheckpointStore {
         let Some(base_tree) = base_tree else {
             return Ok(None);
         };
-        let Some(now_tree) = snapshot_git_tree(project_root)? else {
+        if !is_git_repo(project_root) {
             return Ok(None);
-        };
+        }
+        let tmp_index = unique_temp_index("diff");
+        let _ = std::fs::remove_file(&tmp_index);
+        let _ = git_cmd(project_root)
+            .env("GIT_INDEX_FILE", &tmp_index)
+            .args(["read-tree", "HEAD"])
+            .output();
+        let add = git_cmd(project_root)
+            .env("GIT_INDEX_FILE", &tmp_index)
+            .args(["add", "-A"])
+            .output()
+            .context("staging working tree for checkpoint diff")?;
+        if !add.status.success() {
+            let _ = std::fs::remove_file(&tmp_index);
+            bail!("checkpoint diff add failed: {}", String::from_utf8_lossy(&add.stderr).trim());
+        }
         let out = git_cmd(project_root)
-            .args(["diff", "--no-color", &base_tree, &now_tree])
+            .env("GIT_INDEX_FILE", &tmp_index)
+            .args(["diff", "--no-color", "--cached", &base_tree])
             .output()
             .context("running git diff between chat checkpoint and working tree")?;
+        let _ = std::fs::remove_file(&tmp_index);
         if !out.status.success() {
             bail!("git diff failed: {}", String::from_utf8_lossy(&out.stderr).trim());
         }
@@ -183,10 +275,28 @@ fn now_ms() -> u64 {
         .map_or(0, |d| d.as_millis() as u64)
 }
 
+fn unique_temp_index(kind: &str) -> PathBuf {
+    let seq = TMP_INDEX_SEQ.fetch_add(1, Ordering::Relaxed);
+    std::env::temp_dir().join(format!(
+        "superviser-cp-{kind}-{}-{}-{seq}",
+        std::process::id(),
+        now_ms()
+    ))
+}
+
 fn git_cmd(root: &Path) -> Command {
-    let mut cmd = Command::new("git");
+    let git = find_program("git").unwrap_or_else(|| PathBuf::from("git"));
+    let mut cmd = Command::new(git);
     cmd.current_dir(root);
     cmd
+}
+
+fn pin_git_ref(root: &Path, refname: &str, tree_sha: &str) {
+    let _ = git_cmd(root).args(["update-ref", refname, tree_sha]).output();
+}
+
+fn delete_git_ref(root: &Path, refname: &str) {
+    let _ = git_cmd(root).args(["update-ref", "-d", refname]).output();
 }
 
 fn is_git_repo(root: &Path) -> bool {
@@ -201,11 +311,7 @@ fn snapshot_git_tree(root: &Path) -> anyhow::Result<Option<String>> {
     if !is_git_repo(root) {
         return Ok(None);
     }
-    let tmp_index = std::env::temp_dir().join(format!(
-        "superviser-cp-index-{}-{}",
-        std::process::id(),
-        now_ms()
-    ));
+    let tmp_index = unique_temp_index("index");
     let _ = std::fs::remove_file(&tmp_index);
 
     // Seed temporary index from HEAD if it exists (ignores failure on unborn branches).
@@ -271,22 +377,28 @@ fn restore_git_tree(root: &Path, tree_sha: &str) -> anyhow::Result<()> {
         .map(str::to_string)
         .collect();
 
-    // 3. Remove files that were created after the checkpoint.
+    // 3. Remove files (and now-empty parent subdirectories) created after the checkpoint.
     for rel in current_paths {
         if !tree_paths.contains(&rel) {
             let full = root.join(&rel);
             if full.is_file() || full.is_symlink() {
                 let _ = std::fs::remove_file(&full);
+                let mut parent = full.parent();
+                while let Some(dir) = parent {
+                    if dir == root || !dir.starts_with(root) {
+                        break;
+                    }
+                    if std::fs::remove_dir(dir).is_err() {
+                        break;
+                    }
+                    parent = dir.parent();
+                }
             }
         }
     }
 
     // 4. Checkout all files from `tree_sha` via a temporary index so we don't clobber staging.
-    let tmp_index = std::env::temp_dir().join(format!(
-        "superviser-cp-restore-{}-{}",
-        std::process::id(),
-        now_ms()
-    ));
+    let tmp_index = unique_temp_index("restore");
     let _ = std::fs::remove_file(&tmp_index);
 
     let read = git_cmd(root)
@@ -339,20 +451,70 @@ mod tests {
         let cp0 = store.capture(&dir, "proj", "chat1", 0).unwrap().expect("checkpoint");
         assert!(!cp0.tree_sha.is_empty());
 
-        // Modify tracked file and create an untracked file.
+        // Modify tracked file and create an untracked file inside a nested subdirectory.
         std::fs::write(dir.join("a.txt"), "v2\n").unwrap();
-        std::fs::write(dir.join("new.txt"), "hello\n").unwrap();
+        std::fs::create_dir_all(dir.join("nested/sub")).unwrap();
+        std::fs::write(dir.join("nested/sub/new.txt"), "hello\n").unwrap();
+
+        let cp1 = store.capture(&dir, "proj", "chat1", 2).unwrap().expect("checkpoint 2");
+        assert_ne!(cp0.tree_sha, cp1.tree_sha);
 
         let diff = store.diff_since_chat_start(&dir, "proj", "chat1").unwrap().unwrap();
         assert!(diff.contains("-v1") && diff.contains("+v2"), "diff: {diff}");
-        assert!(diff.contains("new.txt"), "diff: {diff}");
+        assert!(diff.contains("nested/sub/new.txt"), "diff: {diff}");
 
-        // Restore back to checkpoint 0.
+        // Restore back to checkpoint 0: removes nested file + empty dirs and prunes later checkpoints.
         store.restore(&dir, "proj", "chat1", 0).unwrap();
         assert_eq!(std::fs::read_to_string(dir.join("a.txt")).unwrap(), "v1\n");
-        assert!(!dir.join("new.txt").exists(), "untracked file should be removed on restore");
+        assert!(!dir.join("nested/sub/new.txt").exists(), "untracked file should be removed on restore");
+        assert!(!dir.join("nested").exists(), "empty nested dir created after checkpoint should be removed");
+        assert_eq!(store.list("proj", "chat1").len(), 1);
+
+        // Deleting chat removes persisted checkpoints and pinned Git refs.
+        store.delete_chat(Some(&dir), "proj", "chat1");
+        assert!(store.list("proj", "chat1").is_empty());
 
         let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&store_dir);
+    }
+
+    #[test]
+    fn copy_for_fork_filters_indices_and_non_git_dir_returns_none() {
+        let non_git = std::env::temp_dir().join(format!("superviser-cp-nongit-{}", std::process::id()));
+        let store_dir = std::env::temp_dir().join(format!("superviser-cp-fork-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&non_git);
+        let _ = std::fs::remove_dir_all(&store_dir);
+        std::fs::create_dir_all(&non_git).unwrap();
+
+        let store = CheckpointStore::in_dir(store_dir.clone());
+        assert_eq!(store.capture(&non_git, "p", "c1", 0).unwrap(), None);
+        assert_ne!(unique_temp_index("diff"), unique_temp_index("diff"));
+
+        // Seed 3 checkpoints directly and fork at msg_index 2.
+        store
+            .save_unlocked(
+                "p",
+                "c1",
+                &ChatCheckpoints {
+                    checkpoints: vec![
+                        TurnCheckpoint { msg_index: 0, tree_sha: "t0".into(), created_ms: 1 },
+                        TurnCheckpoint { msg_index: 2, tree_sha: "t2".into(), created_ms: 2 },
+                        TurnCheckpoint { msg_index: 4, tree_sha: "t4".into(), created_ms: 3 },
+                    ],
+                },
+            )
+            .unwrap();
+        store.copy_for_fork("p", "c1", "c2", 2);
+        let forked = store.list("p", "c2");
+        assert_eq!(forked.len(), 2);
+        assert_eq!(forked[0].msg_index, 0);
+        assert_eq!(forked[1].msg_index, 2);
+
+        store.delete_project(None, "p");
+        assert!(store.list("p", "c1").is_empty());
+        assert!(store.list("p", "c2").is_empty());
+
+        let _ = std::fs::remove_dir_all(&non_git);
         let _ = std::fs::remove_dir_all(&store_dir);
     }
 }

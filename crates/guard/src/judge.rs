@@ -85,6 +85,9 @@ pub struct Judge {
     client: reqwest::Client,
     url: String,
     api_key: Option<String>,
+    /// When set, the judge is enabled in config but currently down (e.g. crashed); every review
+    /// fails immediately with this reason so `options.fail_closed` is honored instead of failing open.
+    unavailable_reason: Option<String>,
     pub options: JudgeOptions,
 }
 
@@ -92,7 +95,20 @@ impl Judge {
     /// `base` is the server's address (`http://127.0.0.1:PORT`).
     pub fn new(client: reqwest::Client, base: &str, api_key: Option<String>, options: JudgeOptions) -> Self {
         let url = format!("{}/v1/systemone", base.trim_end_matches('/'));
-        Self { client, url, api_key, options }
+        Self { client, url, api_key, unavailable_reason: None, options }
+    }
+
+    /// A placeholder judge representing an enabled safety judge whose server is currently
+    /// unavailable (for example after an unexpected crash). Immediately returns an error so
+    /// `options.fail_closed` still blocks suspicious calls instead of failing open.
+    pub fn unavailable(reason: impl Into<String>, options: JudgeOptions) -> Self {
+        Self {
+            client: reqwest::Client::new(),
+            url: String::new(),
+            api_key: None,
+            unavailable_reason: Some(reason.into()),
+            options,
+        }
     }
 
     fn body(&self, request: &Value, name: &str, args: &str, signals: &[Signal]) -> Value {
@@ -104,6 +120,9 @@ impl Judge {
 
     /// The decision on one call, or why there is none.
     pub async fn review(&self, request: &Value, name: &str, args: &str, signals: &[Signal]) -> Result<Decision, String> {
+        if let Some(reason) = &self.unavailable_reason {
+            return Err(reason.clone());
+        }
         let mut post = self.client.post(&self.url).json(&self.body(request, name, args, signals)).timeout(self.options.timeout);
         if let Some(key) = &self.api_key {
             post = post.bearer_auth(key);
@@ -178,5 +197,14 @@ mod tests {
         assert_eq!(decision, Decision { block: true, reason: "93% likely the task doesn't need it".into() });
         judge.options.threshold = 0.95;
         assert!(!judge.review(&request, "bash", "{}", &[SIGNAL]).await.unwrap().block);
+    }
+
+    #[tokio::test]
+    async fn unavailable_judge_fails_immediately_for_fail_closed() {
+        let judge = Judge::unavailable("safety judge crashed", JudgeOptions { fail_closed: true, ..JudgeOptions::default() });
+        let request = json!({"messages": [{"role": "user", "content": "list files"}]});
+        let err = judge.review(&request, "bash", "{}", &[SIGNAL]).await.unwrap_err();
+        assert_eq!(err, "safety judge crashed");
+        assert!(judge.options.fail_closed);
     }
 }

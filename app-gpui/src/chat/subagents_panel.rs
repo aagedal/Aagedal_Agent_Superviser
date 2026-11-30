@@ -633,7 +633,7 @@ impl ChatWindow {
                                                         .and_then(|pid| {
                                                             let clean = step.subject.trim();
                                                             (!clean.is_empty())
-                                                                .then(|| files::project_file(&self.backend.app, pid, clean))
+                                                                .then(|| self.cached_project_file(pid, clean))
                                                                 .flatten()
                                                         })
                                                         .filter(|info| !info.is_dir);
@@ -749,7 +749,7 @@ impl ChatWindow {
                                                 .text_xs()
                                                 .child(
                                                     TextView::markdown(
-                                                        ("subagent-md", rec.started_ms as usize),
+                                                        ("subagent-md", str_id_hash(&rec.id)),
                                                         text,
                                                     )
                                                     .selectable(true),
@@ -811,9 +811,9 @@ impl ChatWindow {
                                                                     TextView::markdown(
                                                                         (
                                                                             "subagent-fu-md",
-                                                                            fi + (rec.started_ms
-                                                                                as usize
-                                                                                & 0xffff),
+                                                                            str_id_hash(&rec.id)
+                                                                                .wrapping_mul(31)
+                                                                                .wrapping_add(fi),
                                                                         ),
                                                                         ans,
                                                                     )
@@ -876,5 +876,26 @@ impl ChatWindow {
                 )
             })
     }
+}
 
+/// Deterministic FNV-1a hash of a sub-agent id so parallel sub-agents started in the same
+/// millisecond never collide on GPUI `TextView` element ids.
+fn str_id_hash(s: &str) -> usize {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for &b in s.as_bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h as usize
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn str_id_hash_distinguishes_parallel_subagent_ids() {
+        assert_ne!(str_id_hash("sub_1"), str_id_hash("sub_2"));
+        assert_eq!(str_id_hash("sub_abc"), str_id_hash("sub_abc"));
+    }
 }

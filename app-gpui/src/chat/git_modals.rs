@@ -1388,7 +1388,7 @@ impl ChatWindow {
             ("↑ / ↓ / Tab / Enter", "Navigate / commands & @file workspace autocomplete"),
             ("Enter  (while busy)", "Steer the running agent mid-turn"),
             ("⌥↵  or  Tab  (while busy)", "Queue follow-up message for after this turn"),
-            ("⌘⌥↓ / ⌘⌥↑", "Inspect sub-agent (full view on 2nd ⌘⌥↓) / step back"),
+            ("⌘⇧↓ / ⌘⇧↑", "Inspect sub-agent (full view on 2nd ⌘⇧↓) / step back"),
             ("⌘⌥[ / ⌘⌥] / ⌘⇧K", "Cycle sibling sub-agents / stop inspected sub-agent"),
             ("⌘⇧D", "Toggle multi-scope Diff Review Drawer"),
             ("⌘⇧E / ⌘⇧T", "Expand/collapse all tool cards / thinking blocks"),

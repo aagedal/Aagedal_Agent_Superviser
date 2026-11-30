@@ -39,7 +39,7 @@ impl ChatWindow {
         {
             return Some(running.id);
         }
-        if let Some(last) = backend.app.settings.lock().unwrap().last_model.clone()
+        if let Some(last) = backend.app.settings.lock_or_recover().last_model.clone()
             && fit_ids.contains(&last)
         {
             return Some(last);
@@ -786,6 +786,8 @@ impl ChatWindow {
             meta: String,
             running: bool,
             loading: bool,
+            progress: Option<f32>,
+            failed_error: Option<String>,
             selected: bool,
         }
 
@@ -800,6 +802,14 @@ impl ChatWindow {
                 let state = loaded.iter().find(|l| l.id == m.id).map(|l| &l.state);
                 let running = matches!(state, Some(LoadState::Running { .. }));
                 let loading = matches!(state, Some(LoadState::Loading { .. }));
+                let progress = match state {
+                    Some(LoadState::Loading { progress, .. }) => *progress,
+                    _ => None,
+                };
+                let failed_error = match state {
+                    Some(LoadState::Failed { error }) => Some(error.clone()),
+                    _ => None,
+                };
                 let ctx_k = match state {
                     Some(LoadState::Running { context }) => context / 1024,
                     _ => fit.context / 1024,
@@ -812,19 +822,26 @@ impl ChatWindow {
                     meta,
                     running,
                     loading,
+                    progress,
+                    failed_error,
                     selected,
                 })
             })
             .collect();
 
         let active_row = rows.iter().find(|r| r.selected);
-        let trigger_label: SharedString = active_row
-            .map(|r| r.name.clone())
-            .unwrap_or_else(|| "No models yet".into())
-            .into();
+        let trigger_label: SharedString = match active_row {
+            Some(r) if r.loading => {
+                let pct = (r.progress.unwrap_or(0.04) * 100.0).round() as u32;
+                format!("{} · {pct}%", r.name).into()
+            }
+            Some(r) => r.name.clone().into(),
+            None => "No models yet".into(),
+        };
         let dot_color = match active_row {
             Some(r) if r.running => p.good,
             Some(r) if r.loading => p.accent,
+            Some(r) if r.failed_error.is_some() => p.bad,
             _ => p.muted.opacity(0.45),
         };
         let current_reasoning = selected_id
@@ -932,14 +949,36 @@ impl ChatWindow {
                                     .gap_0p5()
                                     .children(rows.iter().enumerate().map(|(i, row)| {
                                         let row_id = row.id.clone();
+                                        let row_id_load = row.id.clone();
                                         let row_dot = if row.running {
                                             p.good
                                         } else if row.loading {
                                             p.accent
+                                        } else if row.failed_error.is_some() {
+                                            p.bad
                                         } else {
                                             p.muted.opacity(0.4)
                                         };
                                         let view_pick = view_models.clone();
+                                        let view_load = view_models.clone();
+                                        let pop_pick = pop_state.clone();
+                                        let pop_load = pop_state.clone();
+                                        let sub_text = if row.running {
+                                            format!("{} · loaded", row.meta)
+                                        } else if row.loading {
+                                            let pct = (row.progress.unwrap_or(0.04) * 100.0).round() as u32;
+                                            format!("{} · loading {pct}%…", row.meta)
+                                        } else if let Some(err) = &row.failed_error {
+                                            let short: String = err.chars().take(64).collect();
+                                            format!("Failed: {short}")
+                                        } else {
+                                            row.meta.clone()
+                                        };
+                                        let sub_color = if row.failed_error.is_some() {
+                                            p.bad
+                                        } else {
+                                            p.muted
+                                        };
                                         h_flex()
                                             .id(("pop-model-row", i))
                                             .cursor_pointer()
@@ -950,11 +989,15 @@ impl ChatWindow {
                                             .rounded(px(6.0))
                                             .when(row.selected, |d| d.bg(p.chip))
                                             .hover(|d| d.bg(p.chip))
-                                            .on_click(move |_, _window, cx| {
+                                            .on_click(move |_, window, cx| {
                                                 if let Some(v) = view_pick.upgrade() {
                                                     v.update(cx, |this, cx| {
                                                         this.select_model(row_id.clone(), cx);
+                                                        this.show_model_popover = false;
                                                     });
+                                                }
+                                                if let Some(pop) = pop_pick.upgrade() {
+                                                    pop.update(cx, |s, cx| s.dismiss(window, cx));
                                                 }
                                             })
                                             .child(
@@ -983,16 +1026,46 @@ impl ChatWindow {
                                                     .child(
                                                         div()
                                                             .text_size(px(10.0))
-                                                            .text_color(p.muted)
-                                                            .child(if row.running {
-                                                                format!("{} · loaded", row.meta)
-                                                            } else if row.loading {
-                                                                format!("{} · loading…", row.meta)
-                                                            } else {
-                                                                row.meta.clone()
-                                                            }),
+                                                            .text_color(sub_color)
+                                                            .truncate()
+                                                            .child(sub_text),
                                                     ),
                                             )
+                                            .when(!row.running && !row.loading, |d| {
+                                                d.child(
+                                                    Button::new(("pop-model-load", i))
+                                                        .ghost()
+                                                        .xsmall()
+                                                        .label("Load")
+                                                        .on_click(move |_, window, cx| {
+                                                            cx.stop_propagation();
+                                                            if let Some(v) = view_load.upgrade() {
+                                                                v.update(cx, |this, cx| {
+                                                                    this.select_model(row_id_load.clone(), cx);
+                                                                    match this.backend.app.room_for(&row_id_load) {
+                                                                        Ok(room) => {
+                                                                            this.backend.spawn_load_model(
+                                                                                row_id_load.clone(),
+                                                                                room.unload,
+                                                                            );
+                                                                        }
+                                                                        Err(e) => {
+                                                                            this.blocks.push(ChatBlock::StatusNote {
+                                                                                text: format!("Cannot load model: {e:#}"),
+                                                                                is_error: true,
+                                                                            });
+                                                                        }
+                                                                    }
+                                                                    this.show_model_popover = false;
+                                                                    cx.notify();
+                                                                });
+                                                            }
+                                                            if let Some(pop) = pop_load.upgrade() {
+                                                                pop.update(cx, |s, cx| s.dismiss(window, cx));
+                                                            }
+                                                        }),
+                                                )
+                                            })
                                             .when(row.selected, |d| {
                                                 d.child(
                                                     Icon::new(IconName::Check)
@@ -1077,7 +1150,7 @@ impl ChatWindow {
     }
 
     pub(super) fn rebuild_project_select(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let projects = self.backend.app.settings.lock().unwrap().projects.clone();
+        let projects = self.backend.app.settings.lock_or_recover().projects.clone();
         let prev = self.selected_project.clone();
         if self
             .selected_project

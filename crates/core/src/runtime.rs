@@ -284,7 +284,8 @@ pub struct LlamaServer {
     pub port: u16,
     pub alias: String,
     pub context: u64,
-    api_key_file: PathBuf,
+    api_key: Option<String>,
+    client: reqwest::Client,
     log_file: PathBuf,
 }
 
@@ -392,13 +393,55 @@ const SLOT_TIMEOUT: Duration = Duration::from_secs(60);
 /// The folder the app bundles llama.cpp's build in, with its libraries.
 const BUNDLED_FOLDER: &str = "llama.cpp";
 
-/// [`BINARY_ENV`], then the build bundled with the app, then `PATH`.
+/// [`BINARY_ENV`], then the build bundled with the app, then `PATH` (including login shell `PATH`).
 pub fn find_llama_server() -> Option<PathBuf> {
     if let Some(path) = std::env::var_os(BINARY_ENV) {
         return Some(PathBuf::from(path));
     }
     let name = if cfg!(windows) { "llama-server.exe" } else { "llama-server" };
-    crate::paths::bundled_in(BUNDLED_FOLDER, name).or_else(|| crate::paths::bundled(name)).or_else(|| which::which("llama-server").ok())
+    crate::paths::bundled_in(BUNDLED_FOLDER, name)
+        .or_else(|| crate::paths::bundled(name))
+        .or_else(|| crate::paths::find_program("llama-server"))
+}
+
+/// Reads at most the last `max_bytes` of a log file so startup progress polling stays O(1)
+/// even on large logs.
+pub(crate) fn read_log_tail(path: &Path, max_bytes: u64) -> std::io::Result<String> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = std::fs::File::open(path)?;
+    let len = file.metadata()?.len();
+    let start = len.saturating_sub(max_bytes);
+    if start > 0 {
+        file.seek(SeekFrom::Start(start))?;
+    }
+    let mut buf = Vec::with_capacity((len - start) as usize);
+    file.read_to_end(&mut buf)?;
+    Ok(String::from_utf8_lossy(&buf).into_owned())
+}
+
+/// Gracefully terminates a child's entire Unix process group (SIGTERM → brief wait → SIGKILL)
+/// so helper/worker descendants (such as Python MLX multiprocessing workers) never outlive it.
+pub(crate) async fn stop_child_group(child: &mut tokio::process::Child) {
+    #[cfg(unix)]
+    if let Some(pid) = child.id() {
+        let pgid = format!("-{pid}");
+        let _ = tokio::process::Command::new("/bin/kill")
+            .args(["-TERM", &pgid])
+            .status()
+            .await;
+        if tokio::time::timeout(Duration::from_secs(2), child.wait()).await.is_ok() {
+            let _ = tokio::process::Command::new("/bin/kill")
+                .args(["-KILL", &pgid])
+                .status()
+                .await;
+            return;
+        }
+        let _ = tokio::process::Command::new("/bin/kill")
+            .args(["-KILL", &pgid])
+            .status()
+            .await;
+    }
+    let _ = child.kill().await;
 }
 
 /// What a model reads when its reasoning budget runs out, before thinking ends: a nudge to act
@@ -498,13 +541,20 @@ impl LlamaServer {
         if let Some(parent) = config.log_file.parent() {
             std::fs::create_dir_all(parent)?;
         }
+        let api_key = std::fs::read_to_string(&config.api_key_file)
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
         let log = std::fs::File::create(&config.log_file)?;
-        let child = tokio::process::Command::new(&config.binary)
-            .args(args(&config))
+        let mut cmd = tokio::process::Command::new(&config.binary);
+        cmd.args(args(&config))
             .stdin(Stdio::null())
             .stdout(log.try_clone()?)
             .stderr(log)
-            .kill_on_drop(true)
+            .kill_on_drop(true);
+        #[cfg(unix)]
+        cmd.process_group(0);
+        let child = cmd
             .spawn()
             .with_context(|| format!("starting {}", config.binary.display()))?;
         Ok(Self {
@@ -512,21 +562,22 @@ impl LlamaServer {
             port: config.port,
             alias: config.alias,
             context: config.context,
-            api_key_file: config.api_key_file,
+            api_key,
+            client: reqwest::Client::new(),
             log_file: config.log_file,
         })
     }
 
     fn authorized(&self, request: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
-        match std::fs::read_to_string(&self.api_key_file) {
-            Ok(key) => request.bearer_auth(key.trim()),
-            Err(_) => request,
+        match &self.api_key {
+            Some(key) => request.bearer_auth(key),
+            None => request,
         }
     }
 
     /// The conversation in its one slot.
     pub async fn slot(&self) -> anyhow::Result<Slot> {
-        let request = reqwest::Client::new().get(format!("{}/slots", self.base_url())).timeout(Duration::from_secs(5));
+        let request = self.client.get(format!("{}/slots", self.base_url())).timeout(Duration::from_secs(5));
         let slots: serde_json::Value = self.authorized(request).send().await?.error_for_status()?.json().await?;
         let slot = slots.get(0).context("llama-server listed no slots")?;
         Ok(Slot { tokens: slot["n_prompt_tokens"].as_u64().unwrap_or(0), busy: slot["is_processing"].as_bool().unwrap_or(false) })
@@ -534,7 +585,7 @@ impl LlamaServer {
 
     async fn slot_action(&self, action: &str, filename: &str) -> anyhow::Result<serde_json::Value> {
         let url = format!("{}/slots/0?action={action}", self.base_url());
-        let request = reqwest::Client::new().post(url).json(&serde_json::json!({ "filename": filename })).timeout(SLOT_TIMEOUT);
+        let request = self.client.post(url).json(&serde_json::json!({ "filename": filename })).timeout(SLOT_TIMEOUT);
         let response = self.authorized(request).send().await?;
         let status = response.status();
         let body: serde_json::Value = response.json().await.unwrap_or_default();
@@ -571,7 +622,6 @@ impl LlamaServer {
         timeout: Duration,
         mut on_progress: impl FnMut(LoadProgress),
     ) -> anyhow::Result<()> {
-        let client = reqwest::Client::new();
         let url = format!("{}/health", self.base_url());
         let start = Instant::now();
         let mut last_frac: f32 = -1.0;
@@ -580,13 +630,13 @@ impl LlamaServer {
             if let Some(status) = self.child.try_wait()? {
                 bail!("llama-server exited while loading ({status})");
             }
-            if let Ok(response) = self.authorized(client.get(&url).timeout(Duration::from_secs(2))).send().await
+            if let Ok(response) = self.authorized(self.client.get(&url).timeout(Duration::from_secs(2))).send().await
                 && response.status().is_success()
                 && response.json::<serde_json::Value>().await.is_ok_and(|v| v["status"] == "ok")
             {
                 return Ok(());
             }
-            if let Ok(log) = std::fs::read_to_string(&self.log_file) {
+            if let Ok(log) = read_log_tail(&self.log_file, 128 * 1024) {
                 let mut progress = parse_load_progress(&log);
                 if progress.fraction < last_frac {
                     progress.fraction = last_frac;
@@ -614,7 +664,7 @@ impl LlamaServer {
     }
 
     pub async fn stop(&mut self) {
-        let _ = self.child.kill().await;
+        stop_child_group(&mut self.child).await;
     }
 }
 
@@ -687,6 +737,13 @@ pub fn stop_leftovers(dir: &Path, marker: &str) {
         if path.extension().is_none_or(|e| e != "pid") {
             continue;
         }
+        let Ok(raw) = std::fs::read_to_string(&path) else {
+            let _ = std::fs::remove_file(path);
+            continue;
+        };
+        let mut lines = raw.lines().map(str::trim).filter(|l| !l.is_empty());
+        let pid = lines.next().and_then(|t| t.parse::<u32>().ok());
+        let expected_port = lines.next().and_then(|t| t.parse::<u16>().ok());
         let matches_server = |pid: u32| {
             std::process::Command::new("/bin/ps")
                 .args(["-o", "command=", "-p", &pid.to_string()])
@@ -694,22 +751,30 @@ pub fn stop_leftovers(dir: &Path, marker: &str) {
                 .is_ok_and(|out| {
                     let command = String::from_utf8_lossy(&out.stdout);
                     let is_llama = command.contains("llama-server") && command.contains(marker);
-                    let is_mlx = (command.contains("mlx_lm") || command.contains("vllm-mlx") || command.contains("mlx-server"))
-                        && command.contains("127.0.0.1");
+                    let is_mlx_bin = command.contains("mlx_lm") || command.contains("vllm-mlx") || command.contains("mlx-server");
+                    let mlx_owned = command.contains(marker)
+                        || command.contains("mlx-venv")
+                        || expected_port.is_some_and(|p| {
+                            command.contains(&format!("--port {p}")) || command.contains(&format!("--port={p}"))
+                        });
+                    let is_mlx = is_mlx_bin && command.contains("127.0.0.1") && mlx_owned;
                     is_llama || is_mlx
                 })
         };
-        if let Some(pid) = std::fs::read_to_string(&path).ok().and_then(|t| t.trim().parse::<u32>().ok())
+        if let Some(pid) = pid
             && matches_server(pid)
         {
             tracing::info!("stopping a model server left from an earlier run (pid {pid})");
+            let pgid = format!("-{pid}");
+            let _ = std::process::Command::new("/bin/kill").args(["-TERM", &pgid]).status();
             let _ = std::process::Command::new("/bin/kill").arg(pid.to_string()).status();
             let deadline = Instant::now() + Duration::from_secs(2);
             while Instant::now() < deadline && matches_server(pid) {
                 std::thread::sleep(Duration::from_millis(100));
             }
             if matches_server(pid) {
-                tracing::warn!("force-killing unresponsive leftover llama-server (pid {pid})");
+                tracing::warn!("force-killing unresponsive leftover model server (pid {pid})");
+                let _ = std::process::Command::new("/bin/kill").args(["-KILL", &pgid]).status();
                 let _ = std::process::Command::new("/bin/kill").args(["-KILL", &pid.to_string()]).status();
             }
         }
@@ -925,6 +990,31 @@ mod tests {
         std::fs::write(&f16, b"mmproj-f16").unwrap();
         std::fs::write(&bf16, b"mmproj-bf16").unwrap();
         assert_eq!(find_companion_mmproj(&main_path), Some(bf16));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reads_tail_of_large_logs_and_cleans_stale_pid_files() {
+        let dir = std::env::temp_dir().join(format!("superviser-rt-tail-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let log = dir.join("server.log");
+        let body = format!("{}TAIL_MARKER\n", "x".repeat(2048));
+        std::fs::write(&log, &body).unwrap();
+        let tail = read_log_tail(&log, 64).unwrap();
+        assert!(tail.len() <= 64);
+        assert!(tail.ends_with("TAIL_MARKER\n"));
+
+        // Non-existent / unrelated PID files are removed without touching unrelated processes.
+        let run_dir = dir.join("run");
+        std::fs::create_dir_all(&run_dir).unwrap();
+        std::fs::write(run_dir.join("stale.pid"), "99999999\n19999").unwrap();
+        std::fs::write(run_dir.join("cur.pid"), format!("{}\n19999", std::process::id())).unwrap();
+        stop_leftovers(&run_dir, "nonexistent-marker");
+        assert!(!run_dir.join("stale.pid").exists());
+        assert!(!run_dir.join("cur.pid").exists());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

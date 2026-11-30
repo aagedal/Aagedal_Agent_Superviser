@@ -50,7 +50,7 @@ pub fn config_path() -> Option<PathBuf> {
 
 /// The OpenCode the app runs: the one bundled with it, else one installed on `PATH`.
 pub fn binary() -> Option<PathBuf> {
-    crate::paths::bundled_in("opencode", "opencode").or_else(|| which::which("opencode").ok())
+    crate::paths::bundled_in("opencode", "opencode").or_else(|| crate::paths::find_program("opencode"))
 }
 
 /// `opencode --version`, e.g. `v2.3.0`, of [`binary`].
@@ -193,18 +193,17 @@ pub fn install(setup: &Setup) -> anyhow::Result<Installed> {
     if updated != original {
         if !original.is_empty() {
             let bak = path.with_extension(format!("{}.bak", path.extension().and_then(|e| e.to_str()).unwrap_or("json")));
-            crate::paths::write_private(&bak, original.as_bytes())?;
+            if !bak.exists() {
+                crate::paths::write_private(&bak, original.as_bytes())?;
+            }
             backup = Some(bak);
         }
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        std::fs::write(&path, updated)?;
+        crate::paths::write_private(&path, updated.as_bytes())?;
     }
     let version = version();
     // Only an OpenCode the user installed runs a background service; the bundled one doesn't.
     let restarted_service = is_v2(version.as_deref())
-        && which::which("opencode").is_ok_and(|installed| {
+        && crate::paths::find_program("opencode").is_some_and(|installed| {
             std::process::Command::new(installed).args(["service", "restart"]).output().is_ok_and(|out| out.status.success())
         });
     Ok(Installed { path, backup, version, restarted_service })

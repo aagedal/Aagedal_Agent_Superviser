@@ -1,14 +1,21 @@
 //! Calls the guard didn't simply pass, kept as JSON lines for later inspection. Arguments can
 //! hold secrets, so the file is readable by its owner only.
 
-use std::io::Write;
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use serde_json::{Map, Value};
 
+/// Rotate `calls.jsonl` to `calls.jsonl.1` once it exceeds this size so the journal
+/// (which records flagged tool arguments) never grows without bound on disk.
+const DEFAULT_MAX_BYTES: u64 = 10 * 1024 * 1024;
+/// Tail window read on startup to recover the last entry id without loading a large journal.
+const TAIL_SCAN_BYTES: u64 = 64 * 1024;
+
 pub struct Journal {
     path: PathBuf,
+    max_bytes: u64,
     next_id: Mutex<Option<u64>>,
 }
 
@@ -21,16 +28,45 @@ pub fn read(path: &Path) -> Vec<Value> {
         .collect()
 }
 
+/// Scans only the tail of `path` (falling back to rotated `.1` if empty) to find the max `id`.
+fn last_id_in_file(path: &Path) -> Option<u64> {
+    let mut file = std::fs::File::open(path).ok()?;
+    let len = file.metadata().ok()?.len();
+    if len == 0 {
+        return None;
+    }
+    let start = len.saturating_sub(TAIL_SCAN_BYTES);
+    file.seek(SeekFrom::Start(start)).ok()?;
+    let mut buf = Vec::with_capacity((len - start) as usize);
+    file.read_to_end(&mut buf).ok()?;
+    let text = String::from_utf8_lossy(&buf);
+    text.lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter_map(|entry| entry.get("id").and_then(Value::as_u64))
+        .max()
+}
+
+fn rotated_path(path: &Path) -> PathBuf {
+    let mut os = path.as_os_str().to_os_string();
+    os.push(".1");
+    PathBuf::from(os)
+}
+
 impl Journal {
     pub fn new(path: impl Into<PathBuf>) -> Self {
-        Self { path: path.into(), next_id: Mutex::new(None) }
+        Self::with_max_bytes(path, DEFAULT_MAX_BYTES)
+    }
+
+    pub fn with_max_bytes(path: impl Into<PathBuf>, max_bytes: u64) -> Self {
+        Self { path: path.into(), max_bytes, next_id: Mutex::new(None) }
     }
 
     pub fn path(&self) -> &Path {
         &self.path
     }
 
-    /// Appends `entry` with the next id, and returns that id.
+    /// Appends `entry` with the next id, rotating when the journal exceeds `max_bytes`,
+    /// and returns that id.
     pub fn append(&self, entry: Map<String, Value>) -> std::io::Result<u64> {
         let mut next = self.next_id.lock().unwrap();
         let id = match *next {
@@ -44,12 +80,29 @@ impl Journal {
                         let _ = std::fs::set_permissions(parent, std::os::unix::fs::PermissionsExt::from_mode(0o700));
                     }
                 }
-                read(&self.path).iter().filter_map(|e| e["id"].as_u64()).max().unwrap_or(0).saturating_add(1)
+                let max_id = last_id_in_file(&self.path)
+                    .or_else(|| last_id_in_file(&rotated_path(&self.path)))
+                    .unwrap_or(0);
+                max_id.saturating_add(1)
             }
         };
         let mut line = Map::new();
         line.extend(entry);
         line.insert("id".into(), id.into());
+        let encoded = format!("{}\n", Value::Object(line));
+
+        // Rotate before writing if appending this entry would exceed the size cap.
+        if self.max_bytes > 0
+            && let Ok(meta) = std::fs::metadata(&self.path)
+            && meta.len() > 0
+            && meta.len().saturating_add(encoded.len() as u64) > self.max_bytes
+        {
+            let backup = rotated_path(&self.path);
+            let _ = std::fs::rename(&self.path, &backup);
+            #[cfg(unix)]
+            let _ = std::fs::set_permissions(&backup, std::os::unix::fs::PermissionsExt::from_mode(0o600));
+        }
+
         let mut options = std::fs::OpenOptions::new();
         options.create(true).append(true);
         #[cfg(unix)]
@@ -57,7 +110,7 @@ impl Journal {
         let mut file = options.open(&self.path)?;
         #[cfg(unix)]
         file.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
-        writeln!(file, "{}", Value::Object(line))?;
+        file.write_all(encoded.as_bytes())?;
         *next = Some(id.saturating_add(1));
         Ok(id)
     }
@@ -70,6 +123,7 @@ mod tests {
     #[test]
     fn numbers_after_existing_entries() {
         let dir = std::env::temp_dir().join(format!("guard-journal-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
         let path = dir.join("calls.jsonl");
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(&path, "{\"id\": 7}\nnot json\n").unwrap();
@@ -79,6 +133,27 @@ mod tests {
         assert_eq!(journal.append(entry.clone()).unwrap(), 8);
         assert_eq!(journal.append(entry).unwrap(), 9);
         assert_eq!(read(&path).len(), 3);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn rotates_when_exceeding_max_bytes_and_preserves_id_sequence() {
+        let dir = std::env::temp_dir().join(format!("guard-journal-rot-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("calls.jsonl");
+        let journal = Journal::with_max_bytes(&path, 80);
+        let mut entry = Map::new();
+        entry.insert("verdict".into(), "blocked".into());
+        entry.insert("summary".into(), "a".repeat(40).into());
+        assert_eq!(journal.append(entry.clone()).unwrap(), 1);
+        assert_eq!(journal.append(entry.clone()).unwrap(), 2);
+        assert!(rotated_path(&path).is_file(), "should rotate old journal to .1");
+        assert_eq!(read(&path).len(), 1);
+        assert_eq!(read(&path)[0]["id"], 2);
+
+        // Fresh Journal instance recovers ID continuity across rotation.
+        let journal2 = Journal::with_max_bytes(&path, 80);
+        assert_eq!(journal2.append(entry).unwrap(), 3);
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

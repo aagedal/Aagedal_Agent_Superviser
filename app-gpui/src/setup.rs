@@ -22,11 +22,11 @@ use superviser_backend::{AppEvent, AppMode, DownloadEvent, JUDGE_DOWNLOAD};
 use superviser_core::catalog::Role;
 use superviser_core::installed;
 
-use crate::backend::Backend;
+use crate::backend::{Backend, MutexExt};
 use crate::settings::SettingsTab;
 use crate::theme::{gib, palette, whole_gib};
 use crate::windows::{
-    AppGlobals, choose_project_folder, open_chat_and_close_setup, open_settings_and_close_setup,
+    AppGlobals, choose_folder, open_chat_and_close_setup, open_settings_and_close_setup,
     switch_mode,
 };
 use crate::{Dismiss, NextStep, PrevStep, SelectStep1, SelectStep2, SelectStep3, SelectStep4};
@@ -83,7 +83,9 @@ pub struct SetupWindow {
     step_focus_handles: [FocusHandle; 4],
     step: usize,
     chosen_model: Option<String>,
+    chosen_project: Option<String>,
     downloads: HashMap<String, (DownloadEvent, Instant)>,
+    last_progress_notify: Instant,
     error: Option<String>,
 }
 
@@ -114,13 +116,16 @@ impl SetupWindow {
             while let Some(event) = rx.recv().await {
                 let _ = this.update(cx, |this, cx| match event {
                     AppEvent::Download(dl) => {
-                        if dl.finished || dl.error.is_some() {
+                        let terminal = dl.finished || dl.error.is_some();
+                        if terminal {
                             this.downloads.remove(&dl.id);
                             if let Some(err) = dl.error {
                                 this.error = Some(format!("{}: {err}", dl.name));
                             } else if dl.id != JUDGE_DOWNLOAD && this.chosen_model.is_none() {
                                 this.chosen_model = Some(dl.id);
                             }
+                            this.last_progress_notify = Instant::now();
+                            cx.notify();
                         } else {
                             let started = this
                                 .downloads
@@ -128,8 +133,17 @@ impl SetupWindow {
                                 .map(|(_, t)| *t)
                                 .unwrap_or_else(Instant::now);
                             this.downloads.insert(dl.id.clone(), (dl, started));
+                            if this.last_progress_notify.elapsed().as_millis() >= 100 {
+                                this.last_progress_notify = Instant::now();
+                                cx.notify();
+                            }
                         }
-                        cx.notify();
+                    }
+                    AppEvent::LoadProgress { .. } => {
+                        if this.last_progress_notify.elapsed().as_millis() >= 100 {
+                            this.last_progress_notify = Instant::now();
+                            cx.notify();
+                        }
                     }
                     AppEvent::Mode(_) => {
                         this.clamp_step();
@@ -138,7 +152,6 @@ impl SetupWindow {
                     AppEvent::Discovery
                     | AppEvent::Projects
                     | AppEvent::Status(_)
-                    | AppEvent::LoadProgress { .. }
                     | AppEvent::Judge
                     | AppEvent::Reasoning => {
                         cx.notify();
@@ -155,9 +168,19 @@ impl SetupWindow {
             step_focus_handles,
             step: 0,
             chosen_model: None,
+            chosen_project: None,
             downloads,
+            last_progress_notify: Instant::now(),
             error: None,
         }
+    }
+
+    fn resolved_project(&self) -> Option<superviser_core::project::Project> {
+        let projects = self.backend.app.settings.lock_or_recover().projects.clone();
+        self.chosen_project
+            .as_deref()
+            .and_then(|id| projects.iter().find(|pr| pr.id == id).cloned())
+            .or_else(|| projects.first().cloned())
     }
 
     fn steps(&self) -> &'static [SetupStep] {
@@ -189,7 +212,7 @@ impl SetupWindow {
         switch_mode(chosen, false, cx);
 
         let (setup_done, first_project_id) = {
-            let s = self.backend.app.settings.lock().unwrap();
+            let s = self.backend.app.settings.lock_or_recover();
             (s.setup_done, s.projects.first().map(|pr| pr.id.clone()))
         };
         let has_model = self.resolved_model().is_some();
@@ -202,7 +225,7 @@ impl SetupWindow {
         if already_ready {
             if !setup_done {
                 {
-                    let mut settings = self.backend.app.settings.lock().unwrap();
+                    let mut settings = self.backend.app.settings.lock_or_recover();
                     settings.setup_done = true;
                 }
                 if let Err(e) = self.backend.app.save_settings() {
@@ -246,8 +269,7 @@ impl SetupWindow {
                 let model_ok = model_id.is_some() || has_downloading;
                 match mode {
                     AppMode::Chat => {
-                        let projects = self.backend.app.settings.lock().unwrap().projects.clone();
-                        let proj_id = projects.first().map(|pr| pr.id.clone());
+                        let proj_id = self.resolved_project().map(|pr| pr.id);
                         if proj_id.is_some() && model_ok {
                             self.finish_setup(FinishTarget::Chat, proj_id, model_id, window, cx);
                         }
@@ -285,7 +307,7 @@ impl SetupWindow {
         cx: &mut Context<Self>,
     ) {
         {
-            let mut settings = self.backend.app.settings.lock().unwrap();
+            let mut settings = self.backend.app.settings.lock_or_recover();
             settings.setup_done = true;
         }
         if let Err(e) = self.backend.app.save_settings() {
@@ -591,11 +613,8 @@ impl Render for SetupWindow {
 
         let installed = self.backend.app.installed();
         let ready = self.resolved_model();
-        let (setup_done, projects) = {
-            let s = self.backend.app.settings.lock().unwrap();
-            (s.setup_done, s.projects.clone())
-        };
-        let project = projects.first().cloned();
+        let setup_done = self.backend.app.settings.lock_or_recover().setup_done;
+        let project = self.resolved_project();
         let chat_already_ready = setup_done || (ready.is_some() && project.is_some());
         let server_already_ready = setup_done || ready.is_some();
 
@@ -767,7 +786,7 @@ impl Render for SetupWindow {
         };
 
         let (judge_on, judge_fail_closed) = {
-            let s = self.backend.app.settings.lock().unwrap();
+            let s = self.backend.app.settings.lock_or_recover();
             (s.judge, s.judge_fail_closed)
         };
         let judge_fits = self.backend.app.judge_fits();
@@ -1273,13 +1292,29 @@ impl Render for SetupWindow {
                                                     } else {
                                                         "Choose folder…"
                                                     })
-                                                    .on_click(|_, _, cx| {
-                                                        choose_project_folder(
+                                                    .on_click(cx.listener(|_this, _, _, cx| {
+                                                        let entity = cx.entity().downgrade();
+                                                        choose_folder(
                                                             "Choose your project's main folder",
-                                                            false,
+                                                            move |folder, cx| {
+                                                                let app = cx.global::<AppGlobals>().backend.app.clone();
+                                                                let res = app.project_for_folder(&folder);
+                                                                cx.global::<AppGlobals>().refresh_tray();
+                                                                let _ = entity.update(cx, |this, cx| match res {
+                                                                    Ok(proj) => {
+                                                                        this.chosen_project = Some(proj.id);
+                                                                        this.error = None;
+                                                                        cx.notify();
+                                                                    }
+                                                                    Err(e) => {
+                                                                        this.error = Some(format!("Couldn't add folder: {e:#}"));
+                                                                        cx.notify();
+                                                                    }
+                                                                });
+                                                            },
                                                             cx,
                                                         );
-                                                    }),
+                                                    })),
                                             ),
                                         )
                                         .into_any_element(),

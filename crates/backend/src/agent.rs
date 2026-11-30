@@ -92,7 +92,8 @@ type ApprovalMap = Arc<Mutex<HashMap<(String, String), PendingToolApproval>>>;
 pub struct Chats {
     sessions: SessionManager,
     pending_approvals: ApprovalMap,
-    active_turns: Mutex<HashSet<String>>,
+    /// Active turn chat ids mapped to their owning project id.
+    active_turns: Mutex<HashMap<String, String>>,
 }
 
 impl Chats {
@@ -158,6 +159,22 @@ impl Chats {
 
     /// Stops every active turn for `project` and marks them deleted.
     pub fn stop_project(&self, project: &str) {
+        let chats_for_project: HashSet<String> = {
+            let mut active = self.active_turns.lock().unwrap();
+            let ids: HashSet<String> = active
+                .iter()
+                .filter(|(_, p)| p.as_str() == project)
+                .map(|(c, _)| c.clone())
+                .collect();
+            active.retain(|_, p| p.as_str() != project);
+            ids
+        };
+        if !chats_for_project.is_empty() {
+            self.pending_approvals
+                .lock()
+                .unwrap()
+                .retain(|(c, _), _| !chats_for_project.contains(c));
+        }
         self.sessions.stop_project(project);
     }
 
@@ -313,17 +330,15 @@ pub fn send_with_options(
         None => Chat::new(&project.id),
     };
     let (stopped, steer_rx, follow_up_rx) = app.chats.sessions.begin_turn(&chat.id, &project.id)?;
-    app.chats.active_turns.lock().unwrap().insert(chat.id.clone());
+    app.chats
+        .active_turns
+        .lock()
+        .unwrap()
+        .insert(chat.id.clone(), project.id.clone());
 
-    // Capture a lightweight Git tree snapshot before this turn so `/rewind` can restore code + chat
-    // and the Diff Review Drawer can show changes made during this chat.
+    // Capture a lightweight Git tree snapshot before this turn's tools run, off the caller thread
+    // so UI turns never stall on `git add -A` / `git write-tree`.
     let turn_msg_index = chat.messages.len();
-    if let Err(e) = app
-        .checkpoints
-        .capture(project.main(), &project.id, &chat.id, turn_msg_index)
-    {
-        tracing::debug!("checkpoint capture skipped: {e:#}");
-    }
 
     chat.messages.push(message.clone());
     if let Err(e) = store.save(&mut chat) {
@@ -348,8 +363,35 @@ pub fn send_with_options(
         sync_app.sync_upstreams().await;
     });
 
+    struct ActiveTurnGuard {
+        app: Arc<App>,
+        chat_id: String,
+    }
+    impl Drop for ActiveTurnGuard {
+        fn drop(&mut self) {
+            self.app.chats.clear_approvals_for_chat(&self.chat_id);
+            self.app.chats.active_turns.lock().unwrap().remove(&self.chat_id);
+            self.app.chats.sessions.end_turn(&self.chat_id);
+        }
+    }
+
     tokio::spawn(async move {
         let _awake = Awake::hold();
+        let turn_guard = ActiveTurnGuard {
+            app: app.clone(),
+            chat_id: chat.id.clone(),
+        };
+        let cp_store = app.checkpoints.clone();
+        let cp_root = project.main().to_path_buf();
+        let cp_project = project.id.clone();
+        let cp_chat = chat.id.clone();
+        if let Ok(Err(e)) = tokio::task::spawn_blocking(move || {
+            cp_store.capture(&cp_root, &cp_project, &cp_chat, turn_msg_index)
+        })
+        .await
+        {
+            tracing::debug!("checkpoint capture skipped: {e:#}");
+        }
         let result = run_project_turn(
             &app,
             &project,
@@ -362,9 +404,7 @@ pub fn send_with_options(
             follow_up_rx,
         )
         .await;
-        app.chats.clear_approvals_for_chat(&chat.id);
-        app.chats.active_turns.lock().unwrap().remove(&chat.id);
-        app.chats.sessions.end_turn(&chat.id);
+        drop(turn_guard);
         app.bus.emit(AppEvent::Chat(ChatEvent::State {
             chat: chat.id.clone(),
             busy: false,

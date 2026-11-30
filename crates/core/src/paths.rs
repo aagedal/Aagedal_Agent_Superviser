@@ -120,6 +120,13 @@ pub fn bundled_in(folder: &str, name: &str) -> Option<PathBuf> {
     [dir.join("../Resources").join(folder).join(name), dir.join(folder).join(name)].into_iter().find(|p| p.is_file())
 }
 
+/// Finds a program on `PATH`, falling back to the user's login-shell `PATH` and common
+/// Homebrew / local bin folders (needed when launched from Finder on macOS, where `PATH`
+/// only contains `/usr/bin:/bin`).
+pub fn find_program(name: &str) -> Option<PathBuf> {
+    which::which(name).ok().or_else(|| crate::sandbox::seatbelt::find_binary(name))
+}
+
 /// The folder the app's executable and its bundled programs are in.
 pub fn bundled_dir() -> Option<PathBuf> {
     std::env::current_exe().ok()?.parent().map(Path::to_path_buf)
