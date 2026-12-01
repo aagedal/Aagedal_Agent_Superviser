@@ -1,0 +1,686 @@
+//! Weekly background auto-updater for the local inference runtimes (`llama.cpp` and Apple Silicon MLX).
+//!
+//! Updated runtimes are installed into app-managed storage under [`Paths::data`] so sealed `.app`
+//! bundles are never modified:
+//! - `llama.cpp` builds live in versioned folders `<data>/llama.cpp/<tag>/` with an atomic
+//!   `<data>/llama.cpp/current` pointer, so running `llama-server` instances are never disrupted
+//!   and the next model load picks up the new build automatically.
+//! - `mlx-lm` upgrades live in `<data>/mlx-venv/` and only run when no MLX server is actively
+//!   loaded, falling back gracefully when offline.
+
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use anyhow::{Context, bail};
+use futures_util::StreamExt;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+use crate::mlx;
+use crate::paths::{self, Paths};
+use crate::runtime;
+
+/// Automatic background update check cadence (7 days).
+pub const WEEKLY_INTERVAL_SECS: u64 = 7 * 24 * 60 * 60;
+
+const LLAMA_RELEASES_API: &str =
+    "https://api.github.com/repos/ggml-org/llama.cpp/releases?per_page=15";
+const PYPI_MLX_LM_API: &str = "https://pypi.org/pypi/mlx-lm/json";
+
+/// Persisted metadata for weekly runtime update checks (`<data>/runtime-updates.json`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RuntimeUpdateState {
+    /// Most recent successful check timestamp (Unix seconds) across either runtime.
+    pub last_checked_secs: u64,
+    /// Last successful `llama.cpp` check timestamp (Unix seconds).
+    pub llama_last_checked_secs: u64,
+    /// Last successful MLX check timestamp (Unix seconds).
+    pub mlx_last_checked_secs: u64,
+    /// Most recent timestamp (Unix seconds) when a runtime was actually upgraded.
+    pub last_updated_secs: Option<u64>,
+    /// Last `llama.cpp` release tag installed by the auto-updater (e.g. `"b12870"`).
+    pub last_llama_tag: Option<String>,
+    /// Last `mlx-lm` version installed by the auto-updater (e.g. `"0.30.4"`).
+    pub last_mlx_version: Option<String>,
+    /// Last non-fatal check error, cleared on a clean check.
+    pub last_error: Option<String>,
+}
+
+impl RuntimeUpdateState {
+    pub fn load(paths: &Paths) -> Self {
+        let path = paths.runtime_updates_state();
+        std::fs::read_to_string(path)
+            .ok()
+            .and_then(|raw| serde_json::from_str(&raw).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn save(&self, paths: &Paths) -> anyhow::Result<()> {
+        let json = serde_json::to_vec_pretty(self)?;
+        paths::write_private(&paths.runtime_updates_state(), &json)
+            .context("saving runtime-updates.json")
+    }
+
+    pub fn llama_due(&self, now_secs: u64) -> bool {
+        self.llama_last_checked_secs == 0
+            || now_secs.saturating_sub(self.llama_last_checked_secs) >= WEEKLY_INTERVAL_SECS
+    }
+
+    pub fn mlx_due(&self, now_secs: u64) -> bool {
+        mlx::is_supported_platform()
+            && (self.mlx_last_checked_secs == 0
+                || now_secs.saturating_sub(self.mlx_last_checked_secs) >= WEEKLY_INTERVAL_SECS)
+    }
+
+    pub fn any_due(&self, now_secs: u64) -> bool {
+        self.llama_due(now_secs) || self.mlx_due(now_secs)
+    }
+}
+
+/// Result of a background or manual runtime update pass.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct RuntimeUpdateOutcome {
+    /// Whether any network check ran during this call.
+    pub checked: bool,
+    /// Newly installed `llama.cpp` build tag if upgraded (e.g. `"b12870"`).
+    pub llama_updated: Option<String>,
+    /// Newly installed `mlx-lm` version if upgraded (e.g. `"0.31.0"`).
+    pub mlx_updated: Option<String>,
+    /// True if a newer `mlx-lm` was found on PyPI, but upgrade was deferred because an MLX model is loaded.
+    pub deferred_mlx_in_use: bool,
+    /// Any non-fatal errors encountered while checking or upgrading.
+    pub errors: Vec<String>,
+}
+
+impl RuntimeUpdateOutcome {
+    pub fn updated_any(&self) -> bool {
+        self.llama_updated.is_some() || self.mlx_updated.is_some()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct LlamaReleaseAsset {
+    tag: String,
+    build: u64,
+    name: String,
+    url: String,
+    sha256: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GitHubRelease {
+    tag_name: String,
+    #[serde(default)]
+    draft: bool,
+    #[serde(default)]
+    assets: Vec<GitHubAsset>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GitHubAsset {
+    name: String,
+    browser_download_url: String,
+    #[serde(default)]
+    digest: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct PyPiPackage {
+    info: PyPiInfo,
+}
+
+#[derive(Debug, Deserialize)]
+struct PyPiInfo {
+    version: String,
+}
+
+pub fn now_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+fn target_llama_asset_suffix() -> Option<&'static str> {
+    if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+        Some("-bin-macos-arm64.tar.gz")
+    } else if cfg!(all(target_os = "macos", target_arch = "x86_64")) {
+        Some("-bin-macos-x64.tar.gz")
+    } else {
+        None
+    }
+}
+
+fn select_latest_llama_release(
+    releases: &[GitHubRelease],
+    asset_suffix: &str,
+) -> Option<LlamaReleaseAsset> {
+    releases
+        .iter()
+        .filter(|r| !r.draft)
+        .filter_map(|r| {
+            let build = runtime::parse_llama_build(&r.tag_name)?;
+            let asset = r.assets.iter().find(|a| {
+                a.name.starts_with("llama-") && a.name.ends_with(asset_suffix)
+            })?;
+            let sha256 = asset
+                .digest
+                .as_deref()
+                .and_then(|d| d.strip_prefix("sha256:"))
+                .map(|h| h.trim().to_ascii_lowercase())
+                .filter(|h| h.len() == 64 && h.chars().all(|c| c.is_ascii_hexdigit()));
+            Some(LlamaReleaseAsset {
+                tag: r.tag_name.clone(),
+                build,
+                name: asset.name.clone(),
+                url: asset.browser_download_url.clone(),
+                sha256,
+            })
+        })
+        .max_by_key(|a| a.build)
+}
+
+async fn probe_llama_binary_build(binary: &Path) -> Option<u64> {
+    let fut = tokio::process::Command::new(binary)
+        .arg("--version")
+        .kill_on_drop(true)
+        .output();
+    let out = tokio::time::timeout(Duration::from_secs(8), fut)
+        .await
+        .ok()?
+        .ok()?;
+    let combined = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    runtime::parse_llama_build(&combined)
+}
+
+fn find_extracted_llama_server(root: &Path) -> Option<PathBuf> {
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else { continue };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                stack.push(path);
+            } else if path.is_file()
+                && path.file_name().and_then(|n| n.to_str()) == Some("llama-server")
+            {
+                return Some(path);
+            }
+        }
+    }
+    None
+}
+
+/// Keeps the active managed `llama.cpp` version plus at most one previous version so a currently
+/// running `llama-server` process never loses its dylibs while older releases are cleaned up.
+fn prune_old_llama_versions(managed_root: &Path, active_tag: &str) {
+    let Ok(entries) = std::fs::read_dir(managed_root) else { return };
+    let mut others: Vec<(u64, PathBuf)> = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else { continue };
+        if name == active_tag || name.starts_with('.') {
+            continue;
+        }
+        let build = runtime::parse_llama_build(name).unwrap_or(0);
+        others.push((build, path));
+    }
+    // Sort newest first; keep 1 previous version, remove older ones.
+    others.sort_by_key(|a| std::cmp::Reverse(a.0));
+    for (_, old_dir) in others.into_iter().skip(1) {
+        let _ = std::fs::remove_dir_all(old_dir);
+    }
+}
+
+/// Checks GitHub for a newer `ggml-org/llama.cpp` macOS build and installs it into
+/// `<data>/llama.cpp/<tag>/` (atomically flipping `<data>/llama.cpp/current`) when newer than
+/// the currently active `llama-server`.
+pub async fn update_llama_cpp(paths: &Paths) -> anyhow::Result<Option<String>> {
+    if std::env::var_os(runtime::BINARY_ENV).is_some_and(|v| !v.is_empty()) {
+        return Ok(None);
+    }
+    let Some(suffix) = target_llama_asset_suffix() else {
+        return Ok(None);
+    };
+
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(300))
+        .user_agent("AgentSuperviser")
+        .build()
+        .context("building HTTP client for llama.cpp update")?;
+
+    let releases: Vec<GitHubRelease> = client
+        .get(LLAMA_RELEASES_API)
+        .header("Accept", "application/vnd.github+json")
+        .send()
+        .await
+        .context("fetching llama.cpp releases from GitHub")?
+        .error_for_status()
+        .context("GitHub llama.cpp releases API returned an error")?
+        .json()
+        .await
+        .context("parsing GitHub llama.cpp releases response")?;
+
+    let latest = select_latest_llama_release(&releases, suffix)
+        .context("no compatible macOS llama.cpp release asset found on GitHub")?;
+
+    let current_build = match runtime::resolve_llama_server(Some(paths)) {
+        Some(info) => match info.version.as_deref().and_then(runtime::parse_llama_build) {
+            Some(b) => Some(b),
+            None => probe_llama_binary_build(&info.path).await,
+        },
+        None => None,
+    };
+
+    if let Some(local) = current_build
+        && local >= latest.build
+    {
+        tracing::debug!(
+            "llama.cpp is up to date (local b{local}, latest {})",
+            latest.tag
+        );
+        return Ok(None);
+    }
+
+    tracing::info!(
+        "updating llama.cpp from {} to {}",
+        current_build.map_or_else(|| "none".into(), |b| format!("b{b}")),
+        latest.tag
+    );
+
+    std::fs::create_dir_all(&paths.cache)?;
+    let mut nonce = [0u8; 6];
+    let _ = getrandom::fill(&mut nonce);
+    let tmp_root = paths.cache.join(format!("llama-update-{}", hex::encode(nonce)));
+    std::fs::create_dir_all(&tmp_root)?;
+
+    let install_result: anyhow::Result<String> = async {
+        let archive_path = tmp_root.join(&latest.name);
+        let resp = client
+            .get(&latest.url)
+            .send()
+            .await
+            .with_context(|| format!("downloading {}", latest.url))?
+            .error_for_status()
+            .with_context(|| format!("download failed for {}", latest.url))?;
+
+        let mut hasher = Sha256::new();
+        let mut file = tokio::fs::File::create(&archive_path)
+            .await
+            .context("creating llama.cpp download file")?;
+        let mut stream = resp.bytes_stream();
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk.context("reading llama.cpp archive chunk")?;
+            hasher.update(&chunk);
+            tokio::io::AsyncWriteExt::write_all(&mut file, &chunk)
+                .await
+                .context("writing llama.cpp archive")?;
+        }
+        tokio::io::AsyncWriteExt::flush(&mut file).await?;
+        drop(file);
+
+        let actual_sha = hex::encode(hasher.finalize());
+        if let Some(expected_sha) = &latest.sha256
+            && actual_sha != *expected_sha
+        {
+            bail!(
+                "SHA-256 mismatch for {}: expected {expected_sha}, got {actual_sha}",
+                latest.name
+            );
+        }
+
+        let extract_dir = tmp_root.join("extracted");
+        std::fs::create_dir_all(&extract_dir)?;
+        let tar = tokio::process::Command::new("/usr/bin/tar")
+            .args(["-xzf"])
+            .arg(&archive_path)
+            .arg("-C")
+            .arg(&extract_dir)
+            .kill_on_drop(true)
+            .output()
+            .await
+            .context("extracting llama.cpp archive")?;
+        if !tar.status.success() {
+            bail!(
+                "tar failed extracting llama.cpp: {}",
+                String::from_utf8_lossy(&tar.stderr).trim()
+            );
+        }
+
+        let extracted_bin = find_extracted_llama_server(&extract_dir)
+            .context("downloaded llama.cpp archive did not contain llama-server")?;
+        let src_dir = extracted_bin
+            .parent()
+            .context("extracted llama-server has no parent directory")?;
+
+        let staged_dir = tmp_root.join("staged");
+        std::fs::create_dir_all(&staged_dir)?;
+        let staged_bin = staged_dir.join("llama-server");
+        std::fs::copy(&extracted_bin, &staged_bin).context("copying llama-server")?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&staged_bin, std::fs::Permissions::from_mode(0o755))?;
+        }
+
+        // Copy all sibling shared libraries (following symlinks so every @rpath soname resolves).
+        for entry in std::fs::read_dir(src_dir)?.flatten() {
+            let path = entry.path();
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else { continue };
+            if (name.ends_with(".dylib") || name == "LICENSE") && path.is_file() {
+                let _ = std::fs::copy(&path, staged_dir.join(name));
+            }
+        }
+        std::fs::write(staged_dir.join("VERSION"), format!("{}\n", latest.tag))?;
+
+        // Smoke-test the extracted binary before activating it.
+        let check = tokio::process::Command::new(&staged_bin)
+            .arg("--version")
+            .kill_on_drop(true)
+            .output();
+        let out = tokio::time::timeout(Duration::from_secs(10), check)
+            .await
+            .context("timed out verifying downloaded llama-server --version")?
+            .context("failed executing downloaded llama-server --version")?;
+        if !out.status.success() {
+            bail!(
+                "downloaded llama-server --version failed ({}): {}",
+                out.status,
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+        }
+
+        let managed_root = paths.managed_llama_dir();
+        std::fs::create_dir_all(&managed_root)?;
+        let dest_dir = managed_root.join(&latest.tag);
+        if dest_dir.exists() {
+            let _ = std::fs::remove_dir_all(&dest_dir);
+        }
+        // Move staged folder into <data>/llama.cpp/<tag> (fall back to recursive copy if cross-device).
+        if std::fs::rename(&staged_dir, &dest_dir).is_err() {
+            std::fs::create_dir_all(&dest_dir)?;
+            for entry in std::fs::read_dir(&staged_dir)?.flatten() {
+                let src = entry.path();
+                if src.is_file() {
+                    std::fs::copy(&src, dest_dir.join(entry.file_name()))?;
+                }
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(
+                    dest_dir.join("llama-server"),
+                    std::fs::Permissions::from_mode(0o755),
+                );
+            }
+        }
+
+        paths::write_private(&managed_root.join("current"), format!("{}\n", latest.tag).as_bytes())
+            .context("activating updated llama.cpp release")?;
+        prune_old_llama_versions(&managed_root, &latest.tag);
+
+        tracing::info!("activated auto-updated llama.cpp {}", latest.tag);
+        Ok(latest.tag.clone())
+    }
+    .await;
+
+    let _ = std::fs::remove_dir_all(&tmp_root);
+    install_result.map(Some)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MlxUpdateStatus {
+    Skipped,
+    UpToDate,
+    DeferredInUse(String),
+    Updated(String),
+}
+
+/// Checks PyPI for a newer `mlx-lm` release and upgrades `paths.mlx_venv()` when a newer version
+/// is published and no MLX server is currently loaded.
+pub async fn update_mlx_runtime(
+    paths: &Paths,
+    mlx_in_use: bool,
+) -> anyhow::Result<MlxUpdateStatus> {
+    if !mlx::is_supported_platform() {
+        return Ok(MlxUpdateStatus::Skipped);
+    }
+    if std::env::var_os(mlx::BINARY_ENV).is_some_and(|v| !v.is_empty()) {
+        return Ok(MlxUpdateStatus::Skipped);
+    }
+
+    let Some(active) = mlx::find_mlx_runtime(paths) else {
+        // MLX isn't bundled or installed yet; leave initial install to first MLX model load.
+        return Ok(MlxUpdateStatus::Skipped);
+    };
+    if active.kind != mlx::MlxBackendKind::MlxLm {
+        // Respect custom sidecars or user-installed vllm-mlx.
+        return Ok(MlxUpdateStatus::Skipped);
+    }
+    if active.source == "system PATH" {
+        // Don't override a user-managed system PATH installation unless bundled/managed exists.
+        return Ok(MlxUpdateStatus::Skipped);
+    }
+
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(30))
+        .user_agent("AgentSuperviser")
+        .build()
+        .context("building HTTP client for PyPI mlx-lm check")?;
+
+    let pkg: PyPiPackage = client
+        .get(PYPI_MLX_LM_API)
+        .send()
+        .await
+        .context("fetching mlx-lm metadata from PyPI")?
+        .error_for_status()
+        .context("PyPI mlx-lm metadata returned an error")?
+        .json()
+        .await
+        .context("parsing PyPI mlx-lm metadata")?;
+
+    let latest_version = pkg.info.version.trim().to_string();
+    if latest_version.is_empty() {
+        return Ok(MlxUpdateStatus::UpToDate);
+    }
+
+    if let Some(local_version) = active.version.as_deref()
+        && !mlx::is_newer_version(&latest_version, local_version)
+    {
+        tracing::debug!(
+            "mlx-lm is up to date (local {local_version}, latest {latest_version})"
+        );
+        return Ok(MlxUpdateStatus::UpToDate);
+    }
+
+    if mlx_in_use {
+        tracing::info!(
+            "newer mlx-lm {latest_version} available; deferring upgrade while an MLX model is loaded"
+        );
+        return Ok(MlxUpdateStatus::DeferredInUse(latest_version));
+    }
+
+    tracing::info!(
+        "upgrading Apple Silicon MLX runtime (mlx-lm {} -> {})",
+        active.version.as_deref().unwrap_or("unknown"),
+        latest_version
+    );
+    let upgraded = mlx::upgrade_managed_runtime(paths).await?;
+    let installed = upgraded.version.unwrap_or(latest_version);
+    tracing::info!("activated auto-updated mlx-lm {installed}");
+    Ok(MlxUpdateStatus::Updated(installed))
+}
+
+fn update_lock() -> &'static tokio::sync::Mutex<()> {
+    static UPDATE_LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
+    UPDATE_LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+}
+
+/// Runs a serialized check-and-update pass for both `llama.cpp` and Apple Silicon MLX.
+///
+/// When `force` is `false`, each runtime is only checked if at least [`WEEKLY_INTERVAL_SECS`]
+/// (7 days) have elapsed since its last successful check.
+pub async fn check_and_update_runtimes(
+    paths: &Paths,
+    force: bool,
+    mlx_in_use: bool,
+) -> RuntimeUpdateOutcome {
+    let _guard = update_lock().lock().await;
+
+    let now = now_unix_secs();
+    let mut state = RuntimeUpdateState::load(paths);
+    let check_llama = force || state.llama_due(now);
+    let check_mlx = mlx::is_supported_platform() && (force || state.mlx_due(now));
+
+    let mut outcome = RuntimeUpdateOutcome::default();
+    if !check_llama && !check_mlx {
+        return outcome;
+    }
+    outcome.checked = true;
+
+    let mut any_error: Option<String> = None;
+
+    if check_llama {
+        match update_llama_cpp(paths).await {
+            Ok(updated) => {
+                state.llama_last_checked_secs = now;
+                state.last_checked_secs = now;
+                if let Some(tag) = updated {
+                    state.last_llama_tag = Some(tag.clone());
+                    state.last_updated_secs = Some(now);
+                    outcome.llama_updated = Some(tag);
+                }
+            }
+            Err(err) => {
+                let msg = format!("llama.cpp update check failed: {err:#}");
+                tracing::warn!("{msg}");
+                any_error = Some(msg.clone());
+                outcome.errors.push(msg);
+            }
+        }
+    }
+
+    if check_mlx {
+        match update_mlx_runtime(paths, mlx_in_use).await {
+            Ok(MlxUpdateStatus::Updated(ver)) => {
+                state.mlx_last_checked_secs = now;
+                state.last_checked_secs = now;
+                state.last_mlx_version = Some(ver.clone());
+                state.last_updated_secs = Some(now);
+                outcome.mlx_updated = Some(ver);
+            }
+            Ok(MlxUpdateStatus::UpToDate | MlxUpdateStatus::Skipped) => {
+                state.mlx_last_checked_secs = now;
+                state.last_checked_secs = now;
+            }
+            Ok(MlxUpdateStatus::DeferredInUse(_)) => {
+                // Leave mlx_last_checked_secs untouched so we upgrade once the MLX model unloads.
+                outcome.deferred_mlx_in_use = true;
+            }
+            Err(err) => {
+                let msg = format!("MLX update check failed: {err:#}");
+                tracing::warn!("{msg}");
+                any_error = Some(msg.clone());
+                outcome.errors.push(msg);
+            }
+        }
+    }
+
+    state.last_error = any_error;
+    if let Err(err) = state.save(paths) {
+        tracing::warn!("could not save runtime update state: {err:#}");
+    }
+
+    outcome
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn weekly_interval_gating_tracks_each_runtime() {
+        let mut state = RuntimeUpdateState::default();
+        let t0 = 1_700_000_000u64;
+        assert!(state.llama_due(t0));
+        state.llama_last_checked_secs = t0;
+        assert!(!state.llama_due(t0 + WEEKLY_INTERVAL_SECS - 1));
+        assert!(state.llama_due(t0 + WEEKLY_INTERVAL_SECS));
+
+        let root = std::env::temp_dir().join(format!("superviser-upd-state-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let paths = Paths::at(&root);
+        state.last_checked_secs = t0;
+        state.last_llama_tag = Some("b12870".into());
+        state.last_mlx_version = Some("0.30.4".into());
+        state.save(&paths).unwrap();
+        let loaded = RuntimeUpdateState::load(&paths);
+        assert_eq!(loaded, state);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn selects_highest_build_non_draft_macos_llama_release() {
+        let json = r#"[
+          {
+            "tag_name": "v1.1.0",
+            "draft": false,
+            "assets": [
+              {"name": "nightly-tag.txt", "browser_download_url": "https://example.invalid/nightly-tag.txt"}
+            ]
+          },
+          {
+            "tag_name": "b12900",
+            "draft": true,
+            "assets": [
+              {"name": "llama-b12900-bin-macos-arm64.tar.gz", "browser_download_url": "https://example.invalid/draft.tar.gz"}
+            ]
+          },
+          {
+            "tag_name": "b12868",
+            "draft": false,
+            "assets": [
+              {"name": "llama-b12868-bin-macos-arm64.tar.gz", "browser_download_url": "https://example.invalid/b12868.tar.gz", "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}
+            ]
+          },
+          {
+            "tag_name": "b12870",
+            "draft": false,
+            "assets": [
+              {"name": "llama-b12870-bin-macos-arm64.tar.gz", "browser_download_url": "https://example.invalid/b12870.tar.gz", "digest": "sha256:1851d7467a18c632bf720b7c99b2d32f181c51be6210e33e03ed6db8e8063660"},
+              {"name": "llama-b12870-bin-macos-x64.tar.gz", "browser_download_url": "https://example.invalid/b12870-x64.tar.gz"}
+            ]
+          }
+        ]"#;
+        let releases: Vec<GitHubRelease> = serde_json::from_str(json).unwrap();
+        let picked = select_latest_llama_release(&releases, "-bin-macos-arm64.tar.gz").unwrap();
+        assert_eq!(picked.tag, "b12870");
+        assert_eq!(picked.build, 12870);
+        assert_eq!(
+            picked.sha256.as_deref(),
+            Some("1851d7467a18c632bf720b7c99b2d32f181c51be6210e33e03ed6db8e8063660")
+        );
+    }
+
+    #[test]
+    fn prunes_old_llama_versions_keeping_active_and_one_previous() {
+        let root = std::env::temp_dir().join(format!("superviser-llama-prune-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        for tag in ["b12500", "b12631", "b12868", "b12870"] {
+            std::fs::create_dir_all(root.join(tag)).unwrap();
+        }
+        prune_old_llama_versions(&root, "b12870");
+        assert!(root.join("b12870").is_dir());
+        assert!(root.join("b12868").is_dir());
+        assert!(!root.join("b12631").exists());
+        assert!(!root.join("b12500").exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}

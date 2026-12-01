@@ -21,8 +21,10 @@ impl ChatWindow {
         self.diff_report = None;
         self.refresh_skills();
         self.refresh_post_edit_check();
+        self.refresh_project_memory();
         self.refresh_workspace_files(cx);
         self.show_chat(None, window, cx);
+        self.refresh_sidebar_search(cx);
         self.refresh_sessions(cx);
         self.refresh_git(true, cx);
     }
@@ -45,6 +47,7 @@ impl ChatWindow {
             self.diff_report = None;
             self.refresh_skills();
             self.refresh_post_edit_check();
+            self.refresh_project_memory();
             self.refresh_workspace_files(cx);
             self.refresh_git(true, cx);
         }
@@ -277,6 +280,8 @@ impl ChatWindow {
         self.compacting = false;
         self.copied_block = None;
         self.usage = None;
+        self.last_turn_metrics = None;
+        self.session_metrics = TurnMetrics::default();
         self.busy = false;
         self.working_since = None;
         self.working_phase = WorkingPhase::ReadingPrompt;
@@ -292,6 +297,10 @@ impl ChatWindow {
         self.inspected_subagent = None;
         self.subagent_full_view = false;
         self.subagent_followup_error = None;
+        self.patch_previews.clear();
+        self.patch_busy.clear();
+        self.patch_notice.clear();
+        self.expanded_patch_preview.clear();
         self.rewind_menu_msg = None;
         self.queued_followups.clear();
         self.queue_paused = false;
@@ -355,6 +364,7 @@ impl ChatWindow {
                 Option<Instant>,
                 Option<Chat>,
                 Vec<superviser_backend::agent::PendingToolApproval>,
+                superviser_backend::ReconcileReport,
             );
             let res: Result<LoadResult, String> = match engine {
                 ChatEngine::OpenCode | ChatEngine::Antigravity => async {
@@ -372,17 +382,24 @@ impl ChatWindow {
                             .await
                             .map_err(|e| format!("{e:#}"))?;
                     }
-                    Ok((eng.busy_since(&sid), None, Vec::new()))
+                    Ok((
+                        eng.busy_since(&sid),
+                        None,
+                        Vec::new(),
+                        superviser_backend::ReconcileReport::default(),
+                    ))
                 }
                 .await,
-                ChatEngine::Builtin => match Chat::load_in(&app.paths.data, &pid, &sid) {
-                    Ok(chat) => {
-                        let busy_since = app.chats.busy_since(&chat.id);
-                        let approvals = app.chats.pending_approvals(&chat.id);
-                        Ok((busy_since, Some(chat), approvals))
+                ChatEngine::Builtin => {
+                    match superviser_backend::agent::load_and_reconcile_chat(&app, &pid, &sid) {
+                        Ok((chat, reconcile)) => {
+                            let busy_since = app.chats.busy_since(&chat.id);
+                            let approvals = app.chats.pending_approvals(&chat.id);
+                            Ok((busy_since, Some(chat), approvals, reconcile))
+                        }
+                        Err(e) => Err(format!("{e:#}")),
                     }
-                    Err(e) => Err(format!("{e:#}")),
-                },
+                }
             };
             let _ = tx.send(res);
         });
@@ -397,7 +414,7 @@ impl ChatWindow {
                     return;
                 }
                 match result {
-                    Ok((busy_since, maybe_chat, backend_approvals)) => {
+                    Ok((busy_since, maybe_chat, backend_approvals, reconcile)) => {
                         if this.engine == ChatEngine::Antigravity {
                             this.antigravity_auth_needed = false;
                         }
@@ -439,6 +456,30 @@ impl ChatWindow {
                         }
                         if let Some(chat) = maybe_chat {
                             this.replay_builtin_chat(&chat);
+                        }
+                        if !reconcile.is_empty() {
+                            let mut parts = Vec::new();
+                            if reconcile.repaired_calls > 0 {
+                                parts.push(format!(
+                                    "{} incomplete tool call{}",
+                                    reconcile.repaired_calls,
+                                    if reconcile.repaired_calls == 1 { "" } else { "s" }
+                                ));
+                            }
+                            if reconcile.orphaned_subagents > 0 {
+                                parts.push(format!(
+                                    "{} orphaned sub-agent{}",
+                                    reconcile.orphaned_subagents,
+                                    if reconcile.orphaned_subagents == 1 { "" } else { "s" }
+                                ));
+                            }
+                            this.blocks.push(ChatBlock::StatusNote {
+                                text: format!(
+                                    "Recovered interrupted session ({} reconciled for safe resume).",
+                                    parts.join(", ")
+                                ),
+                                is_error: false,
+                            });
                         }
                         this.reapply_pending_approvals(&sid_for_ui);
                         this.jump_to_bottom();
@@ -759,7 +800,8 @@ impl ChatWindow {
             self.show_slash_menu = false;
             match local_cmd {
                 LocalSlashCommand::Plan => self.toggle_plan_mode(cx),
-                LocalSlashCommand::Check => self.toggle_post_edit_check(cx),
+                LocalSlashCommand::Check(mode) => self.handle_check_command(mode, cx),
+                LocalSlashCommand::Memory { arg } => self.handle_memory_command(&arg, window, cx),
                 LocalSlashCommand::Compact => self.compact_current_chat(window, cx),
                 LocalSlashCommand::Fork => self.fork_at(usize::MAX, window, cx),
                 LocalSlashCommand::NewSkill { name_hint, goal_hint } => {
@@ -768,6 +810,7 @@ impl ChatWindow {
                 LocalSlashCommand::Skills { open_always } => {
                     self.refresh_skills();
                     self.show_skills_panel = !self.show_skills_panel || open_always;
+                    self.show_memory_panel = false;
                     self.skill_editor = None;
                     cx.notify();
                 }
@@ -809,7 +852,7 @@ impl ChatWindow {
             let Some(skill) = matched else {
                 self.blocks.push(ChatBlock::StatusNote {
                     text: format!(
-                        "Unknown command `/{cmd_raw}`. Try `/plan`, `/check`, `/compact`, `/fork`, `/skills`, or `/new-skill`."
+                        "Unknown command `/{cmd_raw}`. Try `/plan`, `/check`, `/memory`, `/compact`, `/fork`, `/skills`, or `/new-skill`."
                     ),
                     is_error: false,
                 });
@@ -1460,6 +1503,7 @@ impl ChatWindow {
         self.sessions_error = None;
         self.pending_send = None;
         self.show_chat(None, window, cx);
+        self.refresh_sidebar_search(cx);
         self.refresh_sessions(cx);
         if next == ChatEngine::Antigravity {
             self.probe_antigravity_auth(cx);
@@ -1606,41 +1650,45 @@ impl ChatWindow {
         else {
             self.cached_post_edit_configured = None;
             self.cached_post_edit_detected = None;
+            self.cached_post_edit_is_lsp = false;
             return;
         };
         let main = proj.main();
         self.cached_post_edit_configured =
             superviser_backend::agent::configured_post_edit_check(main);
         self.cached_post_edit_detected = superviser_backend::agent::detected_post_edit_check(main);
+        self.cached_post_edit_is_lsp =
+            superviser_backend::agent::configured_post_edit_check_is_lsp(main);
     }
 
-    /// Returns `(is_enabled, command_preview)` for batched post-edit verification on the active project.
+    /// Returns `(is_enabled, mode_or_command_preview)` for batched post-edit verification on the
+    /// active project (`"lsp"` for lightweight stdio LSP diagnostics, or a shell command string).
     pub(super) fn post_edit_check_state(&self) -> (bool, Option<String>) {
-        let configured = self.cached_post_edit_configured.clone();
+        let configured = if self.cached_post_edit_is_lsp {
+            Some("lsp".to_string())
+        } else {
+            self.cached_post_edit_configured.clone()
+        };
         let detected = self.cached_post_edit_detected.clone();
-        match self.post_edit_check_override {
-            Some(true) => {
+        match self.post_edit_check_override.as_deref() {
+            Some("off") => (false, configured.or(detected).or_else(|| Some("lsp".into()))),
+            Some("lsp") => (true, Some("lsp".to_string())),
+            Some("auto") => {
                 let cmd = configured.or(detected);
                 (cmd.is_some(), cmd)
             }
-            Some(false) => (false, configured.or(detected)),
-            None => (configured.is_some(), configured.or(detected)),
+            Some(custom) => (true, Some(custom.to_string())),
+            None => (
+                configured.is_some(),
+                configured.or(detected).or_else(|| Some("lsp".into())),
+            ),
         }
     }
 
     pub(super) fn current_turn_options(&self) -> TurnOptions {
-        let post_edit_check = match self.post_edit_check_override {
-            Some(true) => Some(
-                self.post_edit_check_state()
-                    .1
-                    .unwrap_or_else(|| "auto".into()),
-            ),
-            Some(false) => Some("off".into()),
-            None => None,
-        };
         TurnOptions {
             plan_mode: self.plan_mode,
-            post_edit_check,
+            post_edit_check: self.post_edit_check_override.clone(),
         }
     }
 
@@ -1651,16 +1699,64 @@ impl ChatWindow {
 
     pub(super) fn toggle_post_edit_check(&mut self, cx: &mut Context<Self>) {
         let (currently_on, preview) = self.post_edit_check_state();
-        if !currently_on && preview.is_none() {
+        if currently_on {
+            self.post_edit_check_override = Some("off".into());
+        } else if let Some(cmd) = preview {
+            self.post_edit_check_override = Some(cmd);
+        } else {
             self.blocks.push(ChatBlock::StatusNote {
-                text: "No post-edit checker auto-detected for this project. Configure `post_edit_check` in `.entropy/config.toml`.".into(),
+                text: "No post-edit checker auto-detected for this project. Use `/check lsp` or configure `post_edit_check` in `.entropy/config.toml`.".into(),
                 is_error: false,
             });
             self.scroll_if_following();
-            cx.notify();
-            return;
         }
-        self.post_edit_check_override = Some(!currently_on);
+        cx.notify();
+    }
+
+    pub(super) fn handle_check_command(&mut self, mode: Option<String>, cx: &mut Context<Self>) {
+        let Some(raw) = mode else {
+            self.toggle_post_edit_check(cx);
+            return;
+        };
+        let lower = raw.trim().to_ascii_lowercase();
+        match lower.as_str() {
+            "off" | "none" | "disable" => {
+                self.post_edit_check_override = Some("off".into());
+                self.blocks.push(ChatBlock::StatusNote {
+                    text: "Post-edit check disabled for this project.".into(),
+                    is_error: false,
+                });
+            }
+            "lsp" => {
+                self.post_edit_check_override = Some("lsp".into());
+                self.blocks.push(ChatBlock::StatusNote {
+                    text: "Post-edit check set to LSP diagnostics (lazily starts matching language servers and enables warm outlines & `lsp` navigation).".into(),
+                    is_error: false,
+                });
+            }
+            "auto" => {
+                if let Some(cmd) = self.cached_post_edit_detected.clone() {
+                    self.post_edit_check_override = Some(cmd.clone());
+                    self.blocks.push(ChatBlock::StatusNote {
+                        text: format!("Post-edit check set to `{cmd}`."),
+                        is_error: false,
+                    });
+                } else {
+                    self.blocks.push(ChatBlock::StatusNote {
+                        text: "No shell checker auto-detected; try `/check lsp` or set `post_edit_check` in `.entropy/config.toml`.".into(),
+                        is_error: false,
+                    });
+                }
+            }
+            _ => {
+                self.post_edit_check_override = Some(raw.trim().to_string());
+                self.blocks.push(ChatBlock::StatusNote {
+                    text: format!("Post-edit check set to `{}`.", raw.trim()),
+                    is_error: false,
+                });
+            }
+        }
+        self.scroll_if_following();
         cx.notify();
     }
 }
@@ -1668,7 +1764,8 @@ impl ChatWindow {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum LocalSlashCommand {
     Plan,
-    Check,
+    Check(Option<String>),
+    Memory { arg: String },
     Compact,
     Fork,
     NewSkill { name_hint: String, goal_hint: String },
@@ -1684,7 +1781,12 @@ pub(super) fn parse_local_slash_command(text: &str) -> Option<LocalSlashCommand>
     let cmd = cmd_raw.to_ascii_lowercase();
     match cmd.as_str() {
         "plan" | "readonly" => Some(LocalSlashCommand::Plan),
-        "check" | "verify" => Some(LocalSlashCommand::Check),
+        "check" | "verify" => Some(LocalSlashCommand::Check(
+            (!rest.is_empty()).then(|| rest.to_string()),
+        )),
+        "memory" | "remember" => Some(LocalSlashCommand::Memory {
+            arg: rest.to_string(),
+        }),
         "compact" | "summarize" => Some(LocalSlashCommand::Compact),
         "fork" | "branch" => Some(LocalSlashCommand::Fork),
         "new-skill" | "create-skill" | "skill-create" => {
@@ -1711,8 +1813,22 @@ mod tests {
     fn parses_all_local_slash_commands_and_ignores_skills_or_plain_text() {
         assert_eq!(parse_local_slash_command("/plan"), Some(LocalSlashCommand::Plan));
         assert_eq!(parse_local_slash_command("/READONLY"), Some(LocalSlashCommand::Plan));
-        assert_eq!(parse_local_slash_command("/check"), Some(LocalSlashCommand::Check));
-        assert_eq!(parse_local_slash_command("/verify"), Some(LocalSlashCommand::Check));
+        assert_eq!(parse_local_slash_command("/check"), Some(LocalSlashCommand::Check(None)));
+        assert_eq!(
+            parse_local_slash_command("/check lsp"),
+            Some(LocalSlashCommand::Check(Some("lsp".into())))
+        );
+        assert_eq!(parse_local_slash_command("/verify"), Some(LocalSlashCommand::Check(None)));
+        assert_eq!(
+            parse_local_slash_command("/memory"),
+            Some(LocalSlashCommand::Memory { arg: String::new() })
+        );
+        assert_eq!(
+            parse_local_slash_command("/memory always run cargo fmt"),
+            Some(LocalSlashCommand::Memory {
+                arg: "always run cargo fmt".into(),
+            })
+        );
         assert_eq!(parse_local_slash_command("/compact"), Some(LocalSlashCommand::Compact));
         assert_eq!(parse_local_slash_command("/summarize"), Some(LocalSlashCommand::Compact));
         assert_eq!(parse_local_slash_command("/fork"), Some(LocalSlashCommand::Fork));

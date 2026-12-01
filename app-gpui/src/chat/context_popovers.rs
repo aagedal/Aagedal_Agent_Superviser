@@ -249,10 +249,17 @@ impl ChatWindow {
         } else {
             None
         };
+        let last_metrics = self.last_turn_metrics.clone();
+        let session_metrics = self.session_metrics.clone();
         let approx = if bd.estimated { "~" } else { "" };
+        let metrics_tip_suffix = last_metrics
+            .as_ref()
+            .and_then(format_turn_metrics_pill)
+            .map(|s| format!(" · Last turn: {s}"))
+            .unwrap_or_default();
         let tooltip: SharedString = match cache_hit_pct {
             Some(hit) => format!(
-                "Context: {approx}{} / {} tokens ({:.0}%) · KV cache: {:.0}% hit — click for breakdown",
+                "Context: {approx}{} / {} tokens ({:.0}%) · KV cache: {:.0}% hit{metrics_tip_suffix} — click for breakdown",
                 format_tokens(bd.used),
                 format_tokens(bd.size),
                 pct,
@@ -260,7 +267,7 @@ impl ChatWindow {
             )
             .into(),
             None => format!(
-                "Context: {approx}{} / {} tokens ({:.0}%) — click for breakdown",
+                "Context: {approx}{} / {} tokens ({:.0}%){metrics_tip_suffix} — click for breakdown",
                 format_tokens(bd.used),
                 format_tokens(bd.size),
                 pct
@@ -348,6 +355,7 @@ impl ChatWindow {
                         this.show_context_popover = open;
                         if open {
                             this.show_model_popover = false;
+                            this.show_spec_popover = false;
                         } else {
                             this.show_kv_cache_explainer = false;
                             this.show_tokens_explainer = false;
@@ -610,7 +618,115 @@ impl ChatWindow {
                                             p,
                                         ))
                                     }),
-                            ),
+                            )
+                            .when_some(last_metrics.clone(), |col, m| {
+                                let tps_badge = m
+                                    .tokens_per_sec()
+                                    .map(|t| format!("{t:.1} tok/s"))
+                                    .unwrap_or_else(|| format_duration_ms(m.elapsed_ms));
+                                let mut detail_parts = vec![
+                                    format!("Total {}", format_duration_ms(m.elapsed_ms)),
+                                    format!("LLM {}", format_duration_ms(m.llm_ms)),
+                                ];
+                                if m.tool_ms > 0 || m.tool_calls > 0 {
+                                    detail_parts
+                                        .push(format!("Tools {}", format_duration_ms(m.tool_ms)));
+                                }
+                                let mut counts_parts = vec![format!(
+                                    "{} step{}",
+                                    m.steps,
+                                    if m.steps == 1 { "" } else { "s" }
+                                )];
+                                if m.tool_calls > 0 {
+                                    counts_parts.push(format!(
+                                        "{} tool{}",
+                                        m.tool_calls,
+                                        if m.tool_calls == 1 { "" } else { "s" }
+                                    ));
+                                }
+                                if let Some(hit) = m.cache_hit_percent() {
+                                    counts_parts.push(format!("{hit}% cached"));
+                                }
+                                if let Some(cost) = m.estimated_cost_usd.filter(|c| *c > 0.0) {
+                                    counts_parts.push(entropy::format_usd(cost));
+                                }
+                                let session_line = if session_metrics.steps > m.steps {
+                                    let mut s_parts = vec![
+                                        format!("{} steps", session_metrics.steps),
+                                        format!("{} tools", session_metrics.tool_calls),
+                                        format!(
+                                            "{} total",
+                                            format_duration_ms(session_metrics.elapsed_ms)
+                                        ),
+                                    ];
+                                    if let Some(avg_tps) = session_metrics.tokens_per_sec() {
+                                        s_parts.push(format!("{avg_tps:.1} tok/s"));
+                                    }
+                                    if let Some(scost) =
+                                        session_metrics.estimated_cost_usd.filter(|c| *c > 0.0)
+                                    {
+                                        s_parts.push(entropy::format_usd(scost));
+                                    }
+                                    Some(format!("Session: {}", s_parts.join(" · ")))
+                                } else {
+                                    None
+                                };
+
+                                col.child(
+                                    v_flex()
+                                        .mt_1()
+                                        .p_2()
+                                        .gap_1()
+                                        .rounded(px(7.0))
+                                        .bg(p.chip.opacity(0.65))
+                                        .border_1()
+                                        .border_color(p.line)
+                                        .child(
+                                            h_flex()
+                                                .items_center()
+                                                .justify_between()
+                                                .gap_2()
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                        .text_color(p.text)
+                                                        .child("Last turn"),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .px_1p5()
+                                                        .py(px(1.0))
+                                                        .rounded(px(4.0))
+                                                        .bg(p.accent.opacity(0.16))
+                                                        .text_xs()
+                                                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                        .text_color(p.accent)
+                                                        .child(tps_badge),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(11.0))
+                                                .text_color(p.muted)
+                                                .child(detail_parts.join(" · ")),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(11.0))
+                                                .text_color(p.muted)
+                                                .child(counts_parts.join(" · ")),
+                                        )
+                                        .when_some(session_line, |card, sl| {
+                                            card.child(
+                                                div()
+                                                    .text_size(px(10.5))
+                                                    .text_color(p.muted.opacity(0.85))
+                                                    .child(sl),
+                                            )
+                                        }),
+                                )
+                            }),
                     )
                     .child(if chart_slices.is_empty() {
                         div()
@@ -798,6 +914,266 @@ impl ChatWindow {
             })
     }
 
+    pub(super) fn render_speculative_popover(
+        &self,
+        spec: String,
+        p: crate::theme::Palette,
+        is_dark: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let view = cx.entity().downgrade();
+        let view_for_open = view.clone();
+        let active_color: Hsla = rgb(if is_dark { 0x4ade80 } else { 0x16a34a }).into();
+        let tooltip: SharedString = format!(
+            "Speculative decoding active ({spec}) — click to learn how it works"
+        )
+        .into();
+
+        Popover::new("header-spec-popover")
+            .anchor(Anchor::TopRight)
+            .arrow(true)
+            .open(self.show_spec_popover)
+            .on_open_change(move |open, _window, cx| {
+                let open = *open;
+                if let Some(view) = view_for_open.upgrade() {
+                    view.update(cx, |this, cx| {
+                        this.show_spec_popover = open;
+                        if open {
+                            this.show_context_popover = false;
+                            this.show_model_popover = false;
+                        } else {
+                            this.show_spec_how_explainer = false;
+                        }
+                        cx.notify();
+                    });
+                }
+            })
+            .trigger(
+                Button::new("toolbar-spec-badge")
+                    .ghost()
+                    .xsmall()
+                    .icon(IconName::Zap)
+                    .tooltip(tooltip),
+            )
+            .content(move |_state, _window, cx| {
+                let pop_state = cx.entity().downgrade();
+                let view_for_how = view.clone();
+                let pop_for_how = pop_state.clone();
+                let show_how = view
+                    .upgrade()
+                    .map(|v| v.read(cx).show_spec_how_explainer)
+                    .unwrap_or(false);
+                let active_guides = crate::learn::active_speculative_concepts(&spec);
+                let has_neural_drafter = active_guides
+                    .iter()
+                    .any(|g| g.title != crate::learn::NGRAM_CONCEPT.title);
+
+                v_flex()
+                    .w(px(360.0))
+                    .gap_2p5()
+                    .child(
+                        v_flex()
+                            .gap_1()
+                            .child(
+                                h_flex()
+                                    .justify_between()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        h_flex()
+                                            .gap_1p5()
+                                            .items_center()
+                                            .child(
+                                                Icon::new(IconName::Zap)
+                                                    .size(px(14.0))
+                                                    .text_color(active_color),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_sm()
+                                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                    .child("Speculative Decoding"),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .px_1p5()
+                                            .py(px(1.0))
+                                            .rounded(px(4.0))
+                                            .bg(active_color.opacity(0.16))
+                                            .text_xs()
+                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                            .text_color(active_color)
+                                            .child(spec.clone()),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(p.muted)
+                                    .child("Drafts upcoming tokens cheaply and lets the main model verify them all at once — faster replies with identical output."),
+                            ),
+                    )
+                    .child(
+                        v_flex()
+                            .gap_2()
+                            .children(active_guides.into_iter().map(|guide| {
+                                v_flex()
+                                    .p_2p5()
+                                    .gap_1p5()
+                                    .rounded(px(7.0))
+                                    .bg(p.chip.opacity(0.65))
+                                    .border_1()
+                                    .border_color(p.line)
+                                    .child(
+                                        h_flex()
+                                            .justify_between()
+                                            .items_center()
+                                            .gap_2()
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                    .text_color(p.text)
+                                                    .child(guide.title),
+                                            )
+                                            .child(
+                                                h_flex()
+                                                    .gap_1()
+                                                    .items_center()
+                                                    .child(Tag::secondary().small().child(guide.badge))
+                                                    .child(
+                                                        div()
+                                                            .px_1p5()
+                                                            .py(px(1.0))
+                                                            .rounded(px(4.0))
+                                                            .bg(active_color.opacity(0.16))
+                                                            .text_size(px(10.0))
+                                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                            .text_color(active_color)
+                                                            .child("Active"),
+                                                    ),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(p.text)
+                                            .child(guide.summary),
+                                    )
+                                    .when(!guide.details.is_empty(), |card| {
+                                        card.child(
+                                            v_flex()
+                                                .gap_1()
+                                                .pl_2()
+                                                .border_l_2()
+                                                .border_color(p.line)
+                                                .children(guide.details.iter().map(|line| {
+                                                    div()
+                                                        .text_size(px(11.0))
+                                                        .text_color(p.muted)
+                                                        .child(*line)
+                                                })),
+                                        )
+                                    })
+                            }))
+                            .when(!has_neural_drafter, |col| {
+                                let mtp = &crate::learn::MTP_CONCEPT;
+                                col.child(
+                                    v_flex()
+                                        .p_2()
+                                        .gap_1()
+                                        .rounded(px(7.0))
+                                        .bg(p.bg)
+                                        .border_1()
+                                        .border_color(p.line)
+                                        .child(
+                                            h_flex()
+                                                .justify_between()
+                                                .items_center()
+                                                .gap_2()
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                        .text_color(p.muted)
+                                                        .child(mtp.title),
+                                                )
+                                                .child(
+                                                    Tag::secondary()
+                                                        .small()
+                                                        .child("Not on this model"),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(11.0))
+                                                .text_color(p.muted)
+                                                .child(mtp.summary),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(10.5))
+                                                .text_color(p.muted.opacity(0.85))
+                                                .child("Models with embedded MTP layers or a companion mtp-*.gguf / dspark file stack it automatically on top of n-gram."),
+                                        ),
+                                )
+                            }),
+                    )
+                    .child(
+                        v_flex()
+                            .pt_2()
+                            .gap_1p5()
+                            .border_t_1()
+                            .border_color(p.line)
+                            .child(
+                                h_flex()
+                                    .id("spec-how-learn")
+                                    .cursor_pointer()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .rounded(px(4.0))
+                                    .py(px(2.0))
+                                    .hover(|d| d.bg(p.chip))
+                                    .on_click(move |_, _, cx| {
+                                        if let Some(v) = view_for_how.upgrade() {
+                                            v.update(cx, |this, cx| {
+                                                this.show_spec_how_explainer =
+                                                    !this.show_spec_how_explainer;
+                                                cx.notify();
+                                            });
+                                        }
+                                        if let Some(pop) = pop_for_how.upgrade() {
+                                            pop.update(cx, |_, cx| cx.notify());
+                                        }
+                                    })
+                                    .child(
+                                        Icon::new(if show_how {
+                                            IconName::ChevronDown
+                                        } else {
+                                            IconName::ChevronRight
+                                        })
+                                        .size(px(12.0))
+                                        .text_color(p.muted),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                            .text_color(p.text)
+                                            .child("How does speculative decoding stay lossless?"),
+                                    ),
+                            )
+                            .when(show_how, |col| {
+                                col.child(crate::learn::render_concept_card(
+                                    &crate::learn::SPECULATIVE_DECODING_CONCEPT,
+                                    p,
+                                ))
+                            }),
+                    )
+            })
+    }
+
     pub(super) fn render_model_thinking_popover(
         &self,
         loaded: &[superviser_backend::LoadedModel],
@@ -807,6 +1183,7 @@ impl ChatWindow {
         struct ModelRow {
             id: String,
             name: String,
+            format: superviser_core::catalog::ModelFormat,
             meta: String,
             running: bool,
             loading: bool,
@@ -849,6 +1226,7 @@ impl ChatWindow {
                 Some(ModelRow {
                     id: m.id,
                     name: m.model.name,
+                    format: m.model.format,
                     meta,
                     running,
                     loading,
@@ -924,6 +1302,7 @@ impl ChatWindow {
                         this.show_model_popover = open;
                         if open {
                             this.show_context_popover = false;
+                            this.show_spec_popover = false;
                         }
                         cx.notify();
                     });
@@ -1256,16 +1635,27 @@ impl ChatWindow {
                                                     .flex_1()
                                                     .min_w_0()
                                                     .child(
-                                                        div()
-                                                            .text_xs()
-                                                            .font_weight(if row.selected {
-                                                                gpui_kit::FontWeight::SEMIBOLD
-                                                            } else {
-                                                                gpui_kit::FontWeight::MEDIUM
-                                                            })
-                                                            .text_color(p.text)
-                                                            .truncate()
-                                                            .child(row.name.clone()),
+                                                        h_flex()
+                                                            .gap_1p5()
+                                                            .items_center()
+                                                            .child(
+                                                                div()
+                                                                    .min_w_0()
+                                                                    .text_xs()
+                                                                    .font_weight(if row.selected {
+                                                                        gpui_kit::FontWeight::SEMIBOLD
+                                                                    } else {
+                                                                        gpui_kit::FontWeight::MEDIUM
+                                                                    })
+                                                                    .text_color(p.text)
+                                                                    .truncate()
+                                                                    .child(row.name.clone()),
+                                                            )
+                                                            .child(crate::learn::format_badge(
+                                                                ("pop-model-fmt", i),
+                                                                row.format,
+                                                                p,
+                                                            )),
                                                     )
                                                     .child(
                                                         div()

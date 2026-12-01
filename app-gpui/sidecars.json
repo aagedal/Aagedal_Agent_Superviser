@@ -1,17 +1,17 @@
 {
   "_comment": "Programs bundled with the app, pinned by SHA-256. scripts/fetch-llama-cpp.sh downloads the ones for the build target into binaries/ when missing, and scripts/bundle-gpui-macos.sh copies the folder with its dylibs into Contents/Resources/llama.cpp/. llama.cpp is MIT; see NOTICE.md.",
   "llama-server": {
-    "version": "b12631",
+    "version": "b12870",
     "folder": "llama.cpp",
     "aarch64-apple-darwin": {
-      "url": "https://github.com/ggml-org/llama.cpp/releases/download/b12631/llama-b12631-bin-macos-arm64.tar.gz",
-      "sha256": "8de65a20e743b27405f05e6f89c636b879fd040fdd2c9abd4730fc0632ca49a5",
-      "member": "llama-b12631/llama-server"
+      "url": "https://github.com/ggml-org/llama.cpp/releases/download/b12870/llama-b12870-bin-macos-arm64.tar.gz",
+      "sha256": "1851d7467a18c632bf720b7c99b2d32f181c51be6210e33e03ed6db8e8063660",
+      "member": "llama-b12870/llama-server"
     },
     "x86_64-apple-darwin": {
-      "url": "https://github.com/ggml-org/llama.cpp/releases/download/b12631/llama-b12631-bin-macos-x64.tar.gz",
-      "sha256": "3c785878e79257be7ba52c08b1303871a5b64665866036824b15c11c7b008e26",
-      "member": "llama-b12631/llama-server"
+      "url": "https://github.com/ggml-org/llama.cpp/releases/download/b12870/llama-b12870-bin-macos-x64.tar.gz",
+      "sha256": "ab8b07000f395e02469dea9b842629492e839b943dd105bfe07ef49c03b2781e",
+      "member": "llama-b12870/llama-server"
     }
   }
 }

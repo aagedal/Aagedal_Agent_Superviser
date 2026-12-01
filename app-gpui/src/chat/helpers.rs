@@ -10,6 +10,19 @@ pub(super) fn content_text(content: &Value) -> String {
     }
 }
 
+/// Escapes inline Markdown punctuation so plain error/status text renders verbatim inside
+/// a selectable `TextView::markdown` (preserving underscores, JSON braces, angle brackets, etc.).
+pub(super) fn escape_markdown_literal(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 16);
+    for ch in text.chars() {
+        if matches!(ch, '\\' | '*' | '_' | '`' | '[' | ']' | '<' | '>' | '#' | '~') {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out
+}
+
 pub(super) fn split_guard_notes(text: &str) -> (String, Vec<String>) {
     let mut clean = Vec::new();
     let mut notes = Vec::new();
@@ -743,6 +756,41 @@ pub(super) fn work_group_live_hint(blocks: &[ChatBlock], subagents: &[SubagentRe
     }
 }
 
+pub(super) fn format_duration_ms(ms: u64) -> String {
+    if ms < 1_000 {
+        format!("{ms}ms")
+    } else if ms < 60_000 {
+        format!("{:.1}s", ms as f64 / 1_000.0)
+    } else {
+        let secs = ms / 1_000;
+        format!("{}m {}s", secs / 60, secs % 60)
+    }
+}
+
+pub(super) fn format_turn_metrics_pill(m: &TurnMetrics) -> Option<String> {
+    if m.steps == 0 && m.elapsed_ms == 0 {
+        return None;
+    }
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(tps) = m.tokens_per_sec() {
+        parts.push(format!("{tps:.1} tok/s"));
+    }
+    if m.elapsed_ms > 0 {
+        parts.push(format_duration_ms(m.elapsed_ms));
+    }
+    if m.tool_calls > 0 {
+        parts.push(format!(
+            "{} tool{}",
+            m.tool_calls,
+            if m.tool_calls == 1 { "" } else { "s" }
+        ));
+    }
+    if let Some(cost) = m.estimated_cost_usd.filter(|c| *c > 0.0) {
+        parts.push(entropy::format_usd(cost));
+    }
+    (!parts.is_empty()).then(|| parts.join(" · "))
+}
+
 #[cfg(test)]
 mod work_group_tests {
     use super::*;
@@ -879,6 +927,29 @@ mod work_group_tests {
         assert_eq!(format_elapsed(45), "45s");
         assert_eq!(format_elapsed(125), "2m 5s");
         assert_eq!(format_working_compact(3_660), "1h 1m");
+        assert_eq!(format_duration_ms(420), "420ms");
+        assert_eq!(format_duration_ms(3_450), "3.5s");
+        assert_eq!(format_duration_ms(75_000), "1m 15s");
+
+        let empty_metrics = TurnMetrics::default();
+        assert_eq!(format_turn_metrics_pill(&empty_metrics), None);
+        let rich_metrics = TurnMetrics {
+            steps: 3,
+            tool_calls: 2,
+            elapsed_ms: 2_500,
+            llm_ms: 2_000,
+            tool_ms: 500,
+            prompt_tokens: 4_000,
+            completion_tokens: 100,
+            cached_tokens: 3_000,
+            cache_write_tokens: 0,
+            estimated_cost_usd: Some(0.012),
+        };
+        let pill = format_turn_metrics_pill(&rich_metrics).unwrap();
+        assert!(pill.contains("50.0 tok/s"), "{pill}");
+        assert!(pill.contains("2.5s"), "{pill}");
+        assert!(pill.contains("2 tools"), "{pill}");
+        assert!(pill.contains('$'), "{pill}");
 
         assert_eq!(project_monogram("Agent Superviser"), "AS");
         assert_eq!(project_monogram("entropy"), "EN");

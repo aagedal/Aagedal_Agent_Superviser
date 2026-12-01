@@ -400,6 +400,7 @@ pub(super) enum SlashMenuItem {
     Skill(Skill),
     Plan,
     Check,
+    Memory,
     Compact,
     Fork,
     NewSkill,

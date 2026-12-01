@@ -2056,6 +2056,15 @@ impl ChatWindow {
                 } else {
                     None
                 };
+                let status_idx = self
+                    .blocks
+                    .iter()
+                    .position(|b| std::ptr::eq(b, block))
+                    .unwrap_or(0);
+                let status_copy_id = 900_000 + status_idx;
+                let copied_status = self.copied_block == Some(status_copy_id);
+                let copy_text = text.clone();
+                let escaped_md = escape_markdown_literal(text);
                 h_flex()
                     .w_full()
                     .flex_shrink_0()
@@ -2072,21 +2081,68 @@ impl ChatWindow {
                     })
                     .text_color(if *is_error { p.bad } else { p.muted })
                     .text_xs()
-                    .child(div().flex_1().min_w_0().child(text.clone()))
-                    .when_some(last_user_prompt, |row, prompt| {
-                        row.child(
-                            Button::new("retry-last-turn")
-                                .xsmall()
-                                .ghost()
-                                .label("Retry")
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.composer.update(cx, |s, cx| {
-                                        s.set_value(prompt.clone(), window, cx);
-                                    });
-                                    this.send_current(window, cx);
-                                })),
-                        )
-                    })
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(
+                                TextView::markdown(("status-note", status_idx), escaped_md)
+                                    .selectable(true),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .flex_shrink_0()
+                            .gap_1()
+                            .items_center()
+                            .when(*is_error, |row| {
+                                row.child(
+                                    Button::new(("copy-status-note", status_idx))
+                                        .xsmall()
+                                        .ghost()
+                                        .icon(if copied_status {
+                                            IconName::Check
+                                        } else {
+                                            IconName::Copy
+                                        })
+                                        .label(if copied_status { "Copied" } else { "Copy" })
+                                        .tooltip("Copy error message")
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            cx.write_to_clipboard(ClipboardItem::new_string(
+                                                copy_text.clone(),
+                                            ));
+                                            this.copied_block = Some(status_copy_id);
+                                            cx.notify();
+                                            cx.spawn(async move |this, cx| {
+                                                cx.background_executor()
+                                                    .timer(Duration::from_secs(2))
+                                                    .await;
+                                                let _ = this.update(cx, |this, cx| {
+                                                    if this.copied_block == Some(status_copy_id) {
+                                                        this.copied_block = None;
+                                                        cx.notify();
+                                                    }
+                                                });
+                                            })
+                                            .detach();
+                                        })),
+                                )
+                            })
+                            .when_some(last_user_prompt, |row, prompt| {
+                                row.child(
+                                    Button::new("retry-last-turn")
+                                        .xsmall()
+                                        .ghost()
+                                        .label("Retry")
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.composer.update(cx, |s, cx| {
+                                                s.set_value(prompt.clone(), window, cx);
+                                            });
+                                            this.send_current(window, cx);
+                                        })),
+                                )
+                            }),
+                    )
             }
         }
     }
@@ -2172,6 +2228,14 @@ impl ChatWindow {
                 if active_subagent_count == 1 { "" } else { "s" }
             ));
         }
+
+        let search_hit = if !self.sidebar_search.read(cx).value().trim().is_empty() {
+            self.sidebar_search_hits
+                .get(&(s.project_id.clone(), s.id.clone()))
+                .cloned()
+        } else {
+            None
+        };
 
         let card = v_flex()
             .id(("session-row", idx))
@@ -2340,6 +2404,35 @@ impl ChatWindow {
                     })
                     .child(s.title.clone()),
             )
+            // Optional full-text search excerpt when matched via ChatStore::search
+            .when_some(search_hit, |card, hit| {
+                let role_lbl = match hit.role.as_str() {
+                    "user" => "You",
+                    "assistant" => "Assistant",
+                    "tool" => "Tool",
+                    "summary" => "Summary",
+                    _ => "Match",
+                };
+                let count_suffix = if hit.match_count > 1 {
+                    format!(" ({})", hit.match_count)
+                } else {
+                    String::new()
+                };
+                card.child(
+                    div()
+                        .w_full()
+                        .px_1p5()
+                        .py(px(2.0))
+                        .rounded(px(4.0))
+                        .bg(p.accent.opacity(0.09))
+                        .text_size(px(11.0))
+                        .line_height(px(14.0))
+                        .max_h(px(32.0))
+                        .overflow_hidden()
+                        .text_color(p.muted)
+                        .child(format!("{role_lbl}{count_suffix}: {}", hit.snippet)),
+                )
+            })
             // Row 3: Isolation icon + model metadata + Archive / Delete actions
             .child(
                 h_flex()

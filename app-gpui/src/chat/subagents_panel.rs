@@ -11,10 +11,126 @@ impl ChatWindow {
         {
             return;
         }
+        let should_load_patch = rec.patch_path.is_some()
+            && !self.patch_previews.contains_key(&rec.id);
+        let rec_for_patch = should_load_patch.then(|| rec.clone());
         if let Some(existing) = self.subagents.iter_mut().find(|s| s.id == rec.id) {
             *existing = rec;
         } else {
             self.subagents.push(rec);
+        }
+        if let Some(r) = rec_for_patch {
+            self.load_subagent_patch_preview(&r, cx);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn load_subagent_patch_preview(&mut self, rec: &SubagentRecord, cx: &mut Context<Self>) {
+        let Some(raw_path) = rec.patch_path.as_deref().filter(|s| !s.trim().is_empty()) else {
+            return;
+        };
+        let sub_id = rec.id.clone();
+        let path = PathBuf::from(raw_path);
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.backend.tokio.spawn(async move {
+            let res = tokio::task::spawn_blocking(move || {
+                superviser_backend::agent::preview_worktree_patch(&path)
+            })
+            .await
+            .unwrap_or_else(|e| Err(anyhow::anyhow!("{e}")))
+            .map_err(|e| format!("{e:#}"));
+            let _ = tx.send(res);
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(res) = rx.await else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                this.patch_previews.insert(sub_id, res);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn ensure_inspected_patch_loaded(&mut self, cx: &mut Context<Self>) {
+        let Some(id) = self.inspected_subagent.clone() else {
+            return;
+        };
+        if self.patch_previews.contains_key(&id) {
+            return;
+        }
+        if let Some(rec) = self.subagents.iter().find(|s| s.id == id).cloned()
+            && rec.patch_path.is_some()
+        {
+            self.load_subagent_patch_preview(&rec, cx);
+        }
+    }
+
+    pub(super) fn apply_subagent_patch(&mut self, subagent_id: String, cx: &mut Context<Self>) {
+        if self.patch_busy.contains(&subagent_id) {
+            return;
+        }
+        let Some(pid) = self.selected_project.clone() else {
+            return;
+        };
+        self.patch_busy.insert(subagent_id.clone());
+        self.patch_notice.remove(&subagent_id);
+        cx.notify();
+
+        let app = self.backend.app.clone();
+        let sid_task = subagent_id.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.backend.tokio.spawn(async move {
+            let res = superviser_backend::agent::apply_worktree_patch(&app, &pid, &sid_task)
+                .await
+                .map_err(|e| format!("{e:#}"));
+            let _ = tx.send(res);
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(res) = rx.await else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                this.patch_busy.remove(&subagent_id);
+                match res {
+                    Ok(summary) => {
+                        this.patch_notice
+                            .insert(subagent_id.clone(), (summary.clone(), false));
+                        this.blocks.push(ChatBlock::StatusNote {
+                            text: summary,
+                            is_error: false,
+                        });
+                        this.refresh_git(false, cx);
+                        if this.show_diff_drawer {
+                            this.refresh_diff_drawer(cx);
+                        }
+                    }
+                    Err(err) => {
+                        this.patch_notice.insert(subagent_id, (err, true));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn discard_subagent_patch(&mut self, subagent_id: String, cx: &mut Context<Self>) {
+        if self.patch_busy.contains(&subagent_id) {
+            return;
+        }
+        match superviser_backend::agent::discard_worktree_patch(&self.backend.app, &subagent_id) {
+            Ok(()) => {
+                self.patch_previews.remove(&subagent_id);
+                self.expanded_patch_preview.remove(&subagent_id);
+                self.patch_notice
+                    .insert(subagent_id, ("Worktree patch discarded.".into(), false));
+            }
+            Err(e) => {
+                self.patch_notice
+                    .insert(subagent_id, (format!("{e:#}"), true));
+            }
         }
         cx.notify();
     }
@@ -27,6 +143,7 @@ impl ChatWindow {
             self.inspected_subagent = Some(id);
             self.show_diff_drawer = false;
             self.subagent_followup_error = None;
+            self.ensure_inspected_patch_loaded(cx);
         }
         cx.notify();
     }
@@ -49,6 +166,7 @@ impl ChatWindow {
             self.inspected_subagent = Some(id);
             self.show_diff_drawer = false;
             self.subagent_followup_error = None;
+            self.ensure_inspected_patch_loaded(cx);
             cx.notify();
         }
     }
@@ -69,6 +187,7 @@ impl ChatWindow {
         self.inspected_subagent = Some(self.subagents[next_idx].id.clone());
         self.show_diff_drawer = false;
         self.subagent_followup_error = None;
+        self.ensure_inspected_patch_loaded(cx);
         cx.notify();
     }
 
@@ -252,6 +371,19 @@ impl ChatWindow {
                             .text_color(p.muted)
                             .child(format!("{elapsed}{steps_label}")),
                     )
+                    .when(rec.patch_path.is_some() && rec.patch_status.is_none(), |pill| {
+                        pill.child(
+                            div()
+                                .px_1p5()
+                                .py(px(0.5))
+                                .rounded(px(4.0))
+                                .bg(p.accent.opacity(0.18))
+                                .text_size(px(10.0))
+                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                .text_color(p.accent)
+                                .child("Patch"),
+                        )
+                    })
             }))
     }
 
@@ -467,6 +599,17 @@ impl ChatWindow {
                                     .text_xs()
                                     .text_color(color)
                                     .child(format!("{} · {elapsed}", rec.state.label())),
+                            )
+                            .when_some(
+                                rec.mode
+                                    .as_deref()
+                                    .filter(|m| !m.is_empty() && *m != "read_only")
+                                    .map(|m| match m {
+                                        "worktree" => "Worktree".to_string(),
+                                        "verify" => "Verify".to_string(),
+                                        other => other.to_string(),
+                                    }),
+                                |row, mode_lbl| row.child(Tag::secondary().small().child(mode_lbl)),
                             )
                             .when_some(rec.model.clone(), |row, m| {
                                 row.child(Tag::secondary().small().child(m))
@@ -721,6 +864,271 @@ impl ChatWindow {
                                         .text_xs()
                                         .text_color(p.bad)
                                         .child(err),
+                                )
+                            })
+                            .when_some(rec.patch_path.clone(), |col, _| {
+                                let sid_apply = rec.id.clone();
+                                let sid_discard = rec.id.clone();
+                                let sid_toggle = rec.id.clone();
+                                let status = rec.patch_status.as_deref();
+                                let is_busy = self.patch_busy.contains(&rec.id);
+                                let preview_open = self.expanded_patch_preview.contains(&rec.id);
+                                let preview = self.patch_previews.get(&rec.id).cloned();
+                                let notice = self.patch_notice.get(&rec.id).cloned();
+
+                                col.child(
+                                    v_flex()
+                                        .p_2p5()
+                                        .gap_2()
+                                        .rounded(px(7.0))
+                                        .bg(p.panel)
+                                        .border_1()
+                                        .border_color(match status {
+                                            Some("applied") => p.good.opacity(0.6),
+                                            Some("discarded") => p.line,
+                                            _ => p.accent.opacity(0.6),
+                                        })
+                                        .child(
+                                            h_flex()
+                                                .items_center()
+                                                .justify_between()
+                                                .gap_2()
+                                                .child(
+                                                    h_flex()
+                                                        .items_center()
+                                                        .gap_1p5()
+                                                        .child(
+                                                            div()
+                                                                .text_xs()
+                                                                .font_weight(
+                                                                    gpui_kit::FontWeight::SEMIBOLD,
+                                                                )
+                                                                .child("Worktree Patch"),
+                                                        )
+                                                        .when_some(
+                                                            preview.as_ref().and_then(|r| r.as_ref().ok()),
+                                                            |row, report| {
+                                                                row.child(
+                                                                    div()
+                                                                        .text_xs()
+                                                                        .text_color(p.muted)
+                                                                        .child(format!(
+                                                                            "{} file{}",
+                                                                            report.files.len(),
+                                                                            if report.files.len() == 1 {
+                                                                                ""
+                                                                            } else {
+                                                                                "s"
+                                                                            }
+                                                                        )),
+                                                                )
+                                                                .child(
+                                                                    div()
+                                                                        .text_xs()
+                                                                        .text_color(p.good)
+                                                                        .child(format!(
+                                                                            "+{}",
+                                                                            report.total_added
+                                                                        )),
+                                                                )
+                                                                .child(
+                                                                    div()
+                                                                        .text_xs()
+                                                                        .text_color(p.bad)
+                                                                        .child(format!(
+                                                                            "-{}",
+                                                                            report.total_removed
+                                                                        )),
+                                                                )
+                                                            },
+                                                        ),
+                                                )
+                                                .child(match status {
+                                                    Some("applied") => div()
+                                                        .px_1p5()
+                                                        .py(px(1.0))
+                                                        .rounded(px(4.0))
+                                                        .bg(p.good.opacity(0.16))
+                                                        .text_xs()
+                                                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                        .text_color(p.good)
+                                                        .child("✓ Applied")
+                                                        .into_any_element(),
+                                                    Some("discarded") => Tag::secondary()
+                                                        .small()
+                                                        .child("Discarded")
+                                                        .into_any_element(),
+                                                    _ => h_flex()
+                                                        .gap_1()
+                                                        .items_center()
+                                                        .child(
+                                                            Button::new("subagent-patch-preview")
+                                                                .xsmall()
+                                                                .ghost()
+                                                                .label(if preview_open {
+                                                                    "Hide diff"
+                                                                } else {
+                                                                    "Diff"
+                                                                })
+                                                                .on_click(cx.listener(
+                                                                    move |this, _, _, cx| {
+                                                                        if !this
+                                                                            .expanded_patch_preview
+                                                                            .remove(&sid_toggle)
+                                                                        {
+                                                                            this.expanded_patch_preview
+                                                                                .insert(
+                                                                                    sid_toggle.clone(),
+                                                                                );
+                                                                            this.ensure_inspected_patch_loaded(cx);
+                                                                        }
+                                                                        cx.notify();
+                                                                    },
+                                                                )),
+                                                        )
+                                                        .child(
+                                                            Button::new("subagent-patch-apply")
+                                                                .xsmall()
+                                                                .primary()
+                                                                .disabled(is_busy)
+                                                                .label(if is_busy {
+                                                                    "Applying…"
+                                                                } else {
+                                                                    "Apply patch"
+                                                                })
+                                                                .tooltip("Run `git apply --check` preflight and apply this worktree patch to the project")
+                                                                .on_click(cx.listener(
+                                                                    move |this, _, _, cx| {
+                                                                        this.apply_subagent_patch(
+                                                                            sid_apply.clone(),
+                                                                            cx,
+                                                                        );
+                                                                    },
+                                                                )),
+                                                        )
+                                                        .child(
+                                                            Button::new("subagent-patch-discard")
+                                                                .xsmall()
+                                                                .ghost()
+                                                                .disabled(is_busy)
+                                                                .label("Discard")
+                                                                .tooltip("Remove the saved worktree patch without modifying your workspace")
+                                                                .on_click(cx.listener(
+                                                                    move |this, _, _, cx| {
+                                                                        this.discard_subagent_patch(
+                                                                            sid_discard.clone(),
+                                                                            cx,
+                                                                        );
+                                                                    },
+                                                                )),
+                                                        )
+                                                        .into_any_element(),
+                                                }),
+                                        )
+                                        .when_some(notice, |card, (msg, is_err)| {
+                                            card.child(
+                                                div()
+                                                    .px_2()
+                                                    .py_1()
+                                                    .rounded(px(5.0))
+                                                    .bg(if is_err {
+                                                        p.bad.opacity(0.14)
+                                                    } else {
+                                                        p.good.opacity(0.14)
+                                                    })
+                                                    .text_xs()
+                                                    .text_color(if is_err { p.bad } else { p.text })
+                                                    .child(msg),
+                                            )
+                                        })
+                                        .when(preview_open, |card| match preview {
+                                            Some(Ok(report)) if !report.files.is_empty() => {
+                                                let mut diff_rows: Vec<(Hsla, Hsla, String)> =
+                                                    Vec::new();
+                                                for file in &report.files {
+                                                    diff_rows.push((
+                                                        p.chip,
+                                                        p.text,
+                                                        format!(
+                                                            "{} (+{} / -{})",
+                                                            file.path, file.added, file.removed
+                                                        ),
+                                                    ));
+                                                    for line in file.patch.lines().take(180) {
+                                                        if line.starts_with("diff --git")
+                                                            || line.starts_with("index ")
+                                                        {
+                                                            continue;
+                                                        }
+                                                        let (bg, fg) = if line.starts_with('+')
+                                                            && !line.starts_with("+++")
+                                                        {
+                                                            (p.good.opacity(0.14), p.good)
+                                                        } else if line.starts_with('-')
+                                                            && !line.starts_with("---")
+                                                        {
+                                                            (p.bad.opacity(0.14), p.bad)
+                                                        } else if line.starts_with("@@") {
+                                                            (p.accent.opacity(0.10), p.accent)
+                                                        } else {
+                                                            (p.bg, p.muted)
+                                                        };
+                                                        diff_rows.push((bg, fg, line.to_string()));
+                                                        if diff_rows.len() >= 260 {
+                                                            break;
+                                                        }
+                                                    }
+                                                    if diff_rows.len() >= 260 {
+                                                        break;
+                                                    }
+                                                }
+                                                card.child(
+                                                    div()
+                                                        .id("subagent-patch-diff-scroll")
+                                                        .max_h(px(260.0))
+                                                        .overflow_y_scroll()
+                                                        .rounded(px(5.0))
+                                                        .border_1()
+                                                        .border_color(p.line)
+                                                        .bg(p.bg)
+                                                        .child(
+                                                            v_flex().w_full().children(
+                                                                diff_rows.into_iter().map(
+                                                                    |(bg, fg, line)| {
+                                                                        div()
+                                                                            .w_full()
+                                                                            .px_2()
+                                                                            .py(px(0.5))
+                                                                            .bg(bg)
+                                                                            .text_size(px(11.0))
+                                                                            .font_family("Menlo")
+                                                                            .text_color(fg)
+                                                                            .child(line)
+                                                                    },
+                                                                ),
+                                                            ),
+                                                        ),
+                                                )
+                                            }
+                                            Some(Ok(_)) => card.child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(p.muted)
+                                                    .child("Patch file is empty."),
+                                            ),
+                                            Some(Err(err)) => card.child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(p.muted)
+                                                    .child(err),
+                                            ),
+                                            None => card.child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(p.muted)
+                                                    .child("Loading patch preview…"),
+                                            ),
+                                        }),
                                 )
                             })
                             .when_some(output_body, |col, text| {

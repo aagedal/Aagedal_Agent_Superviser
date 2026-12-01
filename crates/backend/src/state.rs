@@ -17,8 +17,9 @@ use superviser_core::installed::{self, InstalledModel, Source};
 use superviser_core::mlx::{self, MlxRuntimeStatus, MlxServer, MlxServerConfig};
 use superviser_core::paths::{PROTECTED_NAMES, Paths};
 use superviser_core::project::{Project, ProjectJudge};
-use superviser_core::runtime::{self, DEFAULT_SPEC_DRAFT_N_MAX, LlamaServer, ModelServer, ServerConfig, Speculative};
+use superviser_core::runtime::{self, DEFAULT_SPEC_DRAFT_N_MAX, LlamaRuntimeInfo, LlamaServer, ModelServer, ServerConfig, Speculative};
 use superviser_core::sandbox::{self, Isolation, Network};
+use superviser_core::updates::{self, RuntimeUpdateOutcome, RuntimeUpdateState};
 use superviser_core::{opencode, secrets};
 use superviser_guard::journal::Journal;
 use superviser_guard::selfprotect::SelfProtection;
@@ -203,6 +204,10 @@ pub struct Settings {
     /// Preferred code editor app name (from `files::EDITORS`) for opening highlighted chat files.
     #[serde(default)]
     pub default_editor: Option<String>,
+    /// Automatically check for and install weekly background updates to `llama.cpp` and the
+    /// Apple Silicon MLX runtime without interrupting running models.
+    #[serde(default = "default_true")]
+    pub auto_update_runtimes: bool,
     /// Before projects: internet access for every folder, the folders opened, and how each
     /// was isolated. Read once to make projects of them, never written.
     #[serde(skip_serializing)]
@@ -232,6 +237,7 @@ impl Default for Settings {
             include_image_paths: true,
             model_reasoning: HashMap::new(),
             default_editor: None,
+            auto_update_runtimes: true,
             sandbox_network: Network::default(),
             recent_projects: Vec::new(),
             project_isolation: HashMap::new(),
@@ -471,6 +477,42 @@ impl App {
         mlx::runtime_status(&self.paths)
     }
 
+    /// Active `llama-server` binary, build tag, and source (env override, auto-updated, bundled, or PATH).
+    pub fn llama_runtime_info(&self) -> Option<LlamaRuntimeInfo> {
+        runtime::resolve_llama_server(Some(&self.paths))
+    }
+
+    /// Persisted weekly runtime auto-update timestamps and versions.
+    pub fn runtime_update_state(&self) -> RuntimeUpdateState {
+        RuntimeUpdateState::load(&self.paths)
+    }
+
+    /// Enables or disables automatic weekly background updates for `llama.cpp` and MLX.
+    pub fn set_auto_update_runtimes(&self, enabled: bool) -> anyhow::Result<()> {
+        self.settings.lock().unwrap().auto_update_runtimes = enabled;
+        self.save_settings()
+    }
+
+    /// Whether any Apple Silicon MLX model server is currently loaded or starting.
+    pub fn has_running_mlx_server(&self) -> bool {
+        self.models
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|m| m.format.is_mlx() && !matches!(m.state, LoadState::Failed { .. }))
+    }
+
+    /// Checks for and installs newer `llama.cpp` and Apple Silicon MLX (`mlx-lm`) runtimes.
+    /// When `force` is `false`, skips runtimes already checked within the last 7 days.
+    pub async fn check_runtime_updates(&self, force: bool) -> RuntimeUpdateOutcome {
+        let mlx_in_use = self.has_running_mlx_server();
+        let outcome = updates::check_and_update_runtimes(&self.paths, force, mlx_in_use).await;
+        if outcome.updated_any() {
+            self.bus.emit(AppEvent::Discovery);
+        }
+        outcome
+    }
+
     /// Installs `mlx-lm` into the app's isolated virtual environment and notifies listeners.
     pub async fn install_mlx_runtime(&self) -> anyhow::Result<MlxRuntimeStatus> {
         mlx::install_managed_runtime(&self.paths).await?;
@@ -692,7 +734,7 @@ impl App {
     }
 
     async fn start_judge(&self, model: &InstalledModel) -> anyhow::Result<LlamaServer> {
-        let binary = runtime::find_llama_server().context("llama-server was not found")?;
+        let binary = runtime::find_llama_server_in(&self.paths).context("llama-server was not found")?;
         let log_file = self.paths.logs().join("judge-server.log");
         let config = ServerConfig {
             binary,
@@ -975,6 +1017,24 @@ impl App {
 
         let app = self.clone();
         let task_id = id.clone();
+        // Proactively warm up the isolated MLX runtime in the background while an MLX model
+        // downloads so it is already ready when the user opens a chat or loads the model.
+        if model.format.is_mlx()
+            && mlx::is_supported_platform()
+            && mlx::find_mlx_runtime(&app.paths).is_none()
+        {
+            let warmup_app = self.clone();
+            tokio::spawn(async move {
+                match mlx::install_managed_runtime(&warmup_app.paths).await {
+                    Ok(_) => {
+                        warmup_app.bus.emit(AppEvent::Discovery);
+                    }
+                    Err(e) => {
+                        tracing::debug!("background MLX runtime setup deferred until load: {e:#}");
+                    }
+                }
+            });
+        }
         tokio::spawn(async move {
             let _awake = Awake::hold();
             let mut last = Instant::now();
@@ -1373,7 +1433,8 @@ impl App {
         }
     }
 
-    /// Spawns the background health-watchdog and idle auto-unload loop on the current Tokio runtime.
+    /// Spawns the background health-watchdog, idle auto-unload loop, and weekly runtime
+    /// auto-updater (`llama.cpp` + Apple Silicon MLX) on the current Tokio runtime.
     pub fn start_supervisor(self: &Arc<Self>) -> tokio::task::JoinHandle<()> {
         let app = Arc::downgrade(self);
         tokio::spawn(async move {
@@ -1381,12 +1442,49 @@ impl App {
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             // Skip immediate first tick at startup.
             interval.tick().await;
+            // Delay the first runtime update check slightly so startup stays snappy.
+            let next_update_at = Arc::new(Mutex::new(Instant::now() + Duration::from_secs(20)));
+            let update_running = Arc::new(AtomicBool::new(false));
             loop {
                 interval.tick().await;
                 let Some(app) = app.upgrade() else {
                     break;
                 };
                 app.check_health_and_idle().await;
+
+                let due_now = {
+                    let next = *next_update_at.lock().unwrap();
+                    Instant::now() >= next
+                };
+                if due_now
+                    && app.settings.lock().unwrap().auto_update_runtimes
+                    && !update_running.swap(true, Ordering::AcqRel)
+                {
+                    let app_bg = Arc::clone(&app);
+                    let next_bg = Arc::clone(&next_update_at);
+                    let running_bg = Arc::clone(&update_running);
+                    tokio::spawn(async move {
+                        let now = updates::now_unix_secs();
+                        let state = RuntimeUpdateState::load(&app_bg.paths);
+                        let backoff = if state.any_due(now) {
+                            let outcome = app_bg.check_runtime_updates(false).await;
+                            if !outcome.errors.is_empty() {
+                                // Offline or transient error: retry in 6 hours.
+                                Duration::from_secs(6 * 60 * 60)
+                            } else if outcome.deferred_mlx_in_use {
+                                // MLX model is currently loaded: check again once idle.
+                                Duration::from_secs(5 * 60)
+                            } else {
+                                // Check cheap timestamp gate hourly in case the app stays open for a week.
+                                Duration::from_secs(60 * 60)
+                            }
+                        } else {
+                            Duration::from_secs(60 * 60)
+                        };
+                        *next_bg.lock().unwrap() = Instant::now() + backoff;
+                        running_bg.store(false, Ordering::Release);
+                    });
+                }
             }
         })
     }
@@ -1459,24 +1557,21 @@ impl App {
         let entry = model.entry_path().context("model has no entry path")?;
         let llama_binary = if !is_mlx {
             Some(
-                runtime::find_llama_server()
+                runtime::find_llama_server_in(&self.paths)
                     .context("llama-server was not found (install llama.cpp, or set SUPERVISER_LLAMA_SERVER)")?,
             )
         } else {
             None
         };
-        let mlx_runtime = if is_mlx {
+        let existing_mlx_runtime = if is_mlx {
             if !mlx::is_supported_platform() {
                 bail!("MLX models require a Mac with Apple Silicon.");
             }
-            Some(
-                mlx::find_mlx_runtime(&self.paths).context(
-                    "MLX runtime is not installed yet — click Install MLX runtime in Settings → Models, or set SUPERVISER_MLX_SERVER",
-                )?,
-            )
+            mlx::find_mlx_runtime(&self.paths)
         } else {
             None
         };
+        let needs_mlx_setup = is_mlx && existing_mlx_runtime.is_none();
         secrets::upstream_api_key(&self.paths)?;
         let load_id = self.next_load_id.fetch_add(1, Ordering::Relaxed);
         let file_key = Self::model_file_key(id);
@@ -1492,7 +1587,7 @@ impl App {
             .and_then(|p| std::fs::metadata(p).ok())
             .map_or(0, |m| m.len());
         let initial_kv = if matches!(
-            mlx_runtime.as_ref().map(|r| r.kind),
+            existing_mlx_runtime.as_ref().map(|r| r.kind),
             Some(mlx::MlxBackendKind::VllmMlx)
         ) {
             // `vllm-mlx` does not accept `--kv-bits 8`, so size memory for a 16-bit KV cache.
@@ -1563,8 +1658,17 @@ impl App {
             };
             models.retain(|m| m.id != id);
             let state = LoadState::Loading {
-                progress: Some(0.03),
-                stage: Some(if is_mlx { "Starting MLX server…" } else { "Starting llama-server…" }.into()),
+                progress: Some(if needs_mlx_setup { 0.04 } else { 0.03 }),
+                stage: Some(
+                    if needs_mlx_setup {
+                        "Setting up MLX runtime (first time only)…"
+                    } else if is_mlx {
+                        "Starting MLX server…"
+                    } else {
+                        "Starting llama-server…"
+                    }
+                    .into(),
+                ),
             };
             models.insert(
                 0,
@@ -1624,7 +1728,38 @@ impl App {
             }
         };
         let started: anyhow::Result<ModelServer> = async {
-            if let Some(mlx_rt) = mlx_runtime {
+            if is_mlx {
+                let (mlx_rt, auto_installed) = match existing_mlx_runtime {
+                    Some(rt) => (rt, false),
+                    None => {
+                        let rt = mlx::install_managed_runtime_with_progress(&self.paths, |frac, stage| {
+                            if let Some(m) = self
+                                .models
+                                .lock()
+                                .unwrap()
+                                .iter_mut()
+                                .find(|m| m.id == id && m.load_id == load_id)
+                            {
+                                m.state = LoadState::Loading {
+                                    progress: Some(frac),
+                                    stage: Some(stage.to_string()),
+                                };
+                            }
+                            self.bus.emit(AppEvent::LoadProgress {
+                                model: id.to_string(),
+                                name: model.model.name.clone(),
+                                progress: frac,
+                                stage: stage.to_string(),
+                            });
+                        })
+                        .await?;
+                        self.bus.emit(AppEvent::Discovery);
+                        (rt, true)
+                    }
+                };
+                if !still_active() {
+                    bail!("{} was unloaded while it loaded", model.model.name);
+                }
                 let mut config = MlxServerConfig {
                     runtime: mlx_rt,
                     model_dir: entry.clone(),
@@ -1647,6 +1782,11 @@ impl App {
                     }
                     match server
                         .wait_ready_with_progress(LOAD_TIMEOUT, |p| {
+                            let fraction = if auto_installed {
+                                (0.38 + p.fraction * 0.61).min(0.99)
+                            } else {
+                                p.fraction
+                            };
                             if let Some(m) = self
                                 .models
                                 .lock()
@@ -1655,14 +1795,14 @@ impl App {
                                 .find(|m| m.id == id && m.load_id == load_id)
                             {
                                 m.state = LoadState::Loading {
-                                    progress: Some(p.fraction),
+                                    progress: Some(fraction),
                                     stage: Some(p.stage.clone()),
                                 };
                             }
                             self.bus.emit(AppEvent::LoadProgress {
                                 model: id.to_string(),
                                 name: model.model.name.clone(),
-                                progress: p.fraction,
+                                progress: fraction,
                                 stage: p.stage,
                             });
                         })

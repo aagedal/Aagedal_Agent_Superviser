@@ -1,0 +1,163 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Builds a self-contained, relocatable Apple Silicon MLX runtime into `app-gpui/binaries/mlx/`
+# containing:
+#   - `python/`  standalone relocatable CPython 3.12 + `mlx-lm` (installed via `uv`)
+#   - `uv`       standalone arm64 `uv` binary (used for fast offline-free weekly updates)
+#   - `VERSION`  installed `mlx-lm` version string (e.g. `0.30.4`)
+#
+# Reuses existing files if `app-gpui/binaries/.mlx.stamp` matches unless `--refresh` is passed.
+# Skips cleanly on non-Apple-Silicon targets (MLX requires Apple Silicon).
+#
+# Usage:
+#   ./scripts/fetch-mlx-runtime.sh
+#   ./scripts/fetch-mlx-runtime.sh --target aarch64-apple-darwin
+#   ./scripts/fetch-mlx-runtime.sh --refresh
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+TARGET=""
+REFRESH=0
+PYTHON_VERSION="3.12"
+UV_URL_ARM64="https://github.com/astral-sh/uv/releases/latest/download/uv-aarch64-apple-darwin.tar.gz"
+
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --target)
+      TARGET="${2:?missing value for --target}"
+      shift 2
+      ;;
+    --refresh)
+      REFRESH=1
+      shift
+      ;;
+    *)
+      echo "Unknown option: $1" >&2
+      exit 1
+      ;;
+  esac
+done
+
+if [ -z "$TARGET" ]; then
+  case "$(uname -s):$(uname -m)" in
+    Darwin:arm64) TARGET="aarch64-apple-darwin" ;;
+    Darwin:x86_64) TARGET="x86_64-apple-darwin" ;;
+    *)
+      echo "Unsupported host platform for macOS MLX bundle: $(uname -s)/$(uname -m)" >&2
+      exit 1
+      ;;
+  esac
+fi
+
+if [ "$TARGET" != "aarch64-apple-darwin" ]; then
+  echo "Skipping MLX runtime bundle for $TARGET (MLX requires Apple Silicon)."
+  exit 0
+fi
+
+if [ "$(uname -s):$(uname -m)" != "Darwin:arm64" ]; then
+  echo "Cannot build Apple Silicon MLX runtime on $(uname -s)/$(uname -m); run on an Apple Silicon Mac." >&2
+  exit 1
+fi
+
+BINARIES_DIR="$ROOT/app-gpui/binaries"
+DEST="$BINARIES_DIR/mlx"
+STAMP="$BINARIES_DIR/.mlx.stamp"
+mkdir -p "$BINARIES_DIR"
+
+if [ "$REFRESH" -eq 0 ] \
+  && [ -x "$DEST/python/bin/python3" ] \
+  && [ -x "$DEST/uv" ] \
+  && [ -f "$DEST/VERSION" ] \
+  && [ -f "$STAMP" ] \
+  && grep -q "^target=$TARGET$" "$STAMP"; then
+  CACHED_VER="$(tr -d '\r\n' < "$DEST/VERSION")"
+  echo "Using cached MLX runtime in $DEST (mlx-lm $CACHED_VER)"
+  exit 0
+fi
+
+TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/superviser-mlx-bundle.XXXXXX")"
+trap 'rm -rf "$TMP_DIR"' EXIT
+
+STAGE="$TMP_DIR/mlx"
+mkdir -p "$STAGE"
+
+# Fetch standalone arm64 uv so the bundled binary is always self-contained and arm64.
+echo "Downloading standalone uv ($UV_URL_ARM64)..."
+UV_ARCHIVE="$TMP_DIR/uv.tar.gz"
+curl --fail --location --silent --show-error --output "$UV_ARCHIVE" "$UV_URL_ARM64"
+mkdir -p "$TMP_DIR/uv-extract"
+tar -xzf "$UV_ARCHIVE" -C "$TMP_DIR/uv-extract"
+UV_EXTRACTED="$(find "$TMP_DIR/uv-extract" -maxdepth 2 -type f -name uv | head -n 1)"
+if [ -z "$UV_EXTRACTED" ] || [ ! -f "$UV_EXTRACTED" ]; then
+  echo "Downloaded uv archive did not contain a 'uv' binary." >&2
+  exit 1
+fi
+cp "$UV_EXTRACTED" "$STAGE/uv"
+chmod 755 "$STAGE/uv"
+
+# Install a standalone relocatable CPython build into a temporary root, then move it to $STAGE/python.
+echo "Installing standalone relocatable Python $PYTHON_VERSION via uv..."
+PY_INSTALL_ROOT="$TMP_DIR/py-install"
+mkdir -p "$PY_INSTALL_ROOT"
+UV_PYTHON_INSTALL_DIR="$PY_INSTALL_ROOT" "$STAGE/uv" python install "$PYTHON_VERSION" --managed-python --no-bin
+
+PY_DIR="$(find "$PY_INSTALL_ROOT" -mindepth 1 -maxdepth 1 -type d -name 'cpython-*' | head -n 1)"
+if [ -z "$PY_DIR" ] || [ ! -x "$PY_DIR/bin/python3" ]; then
+  echo "Standalone Python installation failed in $PY_INSTALL_ROOT" >&2
+  exit 1
+fi
+mv "$PY_DIR" "$STAGE/python"
+
+# Ensure bin/python3 and bin/python are relative symlinks inside python/bin (never absolute build paths).
+PY_VER_BIN="$(basename "$(readlink "$STAGE/python/bin/python3" 2>/dev/null || echo "python$PYTHON_VERSION")")"
+if [ -f "$STAGE/python/bin/$PY_VER_BIN" ]; then
+  ln -sf "$PY_VER_BIN" "$STAGE/python/bin/python3"
+  ln -sf "python3" "$STAGE/python/bin/python"
+fi
+
+# Install mlx-lm directly into the standalone Python tree (no pyvenv.cfg, zero build-machine paths).
+echo "Installing latest mlx-lm into standalone Python..."
+"$STAGE/uv" pip install --break-system-packages --python "$STAGE/python/bin/python3" --upgrade --no-compile mlx-lm
+
+# Verify relocatable import and record installed mlx-lm version.
+MLX_VERSION="$(PYTHONNOUSERSITE=1 "$STAGE/python/bin/python3" -c 'import importlib.metadata as m; print(m.version("mlx-lm"))')"
+if [ -z "$MLX_VERSION" ]; then
+  echo "Could not determine installed mlx-lm version." >&2
+  exit 1
+fi
+printf '%s\n' "$MLX_VERSION" > "$STAGE/VERSION"
+
+# Prune build-only files, caches, GUI toolkits, and static archives to keep the bundle lean
+# and cleanly signable/notarizable on macOS.
+echo "Trimming bundled Python tree for signing & size..."
+rm -rf \
+  "$STAGE/python/include" \
+  "$STAGE/python/share" \
+  "$STAGE/python/lib/tcl"* \
+  "$STAGE/python/lib/tk"* \
+  "$STAGE/python/lib/itcl"* \
+  "$STAGE/python/lib/tdbc"* \
+  "$STAGE/python/lib/thread"* \
+  "$STAGE/python/lib/python${PYTHON_VERSION}/test" \
+  "$STAGE/python/lib/python${PYTHON_VERSION}/idlelib" \
+  "$STAGE/python/lib/python${PYTHON_VERSION}/tkinter" \
+  "$STAGE/python/lib/python${PYTHON_VERSION}/turtledemo" \
+  "$STAGE/python/lib/python${PYTHON_VERSION}/ensurepip"
+find "$STAGE/python" -type d -name "__pycache__" -exec rm -rf {} + 2>/dev/null || true
+find "$STAGE/python" -type f \( -name "*.pyc" -o -name "*.pyo" -o -name "*.a" \) -delete 2>/dev/null || true
+# Remove generated console-script shims in python/bin/ whose shebangs hardcode the temp staging path;
+# Agent Superviser invokes `python/bin/python3 -m mlx_lm.server` directly.
+find "$STAGE/python/bin" -mindepth 1 -maxdepth 1 ! -name "python*" -delete 2>/dev/null || true
+
+# Smoke-test after trimming (with isolated site-packages) to ensure mlx_lm.server imports cleanly.
+PYTHONNOUSERSITE=1 "$STAGE/python/bin/python3" -c 'import mlx.core, mlx_lm.server; print("OK mlx", mlx.core.__version__)'
+
+rm -rf "$DEST"
+mv "$STAGE" "$DEST"
+cat > "$STAMP" <<EOF
+target=$TARGET
+python=$PYTHON_VERSION
+mlx_lm=$MLX_VERSION
+EOF
+
+echo "Bundled MLX runtime (mlx-lm $MLX_VERSION, Python $PYTHON_VERSION) into $DEST"

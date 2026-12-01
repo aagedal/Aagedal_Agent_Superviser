@@ -94,6 +94,15 @@ pub struct SubagentRecord {
     /// Approximate or reported tokens consumed by this sub-agent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tokens: Option<u64>,
+    /// Execution mode (`"read_only"`, `"verify"`, or `"worktree"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
+    /// Saved unified-diff patch path emitted by a completed `worktree` sub-agent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub patch_path: Option<String>,
+    /// Resolution state of `patch_path` (`"applied"` or `"discarded"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub patch_status: Option<String>,
     /// Follow-up Q&A turns conducted inside this sub-agent's own context.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub follow_ups: Vec<SubagentFollowUp>,
@@ -282,7 +291,7 @@ impl SubagentTracker {
             st.records.insert(id, record.clone());
         }
         self.persist_session(&project, &parent_session);
-        bus.emit(AppEvent::Subagent(record));
+        bus.emit(AppEvent::Subagent(Box::new(record)));
     }
 
     pub fn update_with(
@@ -298,7 +307,7 @@ impl SubagentTracker {
             rec.clone()
         };
         self.persist_session(&updated.project, &updated.parent_session);
-        bus.emit(AppEvent::Subagent(updated.clone()));
+        bus.emit(AppEvent::Subagent(Box::new(updated.clone())));
         Some(updated)
     }
 
@@ -316,7 +325,7 @@ impl SubagentTracker {
             mutate(rec);
             rec.clone()
         };
-        bus.emit(AppEvent::Subagent(updated.clone()));
+        bus.emit(AppEvent::Subagent(Box::new(updated.clone())));
         Some(updated)
     }
 
@@ -451,6 +460,9 @@ impl SubagentTracker {
             result: None,
             error: None,
             tokens: None,
+            mode: None,
+            patch_path: None,
+            patch_status: None,
             follow_ups: Vec::new(),
             cancellable: false,
         });
@@ -858,6 +870,9 @@ mod tests {
                     result: Some("Auth lives in src/auth.rs".into()),
                     error: None,
                     tokens: Some(420),
+                    mode: Some("read_only".into()),
+                    patch_path: None,
+                    patch_status: None,
                     follow_ups: Vec::new(),
                     cancellable: false,
                 },
@@ -881,6 +896,9 @@ mod tests {
                     result: None,
                     error: None,
                     tokens: None,
+                    mode: None,
+                    patch_path: None,
+                    patch_status: None,
                     follow_ups: Vec::new(),
                     cancellable: true,
                 },
@@ -942,6 +960,9 @@ mod tests {
                             result: None,
                             error: None,
                             tokens: None,
+                            mode: None,
+                            patch_path: None,
+                            patch_status: None,
                             follow_ups: Vec::new(),
                             cancellable: false,
                         },

@@ -429,8 +429,10 @@ pub struct MlxRuntime {
     pub program: PathBuf,
     /// Leading arguments placed before server flags (e.g. `["-m", "mlx_lm.server"]` or `["server"]`).
     pub prefix_args: Vec<String>,
-    /// Human-readable origin (`"managed venv"`, `"PATH"`, `"SUPERVISER_MLX_SERVER"`, `"bundled"`).
+    /// Human-readable origin (`"auto-updated"`, `"managed venv"`, `"bundled"`, `"system PATH"`, `"SUPERVISER_MLX_SERVER"`).
     pub source: String,
+    /// Detected `mlx-lm` version when known (e.g. `"0.30.4"`).
+    pub version: Option<String>,
 }
 
 /// Status of the MLX runtime reported to Settings.
@@ -441,6 +443,7 @@ pub enum MlxRuntimeStatus {
         backend: MlxBackendKind,
         label: String,
         source: String,
+        version: Option<String>,
     },
     NotInstalled {
         has_uv: bool,
@@ -477,11 +480,132 @@ fn venv_has_mlx_lm(venv: &Path) -> bool {
     false
 }
 
+/// Parses a dotted Python / SemVer string (e.g. `"0.30.4"`, `"v0.30.4.post1"`) into comparable
+/// numeric components.
+pub fn parse_version_parts(raw: &str) -> Option<Vec<u64>> {
+    let trimmed = raw.trim().trim_start_matches(['v', 'V']);
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut parts = Vec::new();
+    for seg in trimmed.split('.') {
+        let digits: String = seg.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if digits.is_empty() {
+            break;
+        }
+        parts.push(digits.parse::<u64>().ok()?);
+    }
+    if parts.is_empty() { None } else { Some(parts) }
+}
+
+/// Returns true if `candidate` is strictly newer than `current`.
+pub fn is_newer_version(candidate: &str, current: &str) -> bool {
+    let (Some(a), Some(b)) = (parse_version_parts(candidate), parse_version_parts(current)) else {
+        return false;
+    };
+    let len = a.len().max(b.len());
+    for i in 0..len {
+        let av = a.get(i).copied().unwrap_or(0);
+        let bv = b.get(i).copied().unwrap_or(0);
+        if av != bv {
+            return av > bv;
+        }
+    }
+    false
+}
+
+fn read_mlx_version_in_site_packages(py_root: &Path) -> Option<String> {
+    let lib = py_root.join("lib");
+    let entries = std::fs::read_dir(&lib).ok()?;
+    for entry in entries.flatten() {
+        let site = entry.path().join("site-packages");
+        let Ok(pkgs) = std::fs::read_dir(&site) else { continue };
+        for pkg in pkgs.flatten() {
+            let name = pkg.file_name();
+            let Some(name_str) = name.to_str() else { continue };
+            if let Some(rest) = name_str.strip_prefix("mlx_lm-").and_then(|s| s.strip_suffix(".dist-info"))
+                && !rest.is_empty()
+            {
+                return Some(rest.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// Reads the installed `mlx-lm` version from a `VERSION` marker file or `site-packages/*.dist-info`.
+pub fn read_mlx_lm_version(root: &Path) -> Option<String> {
+    if let Ok(raw) = std::fs::read_to_string(root.join("VERSION")) {
+        let v = raw.trim();
+        if !v.is_empty() {
+            return Some(v.to_string());
+        }
+    }
+    read_mlx_version_in_site_packages(root)
+        .or_else(|| read_mlx_version_in_site_packages(&root.join("python")))
+}
+
+fn write_version_marker(root: &Path) -> Option<String> {
+    let version = read_mlx_version_in_site_packages(root)?;
+    let _ = std::fs::write(root.join("VERSION"), format!("{version}\n"));
+    Some(version)
+}
+
+/// Locates the bundled MLX runtime inside the `.app` bundle (`Contents/Resources/mlx/`).
+pub fn bundled_mlx_runtime() -> Option<MlxRuntime> {
+    if let Some(mlx_dir) = crate::paths::bundled_folder(BUNDLED_FOLDER) {
+        let py_dir = mlx_dir.join("python");
+        let py_bin = py_dir.join("bin").join("python3");
+        if py_bin.is_file() && venv_has_mlx_lm(&py_dir) {
+            return Some(MlxRuntime {
+                kind: MlxBackendKind::MlxLm,
+                program: py_bin,
+                prefix_args: vec!["-m".into(), "mlx_lm.server".into()],
+                source: "bundled".into(),
+                version: read_mlx_lm_version(&mlx_dir),
+            });
+        }
+    }
+    if let Some(bundled) = crate::paths::bundled_in(BUNDLED_FOLDER, "mlx-server")
+        .or_else(|| crate::paths::bundled("mlx-server"))
+    {
+        let version = bundled.parent().and_then(read_mlx_lm_version);
+        return Some(MlxRuntime {
+            kind: MlxBackendKind::Custom,
+            program: bundled,
+            prefix_args: Vec::new(),
+            source: "bundled".into(),
+            version,
+        });
+    }
+    None
+}
+
+fn pick_newer_mlx(managed: Option<MlxRuntime>, bundled: Option<MlxRuntime>) -> Option<MlxRuntime> {
+    match (managed, bundled) {
+        (Some(mut m), Some(b)) => {
+            let prefer_managed = match (m.version.as_deref(), b.version.as_deref()) {
+                (Some(mv), Some(bv)) => is_newer_version(mv, bv),
+                (Some(_), None) => true,
+                _ => false,
+            };
+            if prefer_managed {
+                m.source = "auto-updated".into();
+                Some(m)
+            } else {
+                Some(b)
+            }
+        }
+        (Some(m), None) => Some(m),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    }
+}
+
 /// Finds the best available MLX server runtime:
 /// 1. `SUPERVISER_MLX_SERVER` env override
-/// 2. Bundled native sidecar (`binaries/mlx/mlx-server`)
-/// 3. App-managed isolated venv (`paths.mlx_venv()`)
-/// 4. System `PATH` (`vllm-mlx`, `mlx_lm.server`, `mlx_lm`)
+/// 2. The newer of the app-managed venv (`paths.mlx_venv()`) and the bundled MLX runtime (`Contents/Resources/mlx`)
+/// 3. System `PATH` (`vllm-mlx`, `mlx_lm.server`, `mlx_lm`)
 pub fn find_mlx_runtime(paths: &Paths) -> Option<MlxRuntime> {
     if let Some(override_path) = std::env::var_os(BINARY_ENV).filter(|v| !v.is_empty()) {
         let program = PathBuf::from(override_path);
@@ -491,45 +615,17 @@ pub fn find_mlx_runtime(paths: &Paths) -> Option<MlxRuntime> {
         } else {
             Vec::new()
         };
-        return Some(MlxRuntime { kind, program, prefix_args, source: BINARY_ENV.into() });
-    }
-
-    if let Some(bundled) = crate::paths::bundled_in(BUNDLED_FOLDER, "mlx-server")
-        .or_else(|| crate::paths::bundled("mlx-server"))
-    {
         return Some(MlxRuntime {
-            kind: MlxBackendKind::Custom,
-            program: bundled,
-            prefix_args: Vec::new(),
-            source: "bundled".into(),
+            kind,
+            program,
+            prefix_args,
+            source: BINARY_ENV.into(),
+            version: None,
         });
     }
 
-    let venv = paths.mlx_venv();
-    let venv_bin = venv.join("bin");
-    for (bin_name, kind, prefix) in [
-        ("vllm-mlx", MlxBackendKind::VllmMlx, Vec::new()),
-        ("mlx_lm.server", MlxBackendKind::MlxLm, Vec::new()),
-        ("mlx_lm", MlxBackendKind::MlxLm, vec!["server".to_string()]),
-    ] {
-        let candidate = venv_bin.join(bin_name);
-        if candidate.is_file() {
-            return Some(MlxRuntime {
-                kind,
-                program: candidate,
-                prefix_args: prefix,
-                source: "managed venv".into(),
-            });
-        }
-    }
-    let venv_python = venv_bin.join("python3");
-    if venv_python.is_file() && venv_has_mlx_lm(&venv) {
-        return Some(MlxRuntime {
-            kind: MlxBackendKind::MlxLm,
-            program: venv_python,
-            prefix_args: vec!["-m".into(), "mlx_lm.server".into()],
-            source: "managed venv".into(),
-        });
+    if let Some(rt) = pick_newer_mlx(find_managed_venv_runtime(paths), bundled_mlx_runtime()) {
+        return Some(rt);
     }
 
     for (bin_name, kind, prefix) in [
@@ -543,6 +639,7 @@ pub fn find_mlx_runtime(paths: &Paths) -> Option<MlxRuntime> {
                 program,
                 prefix_args: prefix,
                 source: "system PATH".into(),
+                version: None,
             });
         }
     }
@@ -550,9 +647,10 @@ pub fn find_mlx_runtime(paths: &Paths) -> Option<MlxRuntime> {
     None
 }
 
-fn find_managed_venv_runtime(paths: &Paths) -> Option<MlxRuntime> {
+pub fn find_managed_venv_runtime(paths: &Paths) -> Option<MlxRuntime> {
     let venv = paths.mlx_venv();
     let venv_bin = venv.join("bin");
+    let version = read_mlx_lm_version(&venv);
     for (bin_name, kind, prefix) in [
         ("vllm-mlx", MlxBackendKind::VllmMlx, Vec::new()),
         ("mlx_lm.server", MlxBackendKind::MlxLm, Vec::new()),
@@ -565,6 +663,7 @@ fn find_managed_venv_runtime(paths: &Paths) -> Option<MlxRuntime> {
                 program: candidate,
                 prefix_args: prefix,
                 source: "managed venv".into(),
+                version,
             });
         }
     }
@@ -575,9 +674,19 @@ fn find_managed_venv_runtime(paths: &Paths) -> Option<MlxRuntime> {
             program: venv_python,
             prefix_args: vec!["-m".into(), "mlx_lm.server".into()],
             source: "managed venv".into(),
+            version,
         });
     }
     None
+}
+
+pub fn find_uv(paths: &Paths) -> Option<PathBuf> {
+    crate::paths::find_program("uv")
+        .or_else(|| crate::paths::bundled_in(BUNDLED_FOLDER, "uv"))
+        .or_else(|| {
+            let managed = paths.managed_uv();
+            managed.is_file().then_some(managed)
+        })
 }
 
 pub fn runtime_status(paths: &Paths) -> MlxRuntimeStatus {
@@ -589,86 +698,355 @@ pub fn runtime_status(paths: &Paths) -> MlxRuntimeStatus {
             backend: rt.kind,
             label: rt.kind.label().to_string(),
             source: rt.source,
+            version: rt.version,
         };
     }
     MlxRuntimeStatus::NotInstalled {
-        has_uv: crate::paths::find_program("uv").is_some(),
+        has_uv: find_uv(paths).is_some(),
         has_python: crate::paths::find_program("python3").is_some(),
     }
 }
 
-/// Installs `mlx-lm` into an isolated app-managed virtual environment (`paths.mlx_venv()`),
-/// preferring `uv` when available and falling back to `python3 -m venv` + `pip`.
-pub async fn install_managed_runtime(paths: &Paths) -> anyhow::Result<MlxRuntime> {
-    if !is_supported_platform() {
-        bail!("MLX requires a Mac with Apple Silicon.");
+const UV_RELEASE_URL_ARM64: &str =
+    "https://github.com/astral-sh/uv/releases/latest/download/uv-aarch64-apple-darwin.tar.gz";
+
+fn find_extracted_uv(root: &Path) -> Option<PathBuf> {
+    let direct = root.join("uv");
+    if direct.is_file() {
+        return Some(direct);
     }
+    for entry in std::fs::read_dir(root).ok()?.flatten() {
+        let nested = entry.path().join("uv");
+        if nested.is_file() {
+            return Some(nested);
+        }
+    }
+    None
+}
+
+async fn ensure_uv(paths: &Paths) -> anyhow::Result<PathBuf> {
+    if let Some(existing) = find_uv(paths) {
+        return Ok(existing);
+    }
+    let target = paths.managed_uv();
+    if let Some(parent) = target.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::create_dir_all(&paths.cache)?;
+
+    let mut nonce = [0u8; 6];
+    let _ = getrandom::fill(&mut nonce);
+    let tmp_dir = paths.cache.join(format!("uv-bootstrap-{}", hex::encode(nonce)));
+    std::fs::create_dir_all(&tmp_dir)?;
+
+    let result: anyhow::Result<PathBuf> = async {
+        tracing::info!("bootstrapping standalone uv into {}", target.display());
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(120))
+            .user_agent("AgentSuperviser")
+            .build()
+            .context("creating HTTP client for uv download")?;
+        let resp = client
+            .get(UV_RELEASE_URL_ARM64)
+            .send()
+            .await
+            .context("downloading uv release archive")?
+            .error_for_status()
+            .context("uv release download returned error status")?;
+        let bytes = resp.bytes().await.context("reading uv release archive")?;
+        let archive = tmp_dir.join("uv.tar.gz");
+        std::fs::write(&archive, &bytes).context("writing uv archive")?;
+
+        let extract_dir = tmp_dir.join("extracted");
+        std::fs::create_dir_all(&extract_dir)?;
+        let tar = tokio::process::Command::new("/usr/bin/tar")
+            .args(["-xzf"])
+            .arg(&archive)
+            .arg("-C")
+            .arg(&extract_dir)
+            .kill_on_drop(true)
+            .output()
+            .await
+            .context("extracting uv archive")?;
+        if !tar.status.success() {
+            bail!(
+                "tar failed extracting uv: {}",
+                String::from_utf8_lossy(&tar.stderr).trim()
+            );
+        }
+
+        let extracted = find_extracted_uv(&extract_dir)
+            .context("downloaded uv archive did not contain a `uv` binary")?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&extracted, std::fs::Permissions::from_mode(0o755));
+        }
+
+        let staged = target.with_extension(format!("tmp-{}", hex::encode(nonce)));
+        std::fs::copy(&extracted, &staged).context("staging uv binary")?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o755));
+        }
+        std::fs::rename(&staged, &target).context("installing managed uv binary")?;
+        Ok(target)
+    }
+    .await;
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    result
+}
+
+async fn python_supports_mlx(python: &Path) -> bool {
+    let check = tokio::process::Command::new(python)
+        .args(["-c", "import sys; raise SystemExit(0 if sys.version_info >= (3, 10) else 1)"])
+        .kill_on_drop(true)
+        .output();
+    tokio::time::timeout(Duration::from_secs(5), check)
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .is_some_and(|out| out.status.success())
+}
+
+/// Installs `mlx-lm` into an isolated app-managed virtual environment (`paths.mlx_venv()`),
+/// using `uv` (bootstrapping a standalone `uv` binary automatically when not on `PATH` so no
+/// system Python or Homebrew is required) and falling back to Python >= 3.10 if needed.
+pub async fn install_managed_runtime(paths: &Paths) -> anyhow::Result<MlxRuntime> {
+    install_managed_runtime_with_progress(paths, |_, _| {}).await
+}
+
+fn install_lock() -> &'static tokio::sync::Mutex<()> {
     static INSTALL_LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
-    let _guard = INSTALL_LOCK.get_or_init(|| tokio::sync::Mutex::new(())).lock().await;
+    INSTALL_LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+}
+
+async fn install_venv_fresh<F>(paths: &Paths, on_progress: &mut F) -> anyhow::Result<()>
+where
+    F: FnMut(f32, &str),
+{
     let venv = paths.mlx_venv();
     if let Some(parent) = venv.parent() {
         std::fs::create_dir_all(parent)?;
     }
 
-    if let Some(uv) = crate::paths::find_program("uv") {
-        tracing::info!("installing mlx-lm into {} via uv", venv.display());
-        let create = tokio::process::Command::new(&uv)
-            .args(["venv", "--clear"])
-            .arg(&venv)
-            .output()
-            .await
-            .context("creating MLX virtual environment with uv")?;
-        if !create.status.success() {
-            bail!(
-                "uv venv failed: {}",
-                String::from_utf8_lossy(&create.stderr).trim()
-            );
+    let uv_result = match find_uv(paths) {
+        Some(uv) => Ok(uv),
+        None => {
+            on_progress(0.06, "Downloading uv for automatic MLX setup (first time only)…");
+            ensure_uv(paths).await
         }
-        let py = venv.join("bin").join("python");
-        let install = tokio::process::Command::new(&uv)
-            .args(["pip", "install", "--python"])
-            .arg(&py)
-            .arg("mlx-lm")
-            .output()
-            .await
-            .context("installing mlx-lm with uv")?;
-        if !install.status.success() {
-            bail!(
-                "uv pip install mlx-lm failed: {}",
-                String::from_utf8_lossy(&install.stderr).trim()
-            );
+    };
+
+    let install_res: anyhow::Result<()> = match uv_result {
+        Ok(uv) => {
+            tracing::info!("installing mlx-lm into {} via uv ({})", venv.display(), uv.display());
+            on_progress(0.14, "Preparing isolated Python environment for MLX…");
+            let create = tokio::process::Command::new(&uv)
+                .env("UV_PYTHON_DOWNLOADS", "automatic")
+                .args(["venv", "--python", ">=3.10", "--clear"])
+                .arg(&venv)
+                .kill_on_drop(true)
+                .output()
+                .await
+                .context("creating MLX virtual environment with uv")?;
+            if !create.status.success() {
+                bail!(
+                    "uv venv failed: {}",
+                    String::from_utf8_lossy(&create.stderr).trim()
+                );
+            }
+            let py = venv.join("bin").join("python");
+            on_progress(0.24, "Installing Apple MLX runtime (mlx-lm)…");
+            let mut child = tokio::process::Command::new(&uv)
+                .args(["pip", "install", "--python"])
+                .arg(&py)
+                .args(["--upgrade", "mlx-lm"])
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .kill_on_drop(true)
+                .spawn()
+                .context("installing mlx-lm with uv")?;
+            let stderr = child.stderr.take();
+            let mut stderr_tail = String::new();
+            let mut frac: f32 = 0.24;
+            if let Some(err_stream) = stderr {
+                use tokio::io::{AsyncBufReadExt, BufReader};
+                let mut lines = BufReader::new(err_stream).lines();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    let trimmed = line.trim();
+                    if !trimmed.is_empty() {
+                        if stderr_tail.len() > 4096 {
+                            stderr_tail.drain(..stderr_tail.len() - 2048);
+                        }
+                        stderr_tail.push_str(trimmed);
+                        stderr_tail.push('\n');
+                        let lower = trimmed.to_ascii_lowercase();
+                        if lower.starts_with("resolved ") {
+                            frac = frac.max(0.26);
+                            on_progress(frac, "Installing Apple MLX runtime — downloading packages…");
+                        } else if lower.starts_with("downloading ") || lower.starts_with("downloaded ") {
+                            frac = (frac + 0.008).min(0.34);
+                            let pkg = trimmed.split_whitespace().nth(1).unwrap_or("packages");
+                            on_progress(frac, &format!("Installing Apple MLX runtime — {pkg}…"));
+                        } else if lower.starts_with("prepared ") || lower.starts_with("installed ") {
+                            frac = frac.max(0.36);
+                            on_progress(frac, "Finalizing Apple MLX runtime…");
+                        }
+                    }
+                }
+            }
+            let status = child
+                .wait()
+                .await
+                .context("waiting for uv pip install mlx-lm")?;
+            if !status.success() {
+                bail!(
+                    "uv pip install mlx-lm failed: {}",
+                    stderr_tail.trim()
+                );
+            }
+            Ok(())
         }
-    } else if let Some(python) = crate::paths::find_program("python3") {
-        tracing::info!("installing mlx-lm into {} via python3 -m venv", venv.display());
-        let create = tokio::process::Command::new(&python)
-            .args(["-m", "venv", "--clear"])
-            .arg(&venv)
-            .output()
-            .await
-            .context("creating MLX virtual environment with python3")?;
-        if !create.status.success() {
-            bail!(
-                "python3 -m venv failed: {}",
-                String::from_utf8_lossy(&create.stderr).trim()
-            );
+        Err(uv_err) => {
+            tracing::warn!("automatic uv bootstrap unavailable ({uv_err:#}); trying python3 fallback");
+            let python = crate::paths::find_program("python3").with_context(|| {
+                format!(
+                    "automatic MLX setup could not download `uv` ({uv_err:#}) and no `python3` was found on PATH"
+                )
+            })?;
+            if !python_supports_mlx(&python).await {
+                bail!(
+                    "automatic MLX setup could not download `uv` ({uv_err:#}), and {} is older than Python 3.10 (required by mlx-lm)",
+                    python.display()
+                );
+            }
+            tracing::info!("installing mlx-lm into {} via python3 -m venv", venv.display());
+            on_progress(0.14, "Creating isolated Python environment for MLX…");
+            let create = tokio::process::Command::new(&python)
+                .args(["-m", "venv", "--clear"])
+                .arg(&venv)
+                .kill_on_drop(true)
+                .output()
+                .await
+                .context("creating MLX virtual environment with python3")?;
+            if !create.status.success() {
+                bail!(
+                    "python3 -m venv failed: {}",
+                    String::from_utf8_lossy(&create.stderr).trim()
+                );
+            }
+            let pip = venv.join("bin").join("pip");
+            on_progress(0.24, "Installing Apple MLX runtime (mlx-lm)…");
+            let install = tokio::process::Command::new(&pip)
+                .args(["install", "--upgrade", "mlx-lm"])
+                .kill_on_drop(true)
+                .output()
+                .await
+                .context("installing mlx-lm with pip")?;
+            if !install.status.success() {
+                bail!(
+                    "pip install mlx-lm failed: {}",
+                    String::from_utf8_lossy(&install.stderr).trim()
+                );
+            }
+            Ok(())
         }
-        let pip = venv.join("bin").join("pip");
-        let install = tokio::process::Command::new(&pip)
-            .args(["install", "--upgrade", "mlx-lm"])
-            .output()
-            .await
-            .context("installing mlx-lm with pip")?;
-        if !install.status.success() {
-            bail!(
-                "pip install mlx-lm failed: {}",
-                String::from_utf8_lossy(&install.stderr).trim()
-            );
-        }
-    } else {
-        bail!("Neither `uv` nor `python3` was found on PATH. Install `uv` (`brew install uv`) or Python 3 first.");
+    };
+
+    if let Err(err) = install_res {
+        let _ = std::fs::remove_dir_all(&venv);
+        return Err(err);
+    }
+    let _ = write_version_marker(&venv);
+    Ok(())
+}
+
+/// Same as [`install_managed_runtime`], reporting stage-by-stage progress fractions (`0.0..=0.4`)
+/// suitable for surfacing inside model-loading UI banners.
+pub async fn install_managed_runtime_with_progress<F>(
+    paths: &Paths,
+    mut on_progress: F,
+) -> anyhow::Result<MlxRuntime>
+where
+    F: FnMut(f32, &str),
+{
+    if !is_supported_platform() {
+        bail!("MLX requires a Mac with Apple Silicon.");
+    }
+    let _guard = install_lock().lock().await;
+
+    // Re-check inside the lock in case a concurrent download or load already finished setup.
+    if let Some(existing) = find_mlx_runtime(paths) {
+        on_progress(0.38, "MLX runtime ready — starting MLX server…");
+        return Ok(existing);
     }
 
-    find_managed_venv_runtime(paths).context("mlx-lm installed, but no mlx_lm.server executable was found in the venv")
+    install_venv_fresh(paths, &mut on_progress).await?;
+
+    on_progress(0.38, "MLX runtime ready — starting MLX server…");
+    find_managed_venv_runtime(paths)
+        .context("mlx-lm installed, but no mlx_lm.server executable was found in the venv")
+}
+
+/// Upgrades `mlx-lm` in the app-managed venv (`paths.mlx_venv()`), creating the venv if the app
+/// was previously running from the bundled MLX runtime. Caller should avoid running while an
+/// MLX model server is actively serving from `paths.mlx_venv()`.
+pub async fn upgrade_managed_runtime(paths: &Paths) -> anyhow::Result<MlxRuntime> {
+    if !is_supported_platform() {
+        bail!("MLX requires a Mac with Apple Silicon.");
+    }
+    let _guard = install_lock().lock().await;
+
+    let venv = paths.mlx_venv();
+    let py = venv.join("bin").join("python");
+    let upgraded_in_place = if py.is_file() {
+        let uv = match find_uv(paths) {
+            Some(uv) => Ok(uv),
+            None => ensure_uv(paths).await,
+        };
+        match uv {
+            Ok(uv) => {
+                tracing::info!("upgrading mlx-lm in {} via uv ({})", venv.display(), uv.display());
+                let out = tokio::process::Command::new(&uv)
+                    .args(["pip", "install", "--python"])
+                    .arg(&py)
+                    .args(["--upgrade", "mlx-lm"])
+                    .kill_on_drop(true)
+                    .output()
+                    .await
+                    .context("upgrading mlx-lm with uv")?;
+                out.status.success()
+            }
+            Err(_) => {
+                let pip = venv.join("bin").join("pip");
+                if pip.is_file() {
+                    let out = tokio::process::Command::new(&pip)
+                        .args(["install", "--upgrade", "mlx-lm"])
+                        .kill_on_drop(true)
+                        .output()
+                        .await
+                        .context("upgrading mlx-lm with pip")?;
+                    out.status.success()
+                } else {
+                    false
+                }
+            }
+        }
+    } else {
+        false
+    };
+
+    if upgraded_in_place {
+        let _ = write_version_marker(&venv);
+    } else {
+        install_venv_fresh(paths, &mut |_, _| {}).await?;
+    }
+
+    find_managed_venv_runtime(paths)
+        .context("mlx-lm upgraded, but no mlx_lm.server executable was found in the venv")
 }
 
 #[derive(Debug, Clone)]
@@ -743,6 +1121,37 @@ pub fn args(config: &MlxServerConfig) -> Vec<String> {
     out
 }
 
+/// Detects fatal startup errors written to the MLX server log (for example when `mlx_lm.server`'s
+/// background generation thread crashes on an unsupported `model_type` while its HTTP server
+/// stays alive returning 503 on `/health` and 200 on `/v1/models`).
+pub fn parse_fatal_load_error(log: &str) -> Option<String> {
+    for line in log.lines() {
+        if let Some(idx) = line.find("generation thread died:") {
+            let detail = line[idx + "generation thread died:".len()..].trim();
+            if let Some(rest) = detail.strip_prefix("Model type ")
+                && let Some(arch) = rest.strip_suffix(" not supported.")
+            {
+                return Some(format!(
+                    "MLX runtime (mlx-lm) does not support model architecture `{arch}` yet."
+                ));
+            }
+            if !detail.is_empty() {
+                return Some(format!("MLX server failed to load model: {detail}"));
+            }
+            return Some("MLX server generation thread died while loading the model.".into());
+        }
+        if let Some(idx) = line.find("ValueError: Model type ") {
+            let rest = &line[idx + "ValueError: Model type ".len()..];
+            if let Some(arch) = rest.trim().strip_suffix(" not supported.") {
+                return Some(format!(
+                    "MLX runtime (mlx-lm) does not support model architecture `{arch}` yet."
+                ));
+            }
+        }
+    }
+    None
+}
+
 /// Estimates MLX server loading progress from its log output.
 pub fn parse_load_progress(log: &str) -> LoadProgress {
     let lower = log.to_ascii_lowercase();
@@ -792,10 +1201,11 @@ impl MlxServer {
         let log = std::fs::File::create(&config.log_file)?;
         let mut cmd = tokio::process::Command::new(&config.runtime.program);
         cmd.args(args(&config))
-            // Keep MLX servers strictly offline so they never download unverified weights at runtime.
+            // Keep MLX servers strictly offline and isolated from user site-packages.
             .env("HF_HUB_OFFLINE", "1")
             .env("TRANSFORMERS_OFFLINE", "1")
             .env("TOKENIZERS_PARALLELISM", "false")
+            .env("PYTHONNOUSERSITE", "1")
             .stdin(Stdio::null())
             .stdout(log.try_clone()?)
             .stderr(log)
@@ -844,7 +1254,8 @@ impl MlxServer {
         }
     }
 
-    /// Waits until the MLX server answers 200 on `/health` or `/v1/models`, or exits.
+    /// Waits until the MLX server answers 200 on `/health` (falling back to `/v1/models` only
+    /// when `/health` is absent with 404/405), or fails immediately on fatal load errors / exit.
     pub async fn wait_ready_with_progress(
         &mut self,
         timeout: Duration,
@@ -856,17 +1267,10 @@ impl MlxServer {
         let mut last_frac: f32 = -1.0;
         let mut last_stage = String::new();
         loop {
-            if let Some(status) = self.child.try_wait()? {
-                bail!("{} exited while loading ({status})", self.kind.label());
-            }
-            for url in [&health_url, &models_url] {
-                if let Ok(resp) = self.authorized(self.client.get(url).timeout(Duration::from_secs(2))).send().await
-                    && resp.status().is_success()
-                {
-                    return Ok(());
-                }
-            }
             if let Ok(log) = crate::runtime::read_log_tail(&self.log_file, 128 * 1024) {
+                if let Some(fatal) = parse_fatal_load_error(&log) {
+                    bail!("{fatal}");
+                }
                 let mut progress = parse_load_progress(&log);
                 if progress.fraction < last_frac {
                     progress.fraction = last_frac;
@@ -875,6 +1279,37 @@ impl MlxServer {
                     last_frac = progress.fraction;
                     last_stage = progress.stage.clone();
                     on_progress(progress);
+                }
+            }
+            if let Some(status) = self.child.try_wait()? {
+                if let Ok(log) = crate::runtime::read_log_tail(&self.log_file, 128 * 1024)
+                    && let Some(fatal) = parse_fatal_load_error(&log)
+                {
+                    bail!("{fatal}");
+                }
+                bail!("{} exited while loading ({status})", self.kind.label());
+            }
+            if let Ok(resp) = self
+                .authorized(self.client.get(&health_url).timeout(Duration::from_secs(2)))
+                .send()
+                .await
+            {
+                if resp.status().is_success() {
+                    return Ok(());
+                }
+                // `mlx_lm.server` returns 503 on `/health` while the model is still loading or
+                // when its generation thread crashed; only fall back to `/v1/models` if `/health`
+                // does not exist (404 / 405).
+                if matches!(
+                    resp.status(),
+                    reqwest::StatusCode::NOT_FOUND | reqwest::StatusCode::METHOD_NOT_ALLOWED
+                ) && let Ok(models_resp) = self
+                    .authorized(self.client.get(&models_url).timeout(Duration::from_secs(2)))
+                    .send()
+                    .await
+                    && models_resp.status().is_success()
+                {
+                    return Ok(());
                 }
             }
             if start.elapsed() > timeout {
@@ -1027,6 +1462,7 @@ mod tests {
                 program: "/venv/bin/mlx_lm.server".into(),
                 prefix_args: Vec::new(),
                 source: "managed venv".into(),
+                version: Some("0.30.4".into()),
             },
             model_dir: "/models/qwen3-4bit".into(),
             alias: "qwen3-4bit-mlx".into(),
@@ -1064,6 +1500,7 @@ mod tests {
                 program: "/usr/local/bin/vllm-mlx".into(),
                 prefix_args: Vec::new(),
                 source: "system PATH".into(),
+                version: None,
             },
             ..cfg
         });
@@ -1077,6 +1514,7 @@ mod tests {
                 program: "/opt/bin/mlx-server".into(),
                 prefix_args: Vec::new(),
                 source: "SUPERVISER_MLX_SERVER".into(),
+                version: None,
             },
             ..MlxServerConfig {
                 runtime: MlxRuntime {
@@ -1084,6 +1522,7 @@ mod tests {
                     program: "/opt/bin/mlx-server".into(),
                     prefix_args: Vec::new(),
                     source: "SUPERVISER_MLX_SERVER".into(),
+                    version: None,
                 },
                 model_dir: "/models/qwen3-4bit".into(),
                 alias: "qwen3-4bit-mlx".into(),
@@ -1108,5 +1547,108 @@ mod tests {
         assert!(p1.fraction < p2.fraction);
         assert!(p2.fraction < p3.fraction);
         assert!(p3.fraction <= 0.99);
+    }
+
+    #[test]
+    fn finds_extracted_uv_in_flat_or_nested_archive_layout() {
+        let root = std::env::temp_dir().join(format!("superviser-uv-layout-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let nested = root.join("uv-aarch64-apple-darwin");
+        std::fs::create_dir_all(&nested).unwrap();
+        let nested_uv = nested.join("uv");
+        std::fs::write(&nested_uv, b"#!/bin/sh\n").unwrap();
+        assert_eq!(find_extracted_uv(&root), Some(nested_uv));
+
+        let direct_uv = root.join("uv");
+        std::fs::write(&direct_uv, b"#!/bin/sh\n").unwrap();
+        assert_eq!(find_extracted_uv(&root), Some(direct_uv));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn install_managed_runtime_reuses_existing_managed_venv() {
+        if !is_supported_platform() {
+            return;
+        }
+        let root = std::env::temp_dir().join(format!("superviser-mlx-reuse-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let paths = Paths::at(&root);
+        let bin = paths.mlx_venv().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let server_bin = bin.join("mlx_lm.server");
+        std::fs::write(&server_bin, b"#!/bin/sh\n").unwrap();
+
+        let mut stages: Vec<(f32, String)> = Vec::new();
+        let rt = install_managed_runtime_with_progress(&paths, |frac, stage| {
+            stages.push((frac, stage.to_string()));
+        })
+        .await
+        .unwrap();
+        assert_eq!(rt.kind, MlxBackendKind::MlxLm);
+        assert!(!stages.is_empty());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn compares_mlx_versions_and_picks_newer_runtime() {
+        assert_eq!(parse_version_parts("0.30.4"), Some(vec![0, 30, 4]));
+        assert_eq!(parse_version_parts("v0.31.0.post1"), Some(vec![0, 31, 0]));
+        assert!(is_newer_version("0.31.0", "0.30.4"));
+        assert!(is_newer_version("0.30.10", "0.30.4"));
+        assert!(!is_newer_version("0.30.4", "0.30.4"));
+        assert!(!is_newer_version("0.29.9", "0.30.4"));
+
+        let bundled = MlxRuntime {
+            kind: MlxBackendKind::MlxLm,
+            program: "/app/mlx/python/bin/python3".into(),
+            prefix_args: vec!["-m".into(), "mlx_lm.server".into()],
+            source: "bundled".into(),
+            version: Some("0.30.4".into()),
+        };
+        let newer_managed = MlxRuntime {
+            kind: MlxBackendKind::MlxLm,
+            program: "/data/mlx-venv/bin/mlx_lm.server".into(),
+            prefix_args: Vec::new(),
+            source: "managed venv".into(),
+            version: Some("0.31.0".into()),
+        };
+        let chosen = pick_newer_mlx(Some(newer_managed), Some(bundled.clone())).unwrap();
+        assert_eq!(chosen.source, "auto-updated");
+        assert_eq!(chosen.version.as_deref(), Some("0.31.0"));
+
+        let older_managed = MlxRuntime {
+            kind: MlxBackendKind::MlxLm,
+            program: "/data/mlx-venv/bin/mlx_lm.server".into(),
+            prefix_args: Vec::new(),
+            source: "managed venv".into(),
+            version: Some("0.29.0".into()),
+        };
+        let chosen = pick_newer_mlx(Some(older_managed), Some(bundled)).unwrap();
+        assert_eq!(chosen.source, "bundled");
+        assert_eq!(chosen.version.as_deref(), Some("0.30.4"));
+
+        // Reads mlx_lm version from dist-info when VERSION marker is absent.
+        let root = std::env::temp_dir().join(format!("superviser-mlx-ver-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let dist_info = root.join("lib/python3.12/site-packages/mlx_lm-0.30.4.dist-info");
+        std::fs::create_dir_all(&dist_info).unwrap();
+        assert_eq!(read_mlx_lm_version(&root).as_deref(), Some("0.30.4"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn detects_fatal_mlx_generation_thread_errors() {
+        let log = "2026-12-01 01:12:07,209 - ERROR - mlx_lm.server generation thread died: Model type inkling2_loop not supported.\nValueError: Model type inkling2_loop not supported.\n";
+        let err = parse_fatal_load_error(log).unwrap();
+        assert!(err.contains("inkling2_loop"), "got: {err}");
+        assert!(err.contains("does not support"), "got: {err}");
+
+        let generic = "ERROR - mlx_lm.server generation thread died: Out of memory\n";
+        let err2 = parse_fatal_load_error(generic).unwrap();
+        assert!(err2.contains("Out of memory"), "got: {err2}");
+
+        assert_eq!(parse_fatal_load_error("INFO - Starting httpd at 127.0.0.1 on port 51223...\n"), None);
     }
 }

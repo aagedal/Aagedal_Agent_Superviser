@@ -1,12 +1,13 @@
 {
   "version": 1,
-  "generated": "2026-11-22",
+  "generated": "2026-12-01",
   "models": [
     {
       "repo": "unsloth/Qwen3.5-4B-GGUF",
       "revision": "e87f176479d0855a907a41277aca2f8ee7a09523",
       "name": "Qwen3.5 4B",
       "description": "Small and quick. For light edits on machines with little memory.",
+      "format": "gguf",
       "capability": 2,
       "active_params": 4.0,
       "arch": "qwen35",
@@ -38,6 +39,7 @@
       "revision": "3885219b6810b007914f3a7950a8d1b469d598a5",
       "name": "Qwen3.5 9B",
       "description": "Good all-rounder for 16 GB machines.",
+      "format": "gguf",
       "capability": 4,
       "active_params": 9.0,
       "arch": "qwen35",
@@ -69,6 +71,7 @@
       "revision": "fc034cfff751157913579611efad8462ac1be606",
       "name": "Gemma 4 12B",
       "description": "Google's compact model with tool calling and a long context.",
+      "format": "gguf",
       "capability": 5,
       "active_params": 12.0,
       "arch": "gemma4",
@@ -100,6 +103,7 @@
       "revision": "d449b42d93e1c2c7bda5312f5c25c8fb91dfa9b4",
       "name": "gpt-oss 20B",
       "description": "OpenAI's open model. Fast, reliable tool calling.",
+      "format": "gguf",
       "capability": 5,
       "active_params": 3.6,
       "arch": "gpt-oss",
@@ -131,6 +135,7 @@
       "revision": "6e458b8add42681bfd023de5eab93637694aaf82",
       "name": "Devstral Small 2 24B",
       "description": "Mistral's model built for coding agents.",
+      "format": "gguf",
       "capability": 7,
       "active_params": 24.0,
       "arch": "mistral3",
@@ -162,6 +167,7 @@
       "revision": "4af51b3542f775b0a8e4b310bfb3f17e01c306c9",
       "name": "Qwen3.8 27B",
       "description": "Strong dense model for coding and reasoning.",
+      "format": "gguf",
       "capability": 9,
       "active_params": 27.0,
       "arch": "qwen35",
@@ -193,6 +199,7 @@
       "revision": "45fd08764f2b0bf16b03a5483a80e5c7aaec8772",
       "name": "Inkling 2 Mini",
       "description": "Thinking Machines' looped mixture-of-experts model. Close to Qwen3.8 27B, and faster.",
+      "format": "gguf",
       "capability": 8,
       "active_params": 5.4,
       "arch": "inkling2_loop",
@@ -225,6 +232,7 @@
       "revision": "0d32489ecb9db6d2a4fc93bd27ef01519f95474d",
       "name": "GLM-4.7 Flash",
       "description": "Fast mixture-of-experts model with good agentic coding.",
+      "format": "gguf",
       "capability": 6,
       "active_params": 3.0,
       "arch": "deepseek2",
@@ -256,6 +264,7 @@
       "revision": "b17cb02dd882d5b6ab62fc777ad2995f19668350",
       "name": "Qwen3 Coder 30B-A3B",
       "description": "Coding specialist, fast because only 3B parameters are active.",
+      "format": "gguf",
       "capability": 5,
       "active_params": 3.3,
       "arch": "qwen3moe",
@@ -287,6 +296,7 @@
       "revision": "a483e9e6cbd595906af30beda3187c2663a1118c",
       "name": "Qwen3.6 35B-A3B",
       "description": "Newer fast mixture-of-experts model for coding agents.",
+      "format": "gguf",
       "capability": 8,
       "active_params": 3.0,
       "arch": "qwen35moe",
@@ -318,6 +328,7 @@
       "revision": "ce09c67b53bc8739eef83fe67b2f5d293c270632",
       "name": "Qwen3 Coder Next",
       "description": "Large coding specialist for 64 GB+ machines.",
+      "format": "gguf",
       "capability": 8,
       "active_params": 3.0,
       "arch": "qwen3next",
@@ -349,6 +360,7 @@
       "revision": "ff1a82da6ad466e32284fa3d2b86694db3204789",
       "name": "gpt-oss 120B",
       "description": "OpenAI's large open model, for 96 GB+ machines.",
+      "format": "gguf",
       "capability": 8,
       "active_params": 5.1,
       "arch": "gpt-oss",
@@ -379,6 +391,456 @@
         ],
         "size": 62768723552
       }
+    },
+    {
+      "repo": "mlx-community/Qwen3.5-9B-MLX-4bit",
+      "revision": "938d8919941c6e7efd3c7150eff7fe9d12afa631",
+      "name": "Qwen3.5 9B",
+      "description": "Compact Apple Silicon MLX all-rounder for 16 GB+ Macs.",
+      "format": "mlx",
+      "capability": 4,
+      "active_params": 9.0,
+      "arch": "qwen3_5_text",
+      "context_length": 262144,
+      "kv_bytes_per_token": 32768,
+      "kv_fixed_bytes": 0,
+      "sampling": {
+        "temperature": 0.7,
+        "top_p": 0.8,
+        "top_k": 20,
+        "min_p": 0.0,
+        "presence_penalty": 1.5,
+        "repeat_penalty": 1.0
+      },
+      "quant": {
+        "label": "MLX-4bit",
+        "files": [
+          {
+            "path": "chat_template.jinja",
+            "size": 7756,
+            "sha256": null
+          },
+          {
+            "path": "config.json",
+            "size": 3331,
+            "sha256": null
+          },
+          {
+            "path": "model-00001-of-00002.safetensors",
+            "size": 5349771222,
+            "sha256": "a68b87558c6ef43f74c2bd63ce7e9092ceddc3101f3def0030774bae5f42aadd"
+          },
+          {
+            "path": "model-00002-of-00002.safetensors",
+            "size": 600449850,
+            "sha256": "b0a770bf8469c7f3f18756a0e0283f1c1174344a83e059a4e483f6af4907352d"
+          },
+          {
+            "path": "model.safetensors.index.json",
+            "size": 123592,
+            "sha256": null
+          },
+          {
+            "path": "preprocessor_config.json",
+            "size": 390,
+            "sha256": null
+          },
+          {
+            "path": "processor_config.json",
+            "size": 1300,
+            "sha256": null
+          },
+          {
+            "path": "tokenizer.json",
+            "size": 19989343,
+            "sha256": "87a7830d63fcf43bf241c3c5242e96e62dd3fdc29224ca26fed8ea333db72de4"
+          },
+          {
+            "path": "tokenizer_config.json",
+            "size": 1139,
+            "sha256": null
+          },
+          {
+            "path": "video_preprocessor_config.json",
+            "size": 385,
+            "sha256": null
+          },
+          {
+            "path": "vocab.json",
+            "size": 6722759,
+            "sha256": null
+          }
+        ],
+        "size": 5977071067
+      }
+    },
+    {
+      "repo": "mlx-community/gemma-4-26b-a4b-it-4bit",
+      "revision": "0d77464eeb233a2da68ebf9d7dc4edaac7db956d",
+      "name": "Gemma 4 26B-A4B",
+      "description": "Google's fast mixture-of-experts model in native Apple Silicon MLX format (4B active).",
+      "format": "mlx",
+      "capability": 7,
+      "active_params": 4.0,
+      "arch": "gemma4_text",
+      "context_length": 262144,
+      "kv_bytes_per_token": 81920,
+      "kv_fixed_bytes": 314572800,
+      "sampling": {
+        "temperature": 1.0,
+        "top_p": 0.95,
+        "top_k": 64,
+        "min_p": 0.0,
+        "presence_penalty": 0.0,
+        "repeat_penalty": 1.0
+      },
+      "quant": {
+        "label": "MLX-4bit",
+        "files": [
+          {
+            "path": "chat_template.jinja",
+            "size": 17466,
+            "sha256": null
+          },
+          {
+            "path": "config.json",
+            "size": 12180,
+            "sha256": null
+          },
+          {
+            "path": "generation_config.json",
+            "size": 208,
+            "sha256": null
+          },
+          {
+            "path": "model-00001-of-00003.safetensors",
+            "size": 5320218487,
+            "sha256": "683f420ee09550b8027bf0335c4202e196b37eb520b60a4bcbe8690b9e388c07"
+          },
+          {
+            "path": "model-00002-of-00003.safetensors",
+            "size": 5363328422,
+            "sha256": "feab2873c2976fb7ed666f8462549564a29409364388e0c8f6b015729d165e15"
+          },
+          {
+            "path": "model-00003-of-00003.safetensors",
+            "size": 4657658867,
+            "sha256": "bc607486deb1de5bc7e459932fda5c776a4f816b368feaa661bab8cfbb47e567"
+          },
+          {
+            "path": "model.safetensors.index.json",
+            "size": 176940,
+            "sha256": null
+          },
+          {
+            "path": "processor_config.json",
+            "size": 1316,
+            "sha256": null
+          },
+          {
+            "path": "tokenizer.json",
+            "size": 32169626,
+            "sha256": "cc8d3a0ce36466ccc1278bf987df5f71db1719b9ca6b4118264f45cb627bfe0f"
+          },
+          {
+            "path": "tokenizer_config.json",
+            "size": 2740,
+            "sha256": null
+          }
+        ],
+        "size": 15373586252
+      }
+    },
+    {
+      "repo": "mlx-community/Qwen3.6-35B-A3B-4bit",
+      "revision": "38740b847e4cb78f352aba30aa41c76e08e6eb46",
+      "name": "Qwen3.6 35B-A3B",
+      "description": "Fast Apple Silicon MLX coding mixture-of-experts model (3B active parameters).",
+      "format": "mlx",
+      "capability": 8,
+      "active_params": 3.0,
+      "arch": "qwen3_5_moe_text",
+      "context_length": 262144,
+      "kv_bytes_per_token": 20480,
+      "kv_fixed_bytes": 0,
+      "sampling": {
+        "temperature": 0.6,
+        "top_p": 0.95,
+        "top_k": 20,
+        "min_p": 0.0,
+        "presence_penalty": 0.0,
+        "repeat_penalty": 1.0
+      },
+      "quant": {
+        "label": "MLX-4bit",
+        "files": [
+          {
+            "path": "chat_template.jinja",
+            "size": 7764,
+            "sha256": null
+          },
+          {
+            "path": "config.json",
+            "size": 23591,
+            "sha256": null
+          },
+          {
+            "path": "generation_config.json",
+            "size": 202,
+            "sha256": null
+          },
+          {
+            "path": "model-00001-of-00004.safetensors",
+            "size": 5288196018,
+            "sha256": "09f3e6ecb0b7af6e6a38bc8169a134c821b0924c2679b2bb8f4426ad38d032b8"
+          },
+          {
+            "path": "model-00002-of-00004.safetensors",
+            "size": 5368472749,
+            "sha256": "31dcdb1c49eebdb1505bd14e3cb33f9cf900bd2546b638f2464694ae763a033f"
+          },
+          {
+            "path": "model-00003-of-00004.safetensors",
+            "size": 5368324139,
+            "sha256": "3e66de06a1f03dade16a612a368cfce4a4c9caa4efd7d28185454384082cec03"
+          },
+          {
+            "path": "model-00004-of-00004.safetensors",
+            "size": 4377211365,
+            "sha256": "a5d0cf03519c26f8b506df6b0ba60526e5c08c8cea22d0c21ce92950e58a5422"
+          },
+          {
+            "path": "model.safetensors.index.json",
+            "size": 215755,
+            "sha256": null
+          },
+          {
+            "path": "preprocessor_config.json",
+            "size": 390,
+            "sha256": null
+          },
+          {
+            "path": "processor_config.json",
+            "size": 1312,
+            "sha256": null
+          },
+          {
+            "path": "tokenizer.json",
+            "size": 19989343,
+            "sha256": "87a7830d63fcf43bf241c3c5242e96e62dd3fdc29224ca26fed8ea333db72de4"
+          },
+          {
+            "path": "tokenizer_config.json",
+            "size": 1139,
+            "sha256": null
+          },
+          {
+            "path": "video_preprocessor_config.json",
+            "size": 385,
+            "sha256": null
+          },
+          {
+            "path": "vocab.json",
+            "size": 6722759,
+            "sha256": null
+          }
+        ],
+        "size": 20429166911
+      }
+    },
+    {
+      "repo": "mlx-community/Qwen3.8-27B-4bit",
+      "revision": "b935172e4bb5dcd0543774a34748fb92422e3027",
+      "name": "Qwen3.8 27B",
+      "description": "Strong dense coding and reasoning model in native Apple Silicon MLX format.",
+      "format": "mlx",
+      "capability": 9,
+      "active_params": 27.0,
+      "arch": "qwen3_5_text",
+      "context_length": 262144,
+      "kv_bytes_per_token": 65536,
+      "kv_fixed_bytes": 0,
+      "sampling": {
+        "temperature": 1.0,
+        "top_p": 0.95,
+        "top_k": 20,
+        "min_p": 0.0,
+        "presence_penalty": 0.0,
+        "repeat_penalty": 1.0
+      },
+      "quant": {
+        "label": "MLX-4bit",
+        "files": [
+          {
+            "path": "chat_template.jinja",
+            "size": 8952,
+            "sha256": null
+          },
+          {
+            "path": "config.json",
+            "size": 4932,
+            "sha256": null
+          },
+          {
+            "path": "generation_config.json",
+            "size": 202,
+            "sha256": null
+          },
+          {
+            "path": "model-00001-of-00003.safetensors",
+            "size": 5343268662,
+            "sha256": "6cc1508e96fb5d0865dfd5753a79f4ec60651bf3e2a82844a7e8ae9c60528c0d"
+          },
+          {
+            "path": "model-00002-of-00003.safetensors",
+            "size": 5354185130,
+            "sha256": "83f2a20ca8058f486a3634a27faf99587f4cd3c156a83dee34fb99e6ac178670"
+          },
+          {
+            "path": "model-00003-of-00003.safetensors",
+            "size": 5357087557,
+            "sha256": "31b8c91ef899f79efaaa69e3d2c096f6e2ebeb2ff20e29222abbd9ebc79e560a"
+          },
+          {
+            "path": "model.safetensors.index.json",
+            "size": 218281,
+            "sha256": null
+          },
+          {
+            "path": "preprocessor_config.json",
+            "size": 390,
+            "sha256": null
+          },
+          {
+            "path": "processor_config.json",
+            "size": 991,
+            "sha256": null
+          },
+          {
+            "path": "tokenizer.json",
+            "size": 12809320,
+            "sha256": "0997f410c57a1f4e53b09e4be8f4a172d90edd9564368fb0847030937229b9f3"
+          },
+          {
+            "path": "tokenizer_config.json",
+            "size": 1165,
+            "sha256": null
+          },
+          {
+            "path": "video_preprocessor_config.json",
+            "size": 385,
+            "sha256": null
+          },
+          {
+            "path": "vocab.json",
+            "size": 6722759,
+            "sha256": null
+          }
+        ],
+        "size": 16074308726
+      }
+    },
+    {
+      "repo": "mlx-community/Qwen3-Coder-Next-4bit",
+      "revision": "7b9321eabb85ce79625cac3f61ea691e4ea984b5",
+      "name": "Qwen3 Coder Next",
+      "description": "Large Apple Silicon MLX coding specialist for 64 GB+ Macs.",
+      "format": "mlx",
+      "capability": 8,
+      "active_params": 3.0,
+      "arch": "qwen3_next",
+      "context_length": 262144,
+      "kv_bytes_per_token": 24576,
+      "kv_fixed_bytes": 0,
+      "sampling": {
+        "temperature": 1.0,
+        "top_p": 0.95,
+        "top_k": 40,
+        "min_p": 0.0,
+        "presence_penalty": 0.0,
+        "repeat_penalty": 1.0
+      },
+      "quant": {
+        "label": "MLX-4bit",
+        "files": [
+          {
+            "path": "chat_template.jinja",
+            "size": 6068,
+            "sha256": null
+          },
+          {
+            "path": "config.json",
+            "size": 22196,
+            "sha256": null
+          },
+          {
+            "path": "generation_config.json",
+            "size": 214,
+            "sha256": null
+          },
+          {
+            "path": "model-00001-of-00009.safetensors",
+            "size": 5132893190,
+            "sha256": "fb30a2722004cb427d9dc3b3583a9dc4f94badf68420393324e6ebee4432c96f"
+          },
+          {
+            "path": "model-00002-of-00009.safetensors",
+            "size": 5257948500,
+            "sha256": "a6b2a95a4bb7463f74951a5565e2504e7f28fe78877bb966378003b0def69038"
+          },
+          {
+            "path": "model-00003-of-00009.safetensors",
+            "size": 5239714716,
+            "sha256": "0b8e009bd09fb5994d4d188a61e28a90aead48a50d7e0983d3bd7fc3644553d3"
+          },
+          {
+            "path": "model-00004-of-00009.safetensors",
+            "size": 5261626153,
+            "sha256": "6b34fd01a609db8bd4e445dcc0cc1ef5991550523b4df7e89f59c7d50343e321"
+          },
+          {
+            "path": "model-00005-of-00009.safetensors",
+            "size": 5257948651,
+            "sha256": "f19b843ee11c5b4c8d56b2a5940033e81ec29013de75d944447754238344621b"
+          },
+          {
+            "path": "model-00006-of-00009.safetensors",
+            "size": 5239714662,
+            "sha256": "37f9b2ff202e8d58239f1df6acc568cb08e10a324b57c19f21b38ce93608b8c0"
+          },
+          {
+            "path": "model-00007-of-00009.safetensors",
+            "size": 5257948739,
+            "sha256": "78e4b432212f783db393bc643b9875918fc050c3d3c41a071bf9260449db356a"
+          },
+          {
+            "path": "model-00008-of-00009.safetensors",
+            "size": 5261626157,
+            "sha256": "3841f088f9ceed8f4024e0c6496677af6b6a32047f762337b6d42232261cb3dc"
+          },
+          {
+            "path": "model-00009-of-00009.safetensors",
+            "size": 2934865732,
+            "sha256": "933efe2e2f28f97b9b851839c43fca0d6742b26c9ff9df1fd0e427712246553c"
+          },
+          {
+            "path": "model.safetensors.index.json",
+            "size": 173450,
+            "sha256": null
+          },
+          {
+            "path": "tokenizer.json",
+            "size": 11422650,
+            "sha256": "be75606093db2094d7cd20f3c2f385c212750648bd6ea4fb2bf507a6a4c55506"
+          },
+          {
+            "path": "tokenizer_config.json",
+            "size": 702,
+            "sha256": null
+          }
+        ],
+        "size": 44855911780
+      }
     }
   ],
   "judge": {
@@ -386,6 +848,7 @@
     "revision": "8b29fd3b87373ea85fa59cc2f26251c1591d771a",
     "name": "d3-mini",
     "description": "A decision model built on Qwen3.5 4B (Apache-2.0).",
+    "format": "gguf",
     "arch": "qwen35",
     "context_length": 262144,
     "kv_bytes_per_token": 32768,

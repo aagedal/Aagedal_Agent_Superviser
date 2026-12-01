@@ -73,6 +73,8 @@ pub enum ChatEvent {
         #[serde(default)]
         estimated: bool,
     },
+    /// Per-turn latency, throughput, token, and estimated USD cost telemetry.
+    Metrics { chat: String, metrics: entropy::TurnMetrics },
     /// Informational status notice (e.g. automatic context compaction).
     Notice { chat: String, text: String },
     /// The turn started or ended (with what went wrong, if something did).
@@ -108,7 +110,7 @@ pub enum AppEvent {
     Download(DownloadEvent),
     Acp(AcpEvent),
     Chat(ChatEvent),
-    Subagent(SubagentRecord),
+    Subagent(Box<SubagentRecord>),
 }
 
 /// Lossless fan-out event bus backed by per-subscriber unbounded mpsc channels.

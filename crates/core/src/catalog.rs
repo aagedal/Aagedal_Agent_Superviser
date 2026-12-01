@@ -191,6 +191,8 @@ pub enum Role {
     Light,
     /// The smallest, for basic tasks.
     Basic,
+    /// Top native Apple Silicon MLX pick when both GGUF and MLX offers are shown together.
+    Mlx,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -221,11 +223,13 @@ impl Catalog {
     }
 
     /// The models that fit `hardware`: the recommended one, then the rest largest first.
-    /// Models that don't fit are left out.
+    /// Models that don't fit (or MLX models on non-Apple-Silicon hardware) are left out.
     pub fn offers(&self, hardware: &Hardware) -> Vec<Offer> {
+        let apple_silicon = hardware.os == "macos" && hardware.arch == "aarch64";
         let mut offers: Vec<Offer> = self
             .models
             .iter()
+            .filter(|model| !model.format.is_mlx() || apple_silicon)
             .filter_map(|model| {
                 let fit = model.fit(hardware.model_budget)?;
                 Some(Offer { model: model.clone(), fit, recommended: false, fast: model.fast() })
@@ -244,9 +248,11 @@ impl Catalog {
         offers
     }
 
-    /// Up to four of `offers` for people who'd rather not compare models, in the order of
+    /// Up to five of `offers` for people who'd rather not compare models, in the order of
     /// [`Role`]. Each model appears once, and a role with nothing distinct to offer is left
-    /// out, so small machines get fewer choices.
+    /// out, so small machines get fewer choices. When both GGUF and MLX offers are present
+    /// (Apple Silicon), the primary roles pick from GGUF and a dedicated [`Role::Mlx`] pick
+    /// highlights the best-fitting Apple Silicon MLX option.
     pub fn picks(offers: &[Offer], total_memory: u64) -> Vec<Pick> {
         // Most capable first; on a tie, the faster, then the smaller one.
         let best = |candidates: &mut dyn Iterator<Item = &Offer>| {
@@ -257,25 +263,47 @@ impl Catalog {
                 })
                 .cloned()
         };
+        let has_gguf = offers.iter().any(|o| !o.model.format.is_mlx());
+        let has_mlx = offers.iter().any(|o| o.model.format.is_mlx());
+        let primary_pool: Vec<&Offer> = if has_gguf && has_mlx {
+            offers.iter().filter(|o| !o.model.format.is_mlx()).collect()
+        } else {
+            offers.iter().collect()
+        };
+
         let mut picks: Vec<Pick> = Vec::new();
         let unpicked = |picks: &[Pick], o: &Offer| picks.iter().all(|p| p.offer.model.repo != o.model.repo);
 
-        let Some(top) = best(&mut offers.iter()) else { return picks };
+        let Some(top) = best(&mut primary_pool.iter().copied()) else { return picks };
         let top_fast = top.fast;
         let top_required = top.fit.required;
         picks.push(Pick { role: Role::MostCapable, offer: top });
         if !top_fast
-            && let Some(offer) = best(&mut offers.iter().filter(|o| o.fast && unpicked(&picks, o)))
+            && let Some(offer) = best(&mut primary_pool.iter().copied().filter(|o| o.fast && unpicked(&picks, o)))
         {
             picks.push(Pick { role: Role::Fast, offer });
         }
         let light = |o: &&Offer| o.fit.required <= (total_memory / LIGHT_SHARE).min(LIGHT_MAX) && o.fit.required < top_required;
-        if let Some(offer) = best(&mut offers.iter().filter(light).filter(|o| unpicked(&picks, o))) {
+        if let Some(offer) = best(&mut primary_pool.iter().copied().filter(light).filter(|o| unpicked(&picks, o))) {
             picks.push(Pick { role: Role::Light, offer });
         }
         let smallest_picked = picks.iter().map(|p| p.offer.fit.required).min().unwrap_or(u64::MAX);
-        if let Some(offer) = offers.iter().filter(|o| unpicked(&picks, o) && o.fit.required < smallest_picked).min_by_key(|o| o.fit.required) {
+        if let Some(offer) = primary_pool
+            .iter()
+            .copied()
+            .filter(|o| unpicked(&picks, o) && o.fit.required < smallest_picked)
+            .min_by_key(|o| o.fit.required)
+        {
             picks.push(Pick { role: Role::Basic, offer: offer.clone() });
+        }
+        // When both GGUF and MLX fit on Apple Silicon, surface a dedicated Apple Silicon MLX pick
+        // (preferring a fast MLX model if one fits, else the highest-capability MLX model).
+        if has_gguf
+            && has_mlx
+            && let Some(mlx_offer) = best(&mut offers.iter().filter(|o| o.model.format.is_mlx() && o.fast))
+                .or_else(|| best(&mut offers.iter().filter(|o| o.model.format.is_mlx())))
+        {
+            picks.push(Pick { role: Role::Mlx, offer: mlx_offer });
         }
         picks
     }
@@ -454,9 +482,30 @@ mod tests {
     fn bundled_catalog_only_holds_4_bit_or_better() {
         let catalog = Catalog::bundled();
         assert!(!catalog.models.is_empty());
+        assert!(catalog.models.iter().any(|m| m.format == ModelFormat::Gguf));
+        assert!(catalog.models.iter().any(|m| m.format == ModelFormat::Mlx));
         for model in &catalog.models {
-            assert!(quant::allowed(&model.quant.label), "{} uses {}", model.repo, model.quant.label);
-            assert!(model.quant.entry_file().is_some(), "{} has no entry file", model.repo);
+            match model.format {
+                ModelFormat::Gguf => {
+                    assert!(quant::allowed(&model.quant.label), "{} uses {}", model.repo, model.quant.label);
+                    assert!(model.quant.entry_file().is_some(), "{} has no entry file", model.repo);
+                }
+                ModelFormat::Mlx => {
+                    assert!(
+                        model.quant.label.starts_with("MLX")
+                            && !model.quant.label.contains("2bit")
+                            && !model.quant.label.contains("3bit"),
+                        "{} uses {}",
+                        model.repo,
+                        model.quant.label
+                    );
+                    assert!(
+                        model.quant.files.iter().any(|f| f.path.ends_with(".safetensors")),
+                        "{} has no safetensors weights",
+                        model.repo
+                    );
+                }
+            }
             assert_eq!(model.revision.len(), 40, "{} is not pinned to a commit", model.repo);
         }
     }
@@ -470,6 +519,10 @@ mod tests {
         assert!(offers.len() < catalog.models.len());
         assert_eq!(offers.iter().filter(|o| o.recommended).count(), usize::from(!offers.is_empty()));
         assert!(offers.first().is_none_or(|o| o.recommended));
+
+        // Non-Apple-Silicon machines should never be offered MLX models.
+        let intel = Hardware { os: "macos", arch: "x86_64", ..small };
+        assert!(catalog.offers(&intel).iter().all(|o| !o.model.format.is_mlx()));
     }
 
     #[test]
@@ -477,14 +530,27 @@ mod tests {
         let catalog = Catalog::bundled();
         let names = |total: u64| {
             let hardware = Hardware { total_memory: total, model_budget: hardware::model_budget(total, true, None), ram_budget: hardware::ram_budget(total, true), unified_memory: true, os: "macos", arch: "aarch64" };
-            Catalog::picks(&catalog.offers(&hardware), total).into_iter().map(|p| (p.role, p.offer.model.name)).collect::<Vec<_>>()
+            Catalog::picks(&catalog.offers(&hardware), total).into_iter().map(|p| (p.role, p.offer.model.name, p.offer.model.format)).collect::<Vec<_>>()
         };
         assert_eq!(
             names(64 * GIB),
-            [(Role::MostCapable, "Qwen3.8 27B".into()), (Role::Fast, "Inkling 2 Mini".into()), (Role::Light, "Gemma 4 12B".into()), (Role::Basic, "Qwen3.5 4B".into())]
+            [
+                (Role::MostCapable, "Qwen3.8 27B".into(), ModelFormat::Gguf),
+                (Role::Fast, "Inkling 2 Mini".into(), ModelFormat::Gguf),
+                (Role::Light, "Gemma 4 12B".into(), ModelFormat::Gguf),
+                (Role::Basic, "Qwen3.5 4B".into(), ModelFormat::Gguf),
+                (Role::Mlx, "Qwen3.6 35B-A3B".into(), ModelFormat::Mlx),
+            ]
         );
-        // Few models fit, and the most capable is already fast.
-        assert_eq!(names(16 * GIB), [(Role::MostCapable, "Gemma 4 12B".into()), (Role::Light, "Qwen3.5 4B".into())]);
+        // Few models fit, and the most capable is already fast; MLX pick still appears when one fits.
+        assert_eq!(
+            names(16 * GIB),
+            [
+                (Role::MostCapable, "Gemma 4 12B".into(), ModelFormat::Gguf),
+                (Role::Light, "Qwen3.5 4B".into(), ModelFormat::Gguf),
+                (Role::Mlx, "Qwen3.5 9B".into(), ModelFormat::Mlx),
+            ]
+        );
         assert!(names(4 * GIB).is_empty());
     }
 

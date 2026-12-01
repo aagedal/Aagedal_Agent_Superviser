@@ -3,13 +3,14 @@ set -euo pipefail
 
 # Packages `agent-superviser-gpui` into a native macOS `.app` bundle
 # (`target/[<target>/]{debug,release}/Agent Superviser.app`) with `AppIcon.icns`,
-# `Info.plist`, and bundled `Contents/Resources/llama.cpp/` (`llama-server` + dylibs).
+# `Info.plist`, bundled `Contents/Resources/llama.cpp/` (`llama-server` + dylibs),
+# and (on Apple Silicon) bundled `Contents/Resources/mlx/` (standalone Python + `mlx-lm` + `uv`).
 #
 # Usage:
 #   ./scripts/bundle-gpui-macos.sh                                    # build + bundle debug app
 #   ./scripts/bundle-gpui-macos.sh --release                          # build + bundle release app
 #   ./scripts/bundle-gpui-macos.sh --release --target aarch64-apple-darwin
-#   ./scripts/bundle-gpui-macos.sh --no-build --no-llama              # re-bundle existing binary offline
+#   ./scripts/bundle-gpui-macos.sh --no-build --no-llama --no-mlx     # re-bundle existing binary offline
 #   ./scripts/bundle-gpui-macos.sh --release --dmg dist/App.dmg       # also create a macOS DMG
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -17,6 +18,7 @@ PROFILE="debug"
 TARGET=""
 DO_BUILD=1
 BUNDLE_LLAMA=1
+BUNDLE_MLX=1
 DMG_PATH=""
 
 while [ "$#" -gt 0 ]; do
@@ -31,6 +33,10 @@ while [ "$#" -gt 0 ]; do
       ;;
     --no-llama)
       BUNDLE_LLAMA=0
+      shift
+      ;;
+    --no-mlx)
+      BUNDLE_MLX=0
       shift
       ;;
     --target)
@@ -113,6 +119,21 @@ if [ "$BUNDLE_LLAMA" -eq 1 ]; then
   fi
   cp -R "$ROOT/app-gpui/binaries/llama.cpp" "$RESOURCES/llama.cpp"
   chmod +x "$RESOURCES/llama.cpp/llama-server"
+fi
+
+RESOLVED_TARGET="$TARGET"
+if [ -z "$RESOLVED_TARGET" ]; then
+  case "$(uname -s):$(uname -m)" in
+    Darwin:arm64) RESOLVED_TARGET="aarch64-apple-darwin" ;;
+    Darwin:x86_64) RESOLVED_TARGET="x86_64-apple-darwin" ;;
+  esac
+fi
+
+if [ "$BUNDLE_MLX" -eq 1 ] && [ "$RESOLVED_TARGET" = "aarch64-apple-darwin" ]; then
+  "$ROOT/scripts/fetch-mlx-runtime.sh" --target "$RESOLVED_TARGET"
+  if [ -d "$ROOT/app-gpui/binaries/mlx" ]; then
+    ditto "$ROOT/app-gpui/binaries/mlx" "$RESOURCES/mlx"
+  fi
 fi
 
 touch "$APP"

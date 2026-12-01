@@ -25,4 +25,4 @@ pub use state::{
     LoadedModel, ReasoningLevel, Room, ServerStatus, Settings,
 };
 pub use subagents::{SubagentFollowUp, SubagentRecord, SubagentState, SubagentStep};
-pub use entropy::{Chat, ChatStore, ChatSummary, Compaction};
+pub use entropy::{Chat, ChatSearchHit, ChatStore, ChatSummary, Compaction, ReconcileReport, TurnMetrics};

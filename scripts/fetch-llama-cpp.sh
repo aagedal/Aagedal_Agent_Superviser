@@ -62,11 +62,13 @@ if not isinstance(build, dict):
 url = build["url"]
 expected_sha = build["sha256"]
 member = build["member"]
+version = pin.get("version", "")
 folder = pin.get("folder", "llama.cpp")
 
 binaries_dir = os.path.join(root, "app-gpui", "binaries")
 dest = os.path.join(binaries_dir, folder)
 marker = os.path.join(binaries_dir, f".{folder}.sha256")
+version_file = os.path.join(dest, "VERSION")
 os.makedirs(binaries_dir, exist_ok=True)
 
 if (
@@ -74,7 +76,13 @@ if (
     and os.path.isfile(marker)
     and open(marker, "r", encoding="utf-8").read().strip() == expected_sha
 ):
-    print(f"Using cached {dest} ({expected_sha[:12]})")
+    if version and (
+        not os.path.isfile(version_file)
+        or open(version_file, "r", encoding="utf-8").read().strip() != version
+    ):
+        with open(version_file, "w", encoding="utf-8") as f:
+            f.write(version + "\n")
+    print(f"Using cached {dest} ({version or expected_sha[:12]})")
     sys.exit(0)
 
 with tempfile.TemporaryDirectory(prefix="superviser-llama-") as tmp:
@@ -144,8 +152,12 @@ with tempfile.TemporaryDirectory(prefix="superviser-llama-") as tmp:
     if os.path.isfile(license_src):
         shutil.copy2(license_src, os.path.join(dest, "LICENSE"), follow_symlinks=True)
 
+    if version:
+        with open(version_file, "w", encoding="utf-8") as f:
+            f.write(version + "\n")
+
     with open(marker, "w", encoding="utf-8") as f:
         f.write(expected_sha + "\n")
 
-print(f"Bundled {len(copied)} llama.cpp binaries/libraries into {dest}")
+print(f"Bundled {len(copied)} llama.cpp binaries/libraries ({version}) into {dest}")
 PY
