@@ -67,6 +67,7 @@ impl SettingsWindow {
                         .child(
                             div()
                                 .flex_1()
+                                .min_w_0()
                                 .text_xs()
                                 .child(format!(
                                     "Loading {} needs the memory {names} {verb}. Unload {names} to make room?",

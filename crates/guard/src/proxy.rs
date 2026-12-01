@@ -23,6 +23,7 @@ use crate::guard::{Config, Guard};
 use crate::judge::Judge;
 use crate::project::{ProjectRules, split_path};
 use crate::rewrite::{SseRewriter, guard_response};
+use crate::stats::{ProxyStats, ProxyStatsSnapshot, RequestTracker, StatsHook, UsageSample};
 
 /// Request headers not forwarded upstream; `accept-encoding` becomes `identity` so
 /// responses come back uncompressed and can be inspected. Client keys are replaced.
@@ -44,6 +45,7 @@ const SKIP_RESPONSE: &[&str] = &[
 /// Request bodies above this are refused (long conversations with images are large).
 const MAX_BODY: usize = 64 << 20;
 
+#[derive(Default)]
 pub struct ProxyOptions {
     /// The key clients must send (`Authorization: Bearer …` or `x-api-key`); `None` lets anyone on this machine in.
     pub api_key: Option<String>,
@@ -60,6 +62,8 @@ pub struct ProxyOptions {
     /// Optional on-demand model loader invoked when a request names a model that isn't currently
     /// loaded (or when no model is loaded at all). Returns the loaded [`UpstreamTarget`].
     pub on_load_model: Option<LoadModelHook>,
+    /// Optional callback invoked when connection statistics change (request start/finish/reset).
+    pub on_stats_change: Option<StatsHook>,
 }
 
 /// See [`ProxyOptions::on_model_call`].
@@ -131,6 +135,7 @@ struct AppState {
     judge_default_on: RwLock<bool>,
     /// Rules of the projects served at `/projects/<id>/`, by id.
     projects: RwLock<HashMap<String, Arc<ProjectRules>>>,
+    stats: Arc<ProxyStats>,
     client: reqwest::Client,
 }
 
@@ -173,6 +178,7 @@ impl GuardServer {
         let api_key = RwLock::new(options.api_key.clone());
         let judge_default_on = RwLock::new(options.judge.is_some());
         let judge = RwLock::new(options.judge.clone());
+        let stats = Arc::new(ProxyStats::new(addr, options.on_stats_change.clone()));
         let state = Arc::new(AppState {
             config: Arc::new(config),
             options,
@@ -183,6 +189,7 @@ impl GuardServer {
             judge,
             judge_default_on,
             projects: RwLock::new(HashMap::new()),
+            stats,
             client,
         });
         let shutdown = serve(listener, state.clone());
@@ -207,7 +214,18 @@ impl GuardServer {
         let shutdown = serve(listener, self.state.clone());
         tracing::info!("guard also serving {}", path.display());
         *self.unix.lock().unwrap() = Some((path.to_path_buf(), shutdown));
+        self.state.stats.set_unix_socket(Some(path.to_path_buf()));
         Ok(())
+    }
+
+    /// Snapshot of live connection data and statistics for this guard server.
+    pub fn stats(&self) -> ProxyStatsSnapshot {
+        self.state.stats.snapshot()
+    }
+
+    /// Resets accumulated request/token/client counters while keeping uptime and in-flight requests.
+    pub fn reset_stats(&self) {
+        self.state.stats.reset();
     }
 
     /// Points the guard at a model server (`http://127.0.0.1:PORT`), or at nothing.
@@ -283,13 +301,18 @@ impl GuardServer {
         if let Some((path, tx)) = self.unix.lock().unwrap().take() {
             let _ = tx.send(());
             let _ = std::fs::remove_file(path);
+            self.state.stats.set_unix_socket(None);
         }
     }
 }
 
-fn error(status: StatusCode, message: &str) -> Response {
-    let body = json!({"error": {"message": message, "type": "guard_error"}});
-    (status, [(header::CONTENT_TYPE, "application/json")], body.to_string()).into_response()
+fn fail(mut tracker: RequestTracker, status: StatusCode, message: &str) -> Response {
+    let body_str = json!({"error": {"message": message, "type": "guard_error"}}).to_string();
+    tracker.set_status(status.as_u16());
+    tracker.add_bytes_out(body_str.len() as u64);
+    tracker.set_error(message);
+    tracker.finish();
+    (status, [(header::CONTENT_TYPE, "application/json")], body_str).into_response()
 }
 
 fn presented_key(headers: &HeaderMap) -> Option<&str> {
@@ -330,18 +353,37 @@ async fn forward_inner(state: &Arc<AppState>, request: Request) -> Response {
     if parts.method == Method::OPTIONS && parts.headers.contains_key(header::ORIGIN) {
         return StatusCode::NO_CONTENT.into_response();
     }
+    let raw_path = parts.uri.path().to_string();
+    let mut tracker = state
+        .stats
+        .begin_request(&parts.headers, parts.method.as_str(), raw_path);
     let expected = state.api_key.read().unwrap().clone();
     if let Some(expected) = expected
         && !presented_key(&parts.headers).is_some_and(|k| same(k, &expected))
     {
-        return error(StatusCode::UNAUTHORIZED, "missing or wrong API key (see Agent Superviser → Settings → API)");
+        tracker.mark_unauthorized();
+        return fail(
+            tracker,
+            StatusCode::UNAUTHORIZED,
+            "missing or wrong API key (see Agent Superviser → Server → Connect)",
+        );
     }
     // A project's requests come to `/projects/<id>/…` and go upstream without the prefix.
     let path_and_query = parts.uri.path_and_query().map_or("/", |p| p.as_str());
     let (project, path_and_query) = match split_path(path_and_query) {
         Some((id, rest)) => match state.projects.read().unwrap().get(id) {
-            Some(rules) => (Some(rules.clone()), rest),
-            None => return error(StatusCode::NOT_FOUND, "unknown project; open it again from Agent Superviser"),
+            Some(rules) => {
+                tracker.set_project(Some(rules.name.clone()));
+                tracker.set_endpoint(rest.split('?').next().unwrap_or(&rest).to_string());
+                (Some(rules.clone()), rest)
+            }
+            None => {
+                return fail(
+                    tracker,
+                    StatusCode::NOT_FOUND,
+                    "unknown project; open it again from Agent Superviser",
+                );
+            }
         },
         None => (None, path_and_query.to_string()),
     };
@@ -365,7 +407,11 @@ async fn forward_inner(state: &Arc<AppState>, request: Request) -> Response {
                 }
             }
             let data: Vec<Value> = names.into_iter().map(|id| json!({ "id": id, "object": "model", "owned_by": "agent-superviser" })).collect();
-            return (StatusCode::OK, [(header::CONTENT_TYPE, "application/json")], json!({ "object": "list", "data": data }).to_string()).into_response();
+            let body_str = json!({ "object": "list", "data": data }).to_string();
+            tracker.set_status(StatusCode::OK.as_u16());
+            tracker.add_bytes_out(body_str.len() as u64);
+            tracker.finish();
+            return (StatusCode::OK, [(header::CONTENT_TYPE, "application/json")], body_str).into_response();
         }
     }
     // Reject compressed request bodies so an encoded payload can never fail JSON parsing and bypass the guard.
@@ -375,12 +421,17 @@ async fn forward_inner(state: &Arc<AppState>, request: Request) -> Response {
         .and_then(|v| v.to_str().ok())
         .is_some_and(|v| !v.trim().is_empty() && !v.trim().eq_ignore_ascii_case("identity"))
     {
-        return error(StatusCode::UNSUPPORTED_MEDIA_TYPE, "compressed request bodies are not supported by the guard");
+        return fail(
+            tracker,
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "compressed request bodies are not supported by the guard",
+        );
     }
     let body = match axum::body::to_bytes(body, MAX_BODY).await {
         Ok(body) => body,
-        Err(_) => return error(StatusCode::PAYLOAD_TOO_LARGE, "request body too large"),
+        Err(_) => return fail(tracker, StatusCode::PAYLOAD_TOO_LARGE, "request body too large"),
     };
+    tracker.set_bytes_in(body.len() as u64);
 
     // Guard model calls; refuse malformed JSON on model endpoints instead of failing open.
     let json_slice = body.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&body);
@@ -396,10 +447,21 @@ async fn forward_inner(state: &Arc<AppState>, request: Request) -> Response {
             || path_only.ends_with("/messages")
             || path_only.ends_with("/responses")
             || is_json_content);
+    tracker.set_model_request(is_model_endpoint);
     if request_json.is_none() && is_model_endpoint && !json_slice.iter().all(u8::is_ascii_whitespace) {
-        return error(StatusCode::BAD_REQUEST, "request body must be a valid JSON object");
+        return fail(
+            tracker,
+            StatusCode::BAD_REQUEST,
+            "request body must be a valid JSON object",
+        );
     }
     let model = request_json.as_ref().and_then(|r| r.get("model")).and_then(Value::as_str).map(str::to_string);
+    if model.is_some() {
+        tracker.set_model(model.clone());
+    }
+    if request_json.as_ref().and_then(|r| r.get("stream")).and_then(Value::as_bool) == Some(true) {
+        tracker.set_streaming(true);
+    }
     // Register active call BEFORE yielding or releasing the upstream check so an on-demand
     // swap or idle-unload cannot evict the target model between lookup and forwarding.
     let mut busy: Option<Box<dyn Send>> = None;
@@ -433,12 +495,16 @@ async fn forward_inner(state: &Arc<AppState>, request: Request) -> Response {
     } else if let Some(loader) = state.options.on_load_model.clone() {
         match loader(model.clone()).await {
             Ok(target) => target,
-            Err(msg) => return error(StatusCode::SERVICE_UNAVAILABLE, &msg),
+            Err(msg) => return fail(tracker, StatusCode::SERVICE_UNAVAILABLE, &msg),
         }
     } else if let Some(target) = state.upstreams.read().unwrap().pick(model.as_deref()) {
         target
     } else {
-        return error(StatusCode::SERVICE_UNAVAILABLE, "no model is loaded; load one from the Agent Superviser menu");
+        return fail(
+            tracker,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "no model is loaded; load one from the Agent Superviser menu",
+        );
     };
     let reasoning_level = state.reasoning.read().unwrap().pick(model.as_deref());
     let (body, request_json) = match request_json {
@@ -511,10 +577,11 @@ async fn forward_inner(state: &Arc<AppState>, request: Request) -> Response {
         Ok(response) => response,
         Err(e) => {
             tracing::warn!("guard: upstream error: {e}");
-            return error(StatusCode::BAD_GATEWAY, &format!("upstream error: {e}"));
+            return fail(tracker, StatusCode::BAD_GATEWAY, &format!("upstream error: {e}"));
         }
     };
     let status = upstream_response.status();
+    tracker.set_status(status.as_u16());
     let mut headers = HeaderMap::new();
     for (name, value) in upstream_response.headers() {
         if !SKIP_RESPONSE.contains(&name.as_str()) {
@@ -527,34 +594,70 @@ async fn forward_inner(state: &Arc<AppState>, request: Request) -> Response {
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.split(';').next())
         .is_some_and(|v| v.trim().eq_ignore_ascii_case("text/event-stream"));
+    if is_sse {
+        tracker.set_streaming(true);
+    }
 
     let body = match guard {
-        // Not a model call: pass the response through untouched.
-        None => Body::from_stream(upstream_response.bytes_stream()),
+        // Not a model call: pass the response through untouched while counting bytes.
+        None => {
+            let mut upstream = upstream_response.bytes_stream();
+            Body::from_stream(async_stream::stream! {
+                let mut tracker = tracker;
+                while let Some(chunk) = upstream.next().await {
+                    match chunk {
+                        Ok(chunk) => {
+                            tracker.add_bytes_out(chunk.len() as u64);
+                            yield Ok::<Bytes, std::io::Error>(chunk);
+                        }
+                        Err(e) => {
+                            tracker.set_error(format!("upstream stream error: {e}"));
+                            tracker.finish();
+                            yield Err(std::io::Error::other(e));
+                            return;
+                        }
+                    }
+                }
+                tracker.finish();
+            })
+        }
         // Streamed model response: guard it event by event as it arrives.
         Some(guard) if is_sse => {
             let mut upstream = upstream_response.bytes_stream();
             let mut rewriter = SseRewriter::new(guard);
             Body::from_stream(async_stream::stream! {
                 let _busy = busy;
+                let mut tracker = tracker;
                 while let Some(chunk) = upstream.next().await {
                     match chunk {
                         Ok(chunk) => {
                             let out = rewriter.feed(&chunk).await;
+                            if let Some(ft) = rewriter.first_token_at() {
+                                tracker.set_first_token_at(Some(ft));
+                            }
+                            tracker.absorb_usage(rewriter.usage());
                             if !out.is_empty() {
+                                tracker.add_bytes_out(out.len() as u64);
                                 yield Ok::<Bytes, std::io::Error>(Bytes::from(out));
                             }
                         }
                         Err(e) => {
+                            tracker.absorb_usage(rewriter.usage());
+                            tracker.set_error(format!("upstream stream error: {e}"));
+                            tracker.finish();
                             yield Err(std::io::Error::other(e));
                             return;
                         }
                     }
                 }
                 let out = rewriter.finish().await;
+                tracker.set_first_token_at(rewriter.first_token_at());
+                tracker.absorb_usage(rewriter.usage());
                 if !out.is_empty() {
+                    tracker.add_bytes_out(out.len() as u64);
                     yield Ok(Bytes::from(out));
                 }
+                tracker.finish();
             })
         }
         // Whole response: guard it, and only re-serialize when something changed, so
@@ -562,18 +665,29 @@ async fn forward_inner(state: &Arc<AppState>, request: Request) -> Response {
         Some(mut guard) => {
             let data = match upstream_response.bytes().await {
                 Ok(data) => data,
-                Err(e) => return error(StatusCode::BAD_GATEWAY, &format!("upstream error: {e}")),
+                Err(e) => return fail(tracker, StatusCode::BAD_GATEWAY, &format!("upstream error: {e}")),
             };
-            match serde_json::from_slice::<Value>(&data) {
+            let out_body = match serde_json::from_slice::<Value>(&data) {
                 Ok(mut response) if response.is_object() => {
+                    let mut sample = UsageSample::default();
+                    sample.absorb_json(&response);
+                    tracker.absorb_usage(&sample);
                     if guard_response(&mut response, &mut guard).await {
-                        Body::from(crate::compact_json(&response))
+                        let serialized = crate::compact_json(&response);
+                        tracker.add_bytes_out(serialized.len() as u64);
+                        Body::from(serialized)
                     } else {
+                        tracker.add_bytes_out(data.len() as u64);
                         Body::from(data)
                     }
                 }
-                _ => Body::from(data),
-            }
+                _ => {
+                    tracker.add_bytes_out(data.len() as u64);
+                    Body::from(data)
+                }
+            };
+            tracker.finish();
+            out_body
         }
     };
     let mut response = Response::new(body);
@@ -615,6 +729,7 @@ mod tests {
             judge: None,
             on_model_call: None,
             on_load_model: None,
+            on_stats_change: None,
         };
         let server = GuardServer::start(listener, Config::default(), options).await.unwrap();
         server.set_upstream(upstream);
@@ -935,6 +1050,7 @@ mod tests {
                     Ok(UpstreamTarget::new(url))
                 })
             })),
+            on_stats_change: None,
         };
         let server = GuardServer::start(listener, Config::default(), options).await.unwrap();
         server.set_available_models(vec!["qwen3-27b".into(), "gemma-4b".into()]);
@@ -1017,5 +1133,108 @@ mod tests {
         server.set_judge_with_default(Some(judge), true);
         assert!(send("/projects/def/v1/chat/completions").await.contains("judge:"));
         assert!(!send("/projects/off/v1/chat/completions").await.contains("judge:"));
+    }
+
+    #[tokio::test]
+    async fn tracks_connection_stats_tokens_clients_models_and_resets() {
+        let json_reply = r#"{"choices":[{"message":{"content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":120,"completion_tokens":40,"prompt_tokens_details":{"cached_tokens":60}},"timings":{"predicted_per_second":55.0}}"#;
+        let sse_reply = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"},\"finish_reason\":null}]}\n\ndata: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":80,\"completion_tokens\":20},\"timings\":{\"predicted_per_second\":45.0}}\n\ndata: [DONE]\n\n";
+        let upstream_json = fake_upstream(json_reply, "application/json").await;
+        let upstream_sse = fake_upstream(sse_reply, "text/event-stream").await;
+
+        let changes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let changes_hook = changes.clone();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let options = ProxyOptions {
+            api_key: Some("client-key".into()),
+            upstream_api_key: Some("upstream-key".into()),
+            on_stats_change: Some(Arc::new(move || {
+                changes_hook.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            })),
+            ..ProxyOptions::default()
+        };
+        let server = GuardServer::start(listener, Config::default(), options).await.unwrap();
+        server.set_upstreams(
+            HashMap::from([
+                ("model-json".into(), upstream_json.clone()),
+                ("model-sse".into(), upstream_sse),
+            ]),
+            Some(upstream_json),
+        );
+        server.set_available_models(vec!["model-json".into(), "model-sse".into()]);
+
+        let client = reqwest::Client::new();
+        let chat_url = format!("http://{}/v1/chat/completions", server.addr);
+
+        // 1. Unauthorized call.
+        let unauth = client
+            .post(&chat_url)
+            .header(header::USER_AGENT, "curl/8.7.1")
+            .body(REQUEST)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(unauth.status(), 401);
+
+        // 2. Non-streaming JSON call from OpenCode.
+        let ok_json = client
+            .post(&chat_url)
+            .bearer_auth("client-key")
+            .header(header::USER_AGENT, "opencode/1.2.3")
+            .json(&json!({ "model": "model-json", "messages": [{"role": "user", "content": "hi"}] }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ok_json.status(), 200);
+        let _ = ok_json.text().await.unwrap();
+
+        // 3. Streaming SSE call from Claude Code.
+        let ok_sse = client
+            .post(&chat_url)
+            .bearer_auth("client-key")
+            .header(header::USER_AGENT, "claude-cli/1.0")
+            .json(&json!({ "model": "model-sse", "stream": true, "messages": [{"role": "user", "content": "hi"}] }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ok_sse.status(), 200);
+        let _ = ok_sse.text().await.unwrap();
+
+        // 4. Models list call.
+        let ok_models = client
+            .get(format!("http://{}/v1/models", server.addr))
+            .bearer_auth("client-key")
+            .header(header::USER_AGENT, "pi-coding-agent/0.5")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ok_models.status(), 200);
+        let _ = ok_models.text().await.unwrap();
+
+        let snap = server.stats();
+        assert_eq!(snap.total_requests, 4);
+        assert_eq!(snap.model_requests, 2);
+        assert_eq!(snap.succeeded_requests, 3);
+        assert_eq!(snap.unauthorized_requests, 1);
+        assert_eq!(snap.failed_requests, 0);
+        assert_eq!(snap.stream_requests, 1);
+        assert_eq!(snap.prompt_tokens, 200);
+        assert_eq!(snap.completion_tokens, 60);
+        assert_eq!(snap.cached_tokens, 60);
+        assert_eq!(snap.last_tok_per_sec, Some(45.0));
+        assert_eq!(snap.avg_tok_per_sec, Some(50.0));
+        assert!(snap.active_requests.is_empty());
+        assert_eq!(snap.clients.len(), 4);
+        assert_eq!(snap.models.len(), 2);
+        assert_eq!(snap.recent_requests.len(), 4);
+        assert!(changes.load(std::sync::atomic::Ordering::Relaxed) >= 4);
+
+        server.reset_stats();
+        let after = server.stats();
+        assert_eq!(after.total_requests, 0);
+        assert_eq!(after.prompt_tokens, 0);
+        assert!(after.clients.is_empty());
+        assert!(after.models.is_empty());
+        assert!(after.recent_requests.is_empty());
     }
 }

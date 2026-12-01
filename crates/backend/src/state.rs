@@ -24,7 +24,10 @@ use superviser_core::updates::{self, RuntimeUpdateOutcome, RuntimeUpdateState};
 use superviser_core::{opencode, secrets};
 use superviser_guard::journal::Journal;
 use superviser_guard::selfprotect::SelfProtection;
-use superviser_guard::{CallEvent, GuardServer, Judge, JudgeOptions, ProjectRules, ProxyOptions, UpstreamTarget};
+use superviser_guard::{
+    CallEvent, GuardServer, Judge, JudgeOptions, ProjectRules, ProxyOptions, ProxyStatsSnapshot,
+    UpstreamTarget, Verdict,
+};
 
 use crate::events::{AppEvent, DownloadEvent, EventBus};
 
@@ -353,6 +356,26 @@ pub enum JudgeStatus {
     Failed { error: String },
 }
 
+/// Cumulative tool-call verdict totals seen by the guard during this session.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub struct GuardTotals {
+    pub total: u64,
+    pub passed: u64,
+    pub suspicious: u64,
+    pub flagged: u64,
+    pub blocked: u64,
+}
+
+/// Result of an authenticated live health probe against the local guard `/v1/models` endpoint.
+#[derive(Debug, Clone, Serialize)]
+pub struct GuardProbeResult {
+    pub status: u16,
+    pub latency_ms: u64,
+    pub model_count: usize,
+    pub models: Vec<String>,
+    pub url: String,
+}
+
 pub struct App {
     pub paths: Paths,
     pub hardware: Hardware,
@@ -383,6 +406,7 @@ pub struct App {
     /// Latest progress snapshot of every in-flight download, for newly opened windows.
     active_downloads: Mutex<HashMap<String, DownloadEvent>>,
     pub events: Mutex<VecDeque<CallEvent>>,
+    guard_totals: Mutex<GuardTotals>,
     /// Models other apps downloaded, from the last scan.
     pub discovery: Mutex<Discovery>,
     /// Cached result of [`App::installed`] so UI `render()` calls never walk `paths.models()` per frame.
@@ -459,6 +483,7 @@ impl App {
             downloads: Mutex::new(HashMap::new()),
             active_downloads: Mutex::new(HashMap::new()),
             events: Mutex::new(VecDeque::new()),
+            guard_totals: Mutex::new(GuardTotals::default()),
             discovery: Mutex::new(Discovery::default()),
             installed_cache: Mutex::new(None),
             chats: crate::agent::Chats::default(),
@@ -1030,6 +1055,7 @@ impl App {
         let config = self.build_guard_config();
         let call_app = Arc::downgrade(self);
         let load_app = Arc::downgrade(self);
+        let stats_app = Arc::downgrade(self);
         let options = ProxyOptions {
             api_key: Some(secrets::local_api_key(&self.paths)?),
             upstream_api_key: Some(secrets::upstream_api_key(&self.paths)?),
@@ -1055,6 +1081,11 @@ impl App {
                     };
                     app.ensure_model_loaded(requested_model).await
                 })
+            })),
+            on_stats_change: Some(Arc::new(move || {
+                if let Some(app) = stats_app.upgrade() {
+                    app.bus.emit(AppEvent::ProxyStats);
+                }
             })),
         };
         let server = GuardServer::start(listener, config, options).await?;
@@ -1098,7 +1129,100 @@ impl App {
         self.guard.lock().unwrap().as_ref().map(|g| format!("http://{}/v1", g.addr))
     }
 
+    /// Snapshot of live HTTP guard proxy connection data and statistics.
+    pub fn proxy_stats(&self) -> Option<ProxyStatsSnapshot> {
+        self.guard.lock().unwrap().as_ref().map(GuardServer::stats)
+    }
+
+    /// Resets accumulated HTTP guard proxy statistics (preserving uptime and in-flight requests).
+    pub fn reset_proxy_stats(&self) {
+        if let Some(guard) = self.guard.lock().unwrap().as_ref() {
+            guard.reset_stats();
+        }
+        *self.guard_totals.lock().unwrap() = GuardTotals::default();
+        self.bus.emit(AppEvent::ProxyStats);
+    }
+
+    /// Cumulative guard tool-call verdict totals for the current session.
+    pub fn guard_totals(&self) -> GuardTotals {
+        *self.guard_totals.lock().unwrap()
+    }
+
+    /// Returns `(active_calls, idle_secs)` for a running model id.
+    pub fn model_runtime_activity(&self, id: &str) -> (usize, Option<u64>) {
+        let active = self.active_calls.lock().unwrap().get(id).copied().unwrap_or(0);
+        let idle = self
+            .last_activity
+            .lock()
+            .unwrap()
+            .get(id)
+            .map(|t| Instant::now().saturating_duration_since(*t).as_secs());
+        (active, idle)
+    }
+
+    /// Runs an authenticated live probe (`GET /models`) against the local guard endpoint
+    /// (optionally scoped to `project_id`) and measures round-trip latency.
+    pub async fn probe_guard_health(
+        &self,
+        project_id: Option<&str>,
+    ) -> Result<GuardProbeResult, String> {
+        let base_url = self
+            .connect_base_url(project_id)
+            .ok_or_else(|| "Guard server is not running.".to_string())?;
+        let api_key = secrets::local_api_key(&self.paths)
+            .map_err(|e| format!("Could not read local API key: {e:#}"))?;
+        let url = format!("{}/models", base_url.trim_end_matches('/'));
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .map_err(|e| format!("HTTP client error: {e}"))?;
+        let started = Instant::now();
+        let resp = client
+            .get(&url)
+            .bearer_auth(&api_key)
+            .header(reqwest::header::USER_AGENT, "AgentSuperviser/probe")
+            .send()
+            .await
+            .map_err(|e| format!("Connection failed: {e}"))?;
+        let latency_ms = started.elapsed().as_millis() as u64;
+        let status = resp.status().as_u16();
+        let body = resp.text().await.unwrap_or_default();
+        if !(200..300).contains(&status) {
+            let detail = serde_json::from_str::<serde_json::Value>(&body)
+                .ok()
+                .and_then(|v| v["error"]["message"].as_str().map(str::to_string))
+                .unwrap_or_else(|| format!("HTTP {status}"));
+            return Err(format!("HTTP {status} ({latency_ms} ms): {detail}"));
+        }
+        let models: Vec<String> = serde_json::from_str::<serde_json::Value>(&body)
+            .ok()
+            .and_then(|v| v.get("data")?.as_array().cloned())
+            .map(|arr| {
+                arr.into_iter()
+                    .filter_map(|m| m.get("id")?.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default();
+        Ok(GuardProbeResult {
+            status,
+            latency_ms,
+            model_count: models.len(),
+            models,
+            url,
+        })
+    }
+
     pub fn record_event(&self, event: &CallEvent) {
+        {
+            let mut totals = self.guard_totals.lock().unwrap();
+            totals.total = totals.total.saturating_add(1);
+            match event.verdict {
+                Verdict::Passed => totals.passed = totals.passed.saturating_add(1),
+                Verdict::Suspicious => totals.suspicious = totals.suspicious.saturating_add(1),
+                Verdict::Flagged => totals.flagged = totals.flagged.saturating_add(1),
+                Verdict::Blocked => totals.blocked = totals.blocked.saturating_add(1),
+            }
+        }
         let mut events = self.events.lock().unwrap();
         events.push_front(event.clone());
         events.truncate(MAX_EVENTS);
@@ -3236,6 +3360,48 @@ mod tests {
             reloaded.subscription_model(SubscriptionProvider::Claude).as_deref(),
             Some("claude-sonnet")
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tracks_guard_totals_and_model_activity_across_events_and_reset() {
+        let dir = std::env::temp_dir().join(format!("superviser-totals-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let app = App::new_with_paths(Paths::at(&dir), false).unwrap();
+
+        let mk_ev = |verdict: Verdict| CallEvent {
+            time: 1.0,
+            verdict,
+            tool: "bash".into(),
+            summary: "ls".into(),
+            reason: None,
+            signals: Vec::new(),
+            judge: None,
+            model: "qwen3".into(),
+            journal_id: None,
+            project: None,
+        };
+        app.record_event(&mk_ev(Verdict::Passed));
+        app.record_event(&mk_ev(Verdict::Suspicious));
+        app.record_event(&mk_ev(Verdict::Blocked));
+        app.record_event(&mk_ev(Verdict::Flagged));
+
+        let totals = app.guard_totals();
+        assert_eq!(
+            totals,
+            GuardTotals {
+                total: 4,
+                passed: 1,
+                suspicious: 1,
+                flagged: 1,
+                blocked: 1,
+            }
+        );
+
+        app.reset_proxy_stats();
+        assert_eq!(app.guard_totals(), GuardTotals::default());
+
+        assert_eq!(app.model_runtime_activity("missing"), (0, None));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

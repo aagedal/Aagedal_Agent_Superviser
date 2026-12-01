@@ -65,7 +65,11 @@ async fn main() -> anyhow::Result<()> {
     assert_eq!(direct.status(), 401);
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-    let options = ProxyOptions { api_key: Some("client".into()), upstream_api_key: Some(upstream_key), cors_origins: vec![], judge: None, on_model_call: None, on_load_model: None };
+    let options = ProxyOptions {
+        api_key: Some("client".into()),
+        upstream_api_key: Some(upstream_key),
+        ..ProxyOptions::default()
+    };
     let guard = GuardServer::start(listener, Config::default(), options).await?;
     guard.set_upstream(Some(server.base_url()));
     let url = format!("http://{}/v1/chat/completions", guard.addr);

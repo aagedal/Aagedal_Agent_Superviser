@@ -730,11 +730,27 @@ pub struct SseRewriter {
     pub stream: StreamGuard,
     buffer: Vec<u8>,
     started: bool,
+    usage: crate::stats::UsageSample,
+    first_token_at: Option<std::time::Instant>,
 }
 
 impl SseRewriter {
     pub fn new(guard: Guard) -> Self {
-        Self { stream: StreamGuard::new(guard), buffer: Vec::new(), started: false }
+        Self {
+            stream: StreamGuard::new(guard),
+            buffer: Vec::new(),
+            started: false,
+            usage: crate::stats::UsageSample::default(),
+            first_token_at: None,
+        }
+    }
+
+    pub fn usage(&self) -> &crate::stats::UsageSample {
+        &self.usage
+    }
+
+    pub fn first_token_at(&self) -> Option<std::time::Instant> {
+        self.first_token_at
     }
 
     /// Feeds a chunk and returns the bytes to send downstream.
@@ -800,6 +816,10 @@ impl SseRewriter {
             }
             return out;
         };
+        self.usage.absorb_json(&event);
+        if self.first_token_at.is_none() && crate::stats::has_delta_token(&event) {
+            self.first_token_at = Some(std::time::Instant::now());
+        }
         match self.stream.event(event, raw).await {
             None => raw.to_vec(),
             Some(items) => encode(items),

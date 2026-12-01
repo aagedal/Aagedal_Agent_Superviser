@@ -140,7 +140,13 @@ fn build_menu(app: &App) -> Result<Menu> {
     } else {
         status_line(&status)
     };
+    let total_reqs = app
+        .proxy_stats()
+        .map_or(0, |s| s.total_requests);
     let guard_text = match (mode, app.guard_url()) {
+        (AppMode::Server, Some(url)) if total_reqs > 0 => {
+            format!("API at {url} · {total_reqs} reqs · {blocked} blocked")
+        }
         (AppMode::Server, Some(url)) => format!("API at {url} · {blocked} blocked"),
         (AppMode::Chat, Some(_)) => format!("Guard active · {blocked} blocked"),
         (_, None) => "Guard is not running".into(),

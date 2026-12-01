@@ -103,6 +103,7 @@ pub enum AppEvent {
     /// Intermediate model-loading progress update (doesn't require rebuilding the macOS tray menu).
     LoadProgress { model: String, name: String, progress: f32, stage: String },
     GuardCall(CallEvent),
+    ProxyStats,
     Discovery,
     Projects,
     Providers,

@@ -39,7 +39,9 @@ use gpui_kit::{
     StatefulInteractiveElement, Styled, Subscription, Window, div, hsla, px,
 };
 use superviser_backend::files;
-use superviser_backend::{AppEvent, AppMode, DownloadEvent, JUDGE_DOWNLOAD, JudgeStatus, LoadState};
+use superviser_backend::{
+    AppEvent, AppMode, DownloadEvent, GuardProbeResult, JUDGE_DOWNLOAD, JudgeStatus, LoadState,
+};
 use superviser_core::catalog::{Catalog, CatalogModel, Fit, ModelFormat, Role};
 use superviser_core::connect::{self, AutoSetupHarness};
 use superviser_core::hub::{SearchFormat, SearchHit};
@@ -239,6 +241,11 @@ pub struct SettingsWindow {
     connect_project: Option<String>,
     expanded_guide: Option<&'static str>,
     setting_up_harness: Option<AutoSetupHarness>,
+    testing_connection: bool,
+    connection_probe: Option<Result<GuardProbeResult, String>>,
+    show_request_log: bool,
+    show_all_requests: bool,
+    live_stats_ticker: bool,
     notice: Option<(String, bool)>, // (message, is_error)
     rescanning: bool,
     reveal_key: bool,
@@ -359,6 +366,13 @@ impl SettingsWindow {
                             cx.notify();
                         }
                     }
+                    AppEvent::ProxyStats => {
+                        this.ensure_live_stats_ticker(cx);
+                        if this.last_progress_notify.elapsed().as_millis() >= 100 {
+                            this.last_progress_notify = Instant::now();
+                            cx.notify();
+                        }
+                    }
                     AppEvent::Mode(mode) => {
                         this.on_mode_changed(mode, cx);
                     }
@@ -425,6 +439,11 @@ impl SettingsWindow {
             connect_project: None,
             expanded_guide: None,
             setting_up_harness: None,
+            testing_connection: false,
+            connection_probe: None,
+            show_request_log: true,
+            show_all_requests: false,
+            live_stats_ticker: false,
             notice: None,
             rescanning: false,
             reveal_key: false,
@@ -439,6 +458,7 @@ impl SettingsWindow {
         this.refresh_connect_info(cx);
         this.refresh_local_storage_info(cx);
         this.refresh_subscription_providers(cx);
+        this.ensure_live_stats_ticker(cx);
         this
     }
 
@@ -673,6 +693,73 @@ impl SettingsWindow {
         .detach();
     }
 
+    pub(super) fn test_guard_connection(&mut self, cx: &mut Context<Self>) {
+        if self.testing_connection {
+            return;
+        }
+        self.testing_connection = true;
+        self.connection_probe = None;
+        cx.notify();
+
+        let app = self.backend.app.clone();
+        let project_id = self.connect_project.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.backend.tokio.spawn(async move {
+            let res = app.probe_guard_health(project_id.as_deref()).await;
+            let _ = tx.send(res);
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(res) = rx.await {
+                let _ = this.update(cx, |this, cx| {
+                    this.testing_connection = false;
+                    this.connection_probe = Some(res);
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn ensure_live_stats_ticker(&mut self, cx: &mut Context<Self>) {
+        if self.live_stats_ticker {
+            return;
+        }
+        let has_active = self
+            .backend
+            .app
+            .proxy_stats()
+            .is_some_and(|s| !s.active_requests.is_empty());
+        if !has_active {
+            return;
+        }
+        self.live_stats_ticker = true;
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_secs(1))
+                    .await;
+                let keep_going = this
+                    .update(cx, |this, cx| {
+                        let active = this
+                            .backend
+                            .app
+                            .proxy_stats()
+                            .is_some_and(|s| !s.active_requests.is_empty());
+                        if !active {
+                            this.live_stats_ticker = false;
+                        }
+                        cx.notify();
+                        active
+                    })
+                    .unwrap_or(false);
+                if !keep_going {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
     pub fn set_tab(&mut self, tab: SettingsTab, cx: &mut Context<Self>) {
         let mode = self.backend.app.mode();
         let next = tab.coerce_for_mode(mode);
@@ -680,6 +767,7 @@ impl SettingsWindow {
         self.active_tab = next;
         if switched_to_connect {
             self.refresh_connect_info(cx);
+            self.ensure_live_stats_ticker(cx);
         }
         cx.notify();
     }
@@ -750,6 +838,16 @@ impl SettingsWindow {
         if self.search_input.read(cx).focus_handle(cx).is_focused(window)
             || self
                 .hf_token_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+            || self
+                .safety_search_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+            || self
+                .learn_cmd_input
                 .read(cx)
                 .focus_handle(cx)
                 .is_focused(window)
@@ -1353,6 +1451,192 @@ impl SettingsWindow {
             })
     }
 
+    fn render_notice_overlay(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        let (msg, is_error) = self.notice.clone()?;
+        let is_dark = cx.theme().mode == ThemeMode::Dark;
+        let p = palette(is_dark);
+
+        let card = if is_error {
+            let (primary_text, log_path) = split_notice_log_path(&msg);
+            let copy_msg = msg.clone();
+            let copied = self.copied_field == Some("notice");
+            let has_log = log_path.is_some();
+
+            v_flex()
+                .id("settings-notice-overlay")
+                .occlude()
+                .w_full()
+                .min_w_0()
+                .max_w(px(660.0))
+                .rounded(px(10.0))
+                .bg(p.panel)
+                .border_1()
+                .border_color(p.bad.opacity(0.65))
+                .shadow_lg()
+                .overflow_hidden()
+                .on_scroll(|_, _, cx| {
+                    cx.stop_propagation();
+                })
+                .child(
+                    h_flex()
+                        .px_3()
+                        .py_2()
+                        .gap_2()
+                        .items_center()
+                        .justify_between()
+                        .bg(p.bad.opacity(0.14))
+                        .border_b_1()
+                        .border_color(p.bad.opacity(0.28))
+                        .child(
+                            h_flex()
+                                .gap_1p5()
+                                .items_center()
+                                .child(div().size(px(7.0)).rounded_full().bg(p.bad))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                        .text_color(p.bad)
+                                        .child("Error"),
+                                ),
+                        )
+                        .child(
+                            h_flex()
+                                .flex_shrink_0()
+                                .gap_1()
+                                .items_center()
+                                .when(has_log, |row| {
+                                    row.child(
+                                        Button::new("open-notice-logs")
+                                            .ghost()
+                                            .xsmall()
+                                            .icon(IconName::FolderOpen)
+                                            .label("Open logs")
+                                            .on_click(|_, _, cx| {
+                                                open_logs_folder(cx);
+                                            }),
+                                    )
+                                })
+                                .child(
+                                    Button::new("copy-notice")
+                                        .ghost()
+                                        .xsmall()
+                                        .icon(IconName::Copy)
+                                        .label(if copied { "Copied" } else { "Copy" })
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.copy_text("notice", copy_msg.clone(), cx);
+                                        })),
+                                )
+                                .child(
+                                    Button::new("dismiss-notice")
+                                        .ghost()
+                                        .xsmall()
+                                        .label("Dismiss")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.notice = None;
+                                            cx.notify();
+                                        })),
+                                ),
+                        ),
+                )
+                .child(
+                    div()
+                        .id("settings-notice-body")
+                        .w_full()
+                        .min_w_0()
+                        .max_h(px(220.0))
+                        .overflow_y_scrollbar()
+                        .child(
+                            v_flex()
+                                .w_full()
+                                .min_w_0()
+                                .p_3()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .min_w_0()
+                                        .text_xs()
+                                        .text_color(p.text)
+                                        .child(soft_break_long_tokens(&primary_text)),
+                                )
+                                .when_some(log_path, |col, path| {
+                                    col.child(
+                                        div()
+                                            .w_full()
+                                            .min_w_0()
+                                            .px_2()
+                                            .py_1p5()
+                                            .rounded(px(6.0))
+                                            .bg(p.bg)
+                                            .border_1()
+                                            .border_color(p.line)
+                                            .text_size(px(11.0))
+                                            .font_family("Menlo")
+                                            .text_color(p.muted)
+                                            .child(format!("Log: {}", soft_break_long_tokens(&path))),
+                                    )
+                                }),
+                        ),
+                )
+                .into_any_element()
+        } else {
+            h_flex()
+                .id("settings-notice-overlay")
+                .occlude()
+                .w_full()
+                .min_w_0()
+                .max_w(px(660.0))
+                .px_3()
+                .py_2()
+                .gap_2()
+                .items_center()
+                .justify_between()
+                .rounded(px(10.0))
+                .bg(p.panel)
+                .border_1()
+                .border_color(p.good.opacity(0.65))
+                .shadow_lg()
+                .child(
+                    h_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .gap_2()
+                        .items_center()
+                        .child(div().size(px(7.0)).flex_shrink_0().rounded_full().bg(p.good))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_xs()
+                                .text_color(p.text)
+                                .child(soft_break_long_tokens(&msg)),
+                        ),
+                )
+                .child(
+                    Button::new("dismiss-notice")
+                        .ghost()
+                        .xsmall()
+                        .label("Dismiss")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.notice = None;
+                            cx.notify();
+                        })),
+                )
+                .into_any_element()
+        };
+
+        Some(
+            h_flex()
+                .absolute()
+                .top(px(50.0))
+                .left_4()
+                .right_4()
+                .justify_center()
+                .child(card),
+        )
+    }
+
     fn render_download_bar(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
         if self.downloads.is_empty() {
             return None;
@@ -1746,57 +2030,6 @@ impl Render for SettingsWindow {
             )
             .when_some(self.render_download_bar(cx), |col, bar| col.child(bar))
             .when_some(self.render_loading_bar(cx), |col, bar| col.child(bar))
-            .when_some(self.notice.clone(), |col, (msg, is_error)| {
-                let color = if is_error { p.bad } else { p.good };
-                let copy_msg = msg.clone();
-                col.child(
-                    h_flex()
-                        .flex_shrink_0()
-                        .px_5()
-                        .py_2()
-                        .gap_2()
-                        .items_center()
-                        .justify_between()
-                        .bg(color.opacity(0.14))
-                        .border_b_1()
-                        .border_color(p.line)
-                        .text_color(color)
-                        .text_xs()
-                        .child(div().flex_1().child(msg))
-                        .child(
-                            h_flex()
-                                .flex_shrink_0()
-                                .gap_1()
-                                .items_center()
-                                .when(is_error, |row| {
-                                    row.child(
-                                        Button::new("copy-notice")
-                                            .ghost()
-                                            .small()
-                                            .icon(IconName::Copy)
-                                            .label("Copy")
-                                            .on_click(move |_, _, cx| {
-                                                cx.write_to_clipboard(
-                                                    gpui_kit::ClipboardItem::new_string(
-                                                        copy_msg.clone(),
-                                                    ),
-                                                );
-                                            }),
-                                    )
-                                })
-                                .child(
-                                    Button::new("dismiss-notice")
-                                        .ghost()
-                                        .small()
-                                        .label("Dismiss")
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.notice = None;
-                                            cx.notify();
-                                        })),
-                                ),
-                        ),
-                )
-            })
             .when(self.show_shortcuts_help, |col| {
                 let shortcuts_text = match mode {
                     AppMode::Chat => {
@@ -1859,7 +2092,49 @@ impl Render for SettingsWindow {
             .when_some(self.editing_project.as_ref(), |root, editor| {
                 root.child(self.render_project_editor_overlay(editor, cx))
             })
+            .when_some(self.render_notice_overlay(cx), |root, overlay| {
+                root.child(overlay)
+            })
     }
+}
+
+/// Splits an error message that starts with or ends with `see <path.log>` into
+/// `(human_readable_message, Some(log_path))` so the actual failure reason is shown first.
+fn split_notice_log_path(msg: &str) -> (String, Option<String>) {
+    let trimmed = msg.trim();
+    if let Some(rest) = trimmed.strip_prefix("see ")
+        && let Some(idx) = rest.find(".log: ")
+    {
+        let path_end = idx + 4;
+        let path = rest[..path_end].trim();
+        let detail = rest[path_end + 2..].trim();
+        if !path.is_empty() && !detail.is_empty() {
+            return (detail.to_string(), Some(path.to_string()));
+        }
+    }
+    if let Some(start) = trimmed.rfind("(see ")
+        && trimmed.ends_with(')')
+    {
+        let path = trimmed[start + 5..trimmed.len() - 1].trim();
+        let detail = trimmed[..start].trim();
+        if path.ends_with(".log") && !detail.is_empty() {
+            return (detail.to_string(), Some(path.to_string()));
+        }
+    }
+    (trimmed.to_string(), None)
+}
+
+/// Inserts zero-width break opportunities after `/` and `_` inside long path-like tokens
+/// so GPUI text wrapping never overflows narrow overlays or containers.
+fn soft_break_long_tokens(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 16);
+    for ch in text.chars() {
+        out.push(ch);
+        if matches!(ch, '/' | '_' | '\\') {
+            out.push('\u{200B}');
+        }
+    }
+    out
 }
 
 fn split_tokens(input: &str) -> Vec<String> {
@@ -1963,5 +2238,26 @@ mod tests {
             vec!["npm test", "cargo check", "pytest"]
         );
         assert!(split_comma_list("  ,  \n ").is_empty());
+    }
+
+    #[test]
+    fn splits_leading_and_trailing_log_paths_from_error_notices() {
+        let leading = "see /Users/me/Library/Application Support/logs/mlx-server-foo.log: MLX runtime (mlx-lm) does not support model";
+        let (msg, log) = split_notice_log_path(leading);
+        assert_eq!(msg, "MLX runtime (mlx-lm) does not support model");
+        assert_eq!(
+            log.as_deref(),
+            Some("/Users/me/Library/Application Support/logs/mlx-server-foo.log")
+        );
+
+        let trailing = "Qwen stopped unexpectedly (see /tmp/llama-server.log)";
+        let (msg2, log2) = split_notice_log_path(trailing);
+        assert_eq!(msg2, "Qwen stopped unexpectedly");
+        assert_eq!(log2.as_deref(), Some("/tmp/llama-server.log"));
+
+        let plain = "Already downloading.";
+        assert_eq!(split_notice_log_path(plain), (plain.to_string(), None));
+
+        assert!(soft_break_long_tokens("/a/b_c").contains("/\u{200B}a/\u{200B}b_\u{200B}c"));
     }
 }
