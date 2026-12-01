@@ -255,6 +255,84 @@ pub(super) fn order_sessions_tree(sessions: Vec<SessionMeta>) -> Vec<(SessionMet
     out
 }
 
+/// Builds a compact, bounded transcript handoff preamble when continuing an existing chat
+/// thread on a different harness (e.g. Local → Claude, or Antigravity → Codex).
+pub(super) fn build_harness_handoff_context(from_label: &str, blocks: &[ChatBlock]) -> String {
+    const MAX_CHARS: usize = 12_000;
+    let mut entries: Vec<String> = Vec::new();
+    for block in blocks {
+        match block {
+            ChatBlock::User { text, images, .. } => {
+                let trimmed = text.trim();
+                if trimmed.is_empty() && images.is_empty() {
+                    continue;
+                }
+                let img_note = if images.is_empty() {
+                    String::new()
+                } else {
+                    format!(
+                        " [{} image{} omitted in handoff]",
+                        images.len(),
+                        if images.len() == 1 { "" } else { "s" }
+                    )
+                };
+                entries.push(format!("User: {trimmed}{img_note}"));
+            }
+            ChatBlock::Assistant { text, .. } => {
+                let trimmed = text.trim();
+                if !trimmed.is_empty() {
+                    entries.push(format!("Assistant: {trimmed}"));
+                }
+            }
+            ChatBlock::ToolCall(tc) => {
+                let summary = if tc.subject.is_empty() {
+                    format!("[Tool: {} ({})]", tc.verb, tc.status)
+                } else {
+                    format!("[Tool: {} {} ({})]", tc.verb, tc.subject, tc.status)
+                };
+                entries.push(summary);
+            }
+            ChatBlock::Compaction { summary, .. } => {
+                let trimmed = summary.trim();
+                if !trimmed.is_empty() {
+                    entries.push(format!("[Earlier summary: {trimmed}]"));
+                }
+            }
+            ChatBlock::Thinking { .. } | ChatBlock::StatusNote { .. } => {}
+        }
+    }
+    if entries.is_empty() {
+        return String::new();
+    }
+
+    // Keep the most recent turns within `MAX_CHARS`.
+    let mut kept: Vec<String> = Vec::new();
+    let mut total = 0usize;
+    let mut truncated = false;
+    for entry in entries.into_iter().rev() {
+        let len = entry.chars().count() + 2;
+        if total + len > MAX_CHARS && !kept.is_empty() {
+            truncated = true;
+            break;
+        }
+        total += len;
+        kept.push(entry);
+    }
+    kept.reverse();
+
+    let mut out = format!(
+        "<conversation_handoff from=\"{from_label}\">\n\
+         This thread was switched mid-conversation from {from_label}. Below is the prior transcript so you can continue seamlessly"
+    );
+    if truncated {
+        out.push_str(" (earlier turns omitted for length)");
+    }
+    out.push_str(":\n\n");
+    out.push_str(&kept.join("\n\n"));
+    out.push_str("\n</conversation_handoff>\n\n");
+    out
+}
+
 pub(super) fn parse_permission_options(options: &Value) -> Vec<PermissionOption> {
     let items: Vec<&Value> = options.as_array().into_iter().flatten().collect();
     let has_reject_once = items
@@ -983,6 +1061,7 @@ mod work_group_tests {
     fn orders_forked_sessions_as_a_parent_child_tree() {
         let mk = |id: &str, parent: Option<&str>| SessionMeta {
             id: id.into(),
+            engine: ChatEngine::Builtin,
             project_id: "p1".into(),
             project_name: "demo".into(),
             isolation: Isolation::MacosSandbox,
@@ -1014,5 +1093,37 @@ mod work_group_tests {
                 ("orphan", 0),
             ]
         );
+    }
+
+    #[test]
+    fn builds_bounded_harness_handoff_context() {
+        let blocks = vec![
+            ChatBlock::User {
+                key: None,
+                text: "Fix the failing parser test.".into(),
+                images: Vec::new(),
+                msg_index: Some(0),
+                steered: false,
+            },
+            ChatBlock::Thinking {
+                id: 1,
+                key: "t1".into(),
+                text: "internal reasoning should not be leaked".into(),
+                open: false,
+            },
+            ChatBlock::Assistant {
+                id: 2,
+                key: "a1".into(),
+                raw_text: "I found the bug in line 42.".into(),
+                text: "I found the bug in line 42.".into(),
+                guard_notes: Vec::new(),
+                msg_index: Some(1),
+            },
+        ];
+        let handoff = build_harness_handoff_context("Local", &blocks);
+        assert!(handoff.contains("<conversation_handoff from=\"Local\">"));
+        assert!(handoff.contains("User: Fix the failing parser test."));
+        assert!(handoff.contains("Assistant: I found the bug in line 42."));
+        assert!(!handoff.contains("internal reasoning"));
     }
 }

@@ -31,10 +31,16 @@ impl SettingsWindow {
         let installed = self.backend.app.installed();
         let loaded = self.backend.app.models();
 
+        let enabled_providers = self.backend.app.enabled_subscription_providers();
         let local_label = if installed.is_empty() {
             "On this Mac".to_string()
         } else {
             format!("On this Mac ({})", installed.len())
+        };
+        let subs_label = if enabled_providers.is_empty() {
+            "Subscriptions".to_string()
+        } else {
+            format!("Subscriptions ({})", enabled_providers.len())
         };
 
         v_flex()
@@ -96,113 +102,16 @@ impl SettingsWindow {
                             this.model_filter = *ix;
                             if *ix == 1 {
                                 this.refresh_local_storage_info(cx);
+                            } else if *ix == 2 {
+                                this.refresh_subscription_providers(cx);
                             }
                             cx.notify();
                         }))
                         .child(Tab::new().label("Suggested"))
-                        .child(Tab::new().label(local_label)),
+                        .child(Tab::new().label(local_label))
+                        .child(Tab::new().label(subs_label)),
                 ),
             )
-            .when(self.backend.app.mode() == AppMode::Chat, |col| {
-                let agy_installed = self.connect_info.antigravity_installed;
-                let agy_auth = self.antigravity_auth;
-                let agy_checking = self.antigravity_checking;
-                let signed_in = agy_auth == antigravity::AuthState::SignedIn;
-                let signed_out = agy_auth == antigravity::AuthState::SignedOut;
-                col.child(
-                    h_flex()
-                        .p_3()
-                        .gap_3()
-                        .items_center()
-                        .justify_between()
-                        .rounded(px(10.0))
-                        .bg(p.panel)
-                        .border_1()
-                        .border_color(p.line)
-                        .child(
-                            v_flex()
-                                .flex_1()
-                                .min_w_0()
-                                .gap_1()
-                                .child(
-                                    h_flex()
-                                        .gap_2()
-                                        .items_center()
-                                        .child(
-                                            div()
-                                                .text_sm()
-                                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                                .child("Antigravity (Google subscription)"),
-                                        )
-                                        .child(match (agy_installed, agy_auth, agy_checking) {
-                                            (false, _, _) => Tag::secondary().small().child("agy not found"),
-                                            (_, antigravity::AuthState::SignedIn, _) => {
-                                                Tag::success().small().child("Signed in")
-                                            }
-                                            (_, antigravity::AuthState::SignedOut, _) => {
-                                                Tag::warning().small().child("Sign in required")
-                                            }
-                                            (_, _, true) => {
-                                                Tag::secondary().small().child("Checking sign-in…")
-                                            }
-                                            _ => Tag::success().small().child("agy installed"),
-                                        }),
-                                )
-                                .child(div().text_xs().text_color(p.muted).child(
-                                    if !agy_installed {
-                                        "Install the Antigravity CLI (`agy`) on PATH or in ~/.local/bin to use your Google subscription in Chat."
-                                    } else if signed_out {
-                                        "Sign in with your Google account in Terminal, then click Check again or Use in Chat."
-                                    } else {
-                                        "Runs `agy acp --sandbox` using your Google subscription while Agent Superviser enforces project rules, static checks, and the local judge."
-                                    },
-                                )),
-                        )
-                        .child(
-                            h_flex()
-                                .flex_shrink_0()
-                                .gap_2()
-                                .items_center()
-                                .when(signed_out, |row| {
-                                    row.child(
-                                        Button::new("models-agy-recheck")
-                                            .ghost()
-                                            .small()
-                                            .disabled(agy_checking)
-                                            .label(if agy_checking { "Checking…" } else { "Check again" })
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.refresh_antigravity_auth(cx);
-                                            })),
-                                    )
-                                })
-                                .child(
-                                    Button::new("models-agy-login")
-                                        .small()
-                                        .when(signed_out, |b| b.primary())
-                                        .disabled(!agy_installed)
-                                        .label(if signed_in {
-                                            "Switch account…"
-                                        } else {
-                                            "Log in…"
-                                        })
-                                        .tooltip("Open Terminal and run `agy acp --login`")
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.launch_antigravity_login(cx);
-                                        })),
-                                )
-                                .child(
-                                    Button::new("models-agy-chat")
-                                        .small()
-                                        .when(!signed_out, |b| b.primary())
-                                        .disabled(!agy_installed)
-                                        .label("Use in Chat")
-                                        .on_click(|_, _, cx| {
-                                            open_chat_antigravity(cx);
-                                        }),
-                                ),
-                        ),
-                )
-            })
             .when(self.model_filter == 0, |col| {
                 let kind = if hw.unified_memory {
                     "This Mac"
@@ -1167,7 +1076,361 @@ impl SettingsWindow {
                         ),
                 )
             })
-            .child(self.render_hf_token_card(cx))
+            .when(self.model_filter == 2, |col| {
+                col.child(self.render_subscriptions_section(&enabled_providers, p, cx))
+            })
+            .when(self.model_filter != 2, |col| {
+                col.child(self.render_hf_token_card(cx))
+            })
+    }
+
+    fn render_subscriptions_section(
+        &self,
+        enabled_providers: &[SubscriptionProvider],
+        p: crate::theme::Palette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let any_checking = !self.providers_checking.is_empty();
+        let is_server_mode = self.backend.app.mode() == AppMode::Server;
+
+        v_flex()
+            .gap_3()
+            .child(
+                v_flex()
+                    .gap_1()
+                    .child(
+                        h_flex()
+                            .justify_between()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_lg()
+                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                    .child("Subscription & cloud harnesses"),
+                            )
+                            .child(
+                                Button::new("subs-refresh-all")
+                                    .small()
+                                    .disabled(any_checking)
+                                    .label(if any_checking {
+                                        "Checking…"
+                                    } else {
+                                        "Refresh status"
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.refresh_subscription_providers(cx);
+                                    })),
+                            ),
+                    )
+                    .child(
+                        div().text_xs().text_color(p.muted).child(
+                            "Add an external harness to use your existing cloud/API subscriptions inside Agent Superviser Chat. Every tool call is supervised through your project rules, static scanner, and safety judge.",
+                        ),
+                    ),
+            )
+            // Clear directional distinction banner (Cloud → Superviser Chat vs Local → Third-party CLI)
+            .child(
+                h_flex()
+                    .px_3()
+                    .py_2()
+                    .gap_3()
+                    .items_center()
+                    .justify_between()
+                    .rounded(px(8.0))
+                    .bg(p.chip.opacity(0.6))
+                    .border_1()
+                    .border_color(p.line)
+                    .child(
+                        h_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_2()
+                            .items_center()
+                            .flex_wrap()
+                            .child(Tag::primary().small().child("Cloud models → Superviser Chat"))
+                            .child(
+                                div().text_xs().text_color(p.muted).child(
+                                    "Want to point Pi, OpenCode, Codex CLI, or Claude Code at local models running on this Mac instead?",
+                                ),
+                            ),
+                    )
+                    .child(
+                        Button::new("subs-goto-server-connect")
+                            .ghost()
+                            .xsmall()
+                            .label(if is_server_mode {
+                                "Open Connect →"
+                            } else {
+                                "Server → Connect"
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if this.backend.app.mode() == AppMode::Server {
+                                    this.set_tab(SettingsTab::Connect, cx);
+                                } else {
+                                    open_server_connect(cx);
+                                }
+                            })),
+                    ),
+            )
+            .when(is_server_mode, |col| {
+                col.child(
+                    div()
+                        .px_3()
+                        .py_2()
+                        .rounded(px(8.0))
+                        .bg(p.accent.opacity(0.1))
+                        .border_1()
+                        .border_color(p.accent.opacity(0.35))
+                        .text_xs()
+                        .text_color(p.text)
+                        .child("You are currently in Server Mode. Adding a subscription harness makes it available in Chat Mode — click “Use in Chat” on any provider below to switch straight into Chat."),
+                )
+            })
+            .child(
+                v_flex()
+                    .gap_2()
+                    .children(SubscriptionProvider::ALL.iter().enumerate().map(|(ix, &provider)| {
+                        let probe = self
+                            .provider_probes
+                            .get(&provider)
+                            .cloned()
+                            .unwrap_or_else(|| ProviderProbe::unknown(provider));
+                        let checking = self.providers_checking.contains(&provider);
+                        let enabled = enabled_providers.contains(&provider);
+                        let can_launch = probe.can_launch();
+                        let cli_installed = probe.cli_path.is_some();
+                        let signed_in = probe.auth == ProviderAuthState::SignedIn;
+                        let signed_out = probe.auth == ProviderAuthState::SignedOut;
+                        let adapter_missing = probe.auth == ProviderAuthState::AdapterMissing;
+
+                        let status_tag = if checking {
+                            Tag::secondary().small().child("Checking…")
+                        } else {
+                            match probe.auth {
+                                ProviderAuthState::SignedIn => Tag::success().small().child("Signed in"),
+                                ProviderAuthState::SignedOut => {
+                                    Tag::warning().small().child("Sign in required")
+                                }
+                                ProviderAuthState::AdapterMissing => {
+                                    Tag::warning().small().child("ACP adapter missing")
+                                }
+                                ProviderAuthState::NotInstalled => {
+                                    Tag::secondary().small().child("Not installed")
+                                }
+                                ProviderAuthState::Unknown => {
+                                    if can_launch {
+                                        Tag::secondary().small().child("Installed")
+                                    } else {
+                                        Tag::secondary().small().child("Not checked")
+                                    }
+                                }
+                            }
+                        };
+
+                        let body_text = if !probe.installed() {
+                            provider.install_hint().to_string()
+                        } else if adapter_missing {
+                            provider.adapter_missing_hint().to_string()
+                        } else if signed_out {
+                            format!(
+                                "Sign in via `{}` in Terminal, then click Check again.",
+                                provider.login_command_display()
+                            )
+                        } else {
+                            provider.description().to_string()
+                        };
+
+                        let meta_line = probe.acp_command.as_ref().map(|cmd| {
+                            let mut parts = vec![format!("ACP: {}", cmd.display)];
+                            if let Some(detail) = probe.detail.as_deref().filter(|d| !d.is_empty()) {
+                                parts.push(detail.to_string());
+                            }
+                            parts.join(" · ")
+                        });
+
+                        v_flex()
+                            .p_3()
+                            .gap_2()
+                            .rounded(px(10.0))
+                            .bg(p.panel)
+                            .border_1()
+                            .border_color(if enabled {
+                                p.accent.opacity(0.6)
+                            } else {
+                                p.line
+                            })
+                            .child(
+                                h_flex()
+                                    .gap_3()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(
+                                        v_flex()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .gap_1()
+                                            .child(
+                                                h_flex()
+                                                    .flex_wrap()
+                                                    .gap_1p5()
+                                                    .items_center()
+                                                    .child(
+                                                        div()
+                                                            .text_sm()
+                                                            .font_weight(
+                                                                gpui_kit::FontWeight::SEMIBOLD,
+                                                            )
+                                                            .child(provider.label()),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .text_color(p.muted)
+                                                            .child(provider.account_label()),
+                                                    )
+                                                    .child(status_tag)
+                                                    .when(enabled, |row| {
+                                                        row.child(
+                                                            Tag::primary()
+                                                                .small()
+                                                                .child("In Chat"),
+                                                        )
+                                                    }),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(p.muted)
+                                                    .child(body_text),
+                                            )
+                                            .when_some(meta_line, |col, line| {
+                                                col.child(
+                                                    div()
+                                                        .text_size(px(11.0))
+                                                        .text_color(p.muted.opacity(0.85))
+                                                        .child(line),
+                                                )
+                                            }),
+                                    )
+                                    .child(
+                                        h_flex()
+                                            .flex_shrink_0()
+                                            .gap_1p5()
+                                            .items_center()
+                                            .when(signed_out || (can_launch && !signed_in), |row| {
+                                                row.child(
+                                                    Button::new(("sub-recheck", ix))
+                                                        .ghost()
+                                                        .small()
+                                                        .disabled(checking)
+                                                        .label(if checking {
+                                                            "Checking…"
+                                                        } else {
+                                                            "Check again"
+                                                        })
+                                                        .on_click(cx.listener(
+                                                            move |this, _, _, cx| {
+                                                                this.refresh_subscription_provider(
+                                                                    provider, cx,
+                                                                );
+                                                            },
+                                                        )),
+                                                )
+                                            })
+                                            .when(cli_installed, |row| {
+                                                let login_cmd = provider.login_command_display();
+                                                row.child(
+                                                    Button::new(("sub-login", ix))
+                                                        .small()
+                                                        .when(signed_out, |b| b.primary())
+                                                        .label(if signed_in {
+                                                            "Switch account…"
+                                                        } else {
+                                                            "Log in…"
+                                                        })
+                                                        .tooltip(format!(
+                                                            "Open Terminal and run `{login_cmd}`"
+                                                        ))
+                                                        .on_click(cx.listener(
+                                                            move |this, _, _, cx| {
+                                                                this.launch_provider_login(
+                                                                    provider, cx,
+                                                                );
+                                                            },
+                                                        )),
+                                                )
+                                            })
+                                            .child(if enabled {
+                                                h_flex()
+                                                    .gap_1p5()
+                                                    .items_center()
+                                                    .child(
+                                                        Button::new(("sub-use-chat", ix))
+                                                            .small()
+                                                            .when(!signed_out && can_launch, |b| {
+                                                                b.primary()
+                                                            })
+                                                            .disabled(!can_launch)
+                                                            .label("Use in Chat")
+                                                            .on_click(move |_, _, cx| {
+                                                                open_chat_subscription(provider, cx);
+                                                            }),
+                                                    )
+                                                    .child(
+                                                        Button::new(("sub-remove", ix))
+                                                            .ghost()
+                                                            .small()
+                                                            .label("Remove")
+                                                            .tooltip(
+                                                                "Remove this subscription harness from the Chat picker",
+                                                            )
+                                                            .on_click(cx.listener(
+                                                                move |this, _, _, cx| {
+                                                                    this.toggle_subscription_provider(
+                                                                        provider, false, cx,
+                                                                    );
+                                                                },
+                                                            )),
+                                                    )
+                                                    .into_any_element()
+                                            } else {
+                                                Button::new(("sub-add", ix))
+                                                    .small()
+                                                    .when(!signed_out && can_launch, |b| b.primary())
+                                                    .disabled(!can_launch)
+                                                    .label("Add to Chat")
+                                                    .tooltip(if can_launch {
+                                                        "Add this subscription harness to the Chat model picker"
+                                                    } else {
+                                                        "Install the CLI and ACP adapter first"
+                                                    })
+                                                    .on_click(cx.listener(
+                                                        move |this, _, _, cx| {
+                                                            this.toggle_subscription_provider(
+                                                                provider, true, cx,
+                                                            );
+                                                        },
+                                                    ))
+                                                    .into_any_element()
+                                            }),
+                                    ),
+                            )
+                            .when(probe.local_server_configured, |card| {
+                                card.child(
+                                    div()
+                                        .pt_1p5()
+                                        .border_t_1()
+                                        .border_color(p.line)
+                                        .text_size(px(11.0))
+                                        .text_color(p.muted)
+                                        .child(
+                                            "Note: This tool's global config also points at your local Superviser server (Server → Connect). Subscription sessions in Chat override local server settings to use your cloud account.",
+                                        ),
+                                )
+                            })
+                    })),
+            )
     }
 
     fn render_hf_token_card(&self, cx: &mut Context<Self>) -> impl IntoElement {

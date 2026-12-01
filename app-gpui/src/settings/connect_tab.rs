@@ -379,7 +379,7 @@ impl SettingsWindow {
                                 div()
                                     .text_lg()
                                     .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                    .child("Connect an external"),
+                                    .child("Connect a third-party"),
                             )
                             .child(crate::learn::concept_popover(
                                 "connect-title-harness",
@@ -393,14 +393,50 @@ impl SettingsWindow {
                                 div()
                                     .text_lg()
                                     .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                    .child("or Chat UI"),
+                                    .child("to this local server"),
                             ),
                     )
                     .child(
                         div()
                             .text_xs()
                             .text_color(p.muted)
-                            .child("Auto-configure a supported tool in one click, or expand any row for manual setup instructions."),
+                            .child("Point external coding CLIs or Chat UIs at Agent Superviser's guarded localhost API so they run your local GGUF/MLX models on this Mac."),
+                    ),
+            )
+            // Clear directional distinction banner (Local models → External CLI vs Cloud subscription → Superviser Chat)
+            .child(
+                h_flex()
+                    .px_3()
+                    .py_2()
+                    .gap_3()
+                    .items_center()
+                    .justify_between()
+                    .rounded(px(8.0))
+                    .bg(p.chip.opacity(0.6))
+                    .border_1()
+                    .border_color(p.line)
+                    .child(
+                        h_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_2()
+                            .items_center()
+                            .flex_wrap()
+                            .child(Tag::secondary().small().child("Local models → External CLI"))
+                            .child(
+                                div().text_xs().text_color(p.muted).child(
+                                    "Looking to bring a Claude, Codex, Antigravity, or OpenCode Go subscription into Agent Superviser Chat instead?",
+                                ),
+                            ),
+                    )
+                    .child(
+                        Button::new("connect-goto-subscriptions")
+                            .ghost()
+                            .xsmall()
+                            .label("Models → Subscriptions")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.open_subscriptions_tab(cx);
+                            })),
                     ),
             )
             // Compact Guard scope + sandboxed launcher card (only shown when projects exist)
@@ -486,7 +522,7 @@ impl SettingsWindow {
                                         div()
                                             .text_sm()
                                             .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                            .child("Choose a"),
+                                            .child("Point a third-party"),
                                     )
                                     .child(crate::learn::concept_popover(
                                         "connect-pick-harness",
@@ -495,7 +531,13 @@ impl SettingsWindow {
                                         px(14.0),
                                         gpui_kit::FontWeight::SEMIBOLD,
                                         p,
-                                    )),
+                                    ))
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                            .child("at local models"),
+                                    ),
                             )
                             .child(
                                 div()

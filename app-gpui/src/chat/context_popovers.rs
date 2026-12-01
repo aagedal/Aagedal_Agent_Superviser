@@ -7,9 +7,116 @@ impl ChatWindow {
         if model_id.is_empty() {
             return;
         }
+        let prev_id = self.selected_model.clone();
+        let changed = prev_id.as_deref() != Some(model_id.as_str());
+        let has_messages = self.active_session.is_some()
+            && self
+                .blocks
+                .iter()
+                .any(|b| matches!(b, ChatBlock::User { .. } | ChatBlock::Assistant { .. }));
+        if changed && has_messages && !self.engine.is_subscription() {
+            let from_name = prev_id
+                .as_deref()
+                .map(|id| self.model_name(id))
+                .unwrap_or_else(|| "previous model".into());
+            let to_name = self.model_name(&model_id);
+            self.mid_thread_model_warning = Some(MidThreadModelWarning {
+                engine: self.engine,
+                from_id: prev_id,
+                from_name,
+                to_name,
+            });
+        } else if !changed {
+            self.mid_thread_model_warning = None;
+        }
         self.selected_model = Some(model_id.clone());
         if let (Some(pid), Some(sid)) = (&self.selected_project, &self.active_session) {
             let _ = self.backend.app.set_chat_model(pid, sid, Some(model_id));
+        }
+        cx.notify();
+    }
+
+    pub(super) fn select_subscription_model(
+        &mut self,
+        provider: SubscriptionProvider,
+        model_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        if model_id.is_empty() {
+            return;
+        }
+        let prev_id = self.provider_selected_model.get(&provider).cloned();
+        let changed = prev_id.as_deref() != Some(model_id.as_str());
+        let has_messages = self.active_session.is_some()
+            && self.engine == ChatEngine::Subscription(provider)
+            && self
+                .blocks
+                .iter()
+                .any(|b| matches!(b, ChatBlock::User { .. } | ChatBlock::Assistant { .. }));
+        let lookup_name = |id: &str| -> String {
+            self.provider_models
+                .get(&provider)
+                .and_then(|list| list.iter().find(|m| m.id == id))
+                .map(|m| m.name.clone())
+                .unwrap_or_else(|| id.to_string())
+        };
+        if changed && has_messages {
+            let from_name = prev_id
+                .as_deref()
+                .map(lookup_name)
+                .unwrap_or_else(|| format!("{} default", provider.label()));
+            let to_name = lookup_name(&model_id);
+            self.mid_thread_model_warning = Some(MidThreadModelWarning {
+                engine: ChatEngine::Subscription(provider),
+                from_id: prev_id,
+                from_name,
+                to_name,
+            });
+        } else if !changed {
+            self.mid_thread_model_warning = None;
+        }
+        self.provider_selected_model
+            .insert(provider, model_id.clone());
+        let _ = self
+            .backend
+            .app
+            .set_subscription_model(provider, Some(model_id.clone()));
+        if let (Some(pid), Some(sid)) = (&self.selected_project, &self.active_session)
+            && self.engine == ChatEngine::Subscription(provider)
+        {
+            let _ = self.backend.app.set_chat_model(pid, sid, Some(model_id));
+        }
+        cx.notify();
+    }
+
+    pub(super) fn revert_mid_thread_model_change(&mut self, cx: &mut Context<Self>) {
+        let Some(warn) = self.mid_thread_model_warning.take() else {
+            return;
+        };
+        match warn.engine {
+            ChatEngine::Subscription(provider) => {
+                if let Some(prev) = warn.from_id {
+                    self.provider_selected_model.insert(provider, prev.clone());
+                    let _ = self
+                        .backend
+                        .app
+                        .set_subscription_model(provider, Some(prev.clone()));
+                    if let (Some(pid), Some(sid)) = (&self.selected_project, &self.active_session) {
+                        let _ = self.backend.app.set_chat_model(pid, sid, Some(prev));
+                    }
+                } else {
+                    self.provider_selected_model.remove(&provider);
+                    let _ = self.backend.app.set_subscription_model(provider, None);
+                }
+            }
+            ChatEngine::Builtin | ChatEngine::OpenCode => {
+                if let Some(prev) = warn.from_id {
+                    self.selected_model = Some(prev.clone());
+                    if let (Some(pid), Some(sid)) = (&self.selected_project, &self.active_session) {
+                        let _ = self.backend.app.set_chat_model(pid, sid, Some(prev));
+                    }
+                }
+            }
         }
         cx.notify();
     }
@@ -69,7 +176,7 @@ impl ChatWindow {
         if let Some(u) = self.usage.filter(|u| u.size > 0) {
             return Some(u.size);
         }
-        if self.engine == ChatEngine::Antigravity {
+        if self.engine.is_subscription() {
             return None;
         }
         self.selected_model.as_deref().and_then(|mid| {
@@ -83,18 +190,18 @@ impl ChatWindow {
     }
 
     pub(super) fn selected_model_name(&self) -> Option<String> {
-        if self.engine == ChatEngine::Antigravity {
+        if let Some(provider) = self.engine.subscription() {
+            let models = self.provider_models.get(&provider);
             return self
-                .antigravity_model
-                .as_deref()
-                .and_then(|id| {
-                    self.antigravity_models
-                        .iter()
-                        .find(|m| m.id == id)
+                .provider_selected_model
+                .get(&provider)
+                .map(|id| {
+                    models
+                        .and_then(|list| list.iter().find(|m| &m.id == id))
                         .map(|m| m.name.clone())
-                        .or_else(|| Some(id.to_string()))
+                        .unwrap_or_else(|| id.clone())
                 })
-                .or_else(|| Some("Antigravity".into()));
+                .or_else(|| Some(provider.label().into()));
         }
         let mid = self.selected_model.as_deref()?;
         self.backend
@@ -1192,11 +1299,32 @@ impl ChatWindow {
             selected: bool,
         }
 
-        let is_antigravity = self.engine == ChatEngine::Antigravity;
-        let agy_installed = self.antigravity_installed;
-        let agy_auth_needed = self.antigravity_auth_needed;
-        let agy_models = self.antigravity_models.clone();
-        let agy_selected = self.antigravity_model.clone();
+        let active_sub = self.engine.subscription();
+        let is_subscription = active_sub.is_some();
+        let in_active_thread = self.active_session.is_some()
+            && self
+                .blocks
+                .iter()
+                .any(|b| matches!(b, ChatBlock::User { .. } | ChatBlock::Assistant { .. }));
+        let enabled_providers = self.backend.app.enabled_subscription_providers();
+        let provider_launchable: HashMap<SubscriptionProvider, bool> = SubscriptionProvider::ALL
+            .iter()
+            .map(|&pr| {
+                let ok = self
+                    .provider_probes
+                    .get(&pr)
+                    .is_some_and(ProviderProbe::can_launch);
+                (pr, ok)
+            })
+            .collect();
+        let sub_auth_needed = active_sub
+            .and_then(|pr| self.provider_auth_needed.get(&pr).copied())
+            .unwrap_or(false);
+        let sub_models = active_sub
+            .and_then(|pr| self.provider_models.get(&pr).cloned())
+            .unwrap_or_default();
+        let sub_selected = active_sub
+            .and_then(|pr| self.provider_selected_model.get(&pr).cloned());
 
         let selected_id = self.selected_model.clone();
         let rows: Vec<ModelRow> = self
@@ -1238,17 +1366,17 @@ impl ChatWindow {
             .collect();
 
         let active_row = rows.iter().find(|r| r.selected);
-        let trigger_label: SharedString = if is_antigravity {
-            let model_name = agy_selected.as_deref().and_then(|id| {
-                agy_models
+        let trigger_label: SharedString = if let Some(provider) = active_sub {
+            let model_name = sub_selected.as_deref().and_then(|id| {
+                sub_models
                     .iter()
                     .find(|m| m.id == id)
                     .map(|m| m.name.as_str())
                     .or(Some(id))
             });
             match model_name {
-                Some(name) if !name.is_empty() => format!("Antigravity · {name}").into(),
-                _ => "Antigravity".into(),
+                Some(name) if !name.is_empty() => format!("{} · {name}", provider.label()).into(),
+                _ => provider.label().into(),
             }
         } else {
             match active_row {
@@ -1260,8 +1388,8 @@ impl ChatWindow {
                 None => "No models yet".into(),
             }
         };
-        let dot_color = if is_antigravity {
-            if agy_auth_needed { p.warn } else { p.good }
+        let dot_color = if is_subscription {
+            if sub_auth_needed { p.warn } else { p.good }
         } else {
             match active_row {
                 Some(r) if r.running => p.good,
@@ -1274,7 +1402,7 @@ impl ChatWindow {
             .as_deref()
             .map(|id| self.backend.app.model_reasoning(id))
             .unwrap_or_default();
-        let thinking_suffix: Option<SharedString> = if is_antigravity {
+        let thinking_suffix: Option<SharedString> = if is_subscription {
             None
         } else {
             match current_reasoning {
@@ -1324,12 +1452,12 @@ impl ChatWindow {
                 let pop_state = cx.entity().downgrade();
                 let view_harness = view.clone();
                 let view_models = view.clone();
-                let view_agy = view.clone();
+                let view_sub = view.clone();
                 let view_think = view.clone();
                 v_flex()
-                    .w(px(316.0))
+                    .w(px(332.0))
                     .gap_2p5()
-                    // Section 0: Harness switcher (Local Entropy vs Antigravity subscription)
+                    // Section 0: Model source switcher (Local on this Mac vs added Subscription harnesses)
                     .child(
                         v_flex()
                             .pb_2()
@@ -1337,28 +1465,57 @@ impl ChatWindow {
                             .border_b_1()
                             .border_color(p.line)
                             .child(
-                                div()
-                                    .text_xs()
-                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                    .text_color(p.muted)
-                                    .child("HARNESS"),
+                                h_flex()
+                                    .justify_between()
+                                    .items_center()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                            .text_color(p.muted)
+                                            .child("MODEL SOURCE"),
+                                    )
+                                    .child({
+                                        let pop_s = pop_state.clone();
+                                        let view_s = view_harness.clone();
+                                        Button::new("pop-manage-subscriptions")
+                                            .ghost()
+                                            .xsmall()
+                                            .label("+ Subscriptions…")
+                                            .tooltip("Add or configure Antigravity, Claude, Codex, and OpenCode Go in Settings → Models → Subscriptions")
+                                            .on_click(move |_, window, cx| {
+                                                if let Some(pop) = pop_s.upgrade() {
+                                                    pop.update(cx, |s, cx| s.dismiss(window, cx));
+                                                }
+                                                if let Some(v) = view_s.upgrade() {
+                                                    v.update(cx, |this, _| {
+                                                        this.show_model_popover = false;
+                                                    });
+                                                }
+                                                open_settings_subscriptions(cx);
+                                            })
+                                    }),
                             )
                             .child(
                                 h_flex()
                                     .w_full()
+                                    .flex_wrap()
                                     .gap_1()
                                     .child({
                                         let view_l = view_harness.clone();
                                         let pop_l = pop_state.clone();
                                         Button::new("pop-harness-local")
-                                            .flex_1()
                                             .xsmall()
-                                            .when(!is_antigravity, |b| b.primary())
-                                            .label("Local (Entropy)")
+                                            .when(!is_subscription, |b| b.primary())
+                                            .label("Local (This Mac)")
                                             .on_click(move |_, window, cx| {
                                                 if let Some(v) = view_l.upgrade() {
                                                     v.update(cx, |this, cx| {
-                                                        this.switch_engine(ChatEngine::Builtin, window, cx);
+                                                        this.request_switch_engine(
+                                                            ChatEngine::Builtin,
+                                                            window,
+                                                            cx,
+                                                        );
                                                         this.show_model_popover = false;
                                                     });
                                                 }
@@ -1367,40 +1524,78 @@ impl ChatWindow {
                                                 }
                                             })
                                     })
-                                    .child({
-                                        let view_a = view_harness.clone();
-                                        Button::new("pop-harness-antigravity")
-                                            .flex_1()
-                                            .xsmall()
-                                            .disabled(!agy_installed)
-                                            .when(is_antigravity, |b| b.primary())
-                                            .label("Antigravity")
-                                            .tooltip(if agy_installed {
-                                                "Use your Antigravity subscription via `agy acp --sandbox` supervised by Agent Superviser"
-                                            } else {
-                                                "Install the Antigravity CLI (`agy`) to use your Google subscription"
-                                            })
-                                            .on_click(move |_, window, cx| {
-                                                if let Some(v) = view_a.upgrade() {
-                                                    v.update(cx, |this, cx| {
-                                                        this.switch_engine(ChatEngine::Antigravity, window, cx);
-                                                    });
-                                                }
-                                            })
-                                    }),
+                                    .children(enabled_providers.iter().enumerate().map(
+                                        |(ix, &provider)| {
+                                            let view_p = view_harness.clone();
+                                            let pop_p = pop_state.clone();
+                                            let launchable = provider_launchable
+                                                .get(&provider)
+                                                .copied()
+                                                .unwrap_or(false);
+                                            let selected = active_sub == Some(provider);
+                                            Button::new(("pop-harness-sub", ix))
+                                                .xsmall()
+                                                .disabled(!launchable)
+                                                .when(selected, |b| b.primary())
+                                                .label(provider.label())
+                                                .tooltip(if launchable {
+                                                    provider.description()
+                                                } else {
+                                                    provider.install_hint()
+                                                })
+                                                .on_click(move |_, window, cx| {
+                                                    let mut should_dismiss = false;
+                                                    if let Some(v) = view_p.upgrade() {
+                                                        v.update(cx, |this, cx| {
+                                                            this.request_switch_engine(
+                                                                ChatEngine::Subscription(provider),
+                                                                window,
+                                                                cx,
+                                                            );
+                                                            should_dismiss =
+                                                                this.pending_harness_switch.is_some();
+                                                        });
+                                                    }
+                                                    if should_dismiss
+                                                        && let Some(pop) = pop_p.upgrade()
+                                                    {
+                                                        pop.update(cx, |s, cx| s.dismiss(window, cx));
+                                                    }
+                                                })
+                                        },
+                                    )),
                             )
                             .child(div().text_size(px(10.0)).text_color(p.muted).child(
-                                if is_antigravity {
-                                    "Supervised harness: runs `agy --sandbox` with your Google subscription while Agent Superviser checks every tool call."
-                                } else {
-                                    "Kernel sandbox: runs local GGUF/MLX models behind Seatbelt or Linux VM."
+                                match active_sub {
+                                    Some(provider) => provider.description(),
+                                    None if enabled_providers.is_empty() => {
+                                        "Kernel sandbox for local GGUF/MLX models. Click “+ Subscriptions…” to add Antigravity, Claude, Codex, or OpenCode Go."
+                                    }
+                                    None => {
+                                        "Kernel sandbox: runs local GGUF/MLX models behind Seatbelt or Linux VM."
+                                    }
                                 },
-                            )),
+                            ))
+                            .when(in_active_thread, |col| {
+                                col.child(
+                                    div()
+                                        .px_2()
+                                        .py_1()
+                                        .rounded(px(5.0))
+                                        .bg(p.warn.opacity(0.12))
+                                        .text_size(px(10.0))
+                                        .text_color(p.warn)
+                                        .child(
+                                            "Mid-thread changes reset prompt/KV cache. Switching harness starts a new backend session via text handoff.",
+                                        ),
+                                )
+                            }),
                     )
-                    // Antigravity model list & login section
-                    .when(is_antigravity, |col| {
-                        let view_login = view_agy.clone();
+                    // External subscription model list & login section
+                    .when_some(active_sub, |col, provider| {
+                        let view_login = view_sub.clone();
                         let pop_login = pop_state.clone();
+                        let heading = format!("{} MODELS", provider.label().to_ascii_uppercase());
                         col.child(
                             v_flex()
                                 .gap_1p5()
@@ -1413,17 +1608,17 @@ impl ChatWindow {
                                                 .text_xs()
                                                 .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                                 .text_color(p.muted)
-                                                .child("ANTIGRAVITY MODEL"),
+                                                .child(heading),
                                         )
                                         .child(
-                                            Button::new("pop-agy-login")
+                                            Button::new("pop-sub-login")
                                                 .ghost()
                                                 .xsmall()
-                                                .label(if agy_auth_needed { "Log in…" } else { "Sign in / Switch" })
+                                                .label(if sub_auth_needed { "Log in…" } else { "Sign in / Switch" })
                                                 .on_click(move |_, window, cx| {
                                                     if let Some(v) = view_login.upgrade() {
                                                         v.update(cx, |this, cx| {
-                                                            this.launch_antigravity_login(cx);
+                                                            this.launch_provider_login(provider, cx);
                                                             this.show_model_popover = false;
                                                         });
                                                     }
@@ -1433,7 +1628,7 @@ impl ChatWindow {
                                                 }),
                                         ),
                                 )
-                                .child(if agy_models.is_empty() {
+                                .child(if sub_models.is_empty() {
                                     div()
                                         .px_2()
                                         .py_2()
@@ -1441,25 +1636,32 @@ impl ChatWindow {
                                         .bg(p.chip)
                                         .text_xs()
                                         .text_color(p.muted)
-                                        .child(if agy_auth_needed {
-                                            "Sign in with Google to load your Antigravity subscription models."
+                                        .child(if sub_auth_needed {
+                                            format!(
+                                                "Sign in to {} to load your {} models.",
+                                                provider.label(),
+                                                provider.account_label()
+                                            )
                                         } else {
-                                            "Using Antigravity's default model. Available subscription models appear automatically once a session starts."
+                                            format!(
+                                                "Using {}'s default model. Available subscription models appear automatically once a session starts.",
+                                                provider.label()
+                                            )
                                         })
                                         .into_any_element()
                                 } else {
                                     v_flex()
-                                        .id("pop-agy-model-list")
+                                        .id("pop-sub-model-list")
                                         .max_h(px(210.0))
                                         .overflow_y_scroll()
                                         .gap_0p5()
-                                        .children(agy_models.iter().enumerate().map(|(i, m)| {
+                                        .children(sub_models.iter().enumerate().map(|(i, m)| {
                                             let mid = m.id.clone();
-                                            let selected = agy_selected.as_deref() == Some(m.id.as_str());
-                                            let view_pick = view_agy.clone();
+                                            let selected = sub_selected.as_deref() == Some(m.id.as_str());
+                                            let view_pick = view_sub.clone();
                                             let pop_pick = pop_state.clone();
                                             h_flex()
-                                                .id(("pop-agy-model-row", i))
+                                                .id(("pop-sub-model-row", i))
                                                 .cursor_pointer()
                                                 .px_2()
                                                 .py_1p5()
@@ -1471,9 +1673,12 @@ impl ChatWindow {
                                                 .on_click(move |_, window, cx| {
                                                     if let Some(v) = view_pick.upgrade() {
                                                         v.update(cx, |this, cx| {
-                                                            this.antigravity_model = Some(mid.clone());
+                                                            this.select_subscription_model(
+                                                                provider,
+                                                                mid.clone(),
+                                                                cx,
+                                                            );
                                                             this.show_model_popover = false;
-                                                            cx.notify();
                                                         });
                                                     }
                                                     if let Some(pop) = pop_pick.upgrade() {
@@ -1519,7 +1724,7 @@ impl ChatWindow {
                         )
                     })
                     // Section 1: Local model selection (Entropy)
-                    .when(!is_antigravity, |col| {
+                    .when(!is_subscription, |col| {
                         col.child(
                         v_flex()
                             .gap_1p5()
@@ -1713,7 +1918,7 @@ impl ChatWindow {
                         )
                     })
                     // Section 2: Thinking / Reasoning level (local models)
-                    .when(!is_antigravity && has_selected, |col| {
+                    .when(!is_subscription && has_selected, |col| {
                         let heading_sub = active_name_for_pop.clone();
                         col.child(
                             v_flex()

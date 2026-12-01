@@ -2169,8 +2169,16 @@ impl ChatWindow {
         let sid_arch = s.id.clone();
         let sid_del = s.id.clone();
         let title_del = s.title.clone();
+        let engine_open = s.engine;
+        let engine_key = s.engine;
+        let engine_del = s.engine;
         let active = self.active_session.as_deref() == Some(s.id.as_str())
-            && self.selected_project.as_deref() == Some(s.project_id.as_str());
+            && self.selected_project.as_deref() == Some(s.project_id.as_str())
+            && self.engine == s.engine;
+        let show_harness_badge = s.engine.is_subscription()
+            || self.sessions.iter().any(|item| item.engine.is_subscription());
+        let harness_badge_label = s.engine.short_label();
+        let harness_is_sub = s.engine.is_subscription();
         let focus_handle = self
             .session_focus_handles
             .get(&(s.project_id.clone(), s.id.clone()))
@@ -2260,7 +2268,7 @@ impl ChatWindow {
             .when(active || is_focused, |d| d.bg(p.chip))
             .hover(|d| d.bg(p.chip.opacity(0.75)))
             .on_click(cx.listener(move |this, _, window, cx| {
-                this.open_session(pid_open.clone(), sid_open.clone(), window, cx);
+                this.open_session(pid_open.clone(), sid_open.clone(), engine_open, window, cx);
             }))
             .on_key_down(cx.listener(move |this, ev: &KeyDownEvent, window, cx| {
                 let mods = &ev.keystroke.modifiers;
@@ -2270,7 +2278,7 @@ impl ChatWindow {
                 match ev.keystroke.key.as_str() {
                     "enter" | "space" => {
                         cx.stop_propagation();
-                        this.open_session(pid_key.clone(), sid_key.clone(), window, cx);
+                        this.open_session(pid_key.clone(), sid_key.clone(), engine_key, window, cx);
                     }
                     "up" => {
                         cx.stop_propagation();
@@ -2447,6 +2455,24 @@ impl ChatWindow {
                             .items_center()
                             .gap_1p5()
                             .child(render_isolation_icon(("session-iso", idx), s.isolation, p))
+                            .when(show_harness_badge, |row| {
+                                row.child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .px_1()
+                                        .py(px(0.5))
+                                        .rounded(px(4.0))
+                                        .bg(if harness_is_sub {
+                                            p.accent.opacity(0.14)
+                                        } else {
+                                            p.chip
+                                        })
+                                        .text_size(px(9.5))
+                                        .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                        .text_color(if harness_is_sub { p.accent } else { p.muted })
+                                        .child(harness_badge_label),
+                                )
+                            })
                             .when(!footer_meta.is_empty(), |row| {
                                 row.child(
                                     div()
@@ -2501,6 +2527,7 @@ impl ChatWindow {
                                             pid_del.clone(),
                                             sid_del.clone(),
                                             title_del.clone(),
+                                            engine_del,
                                         ));
                                         cx.notify();
                                     })),
