@@ -77,6 +77,17 @@ impl Backend {
         self.app.shutdown(self.tokio.handle());
     }
 
+    /// Async counterpart to [`Backend::shutdown`] for tasks already running on Tokio (such as
+    /// the Unix SIGTERM/SIGINT handler), sharing the same idempotent `shutting_down` guard and
+    /// aborting the background supervisor before stopping servers.
+    pub async fn shutdown_async(&self) {
+        if self.shutting_down.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        self.supervisor.abort();
+        self.app.shutdown_async().await;
+    }
+
     /// Runs a real Hugging Face search (GGUF, MLX, or both) on the Tokio runtime.
     pub fn search_hf(
         self: &Arc<Self>,

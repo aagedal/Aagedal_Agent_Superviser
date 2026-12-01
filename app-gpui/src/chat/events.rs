@@ -183,7 +183,10 @@ impl ChatWindow {
                 stop_reason,
                 error,
             } => {
-                if let Some(provider) = self.engine.subscription() {
+                if let Some(provider) = self.engine.subscription()
+                    && self.selected_project.as_deref() == Some(project.as_str())
+                    && self.active_session.as_deref() == Some(session.as_str())
+                {
                     if let Some(ref err) = error {
                         if superviser_backend::acp::is_auth_required_error(err) {
                             self.provider_auth_needed.insert(provider, true);

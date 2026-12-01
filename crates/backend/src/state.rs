@@ -415,6 +415,9 @@ pub struct App {
     pub discovery: Mutex<Discovery>,
     /// Cached result of [`App::installed`] so UI `render()` calls never walk `paths.models()` per frame.
     installed_cache: Mutex<Option<Vec<InstalledModel>>>,
+    /// Generation counter incremented on every invalidation so a concurrent stale scan cannot
+    /// overwrite a newer invalidation.
+    installed_cache_gen: AtomicU64,
     /// The built-in agent's turns in progress.
     pub chats: crate::agent::Chats,
     /// OpenCode, run headless for the chat window, by project.
@@ -490,6 +493,7 @@ impl App {
             guard_totals: Mutex::new(GuardTotals::default()),
             discovery: Mutex::new(Discovery::default()),
             installed_cache: Mutex::new(None),
+            installed_cache_gen: AtomicU64::new(0),
             chats: crate::agent::Chats::default(),
             engines: crate::acp::Engines::default(),
             subagents: Arc::new(crate::subagents::SubagentTracker::in_dir(paths.subagents_dir())),
@@ -1408,15 +1412,21 @@ impl App {
 
     /// Invalidates the cached installed-models list (called after downloads, deletions, or rescans).
     pub fn invalidate_installed_cache(&self) {
-        *self.installed_cache.lock().unwrap() = None;
+        let mut cache = self.installed_cache.lock().unwrap();
+        self.installed_cache_gen.fetch_add(1, Ordering::SeqCst);
+        *cache = None;
     }
 
     /// The app's own models, then those found from other apps (an id the app has wins).
     /// Cached in memory so UI `render()` calls never walk `paths.models()` per frame.
     pub fn installed(&self) -> Vec<InstalledModel> {
-        if let Some(cached) = self.installed_cache.lock().unwrap().as_ref() {
-            return cached.clone();
-        }
+        let cache_gen = {
+            let cache = self.installed_cache.lock().unwrap();
+            if let Some(cached) = cache.as_ref() {
+                return cached.clone();
+            }
+            self.installed_cache_gen.load(Ordering::SeqCst)
+        };
         let mut models = installed::list(&self.paths);
         for found in &self.discovery.lock().unwrap().models {
             if !models.iter().any(|m| m.id == found.id) {
@@ -1428,7 +1438,10 @@ impl App {
                 models.push(found);
             }
         }
-        *self.installed_cache.lock().unwrap() = Some(models.clone());
+        let mut cache = self.installed_cache.lock().unwrap();
+        if self.installed_cache_gen.load(Ordering::SeqCst) == cache_gen {
+            *cache = Some(models.clone());
+        }
         models
     }
 
@@ -2083,6 +2096,12 @@ impl App {
                         self.loading_pids.lock().unwrap().insert(load_id, pid);
                         self.remember_pid_port(&file_key, pid, Some(config.port));
                     }
+                    if !still_active() {
+                        self.loading_pids.lock().unwrap().remove(&load_id);
+                        clear_pid_if_owned();
+                        server.stop().await;
+                        bail!("{} was unloaded while it loaded", model.model.name);
+                    }
                     match server
                         .wait_ready_with_progress(LOAD_TIMEOUT, |p| {
                             let fraction = if auto_installed {
@@ -2183,6 +2202,12 @@ impl App {
                     if let Some(pid) = server.pid() {
                         self.loading_pids.lock().unwrap().insert(load_id, pid);
                         self.remember_pid_port(&file_key, pid, Some(config.port));
+                    }
+                    if !still_active() {
+                        self.loading_pids.lock().unwrap().remove(&load_id);
+                        clear_pid_if_owned();
+                        server.stop().await;
+                        bail!("{} was unloaded while it loaded", model.model.name);
                     }
                     match server
                         .wait_ready_with_progress(LOAD_TIMEOUT, |p| {

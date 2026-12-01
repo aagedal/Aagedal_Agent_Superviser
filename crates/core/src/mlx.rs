@@ -395,7 +395,7 @@ pub fn evaluate_local_dir(dir: &Path, name_hint: &str) -> Result<LocalMlxInfo, S
         return Err("no .safetensors weight files found".into());
     }
     files.sort_by(|a, b| a.path.cmp(&b.path));
-    let size = files.iter().map(|f| f.size).sum();
+    let size = files.iter().fold(0u64, |acc, f| acc.saturating_add(f.size));
 
     Ok(LocalMlxInfo { config, files, size })
 }
@@ -1259,6 +1259,8 @@ pub fn parse_load_progress(log: &str) -> LoadProgress {
 
 pub struct MlxServer {
     child: tokio::process::Child,
+    pgid: Option<u32>,
+    stopped: bool,
     pub kind: MlxBackendKind,
     pub port: u16,
     pub alias: String,
@@ -1266,6 +1268,14 @@ pub struct MlxServer {
     api_key: Option<String>,
     client: reqwest::Client,
     log_file: PathBuf,
+}
+
+impl Drop for MlxServer {
+    fn drop(&mut self) {
+        if !self.stopped {
+            crate::runtime::kill_process_group_sync(self.pgid);
+        }
+    }
 }
 
 /// Tiny inline Python launcher that enforces constant-time Bearer / `x-api-key` authentication
@@ -1371,8 +1381,11 @@ impl MlxServer {
         let child = cmd
             .spawn()
             .with_context(|| format!("starting {}", config.runtime.program.display()))?;
+        let pgid = child.id();
         Ok(Self {
             child,
+            pgid,
+            stopped: false,
             kind: config.runtime.kind,
             port: config.port,
             alias: config.alias,
@@ -1477,7 +1490,8 @@ impl MlxServer {
     }
 
     pub async fn stop(&mut self) {
-        crate::runtime::stop_child_group(&mut self.child).await;
+        crate::runtime::stop_child_group(&mut self.child, self.pgid).await;
+        self.stopped = true;
     }
 }
 

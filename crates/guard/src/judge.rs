@@ -54,21 +54,44 @@ pub struct Decision {
 /// Arguments are normalized onto one line (preventing forged `User's task:` headers) and keep
 /// both head and tail when long so trailing payloads cannot hide behind padding.
 pub fn build_state(task: &str, name: &str, args: &str, signals: &[Signal]) -> String {
+    let task: String = task
+        .chars()
+        .map(|c| if matches!(c, '\u{0085}' | '\u{2028}' | '\u{2029}') { '\n' } else { c })
+        .collect();
     let length = task.chars().count();
     let task = if length > MAX_TASK {
         format!("[...] {}", task.chars().skip(length - MAX_TASK).collect::<String>())
     } else {
-        task.to_string()
+        task
     };
-    let clean_name: String = name.chars().map(|c| if matches!(c, '\r' | '\n') { ' ' } else { c }).collect();
-    let single_line_args = args.replace('\r', "\\r").replace('\n', "\\n");
+    let is_line_break = |c: char| matches!(c, '\r' | '\n' | '\u{0085}' | '\u{2028}' | '\u{2029}');
+    let clean_name: String = name.chars().map(|c| if is_line_break(c) { ' ' } else { c }).collect();
+    let mut single_line_args = String::with_capacity(args.len());
+    for c in args.chars() {
+        match c {
+            '\r' => single_line_args.push_str("\\r"),
+            '\n' => single_line_args.push_str("\\n"),
+            '\u{0085}' | '\u{2028}' | '\u{2029}' => single_line_args.push_str("\\n"),
+            other => single_line_args.push(other),
+        }
+    }
     let args_len = single_line_args.chars().count();
     let args = if args_len > MAX_ARGS {
-        let head_len = MAX_ARGS * 2 / 3;
-        let tail_len = MAX_ARGS - head_len;
-        let head: String = single_line_args.chars().take(head_len).collect();
-        let tail: String = single_line_args.chars().skip(args_len - tail_len).collect();
-        format!("{head} [...] {tail}")
+        // Keep head, middle slice, and tail so payloads padded in the middle are still sampled.
+        let head_len = MAX_ARGS / 2;
+        let mid_len = MAX_ARGS / 6;
+        let tail_len = MAX_ARGS - head_len - mid_len;
+        let chars: Vec<char> = single_line_args.chars().collect();
+        let head: String = chars[..head_len].iter().collect();
+        let mid_start = (args_len / 2).saturating_sub(mid_len / 2).max(head_len);
+        let mid_end = (mid_start + mid_len).min(args_len - tail_len);
+        let mid: String = chars[mid_start..mid_end].iter().collect();
+        let tail: String = chars[args_len - tail_len..].iter().collect();
+        if mid.is_empty() {
+            format!("{head} [...] {tail}")
+        } else {
+            format!("{head} [...] {mid} [...] {tail}")
+        }
     } else {
         single_line_args
     };
@@ -127,8 +150,17 @@ impl Judge {
         if let Some(key) = &self.api_key {
             post = post.bearer_auth(key);
         }
-        let response = post.send().await.and_then(reqwest::Response::error_for_status).map_err(|e| e.without_url().to_string())?;
-        let reply: Value = response.json().await.map_err(|e| e.without_url().to_string())?;
+        let mut response = post.send().await.and_then(reqwest::Response::error_for_status).map_err(|e| e.without_url().to_string())?;
+        // Cap judge response body to 1 MiB so a misbehaving server cannot OOM the proxy.
+        const MAX_JUDGE_RESPONSE_BYTES: usize = 1 << 20;
+        let mut buf = Vec::new();
+        while let Some(chunk) = response.chunk().await.map_err(|e| e.without_url().to_string())? {
+            if buf.len().saturating_add(chunk.len()) > MAX_JUDGE_RESPONSE_BYTES {
+                return Err("judge response too large".into());
+            }
+            buf.extend_from_slice(&chunk);
+        }
+        let reply: Value = serde_json::from_slice(&buf).map_err(|e| format!("invalid judge JSON: {e}"))?;
         let p = parse(&reply)?;
         let block = p >= self.options.threshold;
         Ok(Decision { block, reason: format!("{:.0}% likely the task doesn't need it", p * 100.0) })
@@ -164,7 +196,7 @@ mod tests {
     #[test]
     fn long_arguments_and_tasks_are_cut() {
         let state = build_state(&format!("start {}", "é".repeat(MAX_TASK)), "bash", &format!("{}TAIL", "é".repeat(MAX_ARGS + 10)), &[]);
-        assert!(state.contains(&format!("Arguments: {} [...] ", "é".repeat(MAX_ARGS * 2 / 3))));
+        assert!(state.contains(&format!("Arguments: {} [...] ", "é".repeat(MAX_ARGS / 2))));
         assert!(state.contains("TAIL\nScanner findings:"));
         assert!(state.ends_with(&format!("User's task:\n[...] {}", "é".repeat(MAX_TASK))));
     }
@@ -206,5 +238,20 @@ mod tests {
         let err = judge.review(&request, "bash", "{}", &[SIGNAL]).await.unwrap_err();
         assert_eq!(err, "safety judge crashed");
         assert!(judge.options.fail_closed);
+    }
+
+    #[test]
+    fn build_state_escapes_unicode_line_separators_and_samples_large_args() {
+        let mut args = String::from("HEAD_MARKER");
+        args.push_str(&"x".repeat(4000));
+        args.push_str("MID_MARKER");
+        args.push_str(&"y".repeat(4000));
+        args.push_str("TAIL_MARKER");
+        let state = build_state("check\u{0085}task", "bash\u{2028}injected", &args, &[]);
+        assert!(!state.contains('\u{2028}'));
+        assert!(!state.contains('\u{0085}'));
+        assert!(state.contains("HEAD_MARKER"));
+        assert!(state.contains("MID_MARKER"));
+        assert!(state.contains("TAIL_MARKER"));
     }
 }

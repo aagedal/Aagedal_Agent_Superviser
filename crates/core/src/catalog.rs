@@ -398,7 +398,7 @@ impl CatalogModel {
         if let Some(ctx) = mlx_cfg.context_length.filter(|c| *c < MIN_CONTEXT) {
             anyhow::bail!("{repo} has {}k context, which is too short for coding agents", ctx / 1024);
         }
-        let size = mlx_files.iter().map(|f| f.size).sum();
+        let size = mlx_files.iter().fold(0u64, |acc, f| acc.saturating_add(f.size));
         Ok(Self {
             repo: repo.to_string(),
             revision: info.sha,

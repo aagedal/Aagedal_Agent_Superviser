@@ -197,8 +197,22 @@ impl Hub {
         Ok(hits)
     }
 
+    fn validate_repo(repo: &str) -> anyhow::Result<()> {
+        let segments: Vec<&str> = repo.split('/').collect();
+        anyhow::ensure!(
+            !repo.is_empty()
+                && (1..=2).contains(&segments.len())
+                && !repo.contains(['?', '#', '\\'])
+                && !repo.chars().any(|c| c.is_whitespace() || c.is_control())
+                && segments.iter().all(|s| !s.is_empty() && *s != "." && *s != ".."),
+            "invalid Hugging Face repository id: {repo}"
+        );
+        Ok(())
+    }
+
     /// The quantizations a repo offers at `revision`, without those under 4 bits.
     pub async fn quant_groups(&self, repo: &str, revision: &str) -> anyhow::Result<Vec<QuantGroup>> {
+        Self::validate_repo(repo)?;
         let url = format!("{}/api/models/{repo}/tree/{revision}?recursive=true", self.endpoint);
         let entries: Vec<TreeEntry> = self.get(&url).send().await?.error_for_status()?.json().await?;
         Ok(group_quants(entries))
@@ -207,6 +221,7 @@ impl Hub {
     /// All weight, config, and tokenizer files for an MLX safetensors repository at `revision`.
     /// Returns an empty list if the repo does not contain both `config.json` and `.safetensors` weights.
     pub async fn mlx_repo_files(&self, repo: &str, revision: &str) -> anyhow::Result<Vec<RemoteFile>> {
+        Self::validate_repo(repo)?;
         let url = format!("{}/api/models/{repo}/tree/{revision}?recursive=true", self.endpoint);
         let entries: Vec<TreeEntry> = self.get(&url).send().await?.error_for_status()?.json().await?;
         Ok(collect_mlx_files(entries))
@@ -214,6 +229,7 @@ impl Hub {
 
     /// Fetches and parses a JSON file from a Hub repository (for example `config.json`).
     pub async fn fetch_json(&self, repo: &str, revision: &str, path: &str) -> anyhow::Result<serde_json::Value> {
+        Self::validate_repo(repo)?;
         let url = self.file_url(repo, revision, path);
         let response = self.get(&url).send().await?.error_for_status().with_context(|| format!("fetching {repo}/{path}"))?;
         Ok(response.json().await?)
@@ -225,6 +241,7 @@ impl Hub {
 
     /// The metadata at the start of a GGUF file, read with range requests.
     pub async fn gguf_header(&self, repo: &str, revision: &str, path: &str) -> anyhow::Result<GgufInfo> {
+        Self::validate_repo(repo)?;
         let url = self.file_url(repo, revision, path);
         let mut want = HEADER_FIRST;
         loop {
@@ -234,7 +251,21 @@ impl Hub {
                 .send()
                 .await?
                 .error_for_status()?;
-            let bytes = response.bytes().await?;
+            // Stream with a hard cap of `want` bytes so a server ignoring `Range` (200 OK)
+            // cannot stream an entire multi-GB GGUF into RAM.
+            let mut bytes = Vec::with_capacity(want.min(1 << 20));
+            let mut stream = response.bytes_stream();
+            while let Some(chunk) = stream.next().await {
+                let chunk = chunk?;
+                let remaining = want.saturating_sub(bytes.len());
+                if remaining == 0 {
+                    break;
+                }
+                bytes.extend_from_slice(&chunk[..chunk.len().min(remaining)]);
+                if bytes.len() >= want {
+                    break;
+                }
+            }
             match gguf::parse(&bytes) {
                 Err(GgufError::NeedMore) if bytes.len() >= want && want < HEADER_MAX => want *= 4,
                 result => return result.with_context(|| format!("reading the header of {repo}/{path}")),
@@ -408,7 +439,7 @@ fn group_quants(entries: Vec<TreeEntry>) -> Vec<QuantGroup> {
         let file = RemoteFile { path: entry.path, size, sha256 };
         match groups.iter_mut().find(|g| g.label == label) {
             Some(group) => {
-                group.size += file.size;
+                group.size = group.size.saturating_add(file.size);
                 group.files.push(file);
             }
             None => groups.push(QuantGroup { label, size: file.size, files: vec![file] }),

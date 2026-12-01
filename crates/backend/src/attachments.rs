@@ -70,15 +70,28 @@ impl ImageAttachment {
         if !meta.is_file() {
             bail!("{name} is not a file");
         }
-        if meta.len() as usize > MAX_IMAGE_BYTES {
+        if meta.len() > MAX_IMAGE_BYTES as u64 {
             bail!(
                 "{name} is too large ({} — max {} MB)",
-                format_bytes(meta.len() as usize),
+                format_bytes(meta.len().min(usize::MAX as u64) as usize),
                 MAX_IMAGE_BYTES / (1024 * 1024)
             );
         }
-        let bytes = std::fs::read(path)
-            .with_context(|| format!("could not read {}", path.display()))?;
+        let mut bytes = Vec::with_capacity((meta.len() as usize).min(MAX_IMAGE_BYTES));
+        {
+            use std::io::Read;
+            let file = std::fs::File::open(path)
+                .with_context(|| format!("could not read {}", path.display()))?;
+            file.take(MAX_IMAGE_BYTES as u64 + 1)
+                .read_to_end(&mut bytes)
+                .with_context(|| format!("could not read {}", path.display()))?;
+        }
+        if bytes.len() > MAX_IMAGE_BYTES {
+            bail!(
+                "{name} is too large (max {} MB)",
+                MAX_IMAGE_BYTES / (1024 * 1024)
+            );
+        }
         let mime = detect_mime_from_bytes(&bytes)
             .or_else(|| mime_from_extension(path))
             .with_context(|| format!("{name} is not a supported image (PNG, JPEG, WebP, GIF, BMP, TIFF)"))?;
@@ -106,11 +119,19 @@ impl ImageAttachment {
         let (header, data) = rest.split_once(',')?;
         let mime_raw = header.strip_suffix(";base64")?;
         let mime = normalize_mime(mime_raw)?;
-        let decoded_len = BASE64.decode(data.trim()).ok()?.len();
+        let trimmed = data.trim();
+        let approx_bytes = (trimmed.len().saturating_mul(3)) / 4;
+        if approx_bytes > MAX_IMAGE_BYTES + 64 {
+            return None;
+        }
+        let decoded_len = BASE64.decode(trimmed).ok()?.len();
+        if decoded_len > MAX_IMAGE_BYTES {
+            return None;
+        }
         Some(Self {
             name,
             mime_type: mime.to_string(),
-            data_base64: data.trim().to_string(),
+            data_base64: trimmed.to_string(),
             size_bytes: decoded_len,
             source_path: None,
         })

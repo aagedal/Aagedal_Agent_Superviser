@@ -238,21 +238,20 @@ pub fn parse_mcp(text: &str) -> Vec<McpServer> {
         .collect()
 }
 
-/// Credential-bearing fields stripped from disabled MCP server entries so secrets from the
-/// host config are never copied into `OPENCODE_CONFIG_CONTENT`, launch scripts or VMs.
-const SENSITIVE_MCP_KEYS: &[&str] = &["environment", "env", "headers", "oauth", "auth", "token", "apiKey", "api_key", "secret", "password"];
-
-/// Config (for `OPENCODE_CONFIG_CONTENT`) that turns `servers` off. OpenCode drops partial
-/// entries, so each keeps its structural fields (without credentials) with the switch flipped.
+/// Config (for `OPENCODE_CONFIG_CONTENT`) that turns `servers` off. Emits minimal disabled
+/// stubs so credentials embedded in host MCP `command` arguments, `url` query parameters,
+/// `environment`, `headers`, or nested fields are never copied into `OPENCODE_CONFIG_CONTENT`,
+/// launch scripts, or VMs.
 pub fn mcp_off<'a>(servers: impl IntoIterator<Item = &'a McpServer>) -> Value {
     let (mut v1, mut v2) = (serde_json::Map::new(), serde_json::Map::new());
     for server in servers {
-        let mut entry = server.entry.clone();
-        if let Some(map) = entry.as_object_mut() {
-            for key in SENSITIVE_MCP_KEYS {
-                map.remove(*key);
-            }
-        }
+        let is_remote = server.entry.get("type").and_then(Value::as_str) == Some("remote")
+            || server.entry.get("url").is_some();
+        let mut entry = if is_remote {
+            serde_json::json!({ "type": "remote", "url": "http://127.0.0.1:0" })
+        } else {
+            serde_json::json!({ "type": "local", "command": ["/usr/bin/false"] })
+        };
         if server.v2 {
             entry["disabled"] = Value::Bool(true);
             v2.insert(server.name.clone(), entry);
@@ -332,11 +331,15 @@ mod tests {
     #[test]
     fn reads_and_turns_off_mcp_servers() {
         let v1 = parse_mcp(r#"{ // comment
-            "mcp": { "media": { "type": "local", "command": ["/x"], "environment": { "SECRET": "s3cr3t" }, "enabled": true } } }"#);
+            "mcp": { "media": { "type": "local", "command": ["/x", "--token", "cmd-secret"], "environment": { "SECRET": "s3cr3t" }, "enabled": true } } }"#);
         assert_eq!(v1.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["media"]);
-        assert_eq!(mcp_off(&v1), json!({ "media": { "type": "local", "command": ["/x"], "enabled": false } }));
-        let v2 = parse_mcp(r#"{ "mcp": { "servers": { "docs": { "type": "remote", "url": "https://x", "headers": { "Authorization": "Bearer secret" } } } } }"#);
-        assert_eq!(mcp_off(&v2), json!({ "servers": { "docs": { "type": "remote", "url": "https://x", "disabled": true } } }));
+        let v1_off = mcp_off(&v1);
+        assert_eq!(v1_off, json!({ "media": { "type": "local", "command": ["/usr/bin/false"], "enabled": false } }));
+        assert!(!v1_off.to_string().contains("cmd-secret"));
+        let v2 = parse_mcp(r#"{ "mcp": { "servers": { "docs": { "type": "remote", "url": "https://x?api_key=url-secret", "headers": { "Authorization": "Bearer secret" } } } } }"#);
+        let v2_off = mcp_off(&v2);
+        assert_eq!(v2_off, json!({ "servers": { "docs": { "type": "remote", "url": "http://127.0.0.1:0", "disabled": true } } }));
+        assert!(!v2_off.to_string().contains("url-secret"));
         assert!(parse_mcp("{}").is_empty() && parse_mcp("not json").is_empty());
     }
 

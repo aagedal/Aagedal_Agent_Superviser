@@ -281,12 +281,22 @@ pub struct ServerConfig {
 
 pub struct LlamaServer {
     child: tokio::process::Child,
+    pgid: Option<u32>,
+    stopped: bool,
     pub port: u16,
     pub alias: String,
     pub context: u64,
     api_key: Option<String>,
     client: reqwest::Client,
     log_file: PathBuf,
+}
+
+impl Drop for LlamaServer {
+    fn drop(&mut self) {
+        if !self.stopped {
+            kill_process_group_sync(self.pgid);
+        }
+    }
 }
 
 /// Progress reported while `llama-server` loads a model into memory.
@@ -568,28 +578,47 @@ pub(crate) fn read_log_tail(path: &Path, max_bytes: u64) -> std::io::Result<Stri
     Ok(String::from_utf8_lossy(&buf).into_owned())
 }
 
+/// Synchronously sends `SIGKILL` to a child's Unix process group from a `Drop` impl so
+/// descendant workers never outlive a dropped server handle.
+pub(crate) fn kill_process_group_sync(pgid: Option<u32>) {
+    #[cfg(unix)]
+    if let Some(pid) = pgid {
+        let pg = format!("-{pid}");
+        let _ = std::process::Command::new("/bin/kill")
+            .args(["-KILL", &pg])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    #[cfg(not(unix))]
+    let _ = pgid;
+}
+
 /// Gracefully terminates a child's entire Unix process group (SIGTERM → brief wait → SIGKILL)
 /// so helper/worker descendants (such as Python MLX multiprocessing workers) never outlive it.
-pub(crate) async fn stop_child_group(child: &mut tokio::process::Child) {
+pub(crate) async fn stop_child_group(child: &mut tokio::process::Child, pgid: Option<u32>) {
     #[cfg(unix)]
-    if let Some(pid) = child.id() {
-        let pgid = format!("-{pid}");
+    if let Some(pid) = child.id().or(pgid) {
+        let pg = format!("-{pid}");
         let _ = tokio::process::Command::new("/bin/kill")
-            .args(["-TERM", &pgid])
+            .args(["-TERM", &pg])
             .status()
             .await;
         if tokio::time::timeout(Duration::from_secs(2), child.wait()).await.is_ok() {
             let _ = tokio::process::Command::new("/bin/kill")
-                .args(["-KILL", &pgid])
+                .args(["-KILL", &pg])
                 .status()
                 .await;
             return;
         }
         let _ = tokio::process::Command::new("/bin/kill")
-            .args(["-KILL", &pgid])
+            .args(["-KILL", &pg])
             .status()
             .await;
     }
+    #[cfg(not(unix))]
+    let _ = pgid;
     let _ = child.kill().await;
 }
 
@@ -688,13 +717,19 @@ pub fn args(config: &ServerConfig) -> Vec<String> {
 impl LlamaServer {
     pub async fn start(config: ServerConfig) -> anyhow::Result<Self> {
         if let Some(parent) = config.log_file.parent() {
-            std::fs::create_dir_all(parent)?;
+            crate::paths::private_dir(parent)?;
         }
         let api_key = std::fs::read_to_string(&config.api_key_file)
             .ok()
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
-        let log = std::fs::File::create(&config.log_file)?;
+        let log = {
+            let mut opts = std::fs::OpenOptions::new();
+            opts.create(true).write(true).truncate(true);
+            #[cfg(unix)]
+            std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
+            opts.open(&config.log_file)?
+        };
         let mut cmd = tokio::process::Command::new(&config.binary);
         cmd.args(args(&config))
             .stdin(Stdio::null())
@@ -706,8 +741,11 @@ impl LlamaServer {
         let child = cmd
             .spawn()
             .with_context(|| format!("starting {}", config.binary.display()))?;
+        let pgid = child.id();
         Ok(Self {
             child,
+            pgid,
+            stopped: false,
             port: config.port,
             alias: config.alias,
             context: config.context,
@@ -813,7 +851,8 @@ impl LlamaServer {
     }
 
     pub async fn stop(&mut self) {
-        stop_child_group(&mut self.child).await;
+        stop_child_group(&mut self.child, self.pgid).await;
+        self.stopped = true;
     }
 }
 
@@ -876,6 +915,21 @@ impl ModelServer {
     }
 }
 
+fn has_exact_port_flag(command: &str, port: u16) -> bool {
+    let port_str = port.to_string();
+    let eq_flag = format!("--port={port_str}");
+    let mut tokens = command.split_whitespace();
+    while let Some(tok) = tokens.next() {
+        if tok == eq_flag {
+            return true;
+        }
+        if tok == "--port" && tokens.next() == Some(port_str.as_str()) {
+            return true;
+        }
+    }
+    false
+}
+
 /// Stops model servers a previous run of the app left behind (it was killed, or crashed),
 /// listed as `<name>.pid` files in `dir`, and removes the files. A pid is only stopped if it
 /// still runs llama-server (with `marker`, the app's key file) or a supervised MLX server, so
@@ -903,9 +957,7 @@ pub fn stop_leftovers(dir: &Path, marker: &str) {
                     let is_mlx_bin = command.contains("mlx_lm") || command.contains("vllm-mlx") || command.contains("mlx-server");
                     let mlx_owned = command.contains(marker)
                         || command.contains("mlx-venv")
-                        || expected_port.is_some_and(|p| {
-                            command.contains(&format!("--port {p}")) || command.contains(&format!("--port={p}"))
-                        });
+                        || expected_port.is_some_and(|p| has_exact_port_flag(&command, p));
                     let is_mlx = is_mlx_bin && command.contains("127.0.0.1") && mlx_owned;
                     is_llama || is_mlx
                 })

@@ -272,16 +272,44 @@ impl CheckpointStore {
             let _ = std::fs::remove_file(&tmp_index);
             bail!("checkpoint diff add failed: {}", String::from_utf8_lossy(&add.stderr).trim());
         }
-        let out = git_cmd(project_root)
+        const MAX_DIFF_BYTES: usize = 8 * 1024 * 1024;
+        let mut child = git_cmd(project_root)
             .env("GIT_INDEX_FILE", &tmp_index)
             .args(["diff", "--no-ext-diff", "--no-textconv", "--no-color", "--cached", &base_tree])
-            .output()
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
             .context("running git diff between chat checkpoint and working tree")?;
-        let _ = std::fs::remove_file(&tmp_index);
-        if !out.status.success() {
-            bail!("git diff failed: {}", String::from_utf8_lossy(&out.stderr).trim());
+        let stderr_pipe = child.stderr.take();
+        let stderr_handle = std::thread::spawn(move || {
+            use std::io::Read;
+            let mut err = Vec::new();
+            if let Some(pipe) = stderr_pipe {
+                let _ = pipe.take(256 * 1024).read_to_end(&mut err);
+            }
+            err
+        });
+        let mut stdout_buf = Vec::new();
+        if let Some(pipe) = child.stdout.take() {
+            use std::io::Read;
+            let _ = pipe.take(MAX_DIFF_BYTES as u64 + 1).read_to_end(&mut stdout_buf);
         }
-        Ok(Some(String::from_utf8_lossy(&out.stdout).into_owned()))
+        let truncated = stdout_buf.len() > MAX_DIFF_BYTES;
+        if truncated {
+            stdout_buf.truncate(MAX_DIFF_BYTES);
+            let _ = child.kill();
+        }
+        let status = child.wait().context("waiting for git diff")?;
+        let stderr_buf = stderr_handle.join().unwrap_or_default();
+        let _ = std::fs::remove_file(&tmp_index);
+        if !truncated && !status.success() {
+            bail!("git diff failed: {}", String::from_utf8_lossy(&stderr_buf).trim());
+        }
+        let mut text = String::from_utf8_lossy(&stdout_buf).into_owned();
+        if truncated {
+            text.push_str("\n... (diff truncated at 8 MB)\n");
+        }
+        Ok(Some(text))
     }
 }
 

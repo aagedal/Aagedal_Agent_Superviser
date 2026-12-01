@@ -99,9 +99,11 @@ impl Conversations {
         format!("{}.bin", stem(id))
     }
 
-    /// Where a save goes until it is complete, so a failed one never replaces a good one.
+    /// Where a save goes until it is complete, so a failed or concurrent one never replaces a good one.
     fn temp_name(id: &str) -> String {
-        format!("{}-saving.bin", stem(id))
+        let mut nonce = [0u8; 6];
+        let _ = getrandom::fill(&mut nonce);
+        format!("{}-{}-{}-saving.bin", stem(id), std::process::id(), hex::encode(nonce))
     }
 
     fn meta_path(&self, id: &str) -> PathBuf {
@@ -133,13 +135,19 @@ impl Conversations {
 
     /// Bytes in the folder, whatever they are.
     fn bytes_on_disk(&self) -> u64 {
-        std::fs::read_dir(&self.dir).into_iter().flatten().flatten().filter_map(|e| e.metadata().ok()).filter(|m| m.is_file()).map(|m| m.len()).sum()
+        std::fs::read_dir(&self.dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|e| e.metadata().ok())
+            .filter(|m| m.is_file())
+            .fold(0u64, |acc, m| acc.saturating_add(m.len()))
     }
 
     /// What all conversations may take now.
     pub fn limit(&self) -> u64 {
         match crate::installed::available_space(&self.dir) {
-            Some(free) => MAX_BYTES.min((free + self.bytes_on_disk()) / FREE_SHARE),
+            Some(free) => MAX_BYTES.min(free.saturating_add(self.bytes_on_disk()) / FREE_SHARE),
             None => MAX_BYTES,
         }
     }
@@ -251,8 +259,9 @@ impl Conversations {
             return Ok(None);
         }
         self.prepare()?;
-        let temp = self.dir.join(Self::temp_name(id));
-        let saved = match server.save_slot(&Self::temp_name(id)).await {
+        let temp_file_name = Self::temp_name(id);
+        let temp = self.dir.join(&temp_file_name);
+        let saved = match server.save_slot(&temp_file_name).await {
             Ok(saved) => saved,
             Err(e) => {
                 let _ = std::fs::remove_file(&temp);
@@ -262,6 +271,12 @@ impl Conversations {
         let final_path = self.dir.join(Self::file_name(id));
         let disk_bytes = std::fs::metadata(&temp).map(|m| m.len()).unwrap_or(0);
         let bytes = if saved.bytes > 0 { saved.bytes } else { disk_bytes };
+        // Verify the actual written size still fits within the disk limit before committing, so
+        // `prune()` never immediately evicts the file we just claimed to save.
+        if bytes > self.limit() {
+            let _ = std::fs::remove_file(&temp);
+            return Ok(None);
+        }
         std::fs::rename(&temp, &final_path)?;
         let meta = Meta { id: id.to_string(), key: key.clone(), tokens: saved.tokens, bytes, used: now() };
         Self::write_meta(&self.meta_path(id), &meta)?;

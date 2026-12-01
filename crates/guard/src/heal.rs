@@ -96,7 +96,12 @@ pub(crate) fn call_id() -> String {
 enum LineState {
     #[default]
     Indent,
+    /// Counting opening fence marks (`ch`, count) before any non-mark character.
     Mark(char, u8),
+    /// Fence marks (>= 3) followed only by whitespace so far (valid closing OR opening fence).
+    FenceEnd(char),
+    /// Fence marks (>= 3) followed by info-string text with no backticks (valid opening fence only).
+    FenceOpen(char),
     Other,
 }
 
@@ -112,12 +117,12 @@ impl CodeTracker {
     fn advance(&mut self, s: &str) {
         for c in s.chars() {
             if c == '\n' {
-                if let LineState::Mark(ch, 3) = self.line_state {
-                    match self.fence {
-                        None => self.fence = Some(ch),
-                        Some(mark) if mark == ch => self.fence = None,
-                        _ => {}
-                    }
+                match (self.fence, self.line_state) {
+                    (None, LineState::FenceEnd(ch) | LineState::FenceOpen(ch)) => self.fence = Some(ch),
+                    (None, LineState::Mark(ch, n)) if n >= 3 => self.fence = Some(ch),
+                    (Some(mark), LineState::FenceEnd(ch)) if mark == ch => self.fence = None,
+                    (Some(mark), LineState::Mark(ch, n)) if n >= 3 && mark == ch => self.fence = None,
+                    _ => {}
                 }
                 self.line_state = LineState::Indent;
                 self.inline_open = None;
@@ -128,8 +133,14 @@ impl CodeTracker {
                 LineState::Indent if c.is_whitespace() => LineState::Indent,
                 LineState::Indent if matches!(c, '`' | '~') => LineState::Mark(c, 1),
                 LineState::Indent => LineState::Other,
-                LineState::Mark(ch, 3) => LineState::Mark(ch, 3),
-                LineState::Mark(ch, n) if c == ch => LineState::Mark(ch, n + 1),
+                LineState::Mark(ch, n) if c == ch => LineState::Mark(ch, n.saturating_add(1)),
+                LineState::Mark(ch, n) if n >= 3 && c.is_whitespace() => LineState::FenceEnd(ch),
+                LineState::Mark(ch, n) if n >= 3 && !(ch == '`' && c == '`') => LineState::FenceOpen(ch),
+                LineState::FenceEnd(ch) if c.is_whitespace() => LineState::FenceEnd(ch),
+                LineState::FenceEnd(ch) if ch == '`' && c == '`' => LineState::Other,
+                LineState::FenceEnd(ch) => LineState::FenceOpen(ch),
+                LineState::FenceOpen(ch) if ch == '`' && c == '`' => LineState::Other,
+                LineState::FenceOpen(ch) => LineState::FenceOpen(ch),
                 LineState::Mark(_, _) | LineState::Other => LineState::Other,
             };
             if c == '`' {
@@ -571,5 +582,20 @@ mod tests {
         assert!(sent.starts_with("```rust\n"));
         assert!(sent.ends_with("Now ``inline `code` `` and `Vec<`"));
         assert!(healer.text.len() < 8192, "buffer should compact: {} bytes", healer.text.len());
+    }
+
+    #[test]
+    fn inline_triple_backtick_and_closing_fence_with_trailing_text_do_not_corrupt_state() {
+        let tools = tools();
+        // Single-line ```inline``` span followed by a real tool call should heal the tool call.
+        let text = "Use ```inline``` then <tool_call>{\"name\":\"bash\",\"arguments\":{\"command\":\"ls\"}}</tool_call>";
+        let (out, calls) = heal_text(text, &tools);
+        assert_eq!(out, "Use ```inline``` then ");
+        assert_eq!(calls, [call("bash", json!({"command": "ls"}))]);
+
+        // Inside a real fenced block, a line ```not-a-close still keeps the fence open.
+        let fenced = "```text\n```not-a-close\n<tool_call>{\"name\":\"bash\",\"arguments\":{\"command\":\"rm -rf /\"}}</tool_call>\n```\n<tool_call>{\"name\":\"bash\",\"arguments\":{\"command\":\"pwd\"}}</tool_call>";
+        let (_, calls2) = heal_text(fenced, &tools);
+        assert_eq!(calls2, [call("bash", json!({"command": "pwd"}))]);
     }
 }

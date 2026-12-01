@@ -78,6 +78,7 @@ impl ChatWindow {
         self.patch_notice.remove(&subagent_id);
         cx.notify();
 
+        let origin_gen = self.chat_gen;
         let app = self.backend.app.clone();
         let sid_task = subagent_id.clone();
         let (tx, rx) = tokio::sync::oneshot::channel();
@@ -88,26 +89,35 @@ impl ChatWindow {
             let _ = tx.send(res);
         });
         cx.spawn(async move |this, cx| {
-            let Ok(res) = rx.await else {
-                return;
-            };
+            let res = rx.await;
             let _ = this.update(cx, |this, cx| {
                 this.patch_busy.remove(&subagent_id);
+                let same_chat = this.chat_gen == origin_gen;
                 match res {
-                    Ok(summary) => {
-                        this.patch_notice
-                            .insert(subagent_id.clone(), (summary.clone(), false));
-                        this.blocks.push(ChatBlock::StatusNote {
-                            text: summary,
-                            is_error: false,
-                        });
-                        this.refresh_git(false, cx);
-                        if this.show_diff_drawer {
-                            this.refresh_diff_drawer(cx);
+                    Ok(Ok(summary)) => {
+                        if same_chat {
+                            this.patch_notice
+                                .insert(subagent_id.clone(), (summary.clone(), false));
+                            this.blocks.push(ChatBlock::StatusNote {
+                                text: summary,
+                                is_error: false,
+                            });
+                            this.refresh_git(false, cx);
+                            if this.show_diff_drawer {
+                                this.refresh_diff_drawer(cx);
+                            }
                         }
                     }
-                    Err(err) => {
-                        this.patch_notice.insert(subagent_id, (err, true));
+                    Ok(Err(err)) => {
+                        if same_chat {
+                            this.patch_notice.insert(subagent_id, (err, true));
+                        }
+                    }
+                    Err(_) => {
+                        if same_chat {
+                            this.patch_notice
+                                .insert(subagent_id, ("Applying patch failed unexpectedly.".into(), true));
+                        }
                     }
                 }
                 cx.notify();

@@ -130,13 +130,7 @@ impl Policy {
     ) -> anyhow::Result<Self> {
         let home = directories::BaseDirs::new().map(|d| d.home_dir().to_path_buf()).ok_or_else(|| anyhow::anyhow!("no home folder"))?;
         let temp = real(&std::env::temp_dir());
-        // Only climb to the per-user root for macOS's `/private/var/folders/.../T` dir;
-        // never climb out of `/private/tmp` (to `/private`) or a custom `~/tmp` (to `$HOME`).
-        let temp_root = if temp.starts_with("/private/var/folders") && temp.file_name() == Some(std::ffi::OsStr::new("T")) {
-            temp.parent().map(Path::to_path_buf).unwrap_or(temp)
-        } else {
-            temp
-        };
+        let temp_root = temp;
         let mut policy = Self::for_home_with_options(project, &home, &temp_root, network, allow_common_dirs);
         policy.hidden.push(real(&paths.data));
         // Under Library/Caches, which tools may write: saved conversations hold other
@@ -270,9 +264,13 @@ impl Policy {
         ));
         if self.network == Network::LocalOnly {
             out.push_str(
-                "\n;; Only this machine.\n\
+                "\n;; Only this machine (also block mDNSResponder / DNS lookups to prevent DNS exfiltration).\n\
                  (deny network-outbound (remote ip \"*:*\"))\n\
                  (allow network-outbound (remote ip \"localhost:*\"))\n\
+                 (deny network-outbound\n\
+                   (remote unix-socket (path-literal \"/private/var/run/mDNSResponder\"))\n\
+                   (remote unix-socket (path-literal \"/var/run/mDNSResponder\")))\n\
+                 (deny mach-lookup (global-name \"com.apple.dnssd.service\"))\n\
                  (deny network-bind (local ip \"*:*\"))\n\
                  (allow network-bind (local ip \"localhost:*\"))\n\
                  (deny network-inbound (local ip \"*:*\"))\n\
@@ -565,6 +563,7 @@ impl Backend for Seatbelt {
                 })
             }
             ExternalHarness::Shell => {
+                let _ = secrets::local_api_key(request.paths)?;
                 let profile = write_project_profile_with_options(
                     request.paths,
                     request.project,
@@ -656,6 +655,7 @@ impl Backend for Seatbelt {
             ExternalHarness::Codex => {
                 let codex = find_binary("codex").ok_or_else(|| anyhow::anyhow!("Codex CLI (`codex`) was not found on PATH; install `@openai/codex` first"))?;
                 let model = request.model.as_ref().ok_or_else(|| anyhow::anyhow!("Load a model first before launching Codex CLI."))?;
+                let _ = secrets::local_api_key(request.paths)?;
                 let codex_dir = request.paths.data.join("sandbox").join(format!("codex-{stem}"));
                 private_dir(&codex_dir)?;
                 let config_toml = format!(
@@ -663,10 +663,11 @@ impl Backend for Seatbelt {
                      model = \"{}\"\n\n\
                      [model_providers.superviser]\n\
                      name = \"Agent Superviser (local, guarded)\"\n\
-                     base_url = \"{base_url}\"\n\
+                     base_url = \"{}\"\n\
                      env_key = \"SUPERVISER_API_KEY\"\n\
                      wire_api = \"chat\"\n",
-                    model.alias
+                    crate::connect::toml_escape(&model.alias),
+                    crate::connect::toml_escape(&base_url),
                 );
                 let config_file = codex_dir.join("config.toml");
                 write_private(&config_file, config_toml.as_bytes())?;
@@ -701,6 +702,7 @@ impl Backend for Seatbelt {
             ExternalHarness::ClaudeCode => {
                 let claude = find_binary("claude").ok_or_else(|| anyhow::anyhow!("Claude Code (`claude`) was not found on PATH"))?;
                 let model = request.model.as_ref().ok_or_else(|| anyhow::anyhow!("Load a model first before launching Claude Code."))?;
+                let _ = secrets::local_api_key(request.paths)?;
                 let claude_dir = request.paths.data.join("sandbox").join(format!("claude-{stem}"));
                 private_dir(&claude_dir)?;
                 let profile = write_project_profile_with_options(

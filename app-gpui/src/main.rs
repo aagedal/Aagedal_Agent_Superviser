@@ -225,7 +225,7 @@ fn main() {
                 _ = term.recv() => {}
                 _ = interrupt.recv() => {}
             }
-            sig_backend.app.shutdown_async().await;
+            sig_backend.shutdown_async().await;
             std::process::exit(0);
         });
     }

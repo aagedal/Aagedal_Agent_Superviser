@@ -207,7 +207,7 @@ impl Backend for LinuxVm {
                 Ok(Prepared { banner, command, files: vec![config, vm.context.join("Containerfile")] })
             }
             ExternalHarness::Shell => {
-                let vm = Vm::new(request, stem, Use::Terminal)?;
+                let vm = Vm::new(request, stem, Use::Shell)?;
                 let c = shell_quote(&vm.container.display().to_string());
                 let quoted = |args: &[String]| args.iter().map(|a| shell_quote(a)).collect::<Vec<_>>().join(" ");
                 let name = shell_quote(&format!("superviser-shell-{stem}"));
@@ -265,6 +265,8 @@ pub enum Use {
     Terminal,
     /// `opencode acp`, behind the chat window.
     Chat,
+    /// Interactive sandboxed shell in a Terminal window.
+    Shell,
 }
 
 /// Names of the chat's VMs start with this.
@@ -321,6 +323,7 @@ impl Vm {
         let (config, state) = match purpose {
             Use::Terminal => (dir.join("config"), dir.join("state")),
             Use::Chat => (dir.join("chat-config"), dir.join("chat-state")),
+            Use::Shell => (dir.join("shell-config"), dir.join("shell-state")),
         };
         let key = secrets::local_api_key(request.paths)?;
         write_private(&config.join("guard-key"), key.as_bytes())?;
@@ -354,6 +357,7 @@ impl Vm {
         match purpose {
             Use::Terminal => format!("superviser-{}", self.stem),
             Use::Chat => format!("{CHAT_PREFIX}{}", self.stem),
+            Use::Shell => format!("superviser-shell-{}", self.stem),
         }
     }
 

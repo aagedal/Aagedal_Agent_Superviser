@@ -226,12 +226,14 @@ pub fn open_file(
         }
         _ => {}
     }
-    let status = command.arg(&file).status()?;
-    if status.success() {
-        Ok(())
-    } else {
-        anyhow::bail!("couldn't open {}", file.display())
-    }
+    command
+        .arg(&file)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| anyhow::anyhow!("couldn't open {}: {e}", file.display()))
 }
 
 /// Opens an https link in the default browser.
@@ -246,7 +248,13 @@ pub fn open_url(url: &str) -> std::io::Result<()> {
     } else {
         "xdg-open"
     };
-    std::process::Command::new(opener).arg(url).status().map(|_| ())
+    std::process::Command::new(opener)
+        .arg(url)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map(|_| ())
 }
 
 #[cfg(test)]

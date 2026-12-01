@@ -251,8 +251,33 @@ fn literal_key(value: &str) -> bool {
 
 /// What the text assigns to `name` (the rest of each assignment's line).
 fn assigned(text: &str, name: &str) -> Vec<String> {
-    let pattern = Re::new(&format!(r"(?<![\w.$]){}\s*=(?!=)\s*(?P<value>[^\n;]*)", fancy_regex::escape(name)));
-    pattern.captures_iter(text).map(|c| c.name("value").unwrap().as_str().to_string()).collect()
+    if name.is_empty() {
+        return Vec::new();
+    }
+    let mut values = Vec::new();
+    let mut pos = 0;
+    while let Some(rel) = text[pos..].find(name) {
+        let start = pos + rel;
+        let prev_ok = text[..start].chars().next_back().is_none_or(|c| !(c.is_alphanumeric() || c == '_' || c == '.' || c == '$'));
+        let after_name = start + name.len();
+        if prev_ok {
+            let rest = &text[after_name..];
+            let ws_len = rest.len() - rest.trim_start().len();
+            let after_ws = &rest[ws_len..];
+            if let Some(after_eq) = after_ws.strip_prefix('=')
+                && !after_eq.starts_with('=')
+            {
+                let ws2_len = after_eq.len() - after_eq.trim_start().len();
+                let val_start = &after_eq[ws2_len..];
+                let val_end = val_start.find(['\n', ';']).unwrap_or(val_start.len());
+                values.push(val_start[..val_end].to_string());
+                pos = after_name + ws_len + 1 + ws2_len + val_end;
+                continue;
+            }
+        }
+        pos = start + name.chars().next().map_or(1, char::len_utf8);
+    }
+    values
 }
 
 /// Variables a value is built from; with `bare`, a value that is just a name too.

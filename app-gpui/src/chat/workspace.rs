@@ -151,8 +151,16 @@ impl ChatWindow {
         if raw.is_empty() && self.pending_images.is_empty() {
             return;
         }
-        let Some(model_id) = self.selected_model.clone() else {
-            return;
+        let model_id = if let Some(provider) = self.engine.subscription() {
+            self.provider_selected_model
+                .get(&provider)
+                .cloned()
+                .unwrap_or_default()
+        } else {
+            let Some(mid) = self.selected_model.clone() else {
+                return;
+            };
+            mid
         };
         let (display_text, prompt_text) = if let Some(skill) = self.active_skill.take() {
             let display = if raw.is_empty() {
@@ -397,6 +405,8 @@ impl ChatWindow {
         let pid = self.selected_project.clone();
         let sid = self.active_session.clone();
         let checkpoints = self.backend.app.checkpoints.clone();
+        self.diff_gen += 1;
+        let mine = self.diff_gen;
         self.diff_loading = true;
         self.diff_error = None;
         cx.notify();
@@ -427,11 +437,14 @@ impl ChatWindow {
         });
 
         cx.spawn(async move |this, cx| {
-            let Ok(res) = rx.await else { return };
+            let res = rx.await;
             let _ = this.update(cx, |this, cx| {
+                if this.diff_gen != mine {
+                    return;
+                }
                 this.diff_loading = false;
                 match res {
-                    Ok(report) => {
+                    Ok(Ok(report)) => {
                         if this
                             .diff_selected_file
                             .as_deref()
@@ -442,9 +455,12 @@ impl ChatWindow {
                         }
                         this.diff_report = Some(report);
                     }
-                    Err(e) => {
+                    Ok(Err(e)) => {
                         this.diff_report = None;
                         this.diff_error = Some(e);
+                    }
+                    Err(_) => {
+                        this.diff_error = Some("Diff refresh was cancelled.".into());
                     }
                 }
                 cx.notify();

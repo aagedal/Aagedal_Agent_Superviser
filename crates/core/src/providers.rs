@@ -364,29 +364,53 @@ pub fn sanitize_command_env(provider: SubscriptionProvider, cmd: &mut Command) {
 }
 
 fn run_with_timeout(mut cmd: Command, timeout: Duration) -> Option<std::process::Output> {
+    use std::io::Read;
+    const MAX_CAPTURE_BYTES: u64 = 2 * 1024 * 1024;
+
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     let mut child = cmd.spawn().ok()?;
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    // Drain stdout/stderr concurrently so a child writing >64 KiB never deadlocks on a full pipe.
+    let stdout_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(pipe) = stdout_pipe {
+            let _ = pipe.take(MAX_CAPTURE_BYTES).read_to_end(&mut buf);
+        }
+        buf
+    });
+    let stderr_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(pipe) = stderr_pipe {
+            let _ = pipe.take(MAX_CAPTURE_BYTES).read_to_end(&mut buf);
+        }
+        buf
+    });
+
     let deadline = Instant::now() + timeout;
-    loop {
+    let status = loop {
         match child.try_wait() {
-            Ok(Some(_)) => return child.wait_with_output().ok(),
+            Ok(Some(status)) => break Some(status),
             Ok(None) => {
                 if Instant::now() >= deadline {
                     let _ = child.kill();
                     let _ = child.wait();
-                    return None;
+                    break None;
                 }
-                std::thread::sleep(Duration::from_millis(50));
+                std::thread::sleep(Duration::from_millis(25));
             }
             Err(_) => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return None;
+                break None;
             }
         }
-    }
+    };
+    let stdout = stdout_handle.join().unwrap_or_default();
+    let stderr = stderr_handle.join().unwrap_or_default();
+    status.map(|status| std::process::Output { status, stdout, stderr })
 }
 
 fn opencode_auth_file() -> Option<PathBuf> {
