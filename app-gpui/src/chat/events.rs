@@ -32,7 +32,7 @@ impl ChatWindow {
             }
             AppEvent::Acp(ev) => self.handle_acp_event(ev, window, cx),
             AppEvent::Chat(ev) => self.handle_chat_event(ev, window, cx),
-            AppEvent::Subagent(rec) => self.handle_subagent_event(rec, cx),
+            AppEvent::Subagent(rec) => self.handle_subagent_event(*rec, cx),
             AppEvent::Download(dl) if dl.finished => {
                 self.sync_selected_model();
                 cx.notify();
@@ -376,6 +376,13 @@ impl ChatWindow {
                         session_cached,
                         session_turns,
                     });
+                    cx.notify();
+                }
+            }
+            ChatEvent::Metrics { chat, metrics } => {
+                if self.active_session.as_deref() == Some(chat.as_str()) {
+                    self.session_metrics.accumulate(&metrics);
+                    self.last_turn_metrics = Some(metrics);
                     cx.notify();
                 }
             }

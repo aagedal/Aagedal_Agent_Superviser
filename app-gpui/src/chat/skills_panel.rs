@@ -398,11 +398,20 @@ impl ChatWindow {
                         .into_any_element(),
                     SlashMenuItem::Check => {
                         let (check_on, check_cmd) = self.post_edit_check_state();
-                        let desc = match (check_on, check_cmd) {
+                        let desc = match (check_on, check_cmd.as_deref()) {
+                            (true, Some("lsp")) => {
+                                "Disable LSP post-edit diagnostics (or use /check auto)".to_string()
+                            }
+                            (false, Some("lsp")) => {
+                                "Enable lightweight stdio LSP diagnostics after edits (/check lsp)"
+                                    .to_string()
+                            }
                             (true, Some(cmd)) => format!("Disable post-edit check (`{cmd}`)"),
-                            (false, Some(cmd)) => format!("Auto-run `{cmd}` after file edits"),
+                            (false, Some(cmd)) => {
+                                format!("Auto-run `{cmd}` after file edits (or `/check lsp`)")
+                            }
                             (_, None) => {
-                                "Toggle batched post-edit check (configure in .entropy/config.toml)"
+                                "Toggle batched post-edit check (`/check lsp` or .entropy/config.toml)"
                                     .to_string()
                             }
                         };
@@ -427,6 +436,50 @@ impl ChatWindow {
                                     .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                     .text_color(if check_on { p.good } else { p.text })
                                     .child("/check"),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_xs()
+                                    .text_color(p.muted)
+                                    .truncate()
+                                    .child(desc),
+                            )
+                            .into_any_element()
+                    }
+                    SlashMenuItem::Memory => {
+                        let count = self.project_memory_note_count();
+                        let desc = if count > 0 {
+                            format!(
+                                "View or edit compact project memory (.entropy/MEMORY.md · {count} note{})",
+                                if count == 1 { "" } else { "s" }
+                            )
+                        } else {
+                            "Save durable project notes in .entropy/MEMORY.md (/memory add <note>)"
+                                .to_string()
+                        };
+                        h_flex()
+                            .id(("slash-item", i))
+                            .cursor_pointer()
+                            .px_2()
+                            .py(px(5.0))
+                            .gap_2()
+                            .items_center()
+                            .rounded(px(6.0))
+                            .border_1()
+                            .border_color(if is_selected { p.accent } else { p.panel })
+                            .when(is_selected, move |d| d.bg(p.chip))
+                            .hover(move |d| d.bg(p.chip))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.activate_slash_item(SlashMenuItem::Memory, window, cx);
+                            }))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                    .text_color(if count > 0 { p.accent } else { p.text })
+                                    .child("/memory"),
                             )
                             .child(
                                 div()
@@ -876,6 +929,307 @@ impl ChatWindow {
                             ),
                     ),
             )
+    }
+
+    // --- Compact Project Memory (.entropy/MEMORY.md) ---
+
+    pub(super) fn refresh_project_memory(&mut self) {
+        self.cached_project_memory = self
+            .current_project_root()
+            .and_then(|root| superviser_backend::agent::load_project_memory(&root));
+    }
+
+    pub(super) fn project_memory_note_count(&self) -> usize {
+        self.cached_project_memory
+            .as_deref()
+            .map(|text| {
+                text.lines()
+                    .map(str::trim)
+                    .filter(|l| !l.is_empty() && !l.starts_with('#'))
+                    .count()
+            })
+            .unwrap_or(0)
+    }
+
+    pub(super) fn toggle_memory_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.refresh_project_memory();
+        self.show_memory_panel = !self.show_memory_panel;
+        self.confirm_clear_memory = false;
+        self.memory_notice = None;
+        if self.show_memory_panel {
+            self.show_skills_panel = false;
+            self.skill_editor = None;
+            self.memory_input.update(cx, |s, cx| s.focus(window, cx));
+        } else {
+            self.focus_composer(window, cx);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn handle_memory_command(
+        &mut self,
+        arg: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let trimmed = arg.trim();
+        if trimmed.is_empty() {
+            self.toggle_memory_panel(window, cx);
+            return;
+        }
+        let Some(root) = self.current_project_root() else {
+            self.blocks.push(ChatBlock::StatusNote {
+                text: "Select a project first to manage `.entropy/MEMORY.md`.".into(),
+                is_error: true,
+            });
+            cx.notify();
+            return;
+        };
+        if trimmed.eq_ignore_ascii_case("clear") {
+            match superviser_backend::agent::clear_project_memory(&root) {
+                Ok(removed) => {
+                    self.refresh_project_memory();
+                    self.confirm_clear_memory = false;
+                    self.blocks.push(ChatBlock::StatusNote {
+                        text: if removed {
+                            "Cleared project memory (`.entropy/MEMORY.md`).".into()
+                        } else {
+                            "Project memory is already empty.".into()
+                        },
+                        is_error: false,
+                    });
+                }
+                Err(e) => {
+                    self.blocks.push(ChatBlock::StatusNote {
+                        text: format!("Could not clear project memory: {e:#}"),
+                        is_error: true,
+                    });
+                }
+            }
+            self.scroll_if_following();
+            cx.notify();
+            return;
+        }
+        let note = trimmed
+            .strip_prefix("add ")
+            .or_else(|| trimmed.strip_prefix("ADD "))
+            .unwrap_or(trimmed)
+            .trim();
+        match superviser_backend::agent::append_project_memory(&root, note) {
+            Ok((_, added)) => {
+                self.refresh_project_memory();
+                self.blocks.push(ChatBlock::StatusNote {
+                    text: if added {
+                        format!("Saved to `.entropy/MEMORY.md`: {note}")
+                    } else {
+                        "That note is already in `.entropy/MEMORY.md`.".into()
+                    },
+                    is_error: false,
+                });
+            }
+            Err(e) => {
+                self.blocks.push(ChatBlock::StatusNote {
+                    text: format!("Could not save project memory: {e:#}"),
+                    is_error: true,
+                });
+            }
+        }
+        self.scroll_if_following();
+        cx.notify();
+    }
+
+    pub(super) fn add_project_memory_from_input(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let note = self.memory_input.read(cx).value().trim().to_string();
+        if note.is_empty() {
+            return;
+        }
+        let Some(root) = self.current_project_root() else {
+            self.memory_notice = Some(("Select a project first.".into(), true));
+            cx.notify();
+            return;
+        };
+        match superviser_backend::agent::append_project_memory(&root, &note) {
+            Ok((_, added)) => {
+                self.refresh_project_memory();
+                self.memory_input
+                    .update(cx, |s, cx| s.set_value("", window, cx));
+                self.confirm_clear_memory = false;
+                self.memory_notice = Some((
+                    if added {
+                        "Added note to .entropy/MEMORY.md.".into()
+                    } else {
+                        "That note is already saved.".into()
+                    },
+                    false,
+                ));
+            }
+            Err(e) => {
+                self.memory_notice = Some((format!("{e:#}"), true));
+            }
+        }
+        cx.notify();
+    }
+
+    pub(super) fn clear_project_memory_confirmed(&mut self, cx: &mut Context<Self>) {
+        let Some(root) = self.current_project_root() else {
+            return;
+        };
+        match superviser_backend::agent::clear_project_memory(&root) {
+            Ok(_) => {
+                self.refresh_project_memory();
+                self.confirm_clear_memory = false;
+                self.memory_notice = Some(("Cleared .entropy/MEMORY.md.".into(), false));
+            }
+            Err(e) => {
+                self.memory_notice = Some((format!("{e:#}"), true));
+            }
+        }
+        cx.notify();
+    }
+
+    pub(super) fn render_memory_panel(
+        &self,
+        p: crate::theme::Palette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let notes: Vec<String> = self
+            .cached_project_memory
+            .as_deref()
+            .map(|raw| {
+                raw.lines()
+                    .map(str::trim)
+                    .filter(|l| !l.is_empty() && !l.starts_with('#'))
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let has_notes = !notes.is_empty();
+
+        v_flex()
+            .id("memory-panel-scroll")
+            .flex_shrink_0()
+            .mx_4()
+            .mb_2()
+            .p_3()
+            .gap_2()
+            .max_h(px(260.0))
+            .overflow_y_scroll()
+            .rounded(px(8.0))
+            .border_1()
+            .border_color(p.line)
+            .bg(p.panel)
+            .child(
+                h_flex()
+                    .justify_between()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_1p5()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                    .child("Project Memory"),
+                            )
+                            .child(Tag::secondary().small().child(".entropy/MEMORY.md")),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_1()
+                            .items_center()
+                            .when(has_notes && !self.confirm_clear_memory, |row| {
+                                row.child(
+                                    Button::new("memory-clear-ask")
+                                        .ghost()
+                                        .xsmall()
+                                        .label("Clear")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.confirm_clear_memory = true;
+                                            cx.notify();
+                                        })),
+                                )
+                            })
+                            .when(self.confirm_clear_memory, |row| {
+                                row.child(
+                                    Button::new("memory-clear-confirm")
+                                        .danger()
+                                        .xsmall()
+                                        .label("Confirm clear")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.clear_project_memory_confirmed(cx);
+                                        })),
+                                )
+                                .child(
+                                    Button::new("memory-clear-cancel")
+                                        .ghost()
+                                        .xsmall()
+                                        .label("Cancel")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.confirm_clear_memory = false;
+                                            cx.notify();
+                                        })),
+                                )
+                            })
+                            .child(
+                                Button::new("memory-panel-close")
+                                    .ghost()
+                                    .xsmall()
+                                    .label("Close")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.show_memory_panel = false;
+                                        this.confirm_clear_memory = false;
+                                        this.memory_notice = None;
+                                        this.focus_composer(window, cx);
+                                        cx.notify();
+                                    })),
+                            ),
+                    ),
+            )
+            .when_some(self.memory_notice.as_ref(), |col, (msg, is_err)| {
+                col.child(
+                    div()
+                        .text_xs()
+                        .text_color(if *is_err { p.bad } else { p.muted })
+                        .child(msg.clone()),
+                )
+            })
+            .child(
+                h_flex()
+                    .gap_1p5()
+                    .items_center()
+                    .child(div().flex_1().min_w_0().child(Input::new(&self.memory_input).small()))
+                    .child(
+                        Button::new("memory-add-btn")
+                            .primary()
+                            .xsmall()
+                            .label("Add note")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.add_project_memory_from_input(window, cx);
+                            })),
+                    ),
+            )
+            .when(!has_notes, |col| {
+                col.child(div().text_xs().text_color(p.muted).child(
+                    "No project memory saved yet. Notes added here (or via `/memory add <note>`) are capped at ~750 tokens and automatically injected into every built-in turn.",
+                ))
+            })
+            .children(notes.into_iter().map(|line| {
+                div()
+                    .px_2()
+                    .py_1()
+                    .rounded(px(5.0))
+                    .bg(p.bg)
+                    .border_1()
+                    .border_color(p.line)
+                    .text_xs()
+                    .child(line)
+            }))
     }
 
 }

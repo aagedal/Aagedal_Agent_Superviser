@@ -8,15 +8,26 @@ impl SettingsWindow {
         let p = palette(is_dark);
         let hw = &self.backend.app.hardware;
         let model_hw = self.backend.app.model_hardware();
-        let offers = self.backend.app.catalog.offers(&model_hw);
+        let all_offers = self.backend.app.catalog.offers(&model_hw);
+        let offers: Vec<_> = all_offers
+            .iter()
+            .filter(|o| match self.suggested_format {
+                SearchFormat::All => true,
+                SearchFormat::Gguf => o.model.format == ModelFormat::Gguf,
+                SearchFormat::Mlx => o.model.format == ModelFormat::Mlx,
+            })
+            .cloned()
+            .collect();
         let picks = Catalog::picks(&offers, hw.total_memory);
         let hidden = self
             .backend
             .app
             .catalog
             .models
-            .len()
-            .saturating_sub(offers.len());
+            .iter()
+            .filter(|m| !m.format.is_mlx() || mlx::is_supported_platform())
+            .count()
+            .saturating_sub(all_offers.len());
         let installed = self.backend.app.installed();
         let loaded = self.backend.app.models();
 
@@ -202,10 +213,46 @@ impl SettingsWindow {
                     v_flex()
                         .gap_1()
                         .child(
-                            div()
-                                .text_lg()
-                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                .child("Pick a model"),
+                            h_flex()
+                                .justify_between()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .text_lg()
+                                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                        .child("Pick a model"),
+                                )
+                                .when(mlx::is_supported_platform(), |row| {
+                                    let fmt = self.suggested_format;
+                                    row.child(
+                                        h_flex()
+                                            .gap_1()
+                                            .items_center()
+                                            .children(
+                                                [
+                                                    ("All", SearchFormat::All, "sug-fmt-all"),
+                                                    ("GGUF", SearchFormat::Gguf, "sug-fmt-gguf"),
+                                                    ("MLX", SearchFormat::Mlx, "sug-fmt-mlx"),
+                                                ]
+                                                .into_iter()
+                                                .map(|(lbl, target, id)| {
+                                                    let btn = Button::new(id).xsmall().label(lbl);
+                                                    let btn = if fmt == target {
+                                                        btn.primary()
+                                                    } else {
+                                                        btn.ghost()
+                                                    };
+                                                    btn.on_click(cx.listener(
+                                                        move |this, _, _, cx| {
+                                                            this.suggested_format = target;
+                                                            cx.notify();
+                                                        },
+                                                    ))
+                                                }),
+                                            ),
+                                    )
+                                }),
                         )
                         .child(div().text_sm().text_color(p.muted).child(format!(
                             "{kind} has {} of memory. Up to {} can go to a model. Only models that fit are shown.",
@@ -222,6 +269,7 @@ impl SettingsWindow {
                                 Role::Fast => "Capable and fast",
                                 Role::Light => "Lighter",
                                 Role::Basic => "For basic tasks",
+                                Role::Mlx => "Apple Silicon MLX",
                             };
                             let left = hw.total_memory.saturating_sub(pick.offer.fit.required);
                             let summary = format!(
@@ -251,7 +299,8 @@ impl SettingsWindow {
                                         .child(
                                             h_flex()
                                                 .gap_2()
-                                                .items_baseline()
+                                                .items_center()
+                                                .flex_wrap()
                                                 .child(
                                                     div()
                                                         .text_sm()
@@ -263,7 +312,12 @@ impl SettingsWindow {
                                                         .text_xs()
                                                         .text_color(p.muted)
                                                         .child(pick.offer.model.name.clone()),
-                                                ),
+                                                )
+                                                .child(crate::learn::format_badge(
+                                                    ("pick-fmt", i),
+                                                    pick.offer.model.format,
+                                                    p,
+                                                )),
                                         )
                                         .child(div().text_xs().text_color(p.muted).child(summary))
                                         .when(suggested, |body| {
@@ -334,13 +388,25 @@ impl SettingsWindow {
                                                 v_flex()
                                                     .flex_1()
                                                     .min_w_0()
+                                                    .gap_0p5()
                                                     .child(
-                                                        div()
-                                                            .text_sm()
-                                                            .font_weight(
-                                                                gpui_kit::FontWeight::SEMIBOLD,
+                                                        h_flex()
+                                                            .gap_2()
+                                                            .items_center()
+                                                            .flex_wrap()
+                                                            .child(
+                                                                div()
+                                                                    .text_sm()
+                                                                    .font_weight(
+                                                                        gpui_kit::FontWeight::SEMIBOLD,
+                                                                    )
+                                                                    .child(offer.model.name.clone()),
                                                             )
-                                                            .child(offer.model.name.clone()),
+                                                            .child(crate::learn::format_badge(
+                                                                ("offer-fmt", i),
+                                                                offer.model.format,
+                                                                p,
+                                                            )),
                                                     )
                                                     .child(
                                                         div()
@@ -462,11 +528,12 @@ impl SettingsWindow {
                                                             .child(
                                                                 h_flex()
                                                                     .gap_1()
-                                                                    .child(if hit.format == ModelFormat::Mlx {
-                                                                        Tag::primary().small().child("MLX")
-                                                                    } else {
-                                                                        Tag::secondary().small().child("GGUF")
-                                                                    })
+                                                                    .items_center()
+                                                                    .child(crate::learn::format_badge(
+                                                                        ("hf-hit-fmt", i),
+                                                                        hit.format,
+                                                                        p,
+                                                                    ))
                                                                     .child(Tag::secondary().small().child(format!(
                                                                         "{} downloads",
                                                                         hit.downloads
@@ -629,9 +696,12 @@ impl SettingsWindow {
                                             h_flex()
                                                 .flex_wrap()
                                                 .gap_1()
-                                                .when(m.model.format.is_mlx(), |tags| {
-                                                    tags.child(Tag::primary().small().child("MLX"))
-                                                })
+                                                .items_center()
+                                                .child(crate::learn::format_badge(
+                                                    ("local-fmt", i),
+                                                    m.model.format,
+                                                    p,
+                                                ))
                                                 .child(Tag::secondary().small().child(format!(
                                                     "{} · {}",
                                                     m.model.quant.label,
@@ -805,81 +875,153 @@ impl SettingsWindow {
                             "Found {found_gguf} usable GGUF models and {found_mlx} usable MLX models from other apps."
                         ))),
                 )
-                // Apple Silicon MLX runtime card
-                .when(mlx::is_supported_platform(), |box_| {
+                // Local runtimes card (llama.cpp + Apple Silicon MLX + weekly auto-update)
+                .child({
                     let installing = self.installing_mlx;
-                    box_.child(
-                        v_flex()
-                            .p_3()
-                            .gap_2()
-                            .rounded(px(10.0))
-                            .bg(p.panel)
-                            .border_1()
-                            .border_color(p.line)
-                            .child(
-                                h_flex()
-                                    .justify_between()
-                                    .items_center()
-                                    .gap_2()
-                                    .child(
-                                        h_flex()
-                                            .gap_2()
-                                            .items_center()
-                                            .child(
-                                                div()
-                                                    .text_sm()
-                                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                                    .child("Apple Silicon MLX runtime"),
-                                            )
-                                            .child(match &mlx_status {
-                                                MlxRuntimeStatus::Ready { label, source, .. } => {
-                                                    Tag::success()
-                                                        .small()
-                                                        .child(format!("Ready · {label} ({source})"))
+                    let checking = self.checking_updates;
+                    let auto_update = self
+                        .backend
+                        .app
+                        .settings
+                        .lock_or_recover()
+                        .auto_update_runtimes;
+                    let llama_tag = match self.llama_info.as_ref() {
+                        Some(info) => {
+                            let label = match info.version.as_deref() {
+                                Some(v) => format!("llama.cpp {v} ({})", info.source),
+                                None => format!("llama.cpp ({})", info.source),
+                            };
+                            Tag::success().small().child(label)
+                        }
+                        None => Tag::warning().small().child("llama.cpp not found"),
+                    };
+                    let last_checked_note = if self.update_state.last_checked_secs > 0 {
+                        let age_secs = updates::now_unix_secs()
+                            .saturating_sub(self.update_state.last_checked_secs);
+                        if age_secs < 3600 {
+                            "Last checked just now.".to_string()
+                        } else if age_secs < 86_400 {
+                            format!("Last checked {}h ago.", age_secs / 3600)
+                        } else {
+                            format!("Last checked {}d ago.", age_secs / 86_400)
+                        }
+                    } else {
+                        "Checks automatically in the background once a week.".to_string()
+                    };
+                    v_flex()
+                        .p_3()
+                        .gap_2()
+                        .rounded(px(10.0))
+                        .bg(p.panel)
+                        .border_1()
+                        .border_color(p.line)
+                        .child(
+                            h_flex()
+                                .justify_between()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    h_flex()
+                                        .flex_wrap()
+                                        .gap_2()
+                                        .items_center()
+                                        .child(
+                                            div()
+                                                .text_sm()
+                                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                .child("Local runtimes"),
+                                        )
+                                        .child(llama_tag)
+                                        .when(mlx::is_supported_platform(), |row| {
+                                            row.child(match &mlx_status {
+                                                MlxRuntimeStatus::Ready {
+                                                    label,
+                                                    source,
+                                                    version,
+                                                    ..
+                                                } => {
+                                                    let text = match version.as_deref() {
+                                                        Some(v) => format!("{label} {v} ({source})"),
+                                                        None => format!("{label} ({source})"),
+                                                    };
+                                                    Tag::success().small().child(text)
                                                 }
                                                 MlxRuntimeStatus::NotInstalled { .. } => {
-                                                    Tag::secondary().small().child("Not installed")
+                                                    Tag::secondary()
+                                                        .small()
+                                                        .child("MLX: automatic on first load")
                                                 }
                                                 MlxRuntimeStatus::UnsupportedPlatform => {
-                                                    Tag::secondary().small().child("Apple Silicon only")
+                                                    Tag::secondary()
+                                                        .small()
+                                                        .child("MLX: Apple Silicon only")
                                                 }
-                                            }),
-                                    )
-                                    .when(matches!(mlx_status, MlxRuntimeStatus::NotInstalled { .. }), |row| {
-                                        row.child(
-                                            Button::new("install-mlx-runtime")
-                                                .primary()
+                                            })
+                                        }),
+                                )
+                                .child(
+                                    h_flex()
+                                        .flex_shrink_0()
+                                        .gap_2()
+                                        .items_center()
+                                        .when(
+                                            mlx::is_supported_platform()
+                                                && matches!(
+                                                    mlx_status,
+                                                    MlxRuntimeStatus::NotInstalled { .. }
+                                                ),
+                                            |row| {
+                                                row.child(
+                                                    Button::new("install-mlx-runtime")
+                                                        .small()
+                                                        .disabled(installing)
+                                                        .label(if installing {
+                                                            "Setting up mlx-lm…"
+                                                        } else {
+                                                            "Set up MLX now"
+                                                        })
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            this.install_mlx_runtime(cx);
+                                                        })),
+                                                )
+                                            },
+                                        )
+                                        .child(
+                                            Button::new("check-runtime-updates")
                                                 .small()
-                                                .disabled(installing)
-                                                .label(if installing {
-                                                    "Installing mlx-lm…"
+                                                .disabled(checking)
+                                                .label(if checking {
+                                                    "Checking…"
                                                 } else {
-                                                    "Install MLX runtime"
+                                                    "Check for updates"
                                                 })
                                                 .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.install_mlx_runtime(cx);
+                                                    this.check_runtime_updates(cx);
                                                 })),
-                                        )
-                                    }),
-                            )
-                            .child(div().text_xs().text_color(p.muted).child(match &mlx_status {
-                                MlxRuntimeStatus::Ready { label, source, .. } => format!(
-                                    "MLX models run offline on Apple Silicon unified memory via {label} ({source}). Set SUPERVISER_MLX_SERVER to override with a custom or native Swift sidecar."
+                                        ),
                                 ),
-                                MlxRuntimeStatus::NotInstalled { has_uv, has_python } => {
-                                    if *has_uv {
-                                        "Installs Apple's mlx-lm into an isolated app-managed virtual environment using uv (system Python is untouched).".into()
-                                    } else if *has_python {
-                                        "Installs Apple's mlx-lm into an isolated app-managed virtual environment using python3.".into()
+                        )
+                        .child(
+                            Checkbox::new("auto-update-runtimes")
+                                .checked(auto_update)
+                                .label(if mlx::is_supported_platform() {
+                                    "Auto-update llama.cpp and MLX runtime in the background once a week"
+                                } else {
+                                    "Auto-update llama.cpp in the background once a week"
+                                })
+                                .on_click(cx.listener(|this, checked, _, cx| {
+                                    if let Err(e) =
+                                        this.backend.app.set_auto_update_runtimes(*checked)
+                                    {
+                                        this.set_notice(format!("{e:#}"), true, cx);
                                     } else {
-                                        "Install uv (`brew install uv`) or Python 3, or point SUPERVISER_MLX_SERVER at an OpenAI-compatible MLX binary.".into()
+                                        cx.notify();
                                     }
-                                }
-                                MlxRuntimeStatus::UnsupportedPlatform => {
-                                    "MLX models require a Mac with Apple Silicon.".into()
-                                }
-                            })),
-                    )
+                                })),
+                        )
+                        .child(div().text_xs().text_color(p.muted).child(format!(
+                            "Updates install into app storage without interrupting loaded models and take effect on the next model load. {last_checked_note}"
+                        )))
                 })
                 // Saved conversations card
                 .child(

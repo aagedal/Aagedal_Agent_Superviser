@@ -20,3 +20,4 @@ pub mod quant;
 pub mod runtime;
 pub mod sandbox;
 pub mod secrets;
+pub mod updates;

@@ -20,6 +20,7 @@ use superviser_backend::App;
 use superviser_core::catalog::{CatalogModel, Fit};
 use superviser_core::hub::{SearchFormat, SearchHit};
 use superviser_core::mlx::MlxRuntimeStatus;
+use superviser_core::updates::RuntimeUpdateOutcome;
 
 /// Shared backend held by all GPUI windows and the macOS menu bar tray.
 pub struct Backend {
@@ -102,6 +103,20 @@ impl Backend {
         self.tokio.spawn(async move {
             let res = app.install_mlx_runtime().await.map_err(|e| format!("{e:#}"));
             let _ = tx.send(res);
+        });
+        rx
+    }
+
+    /// Checks for and installs newer `llama.cpp` and Apple Silicon MLX runtimes on Tokio.
+    pub fn check_runtime_updates(
+        self: &Arc<Self>,
+        force: bool,
+    ) -> tokio::sync::oneshot::Receiver<RuntimeUpdateOutcome> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let app = self.app.clone();
+        self.tokio.spawn(async move {
+            let outcome = app.check_runtime_updates(force).await;
+            let _ = tx.send(outcome);
         });
         rx
     }

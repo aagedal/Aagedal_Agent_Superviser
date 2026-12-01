@@ -13,6 +13,7 @@
 
 use std::collections::{HashMap, HashSet};
 mod connect_tab;
+mod learn_tab;
 mod models_tab;
 mod projects_tab;
 mod safety_tab;
@@ -49,7 +50,7 @@ use superviser_core::project::{
     TOOL_GROUPS,
 };
 use superviser_core::sandbox::{self, Isolation, Network, seatbelt};
-use superviser_core::{antigravity, opencode, runtime, secrets};
+use superviser_core::{antigravity, opencode, runtime, secrets, updates};
 use superviser_guard::Verdict;
 
 use crate::backend::{Backend, MutexExt};
@@ -60,7 +61,7 @@ use crate::windows::{
     open_chat_antigravity, open_logs_folder, open_setup,
 };
 use crate::{
-    Dismiss, FocusSearch, NextTab, PrevTab, SelectTab1, SelectTab2, SelectTab3,
+    Dismiss, FocusSearch, NextTab, PrevTab, SelectTab1, SelectTab2, SelectTab3, SelectTab4,
     ToggleShortcutsHelp,
 };
 
@@ -70,13 +71,14 @@ pub enum SettingsTab {
     Projects,
     Safety,
     Connect,
+    Learn,
 }
 
 impl SettingsTab {
     pub fn for_mode(mode: AppMode) -> &'static [Self] {
         match mode {
-            AppMode::Chat => &[Self::Models, Self::Projects, Self::Safety],
-            AppMode::Server => &[Self::Models, Self::Connect, Self::Safety],
+            AppMode::Chat => &[Self::Models, Self::Projects, Self::Safety, Self::Learn],
+            AppMode::Server => &[Self::Models, Self::Connect, Self::Safety, Self::Learn],
         }
     }
 
@@ -86,6 +88,7 @@ impl SettingsTab {
             Self::Projects => "Projects",
             Self::Safety => "Safety",
             Self::Connect => "Connect",
+            Self::Learn => "Learn",
         }
     }
 
@@ -211,11 +214,15 @@ pub struct SettingsWindow {
     safety_verdict_filter: SafetyFilter,
     expanded_guard_call: Option<(Option<u64>, u64)>,
     searching: bool,
+    suggested_format: SearchFormat,
     search_format: SearchFormat,
     search_results: Vec<SearchHit>,
     search_error: Option<String>,
     installing_mlx: bool,
     mlx_status: MlxRuntimeStatus,
+    llama_info: Option<runtime::LlamaRuntimeInfo>,
+    update_state: updates::RuntimeUpdateState,
+    checking_updates: bool,
     conv_summary: superviser_core::conversations::Summary,
     last_progress_notify: Instant,
     checking_hf: HashSet<String>,
@@ -239,6 +246,9 @@ pub struct SettingsWindow {
     copied_field: Option<&'static str>,
     show_all_models: bool,
     show_shortcuts_help: bool,
+    learn_concept_id: &'static str,
+    learn_category: Option<crate::learn::ConceptCategory>,
+    learn_cmd_input: Entity<InputState>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -267,6 +277,11 @@ impl SettingsWindow {
         let safety_search_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("Filter by tool, command, reason, or project…")
         });
+        let learn_cmd_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Type or paste any shell command (e.g. git diff --staged --stat)…")
+                .default_value("git diff --staged --stat")
+        });
 
         let sub = cx.subscribe_in(
             &search_input,
@@ -288,6 +303,15 @@ impl SettingsWindow {
         );
         let safety_sub = cx.subscribe_in(
             &safety_search_input,
+            window,
+            |_this, _, event: &InputEvent, _window, cx| {
+                if matches!(event, InputEvent::Change) {
+                    cx.notify();
+                }
+            },
+        );
+        let learn_cmd_sub = cx.subscribe_in(
+            &learn_cmd_input,
             window,
             |_this, _, event: &InputEvent, _window, cx| {
                 if matches!(event, InputEvent::Change) {
@@ -368,6 +392,7 @@ impl SettingsWindow {
             safety_verdict_filter: SafetyFilter::All,
             expanded_guard_call: None,
             searching: false,
+            suggested_format: SearchFormat::All,
             search_format: SearchFormat::All,
             search_results: Vec::new(),
             search_error: None,
@@ -377,6 +402,9 @@ impl SettingsWindow {
             } else {
                 MlxRuntimeStatus::UnsupportedPlatform
             },
+            llama_info: None,
+            update_state: updates::RuntimeUpdateState::default(),
+            checking_updates: false,
             conv_summary: superviser_core::conversations::Summary { count: 0, bytes: 0, limit: 0 },
             last_progress_notify: Instant::now(),
             checking_hf: HashSet::new(),
@@ -400,7 +428,10 @@ impl SettingsWindow {
             copied_field: None,
             show_all_models: false,
             show_shortcuts_help: false,
-            _subscriptions: vec![sub, hf_sub, safety_sub],
+            learn_concept_id: "harness",
+            learn_category: None,
+            learn_cmd_input,
+            _subscriptions: vec![sub, hf_sub, safety_sub, learn_cmd_sub],
         };
         this.refresh_connect_info(cx);
         this.refresh_local_storage_info(cx);
@@ -412,17 +443,24 @@ impl SettingsWindow {
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.backend.tokio.spawn(async move {
             let res = tokio::task::spawn_blocking(move || {
-                (app.mlx_runtime_status(), app.conversations.summary())
+                (
+                    app.mlx_runtime_status(),
+                    app.llama_runtime_info(),
+                    app.runtime_update_state(),
+                    app.conversations.summary(),
+                )
             })
             .await;
-            if let Ok(pair) = res {
-                let _ = tx.send(pair);
+            if let Ok(info) = res {
+                let _ = tx.send(info);
             }
         });
         cx.spawn(async move |this, cx| {
-            if let Ok((mlx_status, conv_summary)) = rx.await {
+            if let Ok((mlx_status, llama_info, update_state, conv_summary)) = rx.await {
                 let _ = this.update(cx, |this, cx| {
                     this.mlx_status = mlx_status;
+                    this.llama_info = llama_info;
+                    this.update_state = update_state;
                     this.conv_summary = conv_summary;
                     cx.notify();
                 });
@@ -436,8 +474,11 @@ impl SettingsWindow {
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.backend.tokio.spawn(async move {
             let info = tokio::task::spawn_blocking(move || ConnectInfo {
-                llama_ver: runtime::find_llama_server()
-                    .map(|path| format!("llama-server found at {}", path.display()))
+                llama_ver: runtime::resolve_llama_server(Some(&paths))
+                    .map(|info| match info.version {
+                        Some(v) => format!("llama-server {v} ({}) at {}", info.source, info.path.display()),
+                        None => format!("llama-server ({}) at {}", info.source, info.path.display()),
+                    })
                     .unwrap_or_else(|| "llama-server not found on PATH.".into()),
                 api_key: secrets::local_api_key(&paths)
                     .unwrap_or_else(|_| "(not generated yet)".into()),
@@ -848,8 +889,12 @@ impl SettingsWindow {
                 match result {
                     Ok(status) => {
                         let msg = match &status {
-                            MlxRuntimeStatus::Ready { label, source, .. } => {
-                                format!("MLX runtime ready ({label} via {source}).")
+                            MlxRuntimeStatus::Ready { label, source, version, .. } => {
+                                if let Some(v) = version {
+                                    format!("MLX runtime ready ({label} {v} via {source}).")
+                                } else {
+                                    format!("MLX runtime ready ({label} via {source}).")
+                                }
                             }
                             _ => "MLX runtime installation finished.".into(),
                         };
@@ -858,6 +903,59 @@ impl SettingsWindow {
                     }
                     Err(e) => {
                         this.set_notice(format!("MLX runtime install failed: {e}"), true, cx);
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn check_runtime_updates(&mut self, cx: &mut Context<Self>) {
+        if self.checking_updates {
+            return;
+        }
+        self.checking_updates = true;
+        self.notice = None;
+        cx.notify();
+        let rx = self.backend.check_runtime_updates(true);
+        cx.spawn(async move |this, cx| {
+            let outcome = rx.await;
+            let _ = this.update(cx, |this, cx| {
+                this.checking_updates = false;
+                this.refresh_local_storage_info(cx);
+                this.refresh_connect_info(cx);
+                match outcome {
+                    Ok(out) => {
+                        let mut updated = Vec::new();
+                        if let Some(tag) = out.llama_updated {
+                            updated.push(format!("llama.cpp {tag}"));
+                        }
+                        if let Some(ver) = out.mlx_updated {
+                            updated.push(format!("mlx-lm {ver}"));
+                        }
+                        if !updated.is_empty() {
+                            this.set_notice(
+                                format!(
+                                    "Updated {} (takes effect on next model load).",
+                                    updated.join(" and ")
+                                ),
+                                false,
+                                cx,
+                            );
+                        } else if out.deferred_mlx_in_use {
+                            this.set_notice(
+                                "A newer mlx-lm update is ready and will install automatically once the loaded MLX model is unloaded.",
+                                false,
+                                cx,
+                            );
+                        } else if !out.errors.is_empty() {
+                            this.set_notice(out.errors.join(" · "), true, cx);
+                        } else {
+                            this.set_notice("llama.cpp and MLX runtimes are up to date.", false, cx);
+                        }
+                    }
+                    Err(_) => {
+                        this.set_notice("Runtime update check cancelled.", true, cx);
                     }
                 }
             });
@@ -1535,6 +1633,9 @@ impl Render for SettingsWindow {
             .on_action(cx.listener(|this, _: &SelectTab3, _, cx| {
                 this.select_tab_index(2, cx);
             }))
+            .on_action(cx.listener(|this, _: &SelectTab4, _, cx| {
+                this.select_tab_index(3, cx);
+            }))
             .on_action(cx.listener(|this, _: &PrevTab, _, cx| {
                 this.cycle_tab(-1, cx);
             }))
@@ -1602,6 +1703,7 @@ impl Render for SettingsWindow {
             .when_some(self.render_loading_bar(cx), |col, bar| col.child(bar))
             .when_some(self.notice.clone(), |col, (msg, is_error)| {
                 let color = if is_error { p.bad } else { p.good };
+                let copy_msg = msg.clone();
                 col.child(
                     h_flex()
                         .flex_shrink_0()
@@ -1617,24 +1719,46 @@ impl Render for SettingsWindow {
                         .text_xs()
                         .child(div().flex_1().child(msg))
                         .child(
-                            Button::new("dismiss-notice")
-                                .ghost()
-                                .small()
-                                .label("Dismiss")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.notice = None;
-                                    cx.notify();
-                                })),
+                            h_flex()
+                                .flex_shrink_0()
+                                .gap_1()
+                                .items_center()
+                                .when(is_error, |row| {
+                                    row.child(
+                                        Button::new("copy-notice")
+                                            .ghost()
+                                            .small()
+                                            .icon(IconName::Copy)
+                                            .label("Copy")
+                                            .on_click(move |_, _, cx| {
+                                                cx.write_to_clipboard(
+                                                    gpui_kit::ClipboardItem::new_string(
+                                                        copy_msg.clone(),
+                                                    ),
+                                                );
+                                            }),
+                                    )
+                                })
+                                .child(
+                                    Button::new("dismiss-notice")
+                                        .ghost()
+                                        .small()
+                                        .label("Dismiss")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.notice = None;
+                                            cx.notify();
+                                        })),
+                                ),
                         ),
                 )
             })
             .when(self.show_shortcuts_help, |col| {
                 let shortcuts_text = match mode {
                     AppMode::Chat => {
-                        "Shortcuts: ⌘1–3 switch tabs · ⌃Tab / ⌘⇧[ ] cycle tabs · ⌘F search models · ⌘S / ⌘↵ save project · Esc dismiss · Tab / ⇧Tab move focus"
+                        "Shortcuts: ⌘1–4 switch tabs · ⌃Tab / ⌘⇧[ ] cycle tabs · ⌘F search models · ⌘S / ⌘↵ save project · Esc dismiss · Tab / ⇧Tab move focus"
                     }
                     AppMode::Server => {
-                        "Shortcuts: ⌘1–3 switch tabs · ⌃Tab / ⌘⇧[ ] cycle tabs · ⌘F search models · Esc dismiss · Tab / ⇧Tab move focus"
+                        "Shortcuts: ⌘1–4 switch tabs · ⌃Tab / ⌘⇧[ ] cycle tabs · ⌘F search models · Esc dismiss · Tab / ⇧Tab move focus"
                     }
                 };
                 col.child(
@@ -1683,6 +1807,7 @@ impl Render for SettingsWindow {
                                 SettingsTab::Connect => {
                                     self.render_connect_tab(cx).into_any_element()
                                 }
+                                SettingsTab::Learn => self.render_learn_tab(cx).into_any_element(),
                             })),
                     ),
             )
@@ -1720,11 +1845,21 @@ mod tests {
     fn settings_tabs_match_active_mode() {
         assert_eq!(
             SettingsTab::for_mode(AppMode::Chat),
-            &[SettingsTab::Models, SettingsTab::Projects, SettingsTab::Safety]
+            &[
+                SettingsTab::Models,
+                SettingsTab::Projects,
+                SettingsTab::Safety,
+                SettingsTab::Learn,
+            ]
         );
         assert_eq!(
             SettingsTab::for_mode(AppMode::Server),
-            &[SettingsTab::Models, SettingsTab::Connect, SettingsTab::Safety]
+            &[
+                SettingsTab::Models,
+                SettingsTab::Connect,
+                SettingsTab::Safety,
+                SettingsTab::Learn,
+            ]
         );
     }
 
@@ -1745,6 +1880,14 @@ mod tests {
         assert_eq!(
             SettingsTab::Safety.coerce_for_mode(AppMode::Server),
             SettingsTab::Safety
+        );
+        assert_eq!(
+            SettingsTab::Learn.coerce_for_mode(AppMode::Chat),
+            SettingsTab::Learn
+        );
+        assert_eq!(
+            SettingsTab::Learn.coerce_for_mode(AppMode::Server),
+            SettingsTab::Learn
         );
     }
 

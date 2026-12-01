@@ -1,7 +1,7 @@
 //! Bridges the standalone [`entropy`] coding harness crate into Agent Superviser's runtime (`App`),
 //! macOS Seatbelt sandbox, Apple `container` Linux VM, guard proxy, and live sub-agent tracker.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -16,19 +16,25 @@ use superviser_core::sandbox::container::{self, ShellVm};
 use superviser_core::sandbox::{Isolation, Network, seatbelt};
 use superviser_core::secrets;
 use entropy::{
-    ApprovalPolicy, Chat, ChatStore, CommandOutput, CommandRunner, CustomToolRegistry,
-    EntropyConfig, EventSink, HarnessEvent, HookRunner, MAX_STEPS, MAX_SUBAGENT_STEPS,
-    ModelEndpoint, OutputCallback, PathMapper, PromptConfig, ReasoningEffort, SessionManager,
-    SubagentEvent, SubagentHandler, SubagentObserver, SubagentPersistence, SubagentRequest,
-    ToolCall, ToolProvider, TurnConfig, Workspace, WorkspaceFolder, compact_chat,
-    detect_post_edit_check, resolve_post_edit_check, run_process, run_process_streaming,
-    run_subagent_loop_with_options, run_turn,
+    ApprovalPolicy, Chat, ChatSearchHit, ChatStore, CommandOutput, CommandRunner,
+    CustomToolRegistry, EntropyConfig, EventSink, HarnessEvent, HookRunner, LspManager,
+    LspServerConfig, MAX_STEPS, MAX_SUBAGENT_STEPS, ModelEndpoint, OutputCallback, PathMapper,
+    PromptConfig, ReasoningEffort, ReconcileReport, SandboxMode, SessionManager, SubagentBudget,
+    SubagentCapabilities, SubagentEvent, SubagentHandler, SubagentMode, SubagentObserver,
+    SubagentPersistence, SubagentRequest, ToolCall, ToolProvider, TurnConfig, Workspace,
+    WorkspaceFolder, compact_chat, detect_post_edit_check, extract_worktree_patch_path,
+    is_lsp_post_edit_mode, resolve_post_edit_check, run_process, run_process_streaming,
+    run_subagent_loop_with_capabilities, run_turn,
 };
 use tokio::sync::watch;
 
 use crate::events::{AppEvent, ChatEvent, EventBus};
 use crate::state::{App, ReasoningLevel};
 use crate::subagents::{SubagentFollowUp, SubagentRecord, SubagentState, SubagentStep, now_ms};
+
+pub use entropy::{
+    append_project_memory, clear_project_memory, load_project_memory, project_memory_path,
+};
 
 /// Optional per-turn harness behavior flags supplied by the UI.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -77,6 +83,135 @@ pub fn configured_post_edit_check(project_root: &Path) -> Option<String> {
     resolve_post_edit_check(cfg.post_edit_check.as_deref(), project_root)
 }
 
+/// Returns `true` when `post_edit_check = "lsp"` is configured for `project_root`.
+pub fn configured_post_edit_check_is_lsp(project_root: &Path) -> bool {
+    let cfg = EntropyConfig::load(Some(project_root));
+    is_lsp_post_edit_mode(cfg.post_edit_check.as_deref())
+}
+
+/// Loads a built-in chat and, when it is not actively running, reconciles any interrupted tool
+/// calls (via `ReplayPolicy`) and orphaned `"running"` child sub-agent chats left behind by a
+/// prior crash or force-quit.
+pub fn load_and_reconcile_chat(
+    app: &App,
+    project_id: &str,
+    chat_id: &str,
+) -> anyhow::Result<(Chat, ReconcileReport)> {
+    let store = ChatStore::in_data_dir(&app.paths.data);
+    let mut chat = store.load(project_id, chat_id)?;
+    let mut report = ReconcileReport::default();
+    if !app.chats.busy(chat_id) {
+        report = chat.reconcile_interrupted();
+        let orphaned = store.reconcile_orphaned_subagents(project_id, chat_id);
+        report.orphaned_subagents = orphaned;
+        if report.repaired_calls > 0 {
+            let _ = store.save(&mut chat);
+        }
+    }
+    Ok((chat, report))
+}
+
+/// Full-text search across built-in chats for one project (or all configured projects when
+/// `project_id` is `None`), returning `(project_id, hit)` ordered by relevance and recency.
+pub fn search_chats(
+    app: &App,
+    project_id: Option<&str>,
+    query: &str,
+    limit: usize,
+) -> Vec<(String, ChatSearchHit)> {
+    let trimmed = query.trim();
+    if trimmed.is_empty() || limit == 0 {
+        return Vec::new();
+    }
+    let store = ChatStore::in_data_dir(&app.paths.data);
+    let project_ids: Vec<String> = match project_id {
+        Some(pid) => vec![pid.to_string()],
+        None => app
+            .settings
+            .lock()
+            .unwrap()
+            .projects
+            .iter()
+            .map(|p| p.id.clone())
+            .collect(),
+    };
+    let mut results: Vec<(String, ChatSearchHit)> = Vec::new();
+    for pid in project_ids {
+        for hit in store.search(&pid, trimmed, limit) {
+            results.push((pid.clone(), hit));
+        }
+    }
+    results.sort_by(|(_, a), (_, b)| {
+        b.match_count
+            .cmp(&a.match_count)
+            .then_with(|| b.updated.cmp(&a.updated))
+    });
+    results.truncate(limit);
+    results
+}
+
+/// Reads and parses a saved worktree sub-agent unified diff patch into a [`crate::git::DiffReport`].
+pub fn preview_worktree_patch(patch_path: &Path) -> anyhow::Result<crate::git::DiffReport> {
+    if !patch_path.is_file() {
+        bail!("Patch file is no longer on disk ({}).", patch_path.display());
+    }
+    let raw = std::fs::read_to_string(patch_path)
+        .with_context(|| format!("reading worktree patch {}", patch_path.display()))?;
+    Ok(crate::git::parse_unified_diff(&raw))
+}
+
+/// Validates (`git apply --check`) and applies a completed `worktree` sub-agent's patch to the
+/// project's working tree, returning the `git apply --stat` summary on success.
+pub async fn apply_worktree_patch(
+    app: &App,
+    project_id: &str,
+    subagent_id: &str,
+) -> anyhow::Result<String> {
+    let project = app
+        .project(project_id)
+        .context("that project no longer exists")?;
+    let rec = app
+        .subagents
+        .get(subagent_id)
+        .context("that sub-agent is no longer available")?;
+    anyhow::ensure!(
+        rec.project == project_id,
+        "sub-agent does not belong to the selected project"
+    );
+    let patch_raw = rec
+        .patch_path
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .context("this sub-agent has no saved worktree patch")?;
+    if rec.patch_status.as_deref() == Some("applied") {
+        bail!("This worktree patch was already applied.");
+    }
+    if rec.patch_status.as_deref() == Some("discarded") {
+        bail!("This worktree patch was already discarded.");
+    }
+    let patch_path = PathBuf::from(patch_raw);
+    let summary = entropy::git::apply_patch_file(project.main(), &patch_path).await?;
+    app.subagents.update_with(subagent_id, &app.bus, |r| {
+        r.patch_status = Some("applied".into());
+    });
+    Ok(summary)
+}
+
+/// Discards a completed `worktree` sub-agent's saved patch file and marks it discarded.
+pub fn discard_worktree_patch(app: &App, subagent_id: &str) -> anyhow::Result<()> {
+    let rec = app
+        .subagents
+        .get(subagent_id)
+        .context("that sub-agent is no longer available")?;
+    if let Some(raw) = rec.patch_path.as_deref().filter(|s| !s.trim().is_empty()) {
+        let _ = std::fs::remove_file(raw);
+    }
+    app.subagents.update_with(subagent_id, &app.bus, |r| {
+        r.patch_status = Some("discarded".into());
+    });
+    Ok(())
+}
+
 /// A tool call currently waiting on user approval in the built-in harness.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PendingToolApproval {
@@ -87,13 +222,15 @@ pub struct PendingToolApproval {
 
 type ApprovalMap = Arc<Mutex<HashMap<(String, String), PendingToolApproval>>>;
 
-/// Active harness turns and tool-approval channels.
+/// Active harness turns, tool-approval channels, and warm per-project stdio LSP managers.
 #[derive(Default)]
 pub struct Chats {
     sessions: SessionManager,
     pending_approvals: ApprovalMap,
     /// Active turn chat ids mapped to their owning project id.
     active_turns: Mutex<HashMap<String, String>>,
+    /// Warm per-project stdio LSP managers keyed by project id, alongside their config fingerprint.
+    lsp_managers: Mutex<HashMap<String, (String, Arc<LspManager>)>>,
 }
 
 impl Chats {
@@ -157,6 +294,32 @@ impl Chats {
         self.sessions.stop_and_delete(chat);
     }
 
+    /// Returns (or lazily initializes) a warm [`LspManager`] for `project_id` when either
+    /// `auto_detect` (`post_edit_check = "lsp"`) or an explicit `[lsp.*]` entry is active.
+    pub(crate) fn lsp_manager_for(
+        &self,
+        project_id: &str,
+        root: &Path,
+        configured: &BTreeMap<String, LspServerConfig>,
+        auto_detect: bool,
+    ) -> Option<Arc<LspManager>> {
+        let has_enabled_custom = configured.values().any(|s| !s.disabled);
+        if !auto_detect && !has_enabled_custom {
+            return None;
+        }
+        let cfg_sig = serde_json::to_string(configured).unwrap_or_default();
+        let fingerprint = format!("{}|{}|{cfg_sig}", root.display(), auto_detect);
+        let mut guard = self.lsp_managers.lock().unwrap();
+        if let Some((fp, existing)) = guard.get(project_id)
+            && fp == &fingerprint
+        {
+            return Some(existing.clone());
+        }
+        let mgr = Arc::new(LspManager::new(root, configured.clone(), auto_detect));
+        guard.insert(project_id.to_string(), (fingerprint, mgr.clone()));
+        Some(mgr)
+    }
+
     /// Stops every active turn for `project` and marks them deleted.
     pub fn stop_project(&self, project: &str) {
         let chats_for_project: HashSet<String> = {
@@ -175,6 +338,7 @@ impl Chats {
                 .unwrap()
                 .retain(|(c, _), _| !chats_for_project.contains(c));
         }
+        self.lsp_managers.lock().unwrap().remove(project);
         self.sessions.stop_project(project);
     }
 
@@ -182,6 +346,7 @@ impl Chats {
     pub fn stop_all(&self) {
         self.pending_approvals.lock().unwrap().clear();
         self.active_turns.lock().unwrap().clear();
+        self.lsp_managers.lock().unwrap().clear();
         self.sessions.stop_all();
     }
 
@@ -326,7 +491,12 @@ pub fn send_with_options(
 
     let store = ChatStore::in_data_dir(&app.paths.data);
     let mut chat = match chat {
-        Some(id) => store.load(&project.id, id)?,
+        Some(id) => {
+            let mut loaded = store.load(&project.id, id)?;
+            loaded.reconcile_interrupted();
+            store.reconcile_orphaned_subagents(&project.id, id);
+            loaded
+        }
         None => Chat::new(&project.id),
     };
     let (stopped, steer_rx, follow_up_rx) = app.chats.sessions.begin_turn(&chat.id, &project.id)?;
@@ -564,25 +734,41 @@ async fn run_project_turn(
     prompt_cfg.edits = edits;
     prompt_cfg.subagents = allow_subagents;
     prompt_cfg.internet = project.network == Network::Internet;
+    prompt_cfg.skills = crate::skills::discover(Some(&main), &app.paths.data);
 
     let runner_for_extras = runner.clone();
+    let runner_for_subagents = runner.clone();
     let mut workspace = Workspace::new(&ws_folders, runner, edits)?
-        .with_read_tracker(app.chats.sessions.file_tracker());
+        .with_read_tracker(app.chats.sessions.file_tracker())
+        .with_allowed_read_files(prompt_cfg.skills.iter().map(|s| s.path.clone()));
     if let Some(mapper) = path_mapper {
         workspace = workspace.with_path_mapper(mapper);
     }
-    if edits && runner_for_extras.is_some() {
-        let configured_check = options
-            .post_edit_check
-            .as_deref()
-            .or(entropy_cfg.post_edit_check.as_deref());
-        if let Some(check_cmd) = resolve_post_edit_check(configured_check, &main) {
-            let timeout_secs = entropy_cfg
-                .post_edit_check_timeout_secs
-                .unwrap_or(15)
-                .clamp(1, 120);
-            workspace = workspace.with_post_edit_check(check_cmd, Duration::from_secs(timeout_secs));
-        }
+
+    let configured_check = options
+        .post_edit_check
+        .as_deref()
+        .or(entropy_cfg.post_edit_check.as_deref());
+    let lsp_mode = is_lsp_post_edit_mode(configured_check);
+    let lsp = if project.isolation == Isolation::MacosSandbox {
+        app.chats
+            .lsp_manager_for(&project.id, &main, &entropy_cfg.lsp, lsp_mode)
+    } else {
+        None
+    };
+    if let Some(lsp_mgr) = lsp.clone() {
+        workspace = workspace.with_lsp(lsp_mgr);
+    }
+    if edits
+        && !lsp_mode
+        && runner_for_extras.is_some()
+        && let Some(check_cmd) = resolve_post_edit_check(configured_check, &main)
+    {
+        let timeout_secs = entropy_cfg
+            .post_edit_check_timeout_secs
+            .unwrap_or(15)
+            .clamp(1, 120);
+        workspace = workspace.with_post_edit_check(check_cmd, Duration::from_secs(timeout_secs));
     }
 
     let guard = app.guard_url().context("the guard is not running")?;
@@ -594,6 +780,37 @@ async fn run_project_turn(
     );
     endpoint.reasoning_effort = reasoning_effort;
 
+    let mut approval_rules = entropy_cfg.permissions;
+    for cmd in &project.allowed_commands {
+        if !approval_rules.allow_commands.contains(cmd) {
+            approval_rules.allow_commands.push(cmd.clone());
+        }
+    }
+
+    let subagent_sandbox = if project.isolation == Isolation::MacosSandbox
+        && project.blocked_programs.is_empty()
+    {
+        match project.network {
+            Network::LocalOnly => SandboxMode::Workspace,
+            Network::Internet => SandboxMode::WorkspaceNet,
+        }
+    } else {
+        // Fail closed for Linux VM or custom blocked_programs: worktree file edits still work
+        // safely inside the ephemeral worktree without downgrading shell isolation.
+        SandboxMode::Off
+    };
+    let subagent_caps = SubagentCapabilities {
+        runner: runner_for_subagents,
+        sandbox: subagent_sandbox,
+        sandbox_writable_paths: entropy_cfg
+            .sandbox_writable_paths
+            .iter()
+            .filter_map(|p| entropy::expand_sandbox_path(p, &main))
+            .collect(),
+        allow_worktree: edits && !options.plan_mode,
+        rules: approval_rules.clone(),
+    };
+
     let subagents: Option<Arc<dyn SubagentHandler>> = allow_subagents.then(|| {
         Arc::new(BackendSubagentHandler {
             app: app.clone(),
@@ -601,6 +818,8 @@ async fn run_project_turn(
             parent_model_alias: model_alias.to_string(),
             folders: ws_folders.clone(),
             subagent_cfg: entropy_cfg.subagent.clone(),
+            capabilities: subagent_caps,
+            lsp: lsp.clone(),
         }) as Arc<dyn SubagentHandler>
     });
 
@@ -634,13 +853,6 @@ async fn run_project_turn(
              actionable implementation plan (exact files, symbols, steps, and edge cases). \
              Do not attempt to edit files or run shell commands.",
         );
-    }
-
-    let mut approval_rules = entropy_cfg.permissions;
-    for cmd in &project.allowed_commands {
-        if !approval_rules.allow_commands.contains(cmd) {
-            approval_rules.allow_commands.push(cmd.clone());
-        }
     }
 
     let sink = Arc::new(BusEventSink {
@@ -714,6 +926,7 @@ impl EventSink for BusEventSink {
                 cache_write,
                 estimated,
             },
+            HarnessEvent::Metrics { chat, metrics } => ChatEvent::Metrics { chat, metrics },
             HarnessEvent::Notice { chat, text } => ChatEvent::Notice { chat, text },
             HarnessEvent::State { chat, busy, error } => {
                 if !busy {
@@ -809,9 +1022,15 @@ struct BackendSubagentHandler {
     parent_model_alias: String,
     folders: Vec<WorkspaceFolder>,
     subagent_cfg: entropy::SubagentConfig,
+    capabilities: SubagentCapabilities,
+    lsp: Option<Arc<LspManager>>,
 }
 
 impl SubagentHandler for BackendSubagentHandler {
+    fn prefers_sequential(&self) -> bool {
+        true
+    }
+
     fn run(
         &self,
         chat_id: String,
@@ -825,6 +1044,8 @@ impl SubagentHandler for BackendSubagentHandler {
             &self.parent_model_alias,
             &self.folders,
             &self.subagent_cfg,
+            &self.capabilities,
+            self.lsp.clone(),
             call,
             cancel,
         ))
@@ -867,6 +1088,7 @@ fn pick_subagent_model(
 struct BackendSubagentObserver<'a> {
     app: &'a App,
     project_id: String,
+    mode: SubagentMode,
 }
 
 fn estimate_subagent_tokens(rec: &SubagentRecord) -> u64 {
@@ -912,6 +1134,9 @@ impl SubagentObserver for BackendSubagentObserver<'_> {
                         result: None,
                         error: None,
                         tokens: None,
+                        mode: Some(self.mode.label().to_string()),
+                        patch_path: None,
+                        patch_status: None,
                         follow_ups: Vec::new(),
                         cancellable: true,
                     },
@@ -969,12 +1194,18 @@ impl SubagentObserver for BackendSubagentObserver<'_> {
                 usage,
                 child_chat,
             } => {
+                let patch_path = extract_worktree_patch_path(&result)
+                    .map(|p| p.to_string_lossy().into_owned());
                 self.app.subagents.update_with(&id, &self.app.bus, |rec| {
                     rec.state = SubagentState::Completed;
                     rec.finished_ms = Some(now_ms());
                     rec.cancellable = false;
                     rec.live_text = None;
                     rec.result = Some(result);
+                    if let Some(p) = patch_path {
+                        rec.patch_path = Some(p);
+                        rec.patch_status = None;
+                    }
                     if let Some(cid) = child_chat {
                         rec.child_session = Some(cid);
                     }
@@ -1197,6 +1428,8 @@ async fn run_subagent(
     parent_model_alias: &str,
     folders: &[WorkspaceFolder],
     subagent_cfg: &entropy::SubagentConfig,
+    capabilities: &SubagentCapabilities,
+    lsp: Option<Arc<LspManager>>,
     call: ToolCall,
     parent_stopped: watch::Receiver<bool>,
 ) -> String {
@@ -1238,6 +1471,7 @@ async fn run_subagent(
     let observer = BackendSubagentObserver {
         app,
         project_id: project.id.clone(),
+        mode: req.mode,
     };
     let persistence = SubagentPersistence {
         store: ChatStore::in_data_dir(&app.paths.data),
@@ -1247,7 +1481,12 @@ async fn run_subagent(
         .max_steps
         .unwrap_or(MAX_SUBAGENT_STEPS)
         .clamp(1, MAX_STEPS);
-    let result = run_subagent_loop_with_options(
+    let budget = SubagentBudget::for_endpoint(&endpoint).with_overrides(
+        Some(max_steps),
+        subagent_cfg.max_tokens,
+        subagent_cfg.max_duration_secs,
+    );
+    let result = run_subagent_loop_with_capabilities(
         &project.name,
         &parent_chat_id,
         folders,
@@ -1258,7 +1497,9 @@ async fn run_subagent(
         cancel_rx,
         Some(&observer),
         Some(&persistence),
-        max_steps,
+        budget,
+        lsp,
+        capabilities.clone(),
     )
     .await;
 
@@ -1525,6 +1766,135 @@ mod tests {
             detected_post_edit_check(&root).as_deref(),
             Some("cargo check --message-format=short")
         );
+        std::fs::create_dir_all(root.join(".entropy")).unwrap();
+        std::fs::write(root.join(".entropy/config.toml"), "post_edit_check = \"lsp\"\n").unwrap();
+        assert!(configured_post_edit_check_is_lsp(&root));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn bus_event_sink_forwards_turn_metrics() {
+        let bus = EventBus::new();
+        let mut rx = bus.subscribe();
+        let chats = Chats::default();
+        let sink = BusEventSink {
+            bus,
+            pending_approvals: chats.pending_approvals.clone(),
+        };
+        let metrics = entropy::TurnMetrics {
+            steps: 2,
+            tool_calls: 3,
+            elapsed_ms: 4_200,
+            llm_ms: 3_100,
+            tool_ms: 1_100,
+            prompt_tokens: 6_000,
+            completion_tokens: 310,
+            cached_tokens: 4_500,
+            cache_write_tokens: 100,
+            estimated_cost_usd: Some(0.015),
+        };
+        sink.emit(HarnessEvent::Metrics {
+            chat: "chat-metrics".into(),
+            metrics: metrics.clone(),
+        });
+        match rx.try_recv() {
+            Ok(AppEvent::Chat(ChatEvent::Metrics { chat, metrics: got })) => {
+                assert_eq!(chat, "chat-metrics");
+                assert_eq!(got, metrics);
+            }
+            other => panic!("expected ChatEvent::Metrics, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn project_memory_helpers_round_trip() {
+        let root = std::env::temp_dir().join(format!("superviser-mem-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        assert!(load_project_memory(&root).is_none());
+        let (_, added1) = append_project_memory(&root, "Use cargo test --workspace").unwrap();
+        assert!(added1);
+        let (_, added_dup) = append_project_memory(&root, "use cargo test --workspace").unwrap();
+        assert!(!added_dup);
+        let loaded = load_project_memory(&root).expect("memory loaded");
+        assert!(loaded.contains("Use cargo test --workspace"));
+        assert!(clear_project_memory(&root).unwrap());
+        assert!(load_project_memory(&root).is_none());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn reconciles_interrupted_chat_and_searches_transcripts() {
+        let root = std::env::temp_dir().join(format!("superviser-reconcile-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let store = ChatStore::in_data_dir(&root);
+
+        let mut chat = Chat::new("proj1");
+        chat.messages.push(json!({ "role": "user", "content": "Investigate jwt_verify regression" }));
+        chat.messages.push(json!({
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [{
+                "id": "call_dangling",
+                "type": "function",
+                "function": { "name": "bash", "arguments": "{\"command\":\"cargo test\"}" }
+            }]
+        }));
+        store.save(&mut chat).unwrap();
+
+        let mut loaded = store.load("proj1", &chat.id).unwrap();
+        let report = loaded.reconcile_interrupted();
+        assert_eq!(report.repaired_calls, 1);
+        assert_eq!(report.interrupted_unsafe_calls, 1);
+        store.save(&mut loaded).unwrap();
+
+        let hits = store.search("proj1", "jwt_verify", 10);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].chat_id, chat.id);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn previews_and_applies_worktree_patch_cleanly() {
+        let root = std::env::temp_dir().join(format!("superviser-patch-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        let run_git = |args: &[&str]| {
+            let st = std::process::Command::new("git")
+                .current_dir(&root)
+                .args(args)
+                .status()
+                .unwrap();
+            assert!(st.success(), "git {args:?} failed");
+        };
+        run_git(&["init"]);
+        run_git(&["config", "user.email", "test@example.com"]);
+        run_git(&["config", "user.name", "Test"]);
+        std::fs::write(root.join("hello.txt"), "line1\n").unwrap();
+        run_git(&["add", "hello.txt"]);
+        run_git(&["commit", "-m", "init"]);
+
+        let patch_path = root.join("subagent.patch");
+        std::fs::write(
+            &patch_path,
+            "diff --git a/hello.txt b/hello.txt\n--- a/hello.txt\n+++ b/hello.txt\n@@ -1 +1,2 @@\n line1\n+line2\n",
+        )
+        .unwrap();
+
+        let preview = preview_worktree_patch(&patch_path).unwrap();
+        assert_eq!(preview.files.len(), 1);
+        assert_eq!(preview.files[0].path, "hello.txt");
+        assert_eq!(preview.total_added, 1);
+        assert_eq!(preview.total_removed, 0);
+
+        let summary = entropy::git::apply_patch_file(&root, &patch_path).await.unwrap();
+        assert!(summary.contains("hello.txt"), "{summary}");
+        assert_eq!(std::fs::read_to_string(root.join("hello.txt")).unwrap(), "line1\nline2\n");
+
         let _ = std::fs::remove_dir_all(&root);
     }
 }

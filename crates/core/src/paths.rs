@@ -101,6 +101,21 @@ impl Paths {
         self.data.join("mlx-venv")
     }
 
+    /// App-managed standalone `uv` executable bootstrapped on demand for MLX setup.
+    pub fn managed_uv(&self) -> PathBuf {
+        self.data.join("bin").join("uv")
+    }
+
+    /// App-managed auto-updated `llama.cpp` builds (`<data>/llama.cpp/<tag>/llama-server` + `current`).
+    pub fn managed_llama_dir(&self) -> PathBuf {
+        self.data.join("llama.cpp")
+    }
+
+    /// Persisted weekly runtime auto-update check state (`llama.cpp` + MLX).
+    pub fn runtime_updates_state(&self) -> PathBuf {
+        self.data.join("runtime-updates.json")
+    }
+
     pub fn settings(&self) -> PathBuf {
         self.data.join("settings.json")
     }
@@ -111,6 +126,13 @@ impl Paths {
 pub fn bundled(name: &str) -> Option<PathBuf> {
     let program = bundled_dir()?.join(name);
     program.is_file().then_some(program)
+}
+
+/// A folder bundled with the app: in the `.app`'s `Contents/Resources/<folder>`, or beside
+/// the executable when developing.
+pub fn bundled_folder(folder: &str) -> Option<PathBuf> {
+    let dir = bundled_dir()?;
+    [dir.join("../Resources").join(folder), dir.join(folder)].into_iter().find(|p| p.is_dir())
 }
 
 /// A program bundled with the app in a folder of its own (with the libraries it needs): in the

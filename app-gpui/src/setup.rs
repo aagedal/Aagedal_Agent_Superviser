@@ -1109,6 +1109,7 @@ impl Render for SetupWindow {
                                                 Role::Fast => "Capable and fast",
                                                 Role::Light => "Lighter",
                                                 Role::Basic => "For basic tasks",
+                                                Role::Mlx => "Apple Silicon MLX",
                                             };
                                             let left = self
                                                 .backend
@@ -1168,7 +1169,12 @@ impl Render for SetupWindow {
                                                                                 .name
                                                                                 .clone(),
                                                                         ),
-                                                                ),
+                                                                )
+                                                                .child(crate::learn::format_badge(
+                                                                    ("setup-pick-fmt", i),
+                                                                    pick.offer.model.format,
+                                                                    p,
+                                                                )),
                                                         )
                                                         .child(
                                                             div()

@@ -393,15 +393,164 @@ const SLOT_TIMEOUT: Duration = Duration::from_secs(60);
 /// The folder the app bundles llama.cpp's build in, with its libraries.
 const BUNDLED_FOLDER: &str = "llama.cpp";
 
+/// Resolved `llama-server` executable along with its detected build tag and source.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct LlamaRuntimeInfo {
+    pub path: PathBuf,
+    pub version: Option<String>,
+    pub source: String,
+}
+
+/// Extracts a numeric `llama.cpp` build number from a tag (`"b12870"`) or `--version` output
+/// (`"version: 12870 (abcdef)"`, `"build 12870"`).
+pub fn parse_llama_build(text: &str) -> Option<u64> {
+    let trimmed = text.trim();
+    if let Some(rest) = trimmed.strip_prefix('b').or_else(|| trimmed.strip_prefix('B')) {
+        let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if !digits.is_empty()
+            && let Ok(n) = digits.parse::<u64>()
+        {
+            return Some(n);
+        }
+    }
+    for line in trimmed.lines() {
+        let lower = line.to_ascii_lowercase();
+        for prefix in ["(build ", "build ", "build:", "version:"] {
+            if let Some(idx) = lower.find(prefix) {
+                let after = lower[idx + prefix.len()..].trim_start();
+                let after = after.strip_prefix('b').unwrap_or(after);
+                let digits: String = after.chars().take_while(|c| c.is_ascii_digit()).collect();
+                // Skip semantic version prefixes like `version: 1.1.0-dev` so `(build 12870)` matches instead.
+                if prefix == "version:" && after[digits.len()..].starts_with('.') {
+                    continue;
+                }
+                if !digits.is_empty()
+                    && let Ok(n) = digits.parse::<u64>()
+                {
+                    return Some(n);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn llama_binary_name() -> &'static str {
+    if cfg!(windows) { "llama-server.exe" } else { "llama-server" }
+}
+
+fn read_version_file(dir: &Path) -> Option<String> {
+    std::fs::read_to_string(dir.join("VERSION"))
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+/// Locates the bundled `llama-server` inside the `.app` bundle (or beside the executable in dev),
+/// along with its `VERSION` tag when present.
+pub fn bundled_llama_server() -> Option<(PathBuf, Option<String>)> {
+    let name = llama_binary_name();
+    let path = crate::paths::bundled_in(BUNDLED_FOLDER, name)
+        .or_else(|| crate::paths::bundled(name))?;
+    let version = path.parent().and_then(read_version_file);
+    Some((path, version))
+}
+
+/// Locates the app-managed auto-updated `llama-server` in `<data>/llama.cpp/<tag>/llama-server`
+/// pointed to by `<data>/llama.cpp/current`.
+pub fn managed_llama_server(paths: &crate::paths::Paths) -> Option<(PathBuf, String)> {
+    let root = paths.managed_llama_dir();
+    let tag = std::fs::read_to_string(root.join("current"))
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| {
+            !s.is_empty()
+                && !s.contains('/')
+                && !s.contains('\\')
+                && !s.contains("..")
+        })?;
+    let dir = root.join(&tag);
+    let bin = dir.join(llama_binary_name());
+    if !bin.is_file() {
+        return None;
+    }
+    let version = read_version_file(&dir).unwrap_or(tag);
+    Some((bin, version))
+}
+
+fn pick_newer_llama(
+    managed: Option<(PathBuf, String)>,
+    bundled: Option<(PathBuf, Option<String>)>,
+) -> Option<LlamaRuntimeInfo> {
+    match (managed, bundled) {
+        (Some((m_path, m_ver)), Some((b_path, b_ver))) => {
+            let m_num = parse_llama_build(&m_ver);
+            let b_num = b_ver.as_deref().and_then(parse_llama_build);
+            let prefer_managed = match (m_num, b_num) {
+                (Some(m), Some(b)) => m > b,
+                (Some(_), None) => true,
+                _ => false,
+            };
+            if prefer_managed {
+                Some(LlamaRuntimeInfo {
+                    path: m_path,
+                    version: Some(m_ver),
+                    source: "auto-updated".into(),
+                })
+            } else {
+                Some(LlamaRuntimeInfo {
+                    path: b_path,
+                    version: b_ver,
+                    source: "bundled".into(),
+                })
+            }
+        }
+        (Some((m_path, m_ver)), None) => Some(LlamaRuntimeInfo {
+            path: m_path,
+            version: Some(m_ver),
+            source: "auto-updated".into(),
+        }),
+        (None, Some((b_path, b_ver))) => Some(LlamaRuntimeInfo {
+            path: b_path,
+            version: b_ver,
+            source: "bundled".into(),
+        }),
+        (None, None) => None,
+    }
+}
+
+/// Resolves the active `llama-server` executable, preferring:
+/// 1. [`BINARY_ENV`] (`SUPERVISER_LLAMA_SERVER`)
+/// 2. The newer of the app-managed auto-updated build (`<data>/llama.cpp`) and the bundled build
+/// 3. `PATH` (including login shell `PATH`)
+pub fn resolve_llama_server(paths: Option<&crate::paths::Paths>) -> Option<LlamaRuntimeInfo> {
+    if let Some(path) = std::env::var_os(BINARY_ENV).filter(|v| !v.is_empty()) {
+        return Some(LlamaRuntimeInfo {
+            path: PathBuf::from(path),
+            version: None,
+            source: BINARY_ENV.into(),
+        });
+    }
+    let managed = paths.and_then(managed_llama_server);
+    let bundled = bundled_llama_server();
+    if let Some(info) = pick_newer_llama(managed, bundled) {
+        return Some(info);
+    }
+    crate::paths::find_program("llama-server").map(|path| LlamaRuntimeInfo {
+        path,
+        version: None,
+        source: "system PATH".into(),
+    })
+}
+
+/// Like [`find_llama_server`], also considering auto-updated builds stored under `paths`.
+pub fn find_llama_server_in(paths: &crate::paths::Paths) -> Option<PathBuf> {
+    resolve_llama_server(Some(paths)).map(|r| r.path)
+}
+
 /// [`BINARY_ENV`], then the build bundled with the app, then `PATH` (including login shell `PATH`).
 pub fn find_llama_server() -> Option<PathBuf> {
-    if let Some(path) = std::env::var_os(BINARY_ENV) {
-        return Some(PathBuf::from(path));
-    }
-    let name = if cfg!(windows) { "llama-server.exe" } else { "llama-server" };
-    crate::paths::bundled_in(BUNDLED_FOLDER, name)
-        .or_else(|| crate::paths::bundled(name))
-        .or_else(|| crate::paths::find_program("llama-server"))
+    resolve_llama_server(None).map(|r| r.path)
 }
 
 /// Reads at most the last `max_bytes` of a log file so startup progress polling stays O(1)
@@ -1017,5 +1166,53 @@ mod tests {
         assert!(!run_dir.join("cur.pid").exists());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parses_llama_build_numbers_and_picks_newer_runtime() {
+        assert_eq!(parse_llama_build("b12870"), Some(12870));
+        assert_eq!(parse_llama_build("  B12631\n"), Some(12631));
+        assert_eq!(parse_llama_build("version: 12870 (abc1234)\nbuilt with Apple clang"), Some(12870));
+        assert_eq!(
+            parse_llama_build("version: 1.1.0-dev (build 12870, commit c2d2fc6a1)\nbuilt with AppleClang"),
+            Some(12870)
+        );
+        assert_eq!(parse_llama_build("v1.1.0"), None);
+
+        // Newer managed build beats older bundled build.
+        let picked = pick_newer_llama(
+            Some(("/managed/b12900/llama-server".into(), "b12900".into())),
+            Some(("/app/llama.cpp/llama-server".into(), Some("b12870".into()))),
+        )
+        .unwrap();
+        assert_eq!(picked.source, "auto-updated");
+        assert_eq!(picked.version.as_deref(), Some("b12900"));
+
+        // Newer or equal bundled build (e.g. after app upgrade) beats older managed build.
+        let picked = pick_newer_llama(
+            Some(("/managed/b12870/llama-server".into(), "b12870".into())),
+            Some(("/app/llama.cpp/llama-server".into(), Some("b12950".into()))),
+        )
+        .unwrap();
+        assert_eq!(picked.source, "bundled");
+        assert_eq!(picked.version.as_deref(), Some("b12950"));
+
+        // Valid managed pointer resolves cleanly; traversal tags are rejected.
+        let root = std::env::temp_dir().join(format!("superviser-llama-managed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let paths = crate::paths::Paths::at(&root);
+        let ver_dir = paths.managed_llama_dir().join("b12870");
+        std::fs::create_dir_all(&ver_dir).unwrap();
+        std::fs::write(ver_dir.join(llama_binary_name()), b"bin").unwrap();
+        std::fs::write(ver_dir.join("VERSION"), "b12870\n").unwrap();
+        std::fs::write(paths.managed_llama_dir().join("current"), "b12870\n").unwrap();
+        let (path, ver) = managed_llama_server(&paths).unwrap();
+        assert_eq!(path, ver_dir.join(llama_binary_name()));
+        assert_eq!(ver, "b12870");
+
+        std::fs::write(paths.managed_llama_dir().join("current"), "../escape\n").unwrap();
+        assert_eq!(managed_llama_server(&paths), None);
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -3,25 +3,57 @@
 
 use gpui_kit::component::popover::Popover;
 use gpui_kit::component::tag::Tag;
+use gpui_kit::component::theme::ActiveTheme;
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{Selectable, Sizable, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     Anchor, Div, ElementId, FontWeight, Hsla, InteractiveElement, IntoElement, MouseButton,
     ParentElement, Pixels, SharedString, Stateful, StatefulInteractiveElement, Styled, div, px,
 };
+use superviser_core::catalog::ModelFormat;
 
 use crate::theme::Palette;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConceptCategory {
+    Core,
+    Models,
+    Speed,
+    Safety,
+}
+
+impl ConceptCategory {
+    pub const ALL: &'static [Self] = &[Self::Core, Self::Models, Self::Speed, Self::Safety];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Core => "Core AI",
+            Self::Models => "Models & Runtimes",
+            Self::Speed => "Speed & Memory",
+            Self::Safety => "Safety",
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 pub struct ConceptGuide {
+    pub id: &'static str,
+    pub short_name: &'static str,
+    pub category: ConceptCategory,
     pub title: &'static str,
     pub badge: &'static str,
     pub summary: &'static str,
     pub details: &'static [&'static str],
     pub tip: Option<&'static str>,
+    /// IDs of closely related concepts shown as clickable cross-links in Settings → Learn.
+    pub related: &'static [&'static str],
 }
 
 pub const HARNESS_CONCEPT: ConceptGuide = ConceptGuide {
+    id: "harness",
+    short_name: "Harness",
+    category: ConceptCategory::Core,
     title: "What is a harness?",
     badge: "Concept",
     summary: "An agent harness is the app or CLI that wraps an AI model so it can read files, edit code, and run commands for you.",
@@ -31,9 +63,125 @@ pub const HARNESS_CONCEPT: ConceptGuide = ConceptGuide {
         "Why route through Agent Superviser: every tool call from an external harness passes through the local safety guard, and project-scoped launches keep it inside a sandbox.",
     ],
     tip: Some("Tip: Lightweight harnesses like Pi use ~1k tokens of system prompt, leaving more context for your code on local models."),
+    related: &["context-window", "runtime", "safety-guard"],
+};
+
+pub const TOKEN_CONCEPT: ConceptGuide = ConceptGuide {
+    id: "token",
+    short_name: "Token",
+    category: ConceptCategory::Core,
+    title: "What is a token?",
+    badge: "Core unit",
+    summary: "A token is the small chunk of text a language model reads and generates at each step — roughly ¾ of an English word, or a few characters of code.",
+    details: &[
+        "Tokenization: before the model runs, a tokenizer splits your prompt into integer token IDs. Common words are 1 token; punctuation, indentation, and rare identifiers split into multiple tokens.",
+        "Images count too: vision models convert each image into a grid of visual tokens (typically ~70–600 tokens depending on resolution and model).",
+        "Speed is measured in tok/s: prompt processing (prefill) reads hundreds to thousands of tokens per second; generation (decode) writes tokens one pass at a time — unless accelerated by speculative decoding.",
+    ],
+    tip: Some("Tip: Compact prompts and focused file reads save both context space and prefill time."),
+    related: &["context-window", "embedding", "kv-cache", "speculative"],
+};
+
+pub const CONTEXT_WINDOW_CONCEPT: ConceptGuide = ConceptGuide {
+    id: "context-window",
+    short_name: "Context Window",
+    category: ConceptCategory::Core,
+    title: "What is the context window?",
+    badge: "Working memory",
+    summary: "The context window is the maximum number of tokens a model can hold in working memory at once during a conversation.",
+    details: &[
+        "Shared budget: system instructions, tool schemas, pasted images, files read by the agent, thinking steps, and assistant replies all share this single window.",
+        "Memory trade-off: a larger context window (e.g. 64k or 128k tokens) lets the agent hold more files at once, but requires more RAM for the KV cache.",
+        "Compaction: when a long chat approaches the limit, Agent Superviser can summarize older turns so you can keep working cleanly.",
+    ],
+    tip: Some("Tip: Click the circular percentage ring in the Chat toolbar to inspect your live token breakdown and KV-cache hit rate."),
+    related: &["token", "kv-cache", "harness", "quantization"],
+};
+
+pub const EMBEDDING_CONCEPT: ConceptGuide = ConceptGuide {
+    id: "embedding",
+    short_name: "Embedding",
+    category: ConceptCategory::Core,
+    title: "What is an embedding?",
+    badge: "Representation",
+    summary: "An embedding turns a token (or a whole passage of text) into a list of numbers — a vector — where similar meanings sit close together in math space.",
+    details: &[
+        "Inside every chat model: the very first layer maps each input token ID to its embedding vector so transformer layers can attend to meaning, syntax, and relationships.",
+        "Search & retrieval (RAG): dedicated embedding models turn entire sentences or code chunks into vectors so tools can find conceptually related text even when exact keywords don't match.",
+        "Why embedding models aren't chat models: models like BERT, Nomic-Embed, or BGE only output vectors rather than chat replies, so Agent Superviser filters them out of the chat model list.",
+    ],
+    tip: None,
+    related: &["token", "context-window", "quantization"],
+};
+
+pub const QUANTIZATION_CONCEPT: ConceptGuide = ConceptGuide {
+    id: "quantization",
+    short_name: "Quantization",
+    category: ConceptCategory::Models,
+    title: "What is quantization?",
+    badge: "Compression",
+    summary: "Quantization compresses a model's numeric weights from 16-bit precision down to 4–8 bits so large, capable models fit into your Mac's memory and run much faster.",
+    details: &[
+        "Size vs. fidelity: an 8-bit quant (Q8_0 / MLX-8bit) is nearly indistinguishable from full 16-bit at half the RAM; modern 4-bit quants (Q4_K_M, UD-Q4_K_XL, MXFP4, MLX-4bit) shrink memory ~4× with very little quality drop.",
+        "Why 4-bit is the floor here: below 4 bits (2-bit / 3-bit), coding accuracy and tool-calling reliability degrade noticeably, so Agent Superviser enforces a 4-bit minimum.",
+        "KV-cache quantization too: quantizing the KV cache to 8-bit (`q8_0` / `--kv-bits 8`) halves the memory needed for long contexts.",
+    ],
+    tip: Some("Tip: A larger model at 4-bit (e.g. 27B–32B Q4) usually beats a much smaller model at 8-bit or FP16 for coding tasks."),
+    related: &["gguf", "mlx", "kv-cache", "context-window"],
+};
+
+pub const GGUF_CONCEPT: ConceptGuide = ConceptGuide {
+    id: "gguf",
+    short_name: "GGUF",
+    category: ConceptCategory::Models,
+    title: "What is GGUF?",
+    badge: "Model format",
+    summary: "GGUF (GPT-Generated Unified Format) is a self-contained binary file format created by llama.cpp that bundles quantized weights, tokenizer, and metadata into one file (or numbered shards).",
+    details: &[
+        "Portable everywhere: runs on Apple Silicon Metal, Intel Macs, NVIDIA/AMD GPUs, and CPUs via `llama-server`.",
+        "Built-in extras: GGUF headers store exact architecture metadata (layer count, context length, KV layout, embedded MTP heads) so Agent Superviser can accurately size memory before loading.",
+        "Companion files: vision models pair a main `.gguf` with an `mmproj-*.gguf` projector; neural speculative decoding can pair with a companion `mtp-*.gguf` or `dspark-*.gguf` drafter.",
+    ],
+    tip: Some("Tip: GGUF models support llama.cpp's saved conversation slots (disk KV cache) and full speculative decoding (MTP, DSpark, n-gram)."),
+    related: &["runtime", "quantization", "mlx", "speculative"],
+};
+
+pub const MLX_CONCEPT: ConceptGuide = ConceptGuide {
+    id: "mlx",
+    short_name: "MLX",
+    category: ConceptCategory::Models,
+    title: "What is MLX?",
+    badge: "Apple Silicon",
+    summary: "MLX is Apple's open-source machine learning framework designed specifically for Apple Silicon unified memory, running models stored as Hugging Face `safetensors` folders.",
+    details: &[
+        "Zero-copy unified memory: CPU and GPU share the same memory pool on M-series Macs, so MLX runs natively on Metal without copying tensors back and forth.",
+        "Folder layout: an MLX model is a directory containing `config.json`, tokenizer files, and one or more `.safetensors` weight shards (often 4-bit, 8-bit, or MXFP4).",
+        "Bundled & auto-updated: Agent Superviser bundles a standalone Apple Silicon MLX runtime (`mlx-lm`) and keeps it up to date weekly alongside `llama.cpp`.",
+    ],
+    tip: Some("Tip: On Apple Silicon Macs, MLX models can be very fast and often support brand-new architectures on release day."),
+    related: &["runtime", "quantization", "gguf", "kv-cache"],
+};
+
+pub const RUNTIME_CONCEPT: ConceptGuide = ConceptGuide {
+    id: "runtime",
+    short_name: "Runtime",
+    category: ConceptCategory::Models,
+    title: "What is an inference runtime?",
+    badge: "Engine",
+    summary: "The runtime is the local engine (`llama.cpp` for GGUF, `mlx-lm` for MLX) that loads model weights into memory, runs GPU math, and serves completions over localhost.",
+    details: &[
+        "Two bundled engines: `llama-server` (from llama.cpp) powers GGUF models; `mlx_lm.server` powers Apple Silicon MLX models. Agent Superviser picks the right one automatically.",
+        "Private behind the guard: runtimes bind strictly to `127.0.0.1` on a private port with an internal key. Harnesses talk to the safety guard, never directly to the raw model server.",
+        "Weekly auto-updates: both `llama.cpp` and `mlx-lm` update in the background once a week into app storage without interrupting loaded models.",
+    ],
+    tip: Some("Tip: Check Settings → Models → On this Mac to see active runtime versions or trigger an immediate update check."),
+    related: &["gguf", "mlx", "harness", "kv-cache", "speculative"],
 };
 
 pub const KV_CACHE_CONCEPT: ConceptGuide = ConceptGuide {
+    id: "kv-cache",
+    short_name: "KV Cache",
+    category: ConceptCategory::Speed,
     title: "What is the KV cache?",
     badge: "Performance",
     summary: "The KV (Key–Value) cache stores the model's intermediate calculations for earlier tokens in RAM so it doesn't have to re-read your whole chat from scratch on every turn.",
@@ -43,7 +191,160 @@ pub const KV_CACHE_CONCEPT: ConceptGuide = ConceptGuide {
         "Why hit rate drops: starting a new chat, compacting history, switching models, or editing an earlier message changes the prompt prefix, so the model recomputes from that point on.",
     ],
     tip: Some("Tip: Keeping one conversation going without switching models mid-chat keeps KV-cache hit rates high (often 80–98%)."),
+    related: &["token", "context-window", "runtime", "quantization"],
 };
+
+pub const SPECULATIVE_DECODING_CONCEPT: ConceptGuide = ConceptGuide {
+    id: "speculative",
+    short_name: "Speculative Decoding",
+    category: ConceptCategory::Speed,
+    title: "How does speculative decoding stay lossless?",
+    badge: "Lossless",
+    summary: "Instead of generating one token at a time, a fast drafter proposes several upcoming tokens and the main model checks all of them together in a single GPU pass.",
+    details: &[
+        "Mathematically identical output: every guessed token is verified against the main model's exact probabilities. Correct guesses are accepted in bulk; the first mismatch is discarded and replaced with the model's own token.",
+        "Why it speeds up Macs: local LLM generation is bottlenecked by reading model weights from unified memory. Verifying 2–8 guessed tokens in one pass costs almost the same time as generating 1 token.",
+        "Automatic fallback: if a model doesn't support a draft mode, Agent Superviser steps down automatically (Draft + n-gram → Draft → n-gram → standard) while loading.",
+    ],
+    tip: Some("Tip: Stacking a neural drafter (like MTP or DSpark) with n-gram lookup speeds up both brand-new code and repetitive edits."),
+    related: &["ngram", "mtp", "dspark", "token", "runtime"],
+};
+
+pub const NGRAM_CONCEPT: ConceptGuide = ConceptGuide {
+    id: "ngram",
+    short_name: "n-gram",
+    category: ConceptCategory::Speed,
+    title: "n-gram lookup",
+    badge: "Zero extra RAM",
+    summary: "Guesses upcoming tokens by matching short phrases (n-grams) that already appeared earlier in your chat, open files, or tool outputs.",
+    details: &[
+        "Best for code edits & refactoring: when rewriting functions, updating imports, or repeating identifiers from files in context, n-gram matching can accelerate those stretches 3–7×.",
+        "Zero memory overhead: works purely from text already in the context window, so it runs on any GGUF model without extra draft weights.",
+    ],
+    tip: None,
+    related: &["speculative", "mtp", "context-window", "gguf"],
+};
+
+pub const MTP_CONCEPT: ConceptGuide = ConceptGuide {
+    id: "mtp",
+    short_name: "MTP",
+    category: ConceptCategory::Speed,
+    title: "MTP (Multi-Token Prediction)",
+    badge: "Neural draft",
+    summary: "Uses lightweight extra prediction heads trained alongside the main model to draft multiple tokens ahead — speeding up brand-new code and prose, not just repeated text.",
+    details: &[
+        "Built-in or companion file: some models embed MTP layers directly inside the main GGUF; others ship a small companion mtp-*.gguf draft file alongside the model.",
+        "1.4×–2.2× faster decode: because MTP shares the model's own internal representations, its guesses are accepted frequently across coding, explanations, and reasoning.",
+    ],
+    tip: None,
+    related: &["speculative", "ngram", "dspark", "gguf"],
+};
+
+pub const DSPARK_CONCEPT: ConceptGuide = ConceptGuide {
+    id: "dspark",
+    short_name: "DSpark",
+    category: ConceptCategory::Speed,
+    title: "DSpark drafter",
+    badge: "Neural draft",
+    summary: "A companion semi-autoregressive block drafter GGUF that predicts small multi-token blocks in parallel for the main model to verify.",
+    details: &[
+        "Auto-detected beside the model: loaded automatically when a companion dspark-*.gguf sits next to the main GGUF and fits in spare memory.",
+        "Low draft latency: tuned for fast local GPU / Apple Silicon decoding on both new generation and code edits.",
+    ],
+    tip: None,
+    related: &["speculative", "mtp", "ngram", "gguf"],
+};
+
+pub const DFLASH_CONCEPT: ConceptGuide = ConceptGuide {
+    id: "dflash",
+    short_name: "DFlash",
+    category: ConceptCategory::Speed,
+    title: "DFlash drafter",
+    badge: "Neural draft",
+    summary: "A companion block-diffusion drafter GGUF that denoises several candidate tokens simultaneously before the main model verifies them in one pass.",
+    details: &[
+        "Auto-detected beside the model: loaded automatically when a companion dflash-*.gguf sits next to the main GGUF and fits in spare memory.",
+    ],
+    tip: None,
+    related: &["speculative", "mtp", "dspark", "gguf"],
+};
+
+pub const EAGLE3_CONCEPT: ConceptGuide = ConceptGuide {
+    id: "eagle3",
+    short_name: "Eagle-3",
+    category: ConceptCategory::Speed,
+    title: "Eagle-3 drafter",
+    badge: "Neural draft",
+    summary: "A lightweight feature-level speculative drafter that reuses the main model's hidden states to propose accurate multi-token continuations.",
+    details: &[
+        "Auto-detected beside the model: loaded automatically when a companion eagle3-*.gguf sits next to the main GGUF and fits in spare memory.",
+    ],
+    tip: None,
+    related: &["speculative", "mtp", "dspark", "gguf"],
+};
+
+pub const SAFETY_GUARD_CONCEPT: ConceptGuide = ConceptGuide {
+    id: "safety-guard",
+    short_name: "Guard & Sandbox",
+    category: ConceptCategory::Safety,
+    title: "Safety guard & sandbox",
+    badge: "Protection",
+    summary: "Every tool call passes through a deterministic local scanner (and optional judge model) while shell commands run inside a macOS Seatbelt or Linux container sandbox.",
+    details: &[
+        "Two layers of defense: the guard catches prompt injections, secret exfiltration, and dangerous shell commands before they execute; the OS sandbox blocks file writes outside your project folder and restricts internet access.",
+        "Works for every harness: protects both the built-in Chat agent and external harnesses connected in Server Mode.",
+    ],
+    tip: Some("Tip: Review every scanned tool call and tweak per-project permissions under Settings → Projects and Safety."),
+    related: &["harness", "runtime"],
+};
+
+/// Ordered catalog of all learning concepts shown in Settings → Learn.
+pub const ALL_CONCEPTS: &[&ConceptGuide] = &[
+    &HARNESS_CONCEPT,
+    &TOKEN_CONCEPT,
+    &CONTEXT_WINDOW_CONCEPT,
+    &EMBEDDING_CONCEPT,
+    &QUANTIZATION_CONCEPT,
+    &GGUF_CONCEPT,
+    &MLX_CONCEPT,
+    &RUNTIME_CONCEPT,
+    &KV_CACHE_CONCEPT,
+    &SPECULATIVE_DECODING_CONCEPT,
+    &NGRAM_CONCEPT,
+    &MTP_CONCEPT,
+    &DSPARK_CONCEPT,
+    &DFLASH_CONCEPT,
+    &EAGLE3_CONCEPT,
+    &SAFETY_GUARD_CONCEPT,
+];
+
+/// Finds a concept guide by its stable `id` (e.g. `"kv-cache"`, `"mtp"`, `"gguf"`).
+pub fn find_concept(id: &str) -> Option<&'static ConceptGuide> {
+    ALL_CONCEPTS.iter().copied().find(|c| c.id == id)
+}
+
+/// Returns the method-specific [`ConceptGuide`] entries matching a `Speculative::label()`
+/// string such as `"MTP + n-gram"`, `"DSpark + n-gram"`, or `"n-gram"`.
+pub fn active_speculative_concepts(spec_label: &str) -> Vec<&'static ConceptGuide> {
+    let lower = spec_label.to_ascii_lowercase();
+    let mut guides = Vec::new();
+    if lower.contains("dspark") {
+        guides.push(&DSPARK_CONCEPT);
+    }
+    if lower.contains("mtp") {
+        guides.push(&MTP_CONCEPT);
+    }
+    if lower.contains("dflash") {
+        guides.push(&DFLASH_CONCEPT);
+    }
+    if lower.contains("eagle") {
+        guides.push(&EAGLE3_CONCEPT);
+    }
+    if lower.contains("n-gram") || lower.contains("ngram") {
+        guides.push(&NGRAM_CONCEPT);
+    }
+    guides
+}
 
 /// Clickable dashed-underlined inline term trigger for [`Popover`], matching the
 /// visual language of the clickable shell-command explainer.
@@ -183,6 +484,77 @@ pub fn render_concept_body(concept: &'static ConceptGuide, p: Palette) -> impl I
         })
 }
 
+/// Renders a hoverable `GGUF` or `MLX` format badge with a plain-English tooltip explaining
+/// how that model format runs locally.
+pub fn format_badge(
+    id: impl Into<ElementId>,
+    format: ModelFormat,
+    p: Palette,
+) -> impl IntoElement {
+    let (label, bg, border, fg, tip_title, tip_body): (
+        &'static str,
+        Hsla,
+        Hsla,
+        Hsla,
+        &'static str,
+        &'static str,
+    ) = match format {
+        ModelFormat::Mlx => (
+            "MLX",
+            p.accent.opacity(0.16),
+            p.accent.opacity(0.45),
+            p.accent,
+            "MLX · Apple Silicon native",
+            "Runs directly on Apple Silicon unified Metal memory with zero CPU↔GPU copies via the bundled mlx-lm runtime.",
+        ),
+        ModelFormat::Gguf => (
+            "GGUF",
+            p.chip,
+            p.line,
+            p.muted,
+            "GGUF · llama.cpp",
+            "Portable quantized format supporting saved disk conversations, vision projectors, and lossless speculative decoding (MTP, DSpark, n-gram).",
+        ),
+    };
+    div()
+        .id(id)
+        .px_1p5()
+        .py(px(1.0))
+        .rounded(px(4.0))
+        .bg(bg)
+        .border_1()
+        .border_color(border)
+        .text_size(px(10.5))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(fg)
+        .hover(move |d| d.border_color(fg.opacity(0.75)))
+        .tooltip(move |w, cx| {
+            Tooltip::element(move |_, cx| {
+                let text_fg = cx.theme().popover_foreground;
+                v_flex()
+                    .w(px(280.0))
+                    .gap_1()
+                    .py_1()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(text_fg)
+                            .child(tip_title),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .line_height(px(16.0))
+                            .text_color(text_fg.opacity(0.9))
+                            .child(tip_body),
+                    )
+            })
+            .build(w, cx)
+        })
+        .child(label)
+}
+
 /// Renders an inline expandable learning card (ideal inside existing popovers such as the
 /// Context Window popout where nested popovers could clip or dismiss unexpectedly).
 pub fn render_concept_card(concept: &'static ConceptGuide, p: Palette) -> impl IntoElement {
@@ -193,4 +565,50 @@ pub fn render_concept_card(concept: &'static ConceptGuide, p: Palette) -> impl I
         .border_1()
         .border_color(p.line)
         .child(render_concept_body(concept, p))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn maps_speculative_labels_to_matching_concept_guides() {
+        let both = active_speculative_concepts("MTP + n-gram");
+        assert_eq!(both.len(), 2);
+        assert_eq!(both[0].title, MTP_CONCEPT.title);
+        assert_eq!(both[1].title, NGRAM_CONCEPT.title);
+
+        let ngram_only = active_speculative_concepts("n-gram");
+        assert_eq!(ngram_only.len(), 1);
+        assert_eq!(ngram_only[0].title, NGRAM_CONCEPT.title);
+
+        let dspark = active_speculative_concepts("DSpark + n-gram");
+        assert_eq!(dspark.len(), 2);
+        assert_eq!(dspark[0].title, DSPARK_CONCEPT.title);
+        assert_eq!(dspark[1].title, NGRAM_CONCEPT.title);
+
+        let eagle = active_speculative_concepts("Eagle-3");
+        assert_eq!(eagle.len(), 1);
+        assert_eq!(eagle[0].title, EAGLE3_CONCEPT.title);
+    }
+
+    #[test]
+    fn all_concept_ids_are_unique_and_related_links_resolve() {
+        let mut seen = std::collections::HashSet::new();
+        for concept in ALL_CONCEPTS {
+            assert!(seen.insert(concept.id), "duplicate concept id: {}", concept.id);
+            for rel in concept.related {
+                assert!(
+                    find_concept(rel).is_some(),
+                    "concept `{}` references unknown related id `{rel}`",
+                    concept.id
+                );
+                assert_ne!(
+                    *rel, concept.id,
+                    "concept `{}` should not reference itself",
+                    concept.id
+                );
+            }
+        }
+    }
 }

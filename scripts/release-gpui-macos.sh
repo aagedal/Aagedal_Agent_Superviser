@@ -154,6 +154,7 @@ fi
 
 APP="$ROOT/target/$TARGET/release/Agent Superviser.app"
 LLAMA_DIR="$APP/Contents/Resources/llama.cpp"
+MLX_DIR="$APP/Contents/Resources/mlx"
 
 shopt -s nullglob
 echo "Signing llama.cpp libraries and binary..."
@@ -161,6 +162,24 @@ for file in "$LLAMA_DIR"/*.dylib; do
   codesign --force --options runtime --timestamp --sign "$IDENTITY" "$file"
 done
 codesign --force --options runtime --timestamp --sign "$IDENTITY" "$LLAMA_DIR/llama-server"
+
+if [ -d "$MLX_DIR" ]; then
+  echo "Signing bundled MLX runtime libraries and executables..."
+  # Sign shared libraries and Python C extensions inside-out first.
+  while IFS= read -r -d '' file; do
+    codesign --force --options runtime --timestamp --sign "$IDENTITY" "$file"
+  done < <(find "$MLX_DIR" -type f \( -name '*.dylib' -o -name '*.so' \) -print0)
+
+  # Sign remaining Mach-O executables (standalone python binary, bundled uv, etc.).
+  while IFS= read -r -d '' file; do
+    case "$file" in
+      *.dylib|*.so) continue ;;
+    esac
+    if file -b "$file" | grep -q "Mach-O"; then
+      codesign --force --options runtime --timestamp --sign "$IDENTITY" "$file"
+    fi
+  done < <(find "$MLX_DIR" -type f -perm +111 -print0)
+fi
 
 echo "Signing Agent Superviser.app..."
 codesign --force --options runtime --timestamp --sign "$IDENTITY" "$APP"

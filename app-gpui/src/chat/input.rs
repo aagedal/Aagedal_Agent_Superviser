@@ -31,6 +31,43 @@ impl ChatWindow {
             .contains(&(project_id.to_string(), session_id.to_string()))
     }
 
+    pub(super) fn refresh_sidebar_search(&mut self, cx: &mut Context<Self>) {
+        self.sidebar_search_gen += 1;
+        let mine = self.sidebar_search_gen;
+        let query = self.sidebar_search.read(cx).value().trim().to_string();
+        if query.is_empty() || self.engine != ChatEngine::Builtin {
+            self.sidebar_search_hits.clear();
+            return;
+        }
+        let app = self.backend.app.clone();
+        let filter_pid = self.filter_project.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.backend.tokio.spawn(async move {
+            let hits = tokio::task::spawn_blocking(move || {
+                superviser_backend::agent::search_chats(&app, filter_pid.as_deref(), &query, 40)
+            })
+            .await
+            .unwrap_or_default();
+            let _ = tx.send(hits);
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(hits) = rx.await else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                if this.sidebar_search_gen != mine {
+                    return;
+                }
+                this.sidebar_search_hits = hits
+                    .into_iter()
+                    .map(|(pid, hit)| ((pid, hit.chat_id.clone()), hit))
+                    .collect();
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     pub(super) fn filtered_sessions(&self, cx: &App) -> (SessionTree, SessionTree) {
         let query = self
             .sidebar_search
@@ -47,12 +84,15 @@ impl ChatWindow {
                 continue;
             }
             if !query.is_empty() {
-                let matches = s.title.to_ascii_lowercase().contains(&query)
+                let meta_matches = s.title.to_ascii_lowercase().contains(&query)
                     || s.project_name.to_ascii_lowercase().contains(&query)
                     || s.model_name
                         .as_deref()
                         .is_some_and(|m| m.to_ascii_lowercase().contains(&query));
-                if !matches {
+                let body_matches = self
+                    .sidebar_search_hits
+                    .contains_key(&(s.project_id.clone(), s.id.clone()));
+                if !meta_matches && !body_matches {
                     continue;
                 }
             }
@@ -189,8 +229,13 @@ impl ChatWindow {
             if q.is_empty() || "plan".contains(&q) || "readonly".contains(&q) {
                 items.push(SlashMenuItem::Plan);
             }
-            if q.is_empty() || "check".contains(&q) || "verify".contains(&q) {
+            if q.is_empty() || "check".contains(&q) || "verify".contains(&q) || "lsp".contains(&q) {
                 items.push(SlashMenuItem::Check);
+            }
+            if self.selected_project.is_some()
+                && (q.is_empty() || "memory".contains(&q) || "remember".contains(&q))
+            {
+                items.push(SlashMenuItem::Memory);
             }
             if self.active_session.is_some() {
                 if q.is_empty() || "compact".contains(&q) || "summarize".contains(&q) {
@@ -237,6 +282,9 @@ impl ChatWindow {
                 self.toggle_post_edit_check(cx);
                 self.focus_composer(window, cx);
             }
+            SlashMenuItem::Memory => {
+                self.toggle_memory_panel(window, cx);
+            }
             SlashMenuItem::Compact => {
                 self.compact_current_chat(window, cx);
             }
@@ -279,6 +327,11 @@ impl ChatWindow {
                 .is_focused(window)
             || self
                 .new_chat_search
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+            || self
+                .memory_input
                 .read(cx)
                 .focus_handle(cx)
                 .is_focused(window)
@@ -697,9 +750,11 @@ impl ChatWindow {
             self.close_new_chat_modal(window, cx);
         } else if self.show_projects_popout {
             self.close_projects_popout(window, cx);
-        } else if self.show_model_popover || self.show_context_popover {
+        } else if self.show_model_popover || self.show_context_popover || self.show_spec_popover {
             self.show_model_popover = false;
             self.show_context_popover = false;
+            self.show_spec_popover = false;
+            self.show_spec_how_explainer = false;
             self.focus_composer(window, cx);
             cx.notify();
         } else if self.show_shortcuts_help {
@@ -724,6 +779,12 @@ impl ChatWindow {
             cx.notify();
         } else if self.show_skills_panel {
             self.show_skills_panel = false;
+            self.focus_composer(window, cx);
+            cx.notify();
+        } else if self.show_memory_panel {
+            self.show_memory_panel = false;
+            self.confirm_clear_memory = false;
+            self.memory_notice = None;
             self.focus_composer(window, cx);
             cx.notify();
         } else if self.show_transcript_find {
@@ -862,9 +923,11 @@ impl ChatWindow {
             choose_project_folder("Add a project folder", true, cx);
         } else if idx == 1 {
             self.filter_project = None;
+            self.refresh_sidebar_search(cx);
             self.close_projects_popout(window, cx);
         } else if let Some(proj) = projects.get(idx - 2) {
             self.filter_project = Some(proj.id.clone());
+            self.refresh_sidebar_search(cx);
             self.close_projects_popout(window, cx);
         }
     }
