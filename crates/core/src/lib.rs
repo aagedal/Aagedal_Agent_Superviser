@@ -16,6 +16,7 @@ pub mod mlx;
 pub mod opencode;
 pub mod paths;
 pub mod project;
+pub mod providers;
 pub mod quant;
 pub mod runtime;
 pub mod sandbox;

@@ -17,6 +17,7 @@ use superviser_core::installed::{self, InstalledModel, Source};
 use superviser_core::mlx::{self, MlxRuntimeStatus, MlxServer, MlxServerConfig};
 use superviser_core::paths::{PROTECTED_NAMES, Paths};
 use superviser_core::project::{Project, ProjectJudge};
+use superviser_core::providers::SubscriptionProvider;
 use superviser_core::runtime::{self, DEFAULT_SPEC_DRAFT_N_MAX, LlamaRuntimeInfo, LlamaServer, ModelServer, ServerConfig, Speculative};
 use superviser_core::sandbox::{self, Isolation, Network};
 use superviser_core::updates::{self, RuntimeUpdateOutcome, RuntimeUpdateState};
@@ -208,6 +209,15 @@ pub struct Settings {
     /// Apple Silicon MLX runtime without interrupting running models.
     #[serde(default = "default_true")]
     pub auto_update_runtimes: bool,
+    /// External subscription harnesses enabled for Chat Mode (Antigravity, Claude, Codex, OpenCode Go).
+    #[serde(default)]
+    pub enabled_subscription_providers: Vec<SubscriptionProvider>,
+    /// Whether the user has explicitly added or removed any external subscription harness.
+    #[serde(default)]
+    pub subscription_providers_configured: bool,
+    /// Remembered selected model ID per external subscription harness.
+    #[serde(default)]
+    pub subscription_models: HashMap<SubscriptionProvider, String>,
     /// Before projects: internet access for every folder, the folders opened, and how each
     /// was isolated. Read once to make projects of them, never written.
     #[serde(skip_serializing)]
@@ -238,6 +248,9 @@ impl Default for Settings {
             model_reasoning: HashMap::new(),
             default_editor: None,
             auto_update_runtimes: true,
+            enabled_subscription_providers: Vec::new(),
+            subscription_providers_configured: false,
+            subscription_models: HashMap::new(),
             sandbox_network: Network::default(),
             recent_projects: Vec::new(),
             project_isolation: HashMap::new(),
@@ -548,6 +561,111 @@ impl App {
         Ok(())
     }
 
+    /// External subscription harnesses currently added/enabled for Chat Mode, in canonical order.
+    pub fn enabled_subscription_providers(&self) -> Vec<SubscriptionProvider> {
+        let enabled = &self.settings.lock().unwrap().enabled_subscription_providers;
+        SubscriptionProvider::ALL
+            .iter()
+            .copied()
+            .filter(|p| enabled.contains(p))
+            .collect()
+    }
+
+    /// Whether `provider` is enabled in Chat Mode.
+    pub fn is_subscription_provider_enabled(&self, provider: SubscriptionProvider) -> bool {
+        self.settings
+            .lock()
+            .unwrap()
+            .enabled_subscription_providers
+            .contains(&provider)
+    }
+
+    /// Adds or removes an external subscription harness from Chat Mode, stopping its engine if removed.
+    pub fn set_subscription_provider_enabled(
+        &self,
+        provider: SubscriptionProvider,
+        enabled: bool,
+    ) -> anyhow::Result<()> {
+        let changed = {
+            let mut settings = self.settings.lock().unwrap();
+            let had = settings.enabled_subscription_providers.contains(&provider);
+            if enabled && !had {
+                settings.enabled_subscription_providers.push(provider);
+            } else if !enabled && had {
+                settings
+                    .enabled_subscription_providers
+                    .retain(|&p| p != provider);
+            }
+            let changed = had != enabled || !settings.subscription_providers_configured;
+            settings.subscription_providers_configured = true;
+            changed
+        };
+        if !enabled {
+            self.engines
+                .stop_backend(crate::acp::AcpBackend::from_subscription_provider(provider));
+        }
+        if changed {
+            self.save_settings()?;
+            self.bus.emit(AppEvent::Providers);
+        }
+        Ok(())
+    }
+
+    /// Seeds default enabled subscription providers once on upgrade if the user has never
+    /// explicitly configured them (e.g. preserving Antigravity if `agy` is already installed).
+    pub fn seed_default_subscription_providers(&self, providers: &[SubscriptionProvider]) {
+        let changed = {
+            let mut settings = self.settings.lock().unwrap();
+            if settings.subscription_providers_configured
+                || !settings.enabled_subscription_providers.is_empty()
+                || providers.is_empty()
+            {
+                false
+            } else {
+                for &p in providers {
+                    if !settings.enabled_subscription_providers.contains(&p) {
+                        settings.enabled_subscription_providers.push(p);
+                    }
+                }
+                true
+            }
+        };
+        if changed {
+            let _ = self.save_settings();
+            self.bus.emit(AppEvent::Providers);
+        }
+    }
+
+    /// Remembered model ID for an external subscription harness.
+    pub fn subscription_model(&self, provider: SubscriptionProvider) -> Option<String> {
+        self.settings
+            .lock()
+            .unwrap()
+            .subscription_models
+            .get(&provider)
+            .cloned()
+    }
+
+    /// Persists the preferred model ID for an external subscription harness.
+    pub fn set_subscription_model(
+        &self,
+        provider: SubscriptionProvider,
+        model: Option<String>,
+    ) -> anyhow::Result<()> {
+        {
+            let mut settings = self.settings.lock().unwrap();
+            match model.filter(|m| !m.trim().is_empty()) {
+                Some(m) => {
+                    settings.subscription_models.insert(provider, m);
+                }
+                None => {
+                    settings.subscription_models.remove(&provider);
+                }
+            }
+        }
+        self.save_settings()
+    }
+
     /// Whether to offer the setup guide / first-launch mode chooser:
     /// always shown until a mode has been explicitly chosen, or until setup is finished/skipped
     /// or the active mode already has its prerequisites (a fitting model, plus a project in Chat mode).
@@ -691,7 +809,7 @@ impl App {
             )
         };
         let has_consumer =
-            self.latest_model().is_some() || self.engines.any_running_for(crate::acp::AcpBackend::Antigravity);
+            self.latest_model().is_some() || self.engines.any_subscription_running();
         let wanted = if (global_on || any_project_on) && has_consumer {
             self.judge_installed()
         } else {
@@ -3061,6 +3179,63 @@ mod tests {
 
         // All 4 reviewed calls were captured in the live Safety feed.
         assert_eq!(app.events.lock().unwrap().len(), 4);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn persists_subscription_providers_and_models_in_canonical_order() {
+        let dir = std::env::temp_dir().join(format!("superviser-sub-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let app = App::new_with_paths(Paths::at(&dir), false).unwrap();
+
+        // Seeding works only while unconfigured.
+        app.seed_default_subscription_providers(&[SubscriptionProvider::Antigravity]);
+        assert_eq!(
+            app.enabled_subscription_providers(),
+            vec![SubscriptionProvider::Antigravity]
+        );
+
+        // Adding Claude & OpenCodeGo keeps canonical order (Antigravity, Claude, Codex, OpenCodeGo).
+        app.set_subscription_provider_enabled(SubscriptionProvider::OpenCodeGo, true)
+            .unwrap();
+        app.set_subscription_provider_enabled(SubscriptionProvider::Claude, true)
+            .unwrap();
+        assert_eq!(
+            app.enabled_subscription_providers(),
+            vec![
+                SubscriptionProvider::Antigravity,
+                SubscriptionProvider::Claude,
+                SubscriptionProvider::OpenCodeGo,
+            ]
+        );
+
+        // Removing Antigravity marks configured=true so future seeds won't re-add it.
+        app.set_subscription_provider_enabled(SubscriptionProvider::Antigravity, false)
+            .unwrap();
+        app.seed_default_subscription_providers(&[SubscriptionProvider::Antigravity]);
+        assert_eq!(
+            app.enabled_subscription_providers(),
+            vec![
+                SubscriptionProvider::Claude,
+                SubscriptionProvider::OpenCodeGo,
+            ]
+        );
+
+        // Per-provider selected model persists across restarts.
+        app.set_subscription_model(SubscriptionProvider::Claude, Some("claude-sonnet".into()))
+            .unwrap();
+        let reloaded = App::new_with_paths(Paths::at(&dir), false).unwrap();
+        assert_eq!(
+            reloaded.enabled_subscription_providers(),
+            vec![
+                SubscriptionProvider::Claude,
+                SubscriptionProvider::OpenCodeGo,
+            ]
+        );
+        assert_eq!(
+            reloaded.subscription_model(SubscriptionProvider::Claude).as_deref(),
+            Some("claude-sonnet")
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

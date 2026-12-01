@@ -49,8 +49,9 @@ use superviser_core::project::{
     Approvals, Folder, Project, ProjectJudge, SUGGESTED_ALLOWED_COMMANDS, SUGGESTED_PROGRAMS,
     TOOL_GROUPS,
 };
+use superviser_core::providers::{self, AuthState as ProviderAuthState, ProviderProbe, SubscriptionProvider};
 use superviser_core::sandbox::{self, Isolation, Network, seatbelt};
-use superviser_core::{antigravity, opencode, runtime, secrets, updates};
+use superviser_core::{opencode, runtime, secrets, updates};
 use superviser_guard::Verdict;
 
 use crate::backend::{Backend, MutexExt};
@@ -58,7 +59,7 @@ use crate::setup::format_eta;
 use crate::theme::{gib, palette, whole_gib};
 use crate::windows::{
     choose_folder, choose_project_folder, close_settings_overlay, open_chat,
-    open_chat_antigravity, open_logs_folder, open_setup,
+    open_chat_subscription, open_logs_folder, open_server_connect, open_setup,
 };
 use crate::{
     Dismiss, FocusSearch, NextTab, PrevTab, SelectTab1, SelectTab2, SelectTab3, SelectTab4,
@@ -154,7 +155,6 @@ struct ConnectInfo {
     llama_ver: String,
     api_key: String,
     hf_token_set: bool,
-    antigravity_installed: bool,
     harnesses: Vec<(sandbox::ExternalHarness, bool)>,
     configured_harnesses: HashSet<AutoSetupHarness>,
 }
@@ -165,7 +165,6 @@ impl Default for ConnectInfo {
             llama_ver: "Checking llama-server…".into(),
             api_key: "(loading…)".into(),
             hf_token_set: false,
-            antigravity_installed: false,
             harnesses: sandbox::ExternalHarness::ALL
                 .iter()
                 .map(|&h| (h, h == sandbox::ExternalHarness::Shell))
@@ -207,7 +206,7 @@ pub struct SettingsWindow {
     focus_handle: FocusHandle,
     scroll_handle: ScrollHandle,
     active_tab: SettingsTab,
-    model_filter: usize, // 0 = Suggested, 1 = On this Mac
+    model_filter: usize, // 0 = Suggested, 1 = On this Mac, 2 = Subscriptions
     search_input: Entity<InputState>,
     hf_token_input: Entity<InputState>,
     safety_search_input: Entity<InputState>,
@@ -235,8 +234,8 @@ pub struct SettingsWindow {
     confirm_regen_key: bool,
     editing_project: Option<ProjectEditor>,
     connect_info: ConnectInfo,
-    antigravity_auth: antigravity::AuthState,
-    antigravity_checking: bool,
+    provider_probes: HashMap<SubscriptionProvider, ProviderProbe>,
+    providers_checking: HashSet<SubscriptionProvider>,
     connect_project: Option<String>,
     expanded_guide: Option<&'static str>,
     setting_up_harness: Option<AutoSetupHarness>,
@@ -369,6 +368,7 @@ impl SettingsWindow {
                     }
                     AppEvent::GuardCall(_)
                     | AppEvent::Projects
+                    | AppEvent::Providers
                     | AppEvent::Judge
                     | AppEvent::Reasoning => {
                         cx.notify();
@@ -417,8 +417,11 @@ impl SettingsWindow {
             confirm_regen_key: false,
             editing_project: None,
             connect_info: ConnectInfo::default(),
-            antigravity_auth: antigravity::AuthState::Unknown,
-            antigravity_checking: false,
+            provider_probes: SubscriptionProvider::ALL
+                .iter()
+                .map(|&p| (p, ProviderProbe::unknown(p)))
+                .collect(),
+            providers_checking: HashSet::new(),
             connect_project: None,
             expanded_guide: None,
             setting_up_harness: None,
@@ -435,6 +438,7 @@ impl SettingsWindow {
         };
         this.refresh_connect_info(cx);
         this.refresh_local_storage_info(cx);
+        this.refresh_subscription_providers(cx);
         this
     }
 
@@ -483,7 +487,6 @@ impl SettingsWindow {
                 api_key: secrets::local_api_key(&paths)
                     .unwrap_or_else(|_| "(not generated yet)".into()),
                 hf_token_set: secrets::hf_token().is_some(),
-                antigravity_installed: antigravity::installed(),
                 harnesses: sandbox::ExternalHarness::ALL
                     .iter()
                     .map(|&h| (h, h.installed()))
@@ -502,16 +505,7 @@ impl SettingsWindow {
         cx.spawn(async move |this, cx| {
             if let Ok(info) = rx.await {
                 let _ = this.update(cx, |this, cx| {
-                    let installed = info.antigravity_installed;
                     this.connect_info = info;
-                    if !installed {
-                        this.antigravity_auth = antigravity::AuthState::NotInstalled;
-                        this.antigravity_checking = false;
-                    } else if this.antigravity_auth == antigravity::AuthState::Unknown
-                        || this.antigravity_auth == antigravity::AuthState::NotInstalled
-                    {
-                        this.refresh_antigravity_auth(cx);
-                    }
                     cx.notify();
                 });
             }
@@ -519,45 +513,89 @@ impl SettingsWindow {
         .detach();
     }
 
-    pub fn refresh_antigravity_auth(&mut self, cx: &mut Context<Self>) {
-        if self.antigravity_checking {
-            return;
-        }
-        // Fast-path: if an Antigravity ACP engine is already running with models loaded, we know
-        // the user is signed in without waiting on a subprocess probe.
-        let (models, _) = self
-            .backend
-            .app
-            .engines
-            .cached_models(superviser_backend::AcpBackend::Antigravity, None);
-        if !models.is_empty() {
-            self.antigravity_auth = antigravity::AuthState::SignedIn;
-            self.antigravity_checking = false;
-            cx.notify();
-            return;
-        }
-        self.antigravity_checking = true;
+    pub fn open_subscriptions_tab(&mut self, cx: &mut Context<Self>) {
+        self.active_tab = SettingsTab::Models;
+        self.model_filter = 2;
+        self.refresh_subscription_providers(cx);
         cx.notify();
+    }
+
+    pub fn refresh_subscription_providers(&mut self, cx: &mut Context<Self>) {
+        for &provider in SubscriptionProvider::ALL {
+            self.refresh_subscription_provider(provider, cx);
+        }
+    }
+
+    pub(super) fn refresh_subscription_provider(
+        &mut self,
+        provider: SubscriptionProvider,
+        cx: &mut Context<Self>,
+    ) {
+        if self.providers_checking.contains(&provider) {
+            return;
+        }
+        let backend = superviser_backend::AcpBackend::from_subscription_provider(provider);
+        let (cached_models, _) = self.backend.app.engines.cached_models(backend, None);
+        let has_live_models = !cached_models.is_empty();
+
+        self.providers_checking.insert(provider);
+        cx.notify();
+
+        let app = self.backend.app.clone();
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.backend.tokio.spawn(async move {
-            let auth = tokio::task::spawn_blocking(antigravity::probe_auth)
+            let mut probe = tokio::task::spawn_blocking(move || providers::probe(provider))
                 .await
-                .unwrap_or(antigravity::AuthState::Unknown);
-            let _ = tx.send(auth);
+                .unwrap_or_else(|_| ProviderProbe::unknown(provider));
+            if has_live_models && probe.can_launch() {
+                probe.auth = ProviderAuthState::SignedIn;
+            }
+            if provider == SubscriptionProvider::Antigravity && probe.can_launch() {
+                // Backward-compatible upgrade seed: if `agy` is installed and the user has
+                // never customized subscription providers, keep Antigravity enabled in Chat.
+                app.seed_default_subscription_providers(&[SubscriptionProvider::Antigravity]);
+            }
+            let _ = tx.send(probe);
         });
         cx.spawn(async move |this, cx| {
-            if let Ok(auth) = rx.await {
+            if let Ok(probe) = rx.await {
                 let _ = this.update(cx, |this, cx| {
-                    this.antigravity_checking = false;
-                    this.antigravity_auth = auth;
-                    if auth != antigravity::AuthState::NotInstalled {
-                        this.connect_info.antigravity_installed = true;
-                    }
+                    this.providers_checking.remove(&provider);
+                    this.provider_probes.insert(provider, probe);
                     cx.notify();
                 });
             }
         })
         .detach();
+    }
+
+    pub(super) fn toggle_subscription_provider(
+        &mut self,
+        provider: SubscriptionProvider,
+        enabled: bool,
+        cx: &mut Context<Self>,
+    ) {
+        match self
+            .backend
+            .app
+            .set_subscription_provider_enabled(provider, enabled)
+        {
+            Ok(()) => {
+                let msg = if enabled {
+                    format!(
+                        "Added {} ({}) to Chat Mode.",
+                        provider.label(),
+                        provider.account_label()
+                    )
+                } else {
+                    format!("Removed {} from Chat Mode.", provider.label())
+                };
+                self.set_notice(msg, false, cx);
+            }
+            Err(e) => {
+                self.set_notice(format!("{e:#}"), true, cx);
+            }
+        }
     }
 
     fn launch_project_harness(
@@ -735,11 +773,15 @@ impl SettingsWindow {
         false
     }
 
-    pub(super) fn launch_antigravity_login(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn launch_provider_login(
+        &mut self,
+        provider: SubscriptionProvider,
+        cx: &mut Context<Self>,
+    ) {
         let paths = self.backend.app.paths.clone();
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.backend.tokio.spawn(async move {
-            let res = tokio::task::spawn_blocking(move || antigravity::launch_login(&paths))
+            let res = tokio::task::spawn_blocking(move || providers::launch_login(provider, &paths))
                 .await
                 .unwrap_or_else(|e| Err(anyhow::anyhow!("login task failed: {e}")))
                 .map_err(|e| format!("{e:#}"));
@@ -749,12 +791,15 @@ impl SettingsWindow {
             if let Ok(res) = rx.await {
                 let _ = this.update(cx, |this, cx| match res {
                     Ok(()) => {
-                        this.backend
-                            .app
-                            .engines
-                            .stop_backend(superviser_backend::AcpBackend::Antigravity);
+                        this.backend.app.engines.stop_backend(
+                            superviser_backend::AcpBackend::from_subscription_provider(provider),
+                        );
                         this.set_notice(
-                            "Opened Terminal for Antigravity Google sign-in (`agy acp --login`).",
+                            format!(
+                                "Opened Terminal for {} sign-in (`{}`). Click Check again once signed in.",
+                                provider.label(),
+                                provider.login_command_display()
+                            ),
                             false,
                             cx,
                         );

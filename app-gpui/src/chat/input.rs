@@ -35,7 +35,7 @@ impl ChatWindow {
         self.sidebar_search_gen += 1;
         let mine = self.sidebar_search_gen;
         let query = self.sidebar_search.read(cx).value().trim().to_string();
-        if query.is_empty() || self.engine != ChatEngine::Builtin {
+        if query.is_empty() {
             self.sidebar_search_hits.clear();
             return;
         }
@@ -86,6 +86,7 @@ impl ChatWindow {
             if !query.is_empty() {
                 let meta_matches = s.title.to_ascii_lowercase().contains(&query)
                     || s.project_name.to_ascii_lowercase().contains(&query)
+                    || s.engine.short_label().to_ascii_lowercase().contains(&query)
                     || s.model_name
                         .as_deref()
                         .is_some_and(|m| m.to_ascii_lowercase().contains(&query));
@@ -148,7 +149,7 @@ impl ChatWindow {
             }
         };
         if let Some(target) = visible.get(next_idx).cloned() {
-            self.open_session(target.project_id, target.id, window, cx);
+            self.open_session(target.project_id, target.id, target.engine, window, cx);
         }
     }
 
@@ -814,7 +815,11 @@ impl ChatWindow {
             self.subagent_full_view = false;
             self.focus_composer(window, cx);
             cx.notify();
-        } else if self.confirm_delete_chat.take().is_some() || self.pending_send.take().is_some() {
+        } else if self.confirm_delete_chat.take().is_some()
+            || self.pending_send.take().is_some()
+            || self.pending_harness_switch.take().is_some()
+            || self.mid_thread_model_warning.take().is_some()
+        {
             self.focus_composer(window, cx);
             cx.notify();
         } else if self.attach_notice.take().is_some() {

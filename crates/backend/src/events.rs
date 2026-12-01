@@ -13,7 +13,7 @@ use tokio::sync::mpsc;
 use crate::state::{AppMode, ServerStatus};
 use crate::subagents::SubagentRecord;
 
-/// What a chat window hears from an ACP harness (OpenCode or Antigravity).
+/// What a chat window hears from an ACP harness (local OpenCode or an external subscription harness).
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum AcpEvent {
@@ -23,8 +23,9 @@ pub enum AcpEvent {
     Permission { project: String, session: String, request: String, tool_call: Value, options: Value },
     /// Agent Superviser's guard blocked an ACP tool call before it could run.
     GuardBlocked { project: String, session: String, tool_call_id: String, notice: String },
-    /// Available subscription models reported by an external ACP harness (e.g. Antigravity).
+    /// Available subscription models reported by an external ACP harness (e.g. Antigravity, Claude, Codex, OpenCode Go).
     ModelsUpdated {
+        backend: crate::acp::AcpBackend,
         project: String,
         models: Vec<crate::acp::AcpModelOption>,
         current: Option<String>,
@@ -104,6 +105,7 @@ pub enum AppEvent {
     GuardCall(CallEvent),
     Discovery,
     Projects,
+    Providers,
     Judge,
     Reasoning,
     Mode(AppMode),

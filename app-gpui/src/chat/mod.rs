@@ -41,15 +41,20 @@ use superviser_backend::{
     AcpBackend, AcpEvent, AcpModelOption, AppEvent, ApprovalScope, ChatEvent, ChatSearchHit,
     JudgeStatus, LoadState, ReasoningLevel, TurnMetrics, TurnOptions,
 };
-use superviser_core::antigravity;
 use superviser_core::project::Approvals;
+use superviser_core::providers::{
+    self, AuthState as ProviderAuthState, ProviderProbe, SubscriptionProvider,
+};
 use superviser_core::sandbox::Isolation;
 use entropy::Chat;
 
 use crate::backend::{Backend, MutexExt};
 use crate::settings::SettingsTab;
 use crate::theme::palette;
-use crate::windows::{choose_project_folder, open_project_settings, open_settings, open_setup};
+use crate::windows::{
+    choose_project_folder, open_project_settings, open_settings, open_settings_subscriptions,
+    open_setup,
+};
 use crate::{
     AddProject, ArchiveActiveChat, AttachImage, Dismiss, FocusChatSearch, FocusComposer,
     FocusModelPicker, FocusProjectPicker, FocusReasoningPicker, NewChat, NextChat, PrevChat,
@@ -80,10 +85,10 @@ pub struct ChatWindow {
     focus_handle: FocusHandle,
     session_focus_handles: HashMap<(String, String), FocusHandle>,
     engine: ChatEngine,
-    antigravity_installed: bool,
-    antigravity_models: Vec<AcpModelOption>,
-    antigravity_model: Option<String>,
-    antigravity_auth_needed: bool,
+    provider_probes: HashMap<SubscriptionProvider, ProviderProbe>,
+    provider_models: HashMap<SubscriptionProvider, Vec<AcpModelOption>>,
+    provider_selected_model: HashMap<SubscriptionProvider, String>,
+    provider_auth_needed: HashMap<SubscriptionProvider, bool>,
     selected_project: Option<String>,
     filter_project: Option<String>,
     show_projects_popout: bool,
@@ -128,11 +133,14 @@ pub struct ChatWindow {
     starting_note: Option<String>,
     sessions_error: Option<String>,
     pending_send: Option<PendingSend>,
+    pending_harness_switch: Option<PendingHarnessSwitch>,
+    mid_thread_model_warning: Option<MidThreadModelWarning>,
+    pending_handoff: Option<String>,
     pending_images: Vec<AttachedImage>,
     inspected_image: Option<AttachedImage>,
     attach_notice: Option<String>,
     next_image_id: usize,
-    confirm_delete_chat: Option<(String, String, String)>, // (project_id, chat_id, title)
+    confirm_delete_chat: Option<(String, String, String, ChatEngine)>, // (project_id, chat_id, title, engine)
     composer: Entity<TextareaState>,
     scroll_handle: ScrollHandle,
     auto_scroll: bool,
@@ -295,7 +303,7 @@ impl ChatWindow {
                 InputEvent::PressEnter { .. } => {
                     let (active, archived) = this.filtered_sessions(cx);
                     if let Some((first, _)) = active.into_iter().chain(archived).next() {
-                        this.open_session(first.project_id, first.id, window, cx);
+                        this.open_session(first.project_id, first.id, first.engine, window, cx);
                     }
                 }
                 _ => {}
@@ -431,15 +439,24 @@ impl ChatWindow {
         })
         .detach();
 
+        let provider_selected_model: HashMap<SubscriptionProvider, String> =
+            SubscriptionProvider::ALL
+                .iter()
+                .filter_map(|&p| backend.app.subscription_model(p).map(|m| (p, m)))
+                .collect();
+
         let mut this = Self {
             backend,
             focus_handle,
             session_focus_handles: HashMap::new(),
             engine,
-            antigravity_installed: false,
-            antigravity_models: Vec::new(),
-            antigravity_model: None,
-            antigravity_auth_needed: false,
+            provider_probes: SubscriptionProvider::ALL
+                .iter()
+                .map(|&p| (p, ProviderProbe::unknown(p)))
+                .collect(),
+            provider_models: HashMap::new(),
+            provider_selected_model,
+            provider_auth_needed: HashMap::new(),
             selected_project: selected_project.clone(),
             filter_project: None,
             show_projects_popout: false,
@@ -482,6 +499,9 @@ impl ChatWindow {
             starting_note: None,
             sessions_error: None,
             pending_send: None,
+            pending_harness_switch: None,
+            mid_thread_model_warning: None,
+            pending_handoff: None,
             pending_images: Vec::new(),
             inspected_image: None,
             attach_notice: None,
@@ -570,7 +590,7 @@ impl ChatWindow {
         this.refresh_skills();
         this.refresh_post_edit_check();
         this.refresh_project_memory();
-        this.probe_antigravity(cx);
+        this.probe_subscription_providers(cx);
         if selected_project.is_some() {
             this.refresh_workspace_files(cx);
             this.refresh_sessions(cx);
@@ -579,18 +599,74 @@ impl ChatWindow {
         this
     }
 
-    fn probe_antigravity(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn probe_subscription_providers(&mut self, cx: &mut Context<Self>) {
+        let app = self.backend.app.clone();
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.backend.tokio.spawn(async move {
-            let installed = tokio::task::spawn_blocking(antigravity::installed)
-                .await
-                .unwrap_or(false);
-            let _ = tx.send(installed);
+            let results = tokio::task::spawn_blocking(move || {
+                SubscriptionProvider::ALL
+                    .iter()
+                    .map(|&p| {
+                        let probe = providers::probe(p);
+                        let cli_models: Vec<AcpModelOption> = if probe.is_signed_in() {
+                            providers::probe_cli_models(p)
+                                .into_iter()
+                                .map(|m| AcpModelOption {
+                                    id: m.id,
+                                    name: m.name,
+                                    description: m.description,
+                                })
+                                .collect()
+                        } else {
+                            Vec::new()
+                        };
+                        (p, probe, cli_models)
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .await
+            .unwrap_or_default();
+            if results
+                .iter()
+                .any(|(p, probe, _)| *p == SubscriptionProvider::Antigravity && probe.can_launch())
+            {
+                app.seed_default_subscription_providers(&[SubscriptionProvider::Antigravity]);
+            }
+            let _ = tx.send(results);
         });
         cx.spawn(async move |this, cx| {
-            if let Ok(installed) = rx.await {
+            if let Ok(results) = rx.await {
                 let _ = this.update(cx, |this, cx| {
-                    this.antigravity_installed = installed;
+                    for (provider, probe, cli_models) in results {
+                        let auth_needed = probe.auth == ProviderAuthState::SignedOut;
+                        this.provider_probes.insert(provider, probe);
+                        if auth_needed {
+                            this.provider_auth_needed.insert(provider, true);
+                        } else if !cli_models.is_empty() {
+                            this.provider_auth_needed.insert(provider, false);
+                        }
+                        if !cli_models.is_empty()
+                            && this
+                                .provider_models
+                                .get(&provider)
+                                .is_none_or(Vec::is_empty)
+                        {
+                            this.provider_models.insert(provider, cli_models);
+                        }
+                    }
+                    // Refresh unified sidebar now that we know which enabled subscription
+                    // providers are installed and signed in.
+                    if this.selected_project.is_some()
+                        || !this
+                            .backend
+                            .app
+                            .settings
+                            .lock_or_recover()
+                            .projects
+                            .is_empty()
+                    {
+                        this.refresh_sessions(cx);
+                    }
                     cx.notify();
                 });
             }
@@ -598,12 +674,19 @@ impl ChatWindow {
         .detach();
     }
 
-    pub(super) fn launch_antigravity_login(&mut self, cx: &mut Context<Self>) {
-        self.backend.app.engines.stop_backend(AcpBackend::Antigravity);
+    pub(super) fn launch_provider_login(
+        &mut self,
+        provider: SubscriptionProvider,
+        cx: &mut Context<Self>,
+    ) {
+        self.backend
+            .app
+            .engines
+            .stop_backend(AcpBackend::from_subscription_provider(provider));
         let paths = self.backend.app.paths.clone();
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.backend.tokio.spawn(async move {
-            let res = tokio::task::spawn_blocking(move || antigravity::launch_login(&paths))
+            let res = tokio::task::spawn_blocking(move || providers::launch_login(provider, &paths))
                 .await
                 .unwrap_or_else(|e| Err(anyhow::anyhow!("login task failed: {e}")))
                 .map_err(|e| format!("{e:#}"));
@@ -613,7 +696,7 @@ impl ChatWindow {
             if let Ok(Err(err)) = rx.await {
                 let _ = this.update(cx, |this, cx| {
                     this.blocks.push(ChatBlock::StatusNote {
-                        text: format!("Could not launch Antigravity login: {err}"),
+                        text: format!("Could not launch {} login: {err}", provider.label()),
                         is_error: true,
                     });
                     cx.notify();
@@ -623,37 +706,66 @@ impl ChatWindow {
         .detach();
     }
 
-    pub(super) fn probe_antigravity_auth(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn probe_provider_auth(
+        &mut self,
+        provider: SubscriptionProvider,
+        cx: &mut Context<Self>,
+    ) {
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.backend.tokio.spawn(async move {
-            let auth = tokio::task::spawn_blocking(antigravity::probe_auth)
-                .await
-                .unwrap_or(antigravity::AuthState::Unknown);
-            let _ = tx.send(auth);
+            let (probe, cli_models) = tokio::task::spawn_blocking(move || {
+                let probe = providers::probe(provider);
+                let models = if probe.is_signed_in() {
+                    providers::probe_cli_models(provider)
+                        .into_iter()
+                        .map(|m| AcpModelOption {
+                            id: m.id,
+                            name: m.name,
+                            description: m.description,
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                (probe, models)
+            })
+            .await
+            .unwrap_or_else(|_| (ProviderProbe::unknown(provider), Vec::new()));
+            let _ = tx.send((probe, cli_models));
         });
         cx.spawn(async move |this, cx| {
-            if let Ok(auth) = rx.await {
+            if let Ok((probe, cli_models)) = rx.await {
                 let _ = this.update(cx, |this, cx| {
-                    if this.engine != ChatEngine::Antigravity {
-                        return;
+                    let auth = probe.auth;
+                    this.provider_probes.insert(provider, probe);
+                    if !cli_models.is_empty()
+                        && this
+                            .provider_models
+                            .get(&provider)
+                            .is_none_or(Vec::is_empty)
+                    {
+                        this.provider_models.insert(provider, cli_models);
                     }
                     match auth {
-                        antigravity::AuthState::SignedIn => {
-                            this.antigravity_auth_needed = false;
-                            if this
-                                .sessions_error
-                                .as_deref()
-                                .is_some_and(superviser_backend::acp::is_auth_required_error)
+                        ProviderAuthState::SignedIn => {
+                            this.provider_auth_needed.insert(provider, false);
+                            if this.engine == ChatEngine::Subscription(provider)
+                                && this
+                                    .sessions_error
+                                    .as_deref()
+                                    .is_some_and(superviser_backend::acp::is_auth_required_error)
                             {
                                 this.sessions_error = None;
                             }
                             cx.notify();
                         }
-                        antigravity::AuthState::SignedOut => {
-                            this.antigravity_auth_needed = true;
+                        ProviderAuthState::SignedOut => {
+                            this.provider_auth_needed.insert(provider, true);
                             cx.notify();
                         }
-                        antigravity::AuthState::NotInstalled | antigravity::AuthState::Unknown => {}
+                        ProviderAuthState::NotInstalled
+                        | ProviderAuthState::AdapterMissing
+                        | ProviderAuthState::Unknown => {}
                     }
                 });
             }
@@ -661,15 +773,33 @@ impl ChatWindow {
         .detach();
     }
 
-    pub fn use_antigravity(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.switch_engine(ChatEngine::Antigravity, window, cx);
+    pub fn use_subscription(
+        &mut self,
+        provider: SubscriptionProvider,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.backend.app.is_subscription_provider_enabled(provider) {
+            let _ = self
+                .backend
+                .app
+                .set_subscription_provider_enabled(provider, true);
+        }
+        self.switch_engine(ChatEngine::Subscription(provider), window, cx);
     }
 
-    pub(super) fn retry_antigravity_connection(&mut self, cx: &mut Context<Self>) {
-        self.antigravity_auth_needed = false;
+    pub(super) fn retry_provider_connection(
+        &mut self,
+        provider: SubscriptionProvider,
+        cx: &mut Context<Self>,
+    ) {
+        self.provider_auth_needed.insert(provider, false);
         self.sessions_error = None;
-        self.backend.app.engines.stop_backend(AcpBackend::Antigravity);
-        self.probe_antigravity_auth(cx);
+        self.backend
+            .app
+            .engines
+            .stop_backend(AcpBackend::from_subscription_provider(provider));
+        self.probe_provider_auth(provider, cx);
         self.refresh_sessions(cx);
         cx.notify();
     }
@@ -682,14 +812,14 @@ impl ChatWindow {
         let p = palette(is_dark);
         let loaded = self.backend.app.models();
         let context_bd = self.context_breakdown();
-        let is_antigravity = self.engine == ChatEngine::Antigravity;
-        let selected_is_running = !is_antigravity
+        let is_subscription = self.engine.is_subscription();
+        let selected_is_running = !is_subscription
             && self.selected_model.as_deref().is_some_and(|id| {
                 loaded
                     .iter()
                     .any(|m| m.id == id && matches!(m.state, LoadState::Running { .. }))
             });
-        let selected_spec_badge = if is_antigravity {
+        let selected_spec_badge = if is_subscription {
             None
         } else {
             self.selected_model.as_deref().and_then(|id| {
@@ -802,7 +932,7 @@ impl Render for ChatWindow {
         });
         let has_loading_models = !loading_models.is_empty();
         let has_model =
-            self.engine == ChatEngine::Antigravity || self.selected_model.is_some();
+            self.engine.is_subscription() || self.selected_model.is_some();
         let composer_has_content = !self.composer.read(cx).value().trim().is_empty()
             || !self.pending_images.is_empty();
         let can_send = !self.busy
@@ -1242,7 +1372,7 @@ impl Render for ChatWindow {
                     )
                     .when_some(
                         self.confirm_delete_chat.clone(),
-                        |col, (cpid, cid, ctitle)| {
+                        |col, (cpid, cid, ctitle, cengine)| {
                             col.child(
                                 v_flex()
                                     .flex_shrink_0()
@@ -1268,6 +1398,7 @@ impl Render for ChatWindow {
                                                             this.delete_chat(
                                                                 cpid.clone(),
                                                                 cid.clone(),
+                                                                cengine,
                                                                 window,
                                                                 cx,
                                                             );
@@ -1324,7 +1455,7 @@ impl Render for ChatWindow {
                                         col.when_some(
                                             active_proj_badge.clone(),
                                             |col, (mono, pname, iso, bg, fg)| {
-                                                let draft_model = if self.engine == ChatEngine::Antigravity {
+                                                let draft_model = if self.engine.is_subscription() {
                                                     self.selected_model_name()
                                                 } else {
                                                     self.selected_model
@@ -1640,11 +1771,11 @@ impl Render for ChatWindow {
                                                     })),
                                             )
                                         })
-                                        .when(self.engine == ChatEngine::Antigravity, |row| {
+                                        .when_some(self.engine.subscription(), |row, provider| {
                                             row.child(
                                                 Tag::secondary()
                                                     .small()
-                                                    .child("Supervised · agy --sandbox"),
+                                                    .child(provider.supervision_badge()),
                                             )
                                         })
                                         .when_some(
@@ -1667,10 +1798,12 @@ impl Render for ChatWindow {
                                 ),
                         )
                     })
-                    // Antigravity Google subscription sign-in prompt when unauthenticated
-                    .when(
-                        self.engine == ChatEngine::Antigravity && self.antigravity_auth_needed,
-                        |col| {
+                    // External subscription harness sign-in prompt when unauthenticated
+                    .when_some(
+                        self.engine.subscription().filter(|p| {
+                            self.provider_auth_needed.get(p).copied().unwrap_or(false)
+                        }),
+                        |col, provider| {
                             col.child(
                                 h_flex()
                                     .flex_shrink_0()
@@ -1691,13 +1824,20 @@ impl Render for ChatWindow {
                                                 div()
                                                     .text_xs()
                                                     .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                                    .child("Sign in to Antigravity to use your Google subscription"),
+                                                    .child(format!(
+                                                        "Sign in to {} to use your {}",
+                                                        provider.label(),
+                                                        provider.account_label()
+                                                    )),
                                             )
                                             .child(
                                                 div()
                                                     .text_xs()
                                                     .text_color(p.muted)
-                                                    .child("Runs `agy acp --login` in Terminal. After signing in, click Retry."),
+                                                    .child(format!(
+                                                        "Runs `{}` in Terminal. After signing in, click Retry.",
+                                                        provider.login_command_display()
+                                                    )),
                                             ),
                                     )
                                     .child(
@@ -1705,20 +1845,20 @@ impl Render for ChatWindow {
                                             .gap_1p5()
                                             .items_center()
                                             .child(
-                                                Button::new("agy-login-btn")
+                                                Button::new("sub-login-btn")
                                                     .primary()
                                                     .xsmall()
-                                                    .label("Log in to Antigravity…")
-                                                    .on_click(cx.listener(|this, _, _, cx| {
-                                                        this.launch_antigravity_login(cx);
+                                                    .label(format!("Log in to {}…", provider.label()))
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.launch_provider_login(provider, cx);
                                                     })),
                                             )
                                             .child(
-                                                Button::new("agy-retry-btn")
+                                                Button::new("sub-retry-btn")
                                                     .xsmall()
                                                     .label("Retry")
-                                                    .on_click(cx.listener(|this, _, _, cx| {
-                                                        this.retry_antigravity_connection(cx);
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.retry_provider_connection(provider, cx);
                                                     })),
                                             ),
                                     ),
@@ -2033,6 +2173,139 @@ impl Render for ChatWindow {
                                         .small()
                                         .label("Models…")
                                         .on_click(|_, _, cx| open_settings(Some(SettingsTab::Models), cx)),
+                                ),
+                        )
+                    })
+                    // Harness switch confirmation card (shown when switching harness inside an active thread)
+                    .when_some(self.pending_harness_switch.clone(), |col, pending| {
+                        let from_lbl = pending.from.short_label();
+                        let to_lbl = pending.to.short_label();
+                        let boundary_changed =
+                            pending.from.is_subscription() != pending.to.is_subscription();
+                        col.child(
+                            v_flex()
+                                .flex_shrink_0()
+                                .px_4()
+                                .py_2p5()
+                                .gap_2()
+                                .bg(p.warn.opacity(0.14))
+                                .border_t_1()
+                                .border_b_1()
+                                .border_color(p.warn)
+                                .child(
+                                    v_flex()
+                                        .gap_1()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                .text_color(p.text)
+                                                .child(format!(
+                                                    "Switch this thread from {from_lbl} to {to_lbl}? ({} message{})",
+                                                    pending.turn_count,
+                                                    if pending.turn_count == 1 { "" } else { "s" }
+                                                )),
+                                        )
+                                        .child(
+                                            div().text_xs().text_color(p.muted).child(format!(
+                                                "• Starts a new {to_lbl} session seeded with a text handoff of this conversation (your original {from_lbl} thread stays saved in the sidebar)."
+                                            )),
+                                        )
+                                        .child(
+                                            div().text_xs().text_color(p.muted).child(
+                                                "• Prompt/KV cache resets completely; internal thinking traces, raw tool outputs, checkpoints, and earlier images are not transferred verbatim.",
+                                            ),
+                                        )
+                                        .when(boundary_changed, |box_| {
+                                            box_.child(
+                                                div().text_xs().text_color(p.muted).child(format!(
+                                                    "• Security boundary changes: {} → {}.",
+                                                    pending.from.security_summary(),
+                                                    pending.to.security_summary()
+                                                )),
+                                            )
+                                        }),
+                                )
+                                .child(
+                                    h_flex()
+                                        .flex_wrap()
+                                        .gap_1p5()
+                                        .items_center()
+                                        .child(
+                                            Button::new("confirm-switch-continue")
+                                                .primary()
+                                                .small()
+                                                .label(format!("Continue with {to_lbl}"))
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.confirm_harness_switch_continue(window, cx);
+                                                })),
+                                        )
+                                        .child(
+                                            Button::new("confirm-switch-fresh")
+                                                .small()
+                                                .label(format!("New {to_lbl} chat"))
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.confirm_harness_switch_fresh(window, cx);
+                                                })),
+                                        )
+                                        .child(
+                                            Button::new("cancel-switch-harness")
+                                                .ghost()
+                                                .small()
+                                                .label("Cancel")
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.pending_harness_switch = None;
+                                                    cx.notify();
+                                                })),
+                                        ),
+                                ),
+                        )
+                    })
+                    // Non-blocking warning when the user switches models mid-thread within the same harness
+                    .when_some(self.mid_thread_model_warning.clone(), |col, warn| {
+                        col.child(
+                            h_flex()
+                                .flex_shrink_0()
+                                .px_4()
+                                .py_2()
+                                .gap_2()
+                                .items_center()
+                                .justify_between()
+                                .bg(p.warn.opacity(0.12))
+                                .border_t_1()
+                                .border_b_1()
+                                .border_color(p.warn.opacity(0.7))
+                                .child(
+                                    div().flex_1().min_w_0().text_xs().text_color(p.text).child(
+                                        format!(
+                                            "Model changed mid-thread ({} → {}): prompt/KV cache will reset on the next turn (slower first reply / extra input tokens) and context limits or tool behavior may differ.",
+                                            warn.from_name, warn.to_name
+                                        ),
+                                    ),
+                                )
+                                .child(
+                                    h_flex()
+                                        .flex_shrink_0()
+                                        .gap_1()
+                                        .items_center()
+                                        .child(
+                                            Button::new("revert-mid-thread-model")
+                                                .xsmall()
+                                                .label("Revert")
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.revert_mid_thread_model_change(cx);
+                                                })),
+                                        )
+                                        .child(
+                                            Button::new("dismiss-mid-thread-model")
+                                                .ghost()
+                                                .xsmall()
+                                                .label("Dismiss")
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.mid_thread_model_warning = None;
+                                                    cx.notify();
+                                                })),
+                                        ),
                                 ),
                         )
                     })

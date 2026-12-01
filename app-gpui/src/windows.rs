@@ -9,6 +9,7 @@ use gpui_kit::{
     WindowBounds, WindowId, WindowOptions, point, px, size,
 };
 use superviser_backend::AppMode;
+use superviser_core::providers::SubscriptionProvider;
 
 use crate::backend::Backend;
 use crate::main_window::MainWindow;
@@ -455,15 +456,89 @@ pub fn close_settings_overlay(cx: &mut App) {
     });
 }
 
-pub fn open_chat_antigravity(cx: &mut App) {
+pub fn open_chat_subscription(provider: SubscriptionProvider, cx: &mut App) {
+    cx.defer(move |cx| {
+        let backend = cx.global::<AppGlobals>().backend.clone();
+        if backend.app.mode() != AppMode::Chat {
+            if let Err(e) = backend.app.set_mode(AppMode::Chat) {
+                tracing::warn!("switching to chat mode: {e:#}");
+            }
+            crate::apply_app_menus(AppMode::Chat, cx);
+            cx.global::<AppGlobals>().refresh_tray();
+        }
+        activate_regular(cx);
+        if let Some((handle, entity)) = cx.global::<AppGlobals>().main_window.clone() {
+            let ok = handle.update(cx, |_, window, cx| {
+                entity.update(cx, |view, cx| {
+                    view.on_mode_changed(AppMode::Chat, None, window, cx);
+                    view.open_chat_subscription(provider, window, cx);
+                });
+                window.activate_window();
+            });
+            if ok.is_ok() {
+                return;
+            }
+        }
+        if let Some((handle, entity)) = spawn_main_window(None, false, SettingsTab::Models, cx) {
+            let _ = handle.update(cx, |_, window, cx| {
+                entity.update(cx, |view, cx| {
+                    view.open_chat_subscription(provider, window, cx);
+                });
+            });
+        }
+    });
+}
+
+pub fn open_settings_subscriptions(cx: &mut App) {
     cx.defer(move |cx| {
         activate_regular(cx);
         if let Some((handle, entity)) = cx.global::<AppGlobals>().main_window.clone() {
-            let _ = handle.update(cx, |_, window, cx| {
-                entity.update(cx, |view, cx| view.open_chat_antigravity(window, cx));
+            let ok = handle.update(cx, |_, window, cx| {
+                entity.update(cx, |view, cx| {
+                    view.open_settings_subscriptions(window, cx);
+                });
                 window.activate_window();
             });
+            if ok.is_ok() {
+                return;
+            }
         }
+        let mode = cx.global::<AppGlobals>().backend.app.mode();
+        if let Some((handle, entity)) =
+            spawn_main_window(None, mode == AppMode::Chat, SettingsTab::Models, cx)
+        {
+            let _ = handle.update(cx, |_, window, cx| {
+                entity.update(cx, |view, cx| {
+                    view.open_settings_subscriptions(window, cx);
+                });
+            });
+        }
+    });
+}
+
+pub fn open_server_connect(cx: &mut App) {
+    cx.defer(move |cx| {
+        let backend = cx.global::<AppGlobals>().backend.clone();
+        if backend.app.mode() != AppMode::Server {
+            if let Err(e) = backend.app.set_mode(AppMode::Server) {
+                tracing::warn!("switching to server mode: {e:#}");
+            }
+            crate::apply_app_menus(AppMode::Server, cx);
+            cx.global::<AppGlobals>().refresh_tray();
+        }
+        activate_regular(cx);
+        if let Some((handle, entity)) = cx.global::<AppGlobals>().main_window.clone() {
+            let ok = handle.update(cx, |_, window, cx| {
+                entity.update(cx, |view, cx| {
+                    view.on_mode_changed(AppMode::Server, Some(SettingsTab::Connect), window, cx);
+                });
+                window.activate_window();
+            });
+            if ok.is_ok() {
+                return;
+            }
+        }
+        spawn_main_window(None, false, SettingsTab::Connect, cx);
     });
 }
 

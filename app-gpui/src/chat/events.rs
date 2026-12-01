@@ -30,6 +30,16 @@ impl ChatWindow {
                 self.refresh_sessions(cx);
                 cx.notify();
             }
+            AppEvent::Providers => {
+                if let Some(active_sub) = self.engine.subscription()
+                    && !self.backend.app.is_subscription_provider_enabled(active_sub)
+                {
+                    self.switch_engine(ChatEngine::Builtin, window, cx);
+                } else {
+                    self.refresh_sessions(cx);
+                    cx.notify();
+                }
+            }
             AppEvent::Acp(ev) => self.handle_acp_event(ev, window, cx),
             AppEvent::Chat(ev) => self.handle_chat_event(ev, window, cx),
             AppEvent::Subagent(rec) => self.handle_subagent_event(*rec, cx),
@@ -65,7 +75,8 @@ impl ChatWindow {
                         self.working_phase = phase;
                     }
                 }
-                if self.selected_project.as_deref() != Some(project.as_str())
+                if self.engine.acp_backend().is_none()
+                    || self.selected_project.as_deref() != Some(project.as_str())
                     || self.active_session.as_deref() != Some(session.as_str())
                 {
                     return;
@@ -128,20 +139,21 @@ impl ChatWindow {
                 cx.notify();
             }
             AcpEvent::ModelsUpdated {
+                backend,
                 models,
                 current,
                 ..
             } => {
-                if self.engine == ChatEngine::Antigravity {
-                    self.antigravity_auth_needed = false;
-                }
-                if !models.is_empty() {
-                    self.antigravity_models = models;
-                }
-                if self.antigravity_model.is_none()
-                    && let Some(cur) = current
-                {
-                    self.antigravity_model = Some(cur);
+                if let Some(provider) = backend.subscription_provider() {
+                    self.provider_auth_needed.insert(provider, false);
+                    if !models.is_empty() {
+                        self.provider_models.insert(provider, models);
+                    }
+                    if !self.provider_selected_model.contains_key(&provider)
+                        && let Some(cur) = current
+                    {
+                        self.provider_selected_model.insert(provider, cur);
+                    }
                 }
                 cx.notify();
             }
@@ -168,13 +180,13 @@ impl ChatWindow {
                 stop_reason,
                 error,
             } => {
-                if self.engine == ChatEngine::Antigravity {
+                if let Some(provider) = self.engine.subscription() {
                     if let Some(ref err) = error {
                         if superviser_backend::acp::is_auth_required_error(err) {
-                            self.antigravity_auth_needed = true;
+                            self.provider_auth_needed.insert(provider, true);
                         }
                     } else if !busy {
-                        self.antigravity_auth_needed = false;
+                        self.provider_auth_needed.insert(provider, false);
                     }
                 }
                 if busy {
@@ -243,7 +255,9 @@ impl ChatWindow {
                         self.working_phase = WorkingPhase::ReadingPrompt;
                     }
                 }
-                if self.active_session.as_deref() != Some(chat.as_str()) {
+                if self.engine != ChatEngine::Builtin
+                    || self.active_session.as_deref() != Some(chat.as_str())
+                {
                     cx.notify();
                     return;
                 }
@@ -283,7 +297,9 @@ impl ChatWindow {
                         self.working_phase = WorkingPhase::Thinking;
                     }
                 }
-                if self.active_session.as_deref() != Some(chat.as_str()) {
+                if self.engine != ChatEngine::Builtin
+                    || self.active_session.as_deref() != Some(chat.as_str())
+                {
                     return;
                 }
                 if !reasoning.is_empty() {
@@ -314,7 +330,9 @@ impl ChatWindow {
                     call.clone(),
                     builtin_pending_approval(call, &name, &arguments),
                 );
-                if self.active_session.as_deref() != Some(chat.as_str()) {
+                if self.engine != ChatEngine::Builtin
+                    || self.active_session.as_deref() != Some(chat.as_str())
+                {
                     cx.notify();
                     return;
                 }

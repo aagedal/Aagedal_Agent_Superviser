@@ -211,10 +211,27 @@ impl MainWindow {
         cx.notify();
     }
 
-    pub fn open_chat_antigravity(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn open_chat_subscription(
+        &mut self,
+        provider: superviser_core::providers::SubscriptionProvider,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.settings_overlay_open = false;
         self.chat.update(cx, |view, cx| {
-            view.use_antigravity(window, cx);
+            view.use_subscription(provider, window, cx);
+        });
+        cx.notify();
+    }
+
+    pub fn open_settings_subscriptions(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let mode = self.backend.app.mode();
+        if mode == AppMode::Chat {
+            self.settings_overlay_open = true;
+        }
+        self.settings.update(cx, |view, cx| {
+            view.open_subscriptions_tab(cx);
+            view.focus(window, cx);
         });
         cx.notify();
     }
@@ -233,7 +250,7 @@ impl MainWindow {
             if let Some(t) = tab {
                 view.set_tab(t, cx);
             }
-            view.refresh_antigravity_auth(cx);
+            view.refresh_subscription_providers(cx);
             view.focus(window, cx);
         });
         cx.notify();
@@ -250,7 +267,7 @@ impl MainWindow {
         } else {
             self.settings_overlay_open = true;
             self.settings.update(cx, |view, cx| {
-                view.refresh_antigravity_auth(cx);
+                view.refresh_subscription_providers(cx);
                 view.focus(window, cx);
             });
             cx.notify();

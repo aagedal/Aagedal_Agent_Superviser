@@ -5,18 +5,59 @@ use super::*;
 /// Share of context window from which we suggest archiving and starting a new chat.
 pub(super) const LONG_CHAT_RATIO: f64 = 0.6;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum ChatEngine {
     OpenCode,
-    Antigravity,
+    Subscription(SubscriptionProvider),
     Builtin,
 }
 
 impl ChatEngine {
+    pub(super) fn subscription(self) -> Option<SubscriptionProvider> {
+        match self {
+            Self::Subscription(p) => Some(p),
+            Self::OpenCode | Self::Builtin => None,
+        }
+    }
+
+    pub(super) fn is_subscription(self) -> bool {
+        self.subscription().is_some()
+    }
+
+    pub(super) fn short_label(self) -> &'static str {
+        match self {
+            Self::Builtin => "Local",
+            Self::OpenCode => "OpenCode",
+            Self::Subscription(p) => p.label(),
+        }
+    }
+
+    pub(super) fn security_summary(self) -> &'static str {
+        match self {
+            Self::Builtin | Self::OpenCode => "Local kernel sandbox (models run on this Mac)",
+            Self::Subscription(p) => match p {
+                SubscriptionProvider::Antigravity => {
+                    "Cloud subscription (Antigravity sandbox + Superviser tool guard)"
+                }
+                SubscriptionProvider::Claude => {
+                    "Cloud subscription (Claude ACP + Superviser tool guard)"
+                }
+                SubscriptionProvider::Codex => {
+                    "Cloud subscription (Codex workspace sandbox + Superviser tool guard)"
+                }
+                SubscriptionProvider::OpenCodeGo => {
+                    "Cloud subscription (OpenCode Go + Superviser tool guard)"
+                }
+            },
+        }
+    }
+
     pub(super) fn acp_backend(self) -> Option<superviser_backend::AcpBackend> {
         match self {
             Self::OpenCode => Some(superviser_backend::AcpBackend::OpenCode),
-            Self::Antigravity => Some(superviser_backend::AcpBackend::Antigravity),
+            Self::Subscription(p) => {
+                Some(superviser_backend::AcpBackend::from_subscription_provider(p))
+            }
             Self::Builtin => None,
         }
     }
@@ -242,6 +283,7 @@ impl IntoElement for ModelThinkingTrigger {
 #[derive(Clone)]
 pub(super) struct SessionMeta {
     pub(super) id: String,
+    pub(super) engine: ChatEngine,
     pub(super) project_id: String,
     pub(super) project_name: String,
     pub(super) isolation: Isolation,
@@ -376,6 +418,23 @@ pub(super) struct PendingSend {
     pub(super) model_name: String,
     pub(super) unload_ids: Vec<String>,
     pub(super) unload_names: Vec<String>,
+}
+
+/// Confirmation state shown when the user switches harness inside an existing thread.
+#[derive(Clone)]
+pub(super) struct PendingHarnessSwitch {
+    pub(super) from: ChatEngine,
+    pub(super) to: ChatEngine,
+    pub(super) turn_count: usize,
+}
+
+/// Non-blocking warning shown when the user switches models inside an active thread.
+#[derive(Clone)]
+pub(super) struct MidThreadModelWarning {
+    pub(super) engine: ChatEngine,
+    pub(super) from_id: Option<String>,
+    pub(super) from_name: String,
+    pub(super) to_name: String,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

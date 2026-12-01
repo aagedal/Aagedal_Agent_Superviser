@@ -33,10 +33,29 @@ impl ChatWindow {
         &mut self,
         project_id: String,
         session_id: String,
+        session_engine: ChatEngine,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.done_sessions.remove(&session_id);
+        let engine_changed = self.engine != session_engine;
+        if engine_changed {
+            self.engine = session_engine;
+            self.sessions_error = None;
+        }
+        if let Some(provider) = session_engine.subscription() {
+            if let Some(saved_model) = self
+                .backend
+                .app
+                .chat_model(&project_id, &session_id)
+                .filter(|m| !m.is_empty())
+            {
+                self.provider_selected_model.insert(provider, saved_model);
+            }
+            if engine_changed {
+                self.probe_provider_auth(provider, cx);
+            }
+        }
         if self.selected_project.as_deref() != Some(project_id.as_str()) {
             self.selected_project = Some(project_id);
             self.post_edit_check_override = None;
@@ -67,10 +86,11 @@ impl ChatWindow {
         self.list_gen += 1;
         let mine = self.list_gen;
         let active_project = self.selected_project.clone();
-        if active_project
-            .as_deref()
-            .and_then(|pid| projects.iter().find(|p| p.id == pid))
-            .is_some_and(|p| p.isolation == Isolation::LinuxVm)
+        if self.engine == ChatEngine::OpenCode
+            && active_project
+                .as_deref()
+                .and_then(|pid| projects.iter().find(|p| p.id == pid))
+                .is_some_and(|p| p.isolation == Isolation::LinuxVm)
             && self.sessions.is_empty()
         {
             self.starting_note = Some("Starting the Linux VM…".into());
@@ -78,7 +98,38 @@ impl ChatWindow {
         }
 
         let app = self.backend.app.clone();
-        let engine = self.engine;
+        let active_engine = self.engine;
+
+        // Always load local Builtin threads + every enabled/active subscription harness so
+        // switching harness never hides threads from the sidebar.
+        let mut sub_providers: Vec<SubscriptionProvider> = app.enabled_subscription_providers();
+        if let Some(active_sub) = active_engine.subscription()
+            && !sub_providers.contains(&active_sub)
+        {
+            sub_providers.push(active_sub);
+        }
+        // Skip spawning ACP processes for non-active providers known to be uninstalled or signed out.
+        let sub_providers_to_query: Vec<SubscriptionProvider> = sub_providers
+            .into_iter()
+            .filter(|&p| {
+                if active_engine.subscription() == Some(p) {
+                    return true;
+                }
+                if app
+                    .engines
+                    .any_running_for(AcpBackend::from_subscription_provider(p))
+                {
+                    return true;
+                }
+                match self.provider_probes.get(&p) {
+                    Some(probe) => {
+                        probe.can_launch() && probe.auth != ProviderAuthState::SignedOut
+                    }
+                    None => false,
+                }
+            })
+            .collect();
+
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.backend.tokio.spawn(async move {
             let mut archived: HashSet<(String, String)> = HashSet::new();
@@ -93,104 +144,186 @@ impl ChatWindow {
                 .map(|m| (m.id, m.model.name))
                 .collect();
             let mut sessions: Vec<SessionMeta> = Vec::new();
-            let mut first_error: Option<String> = None;
+            let mut active_engine_error: Option<String> = None;
+            let mut provider_auth_errors: HashMap<SubscriptionProvider, bool> = HashMap::new();
 
-            match engine {
-                ChatEngine::OpenCode | ChatEngine::Antigravity => {
-                    let backend = engine.acp_backend().unwrap_or(AcpBackend::OpenCode);
-                    let per_proj = app
-                        .engines
-                        .sessions_for_projects_with(&app, backend, &projects, active_project.as_deref())
-                        .await;
-                    for (pid, res) in per_proj {
-                        let Some(proj) = projects.iter().find(|p| p.id == pid) else {
-                            continue;
-                        };
-                        match res {
-                            Ok(raw) => {
-                                for s in raw.as_array().into_iter().flatten() {
-                                    let Some(id) = s["sessionId"].as_str().map(str::to_string)
-                                    else {
-                                        continue;
-                                    };
-                                    let raw_title = s["title"].as_str().unwrap_or("");
-                                    let title = if raw_title.starts_with("New session - ")
-                                        || raw_title.is_empty()
-                                    {
-                                        "New chat".to_string()
-                                    } else {
-                                        raw_title.to_string()
-                                    };
-                                    let updated_at = parse_session_timestamp(s);
-                                    let model_name = if engine == ChatEngine::Antigravity {
-                                        app.chat_model(&pid, &id)
-                                            .filter(|m| !m.is_empty())
-                                            .or_else(|| Some("Antigravity".into()))
-                                    } else {
-                                        app.chat_model(&pid, &id)
-                                            .and_then(|mid| installed_names.get(&mid).cloned())
-                                    };
-                                    sessions.push(SessionMeta {
-                                        id,
-                                        project_id: pid.clone(),
-                                        project_name: proj.name.clone(),
-                                        isolation: proj.isolation,
-                                        title,
-                                        updated_at,
-                                        model_name,
-                                        parent_id: None,
-                                        forked_at: None,
-                                        message_count: 0,
-                                    });
-                                }
-                            }
-                            Err(e) => {
-                                if active_project.as_deref() == Some(pid.as_str())
-                                    || first_error.is_none()
+            // 1. Always collect Local (Builtin Entropy) threads from disk (instant).
+            for proj in &projects {
+                for c in Chat::list_in(&app.paths.data, &proj.id) {
+                    let model_name = app
+                        .chat_model(&proj.id, &c.id)
+                        .and_then(|mid| installed_names.get(&mid).cloned());
+                    sessions.push(SessionMeta {
+                        id: c.id,
+                        engine: ChatEngine::Builtin,
+                        project_id: proj.id.clone(),
+                        project_name: proj.name.clone(),
+                        isolation: proj.isolation,
+                        title: c.title,
+                        updated_at: (c.updated > 0).then_some(c.updated),
+                        model_name,
+                        parent_id: c.parent_id,
+                        forked_at: c.forked_at,
+                        message_count: c.message_count,
+                    });
+                }
+            }
+
+            // 2. If legacy OpenCode local ACP is active, also include its sessions.
+            if active_engine == ChatEngine::OpenCode {
+                let per_proj = app
+                    .engines
+                    .sessions_for_projects_with(
+                        &app,
+                        AcpBackend::OpenCode,
+                        &projects,
+                        active_project.as_deref(),
+                    )
+                    .await;
+                for (pid, res) in per_proj {
+                    let Some(proj) = projects.iter().find(|p| p.id == pid) else {
+                        continue;
+                    };
+                    match res {
+                        Ok(raw) => {
+                            for s in raw.as_array().into_iter().flatten() {
+                                let Some(id) = s["sessionId"].as_str().map(str::to_string) else {
+                                    continue;
+                                };
+                                let raw_title = s["title"].as_str().unwrap_or("");
+                                let title = if raw_title.starts_with("New session - ")
+                                    || raw_title.is_empty()
                                 {
-                                    first_error = Some(e);
-                                }
+                                    "New chat".to_string()
+                                } else {
+                                    raw_title.to_string()
+                                };
+                                let updated_at = parse_session_timestamp(s);
+                                let model_name = app
+                                    .chat_model(&pid, &id)
+                                    .and_then(|mid| installed_names.get(&mid).cloned());
+                                sessions.push(SessionMeta {
+                                    id,
+                                    engine: ChatEngine::OpenCode,
+                                    project_id: pid.clone(),
+                                    project_name: proj.name.clone(),
+                                    isolation: proj.isolation,
+                                    title,
+                                    updated_at,
+                                    model_name,
+                                    parent_id: None,
+                                    forked_at: None,
+                                    message_count: 0,
+                                });
                             }
                         }
-                    }
-                }
-                ChatEngine::Builtin => {
-                    for proj in &projects {
-                        for c in Chat::list_in(&app.paths.data, &proj.id) {
-                            let model_name = app
-                                .chat_model(&proj.id, &c.id)
-                                .and_then(|mid| installed_names.get(&mid).cloned());
-                            sessions.push(SessionMeta {
-                                id: c.id,
-                                project_id: proj.id.clone(),
-                                project_name: proj.name.clone(),
-                                isolation: proj.isolation,
-                                title: c.title,
-                                updated_at: (c.updated > 0).then_some(c.updated),
-                                model_name,
-                                parent_id: c.parent_id,
-                                forked_at: c.forked_at,
-                                message_count: c.message_count,
-                            });
+                        Err(e) => {
+                            if active_project.as_deref() == Some(pid.as_str())
+                                || active_engine_error.is_none()
+                            {
+                                active_engine_error = Some(e);
+                            }
                         }
                     }
                 }
             }
 
-            let busy_map = match engine {
-                ChatEngine::OpenCode => app.engines.all_busy_for(AcpBackend::OpenCode),
-                ChatEngine::Antigravity => app.engines.all_busy_for(AcpBackend::Antigravity),
-                ChatEngine::Builtin => sessions
-                    .iter()
-                    .filter_map(|s| {
-                        app.chats
-                            .busy_since(&s.id)
-                            .map(|since| (s.id.clone(), since))
-                    })
-                    .collect(),
-            };
+            // 3. Query all enabled/active subscription harnesses concurrently.
+            let mut join_set = tokio::task::JoinSet::new();
+            for provider in sub_providers_to_query {
+                let app_c = app.clone();
+                let projs_c = projects.clone();
+                let active_proj_c = active_project.clone();
+                join_set.spawn(async move {
+                    let backend = AcpBackend::from_subscription_provider(provider);
+                    let per_proj = app_c
+                        .engines
+                        .sessions_for_projects_with(
+                            &app_c,
+                            backend,
+                            &projs_c,
+                            active_proj_c.as_deref(),
+                        )
+                        .await;
+                    (provider, per_proj)
+                });
+            }
 
-            // Keep busy sessions near the top, then most recently updated across all projects.
+            while let Some(Ok((provider, per_proj))) = join_set.join_next().await {
+                let mut provider_err: Option<String> = None;
+                let mut added_any = false;
+                for (pid, res) in per_proj {
+                    let Some(proj) = projects.iter().find(|p| p.id == pid) else {
+                        continue;
+                    };
+                    match res {
+                        Ok(raw) => {
+                            for s in raw.as_array().into_iter().flatten() {
+                                let Some(id) = s["sessionId"].as_str().map(str::to_string) else {
+                                    continue;
+                                };
+                                let raw_title = s["title"].as_str().unwrap_or("");
+                                let title = if raw_title.starts_with("New session - ")
+                                    || raw_title.is_empty()
+                                {
+                                    "New chat".to_string()
+                                } else {
+                                    raw_title.to_string()
+                                };
+                                let updated_at = parse_session_timestamp(s);
+                                let model_name = app
+                                    .chat_model(&pid, &id)
+                                    .filter(|m| !m.is_empty())
+                                    .or_else(|| Some(provider.label().into()));
+                                added_any = true;
+                                sessions.push(SessionMeta {
+                                    id,
+                                    engine: ChatEngine::Subscription(provider),
+                                    project_id: pid.clone(),
+                                    project_name: proj.name.clone(),
+                                    isolation: proj.isolation,
+                                    title,
+                                    updated_at,
+                                    model_name,
+                                    parent_id: None,
+                                    forked_at: None,
+                                    message_count: 0,
+                                });
+                            }
+                        }
+                        Err(e) => {
+                            if active_project.as_deref() == Some(pid.as_str())
+                                || provider_err.is_none()
+                            {
+                                provider_err = Some(e);
+                            }
+                        }
+                    }
+                }
+                if let Some(err) = provider_err {
+                    let is_auth = superviser_backend::acp::is_auth_required_error(&err);
+                    if is_auth {
+                        provider_auth_errors.insert(provider, true);
+                    }
+                    if active_engine == ChatEngine::Subscription(provider) && !added_any {
+                        active_engine_error = Some(err);
+                    }
+                } else {
+                    provider_auth_errors.insert(provider, false);
+                }
+            }
+
+            // Collect live busy state across ALL engines (Builtin + every ACP backend).
+            let mut busy_map = app.engines.all_busy();
+            for s in &sessions {
+                if s.engine == ChatEngine::Builtin
+                    && let Some(since) = app.chats.busy_since(&s.id)
+                {
+                    busy_map.insert(s.id.clone(), since);
+                }
+            }
+
+            // Keep busy sessions near the top, then most recently updated across all harnesses/projects.
             sessions.sort_by(|a, b| {
                 let a_busy = busy_map.contains_key(&a.id);
                 let b_busy = busy_map.contains_key(&b.id);
@@ -199,22 +332,28 @@ impl ChatWindow {
                     .then_with(|| b.updated_at.unwrap_or(0).cmp(&a.updated_at.unwrap_or(0)))
             });
 
-            let pending_map: HashMap<String, Vec<superviser_backend::agent::PendingToolApproval>> =
-                match engine {
-                    ChatEngine::OpenCode | ChatEngine::Antigravity => HashMap::new(),
-                    ChatEngine::Builtin => app.chats.all_pending_approvals(),
-                };
+            let pending_map = app.chats.all_pending_approvals();
 
-            let err = if sessions.is_empty() {
-                first_error
-            } else {
-                None
-            };
-            let _ = tx.send((sessions, archived, busy_map, pending_map, err));
+            let _ = tx.send((
+                sessions,
+                archived,
+                busy_map,
+                pending_map,
+                provider_auth_errors,
+                active_engine_error,
+            ));
         });
 
         cx.spawn(async move |this, cx| {
-            let Ok((sessions, archived, busy_map, pending_map, err)) = rx.await else {
+            let Ok((
+                sessions,
+                archived,
+                busy_map,
+                pending_map,
+                provider_auth_errors,
+                active_engine_error,
+            )) = rx.await
+            else {
                 return;
             };
             let _ = this.update(cx, |this, cx| {
@@ -224,42 +363,40 @@ impl ChatWindow {
                 this.starting_note = None;
                 this.sessions = sessions;
                 this.archived = archived;
-                if this.engine == ChatEngine::Antigravity {
-                    this.antigravity_auth_needed = err
-                        .as_deref()
-                        .is_some_and(superviser_backend::acp::is_auth_required_error);
-                    let (models, current) = this
-                        .backend
-                        .app
-                        .engines
-                        .cached_models(AcpBackend::Antigravity, this.selected_project.as_deref());
+                for (provider, needed) in provider_auth_errors {
+                    this.provider_auth_needed.insert(provider, needed);
+                }
+                for &provider in SubscriptionProvider::ALL {
+                    let (models, current) = this.backend.app.engines.cached_models(
+                        AcpBackend::from_subscription_provider(provider),
+                        this.selected_project.as_deref(),
+                    );
                     if !models.is_empty() {
-                        this.antigravity_models = models;
+                        this.provider_models.insert(provider, models);
                     }
-                    if this.antigravity_model.is_none()
+                    if !this.provider_selected_model.contains_key(&provider)
                         && let Some(cur) = current
                     {
-                        this.antigravity_model = Some(cur);
+                        this.provider_selected_model.insert(provider, cur);
                     }
                 }
-                this.sessions_error = err;
+                this.sessions_error = active_engine_error;
                 for (sid, since) in busy_map {
                     this.working_since_by_session.entry(sid).or_insert(since);
                 }
-                if this.engine == ChatEngine::Builtin {
-                    this.pending_approvals_by_session.clear();
-                    for (sid, items) in pending_map {
-                        for item in items {
-                            this.record_pending_approval(
-                                &sid,
-                                item.call.clone(),
-                                builtin_pending_approval(item.call, &item.name, &item.arguments),
-                            );
-                        }
+                for (sid, items) in pending_map {
+                    for item in items {
+                        this.record_pending_approval(
+                            &sid,
+                            item.call.clone(),
+                            builtin_pending_approval(item.call, &item.name, &item.arguments),
+                        );
                     }
-                    if let Some(active_sid) = this.active_session.clone() {
-                        this.reapply_pending_approvals(&active_sid);
-                    }
+                }
+                if this.engine == ChatEngine::Builtin
+                    && let Some(active_sid) = this.active_session.clone()
+                {
+                    this.reapply_pending_approvals(&active_sid);
                 }
                 cx.notify();
             });
@@ -286,6 +423,9 @@ impl ChatWindow {
         self.working_since = None;
         self.working_phase = WorkingPhase::ReadingPrompt;
         self.pending_send = None;
+        self.pending_harness_switch = None;
+        self.mid_thread_model_warning = None;
+        self.pending_handoff = None;
         self.pending_images.clear();
         self.inspected_image = None;
         self.attach_notice = None;
@@ -367,7 +507,7 @@ impl ChatWindow {
                 superviser_backend::ReconcileReport,
             );
             let res: Result<LoadResult, String> = match engine {
-                ChatEngine::OpenCode | ChatEngine::Antigravity => async {
+                ChatEngine::OpenCode | ChatEngine::Subscription(_) => async {
                     let backend = engine.acp_backend().unwrap_or(AcpBackend::OpenCode);
                     let proj = app
                         .project(&pid)
@@ -415,8 +555,8 @@ impl ChatWindow {
                 }
                 match result {
                     Ok((busy_since, maybe_chat, backend_approvals, reconcile)) => {
-                        if this.engine == ChatEngine::Antigravity {
-                            this.antigravity_auth_needed = false;
+                        if let Some(provider) = this.engine.subscription() {
+                            this.provider_auth_needed.insert(provider, false);
                         }
                         if let Some(since) = busy_since {
                             let remembered = this
@@ -485,10 +625,10 @@ impl ChatWindow {
                         this.jump_to_bottom();
                     }
                     Err(err) => {
-                        if this.engine == ChatEngine::Antigravity
+                        if let Some(provider) = this.engine.subscription()
                             && superviser_backend::acp::is_auth_required_error(&err)
                         {
-                            this.antigravity_auth_needed = true;
+                            this.provider_auth_needed.insert(provider, true);
                         }
                         this.blocks.push(ChatBlock::StatusNote {
                             text: err,
@@ -608,21 +748,22 @@ impl ChatWindow {
         &mut self,
         project_id: String,
         chat_id: String,
+        engine: ChatEngine,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let pid = project_id;
         self.confirm_delete_chat = None;
-        let was_active = self.active_session.as_deref() == Some(chat_id.as_str());
+        let was_active = self.active_session.as_deref() == Some(chat_id.as_str())
+            && self.engine == engine;
         if was_active {
             self.show_chat(None, window, cx);
         }
         let app = self.backend.app.clone();
-        let engine = self.engine;
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.backend.tokio.spawn(async move {
             let res: Result<(), String> = match engine {
-                ChatEngine::OpenCode | ChatEngine::Antigravity => async {
+                ChatEngine::OpenCode | ChatEngine::Subscription(_) => async {
                     let backend = engine.acp_backend().unwrap_or(AcpBackend::OpenCode);
                     let proj = app
                         .project(&pid)
@@ -884,8 +1025,11 @@ impl ChatWindow {
         let Some(_pid) = self.selected_project.clone() else {
             return;
         };
-        let model_id = if self.engine == ChatEngine::Antigravity {
-            self.antigravity_model.clone().unwrap_or_default()
+        let model_id = if let Some(provider) = self.engine.subscription() {
+            self.provider_selected_model
+                .get(&provider)
+                .cloned()
+                .unwrap_or_default()
         } else {
             let Some(mid) = self.selected_model.clone() else {
                 return;
@@ -905,7 +1049,7 @@ impl ChatWindow {
         }
 
         // Check if a local model needs room before clearing composer / sending.
-        if self.engine != ChatEngine::Antigravity {
+        if !self.engine.is_subscription() {
             let loaded = self.backend.app.models();
             let is_running = loaded
                 .iter()
@@ -978,11 +1122,18 @@ impl ChatWindow {
             return;
         };
         self.pending_send = None;
+        self.pending_harness_switch = None;
+        self.mid_thread_model_warning = None;
         self.active_skill = None;
         self.send_gen += 1;
         let my_send = self.send_gen;
         let my_chat = self.chat_gen;
         let start_session = self.active_session.clone();
+        let handoff_prefix = self.pending_handoff.take();
+        let effective_prompt = match &handoff_prefix {
+            Some(prefix) => format!("{prefix}{prompt_text}"),
+            None => prompt_text.clone(),
+        };
 
         // Optimistic user bubble (for OpenCode, ACP also replays user_message_chunk on load,
         // while during prompt OpenCode doesn't echo our user text until replay).
@@ -1020,7 +1171,7 @@ impl ChatWindow {
         self.backend.tokio.spawn(async move {
             let res: Result<String, String> = async {
                 // 1. For local engines, wait if already loading or load (unloading LRU models if confirmed).
-                if engine != ChatEngine::Antigravity {
+                if !engine.is_subscription() {
                     let mut waited = false;
                     while app
                         .models()
@@ -1057,15 +1208,19 @@ impl ChatWindow {
                     let _ = app.set_chat_archived(&pid_task, sid, false);
                 }
 
-                // 3. Dispatch to OpenCode ACP, Antigravity ACP, or Built-in agent.
+                // 3. Dispatch to OpenCode ACP, Subscription ACP, or Built-in agent.
                 let target_session = match engine {
-                    ChatEngine::Antigravity => {
+                    ChatEngine::Subscription(provider) => {
                         let proj = app
                             .project(&pid_task)
                             .ok_or_else(|| "that project no longer exists".to_string())?;
                         let eng = app
                             .engines
-                            .get_for(&app, &proj, AcpBackend::Antigravity)
+                            .get_for(
+                                &app,
+                                &proj,
+                                AcpBackend::from_subscription_provider(provider),
+                            )
                             .await
                             .map_err(|e| format!("{e:#}"))?;
                         let sid = match start_session {
@@ -1079,7 +1234,7 @@ impl ChatWindow {
                         eng.prompt(
                             app.bus.clone(),
                             &sid,
-                            &prompt_text,
+                            &effective_prompt,
                             &raw_images,
                             path_note,
                             &model_id,
@@ -1112,7 +1267,7 @@ impl ChatWindow {
                         eng.prompt(
                             app.bus.clone(),
                             &sid,
-                            &prompt_text,
+                            &effective_prompt,
                             &raw_images,
                             path_note,
                             &installed_model.alias,
@@ -1124,7 +1279,7 @@ impl ChatWindow {
                         app.clone(),
                         &pid_task,
                         start_session.as_deref(),
-                        &prompt_text,
+                        &effective_prompt,
                         &raw_images,
                         &model_id,
                         turn_options,
@@ -1161,8 +1316,8 @@ impl ChatWindow {
                 let cancelled = this.send_gen != my_send;
                 match result {
                     Ok(target_session) => {
-                        if this.engine == ChatEngine::Antigravity {
-                            this.antigravity_auth_needed = false;
+                        if let Some(provider) = this.engine.subscription() {
+                            this.provider_auth_needed.insert(provider, false);
                         }
                         if cancelled {
                             this.cancel_remote(&pid, &target_session);
@@ -1193,13 +1348,16 @@ impl ChatWindow {
                         cx.notify();
                     }
                     Err(err) => {
-                        if this.engine == ChatEngine::Antigravity
+                        if let Some(provider) = this.engine.subscription()
                             && superviser_backend::acp::is_auth_required_error(&err)
                         {
-                            this.antigravity_auth_needed = true;
+                            this.provider_auth_needed.insert(provider, true);
                         }
                         this.buffered_events.clear();
-                        // Remove optimistic user bubble and restore unsent text.
+                        // Remove optimistic user bubble and restore unsent text & handoff.
+                        if handoff_prefix.is_some() && this.pending_handoff.is_none() {
+                            this.pending_handoff = handoff_prefix;
+                        }
                         if user_block_idx < this.blocks.len() {
                             this.blocks.remove(user_block_idx);
                         }
@@ -1489,6 +1647,93 @@ impl ChatWindow {
         }
     }
 
+    /// Requests switching harness from the Chat model picker. Inside an active thread with
+    /// conversation history, asks the user to confirm and explains the downsides (fresh backend
+    /// session via text handoff, KV-cache reset, and any sandbox/supervision boundary change).
+    pub(super) fn request_switch_engine(
+        &mut self,
+        next: ChatEngine,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.engine == next {
+            return;
+        }
+        let turn_count = self
+            .blocks
+            .iter()
+            .filter(|b| matches!(b, ChatBlock::User { .. } | ChatBlock::Assistant { .. }))
+            .count();
+        let in_active_thread =
+            (self.active_session.is_some() || self.pending_handoff.is_some()) && turn_count > 0;
+        if in_active_thread {
+            self.pending_harness_switch = Some(PendingHarnessSwitch {
+                from: self.engine,
+                to: next,
+                turn_count,
+            });
+            self.show_model_popover = false;
+            cx.notify();
+            return;
+        }
+        self.switch_engine(next, window, cx);
+    }
+
+    /// Continues the current conversation on a new harness by handing off the visible transcript
+    /// as a preamble on the next message (the original thread stays saved in the sidebar).
+    pub(super) fn confirm_harness_switch_continue(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(pending) = self.pending_harness_switch.take() else {
+            return;
+        };
+        let handoff = build_harness_handoff_context(pending.from.short_label(), &self.blocks);
+        self.pending_handoff = (!handoff.is_empty()).then_some(handoff);
+        self.engine = pending.to;
+        self.active_session = None;
+        self.draft_open = true;
+        self.usage = None;
+        self.sessions_error = None;
+        self.pending_send = None;
+        self.mid_thread_model_warning = None;
+        self.blocks.push(ChatBlock::StatusNote {
+            text: format!(
+                "Switched harness from {} to {}. Your next message will start a new {} session with a text handoff of this conversation (your original {} thread stays saved in the sidebar).",
+                pending.from.short_label(),
+                pending.to.short_label(),
+                pending.to.short_label(),
+                pending.from.short_label(),
+            ),
+            is_error: false,
+        });
+        if let Some(provider) = pending.to.subscription() {
+            self.provider_auth_needed.insert(provider, false);
+            self.probe_provider_auth(provider, cx);
+        }
+        self.refresh_sessions(cx);
+        self.jump_to_bottom();
+        self.focus_composer(window, cx);
+        cx.notify();
+    }
+
+    /// Switches to the requested harness in a fresh draft chat while leaving the current thread
+    /// untouched in the sidebar.
+    pub(super) fn confirm_harness_switch_fresh(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(pending) = self.pending_harness_switch.take() else {
+            return;
+        };
+        self.switch_engine(pending.to, window, cx);
+        self.draft_open = true;
+        self.focus_composer(window, cx);
+        cx.notify();
+    }
+
     pub(super) fn switch_engine(
         &mut self,
         next: ChatEngine,
@@ -1498,15 +1743,22 @@ impl ChatWindow {
         if self.engine == next {
             return;
         }
+        let was_draft = self.draft_open && self.active_session.is_none();
         self.engine = next;
-        self.antigravity_auth_needed = false;
         self.sessions_error = None;
         self.pending_send = None;
+        self.pending_harness_switch = None;
+        self.mid_thread_model_warning = None;
+        self.pending_handoff = None;
         self.show_chat(None, window, cx);
+        if was_draft {
+            self.draft_open = true;
+        }
         self.refresh_sidebar_search(cx);
         self.refresh_sessions(cx);
-        if next == ChatEngine::Antigravity {
-            self.probe_antigravity_auth(cx);
+        if let Some(provider) = next.subscription() {
+            self.provider_auth_needed.insert(provider, false);
+            self.probe_provider_auth(provider, cx);
         }
         cx.notify();
     }
@@ -1516,7 +1768,7 @@ impl ChatWindow {
         let pid = project_id.to_string();
         let sid = session_id.to_string();
         match self.engine {
-            ChatEngine::OpenCode | ChatEngine::Antigravity => {
+            ChatEngine::OpenCode | ChatEngine::Subscription(_) => {
                 let backend = self.engine.acp_backend().unwrap_or(AcpBackend::OpenCode);
                 self.backend.tokio.spawn(async move {
                     if let Some(eng) = app.engines.running_for(backend, &pid).await {
@@ -1610,7 +1862,7 @@ impl ChatWindow {
 
         let app = self.backend.app.clone();
         match self.engine {
-            ChatEngine::OpenCode | ChatEngine::Antigravity => {
+            ChatEngine::OpenCode | ChatEngine::Subscription(_) => {
                 let Some(pid) = self.selected_project.clone() else {
                     return;
                 };

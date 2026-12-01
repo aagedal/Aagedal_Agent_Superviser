@@ -1,11 +1,11 @@
 //! Agent Client Protocol (ACP) stdio engines for external coding harnesses:
 //! - **OpenCode (`opencode acp`)**: runs inside the project's macOS Seatbelt sandbox or Linux VM
 //!   and talks to local models through Agent Superviser's HTTP guard proxy.
-//! - **Antigravity (`agy acp --sandbox --stdio`)**: runs directly on the host (Model 2: harness
-//!   outside, tools supervised & sandboxed) so Google subscription OAuth & Keychain work natively,
-//!   while every ACP tool permission request (`session/request_permission`) is evaluated in-process
-//!   through `superviser-guard`, `superviser-scan`, `ProjectRules`, built-in destructive command
-//!   checks, and the optional `d3-mini` decision judge.
+//! - **Subscription harnesses (Antigravity, Claude, Codex, OpenCode Go)**: run directly on the
+//!   host (Model 2: harness outside, tools supervised & sandboxed) so subscription OAuth/Keychain
+//!   auth works natively, while every ACP tool permission request (`session/request_permission`)
+//!   is evaluated in-process through `superviser-guard`, `superviser-scan`, `ProjectRules`,
+//!   built-in destructive command checks, and the optional `d3-mini` decision judge.
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -19,9 +19,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use superviser_core::awake::Awake;
 use superviser_core::project::{Approvals, Folder, Project};
+use superviser_core::providers::{self, SubscriptionProvider};
 use superviser_core::sandbox::container::{self, Use, Vm};
 use superviser_core::sandbox::{self, Isolation, seatbelt};
-use superviser_core::{antigravity, opencode, secrets};
+use superviser_core::{opencode, secrets};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::ChildStdin;
 use tokio::sync::oneshot;
@@ -41,13 +42,50 @@ pub enum AcpBackend {
     #[default]
     OpenCode,
     Antigravity,
+    Claude,
+    Codex,
+    OpenCodeGo,
 }
 
 impl AcpBackend {
+    pub const ALL: &'static [Self] = &[
+        Self::OpenCode,
+        Self::Antigravity,
+        Self::Claude,
+        Self::Codex,
+        Self::OpenCodeGo,
+    ];
+
+    pub fn from_subscription_provider(provider: SubscriptionProvider) -> Self {
+        match provider {
+            SubscriptionProvider::Antigravity => Self::Antigravity,
+            SubscriptionProvider::Claude => Self::Claude,
+            SubscriptionProvider::Codex => Self::Codex,
+            SubscriptionProvider::OpenCodeGo => Self::OpenCodeGo,
+        }
+    }
+
+    pub fn subscription_provider(self) -> Option<SubscriptionProvider> {
+        match self {
+            Self::OpenCode => None,
+            Self::Antigravity => Some(SubscriptionProvider::Antigravity),
+            Self::Claude => Some(SubscriptionProvider::Claude),
+            Self::Codex => Some(SubscriptionProvider::Codex),
+            Self::OpenCodeGo => Some(SubscriptionProvider::OpenCodeGo),
+        }
+    }
+
+    pub fn is_subscription(self) -> bool {
+        self.subscription_provider().is_some()
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             Self::OpenCode => "OpenCode",
             Self::Antigravity => "Antigravity",
+            Self::Claude => "Claude",
+            Self::Codex => "Codex",
+            Self::OpenCodeGo => "OpenCode Go",
         }
     }
 
@@ -55,11 +93,14 @@ impl AcpBackend {
         match self {
             Self::OpenCode => "opencode-acp.log",
             Self::Antigravity => "antigravity-acp.log",
+            Self::Claude => "claude-acp.log",
+            Self::Codex => "codex-acp.log",
+            Self::OpenCodeGo => "opencode-go-acp.log",
         }
     }
 }
 
-/// One selectable model exposed by an external ACP harness (e.g. Antigravity subscription models).
+/// One selectable model exposed by an external ACP harness (e.g. Antigravity, Claude, Codex, OpenCode Go).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AcpModelOption {
     pub id: String,
@@ -74,8 +115,21 @@ pub fn is_auth_required_error(err: &str) -> bool {
     lower.contains("authentication required")
         || lower.contains("not authenticated")
         || lower.contains("unauthenticated")
+        || lower.contains("not logged in")
+        || lower.contains("logged out")
         || lower.contains("sign in")
         || lower.contains("login required")
+        || lower.contains("re-authenticate")
+        || lower.contains("invalid_api_key")
+        || lower.contains("no active login")
+}
+
+fn is_method_not_supported_error(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    lower.contains("method not found")
+        || lower.contains("not supported")
+        || lower.contains("unimplemented")
+        || lower.contains("-32601")
 }
 
 type EngineKey = (AcpBackend, String);
@@ -145,6 +199,15 @@ impl Engines {
             .any(|((b, _), e)| *b == backend && e.alive.load(Ordering::SeqCst))
     }
 
+    /// True if at least one alive external subscription ACP engine is currently running.
+    pub fn any_subscription_running(&self) -> bool {
+        self.running
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|((b, _), e)| b.is_subscription() && e.alive.load(Ordering::SeqCst))
+    }
+
     /// Cached `(models, current_model_id)` discovered from any running engine for `backend`.
     pub fn cached_models(
         &self,
@@ -211,7 +274,7 @@ impl Engines {
         }
         let engine = Engine::start(app, project, backend, launch).await?;
         self.running.lock().unwrap().insert(key, engine.clone());
-        if backend == AcpBackend::Antigravity {
+        if backend.is_subscription() {
             // Start the local d3-mini judge if enabled globally or for any project.
             let app_judge = app.clone();
             tokio::spawn(async move {
@@ -293,19 +356,17 @@ impl Engines {
         projects: &[Project],
         active_project: Option<&str>,
     ) -> Vec<(String, Result<Value, String>)> {
-        if backend == AcpBackend::Antigravity {
+        if backend.is_subscription() {
             let mut shared: Option<Arc<Engine>> = {
                 let running = self.running.lock().unwrap();
                 active_project
-                    .and_then(|id| running.get(&(AcpBackend::Antigravity, id.to_string())))
+                    .and_then(|id| running.get(&(backend, id.to_string())))
                     .filter(|e| e.alive.load(Ordering::SeqCst))
                     .cloned()
                     .or_else(|| {
                         running
                             .iter()
-                            .find(|((b, _), e)| {
-                                *b == AcpBackend::Antigravity && e.alive.load(Ordering::SeqCst)
-                            })
+                            .find(|((b, _), e)| *b == backend && e.alive.load(Ordering::SeqCst))
                             .map(|(_, e)| e.clone())
                     })
             };
@@ -314,7 +375,7 @@ impl Engines {
                     .and_then(|id| projects.iter().find(|p| p.id == id))
                     .or_else(|| projects.first());
                 if let Some(proj) = first_proj {
-                    match self.get_for(app, proj, AcpBackend::Antigravity).await {
+                    match self.get_for(app, proj, backend).await {
                         Ok(eng) => shared = Some(eng),
                         Err(e) => {
                             return vec![(proj.id.clone(), Err(format!("{e:#}")))];
@@ -325,15 +386,51 @@ impl Engines {
             let Some(eng) = shared else {
                 return Vec::new();
             };
-            // `agy acp`'s `session/list` ignores the `cwd` filter and returns all sessions across
-            // workspaces (with percent-encoded `cwd` paths like `Mobile%20Documents`). Query it
-            // once and route each session to its single matching project.
+            if backend == AcpBackend::OpenCodeGo {
+                // OpenCode filters `session/list` by `cwd` natively.
+                let mut results = Vec::with_capacity(projects.len());
+                for proj in projects {
+                    let cwd = std::fs::canonicalize(proj.main())
+                        .unwrap_or_else(|_| proj.main().to_path_buf())
+                        .display()
+                        .to_string();
+                    let res = match eng.sessions_for_cwd(&cwd).await {
+                        Ok(raw) => Ok(raw),
+                        Err(e) => {
+                            let msg = format!("{e:#}");
+                            if is_method_not_supported_error(&msg) {
+                                Ok(Value::Array(Vec::new()))
+                            } else {
+                                if is_auth_required_error(&msg) {
+                                    self.stop_backend(backend);
+                                }
+                                Err(msg)
+                            }
+                        }
+                    };
+                    results.push((proj.id.clone(), res));
+                }
+                return results;
+            }
+            // Subscription ACP harnesses (Antigravity, Claude, Codex): query once and route each
+            // session to its matching project by `cwd` (falling back gracefully if `session/list`
+            // is unimplemented by a particular adapter version).
             return match eng.sessions_all().await {
-                Ok(raw) => group_sessions_by_project(projects, &raw),
+                Ok(raw) => group_sessions_by_project_with_fallback(
+                    projects,
+                    &raw,
+                    active_project,
+                ),
                 Err(e) => {
                     let msg = format!("{e:#}");
+                    if is_method_not_supported_error(&msg) {
+                        return projects
+                            .iter()
+                            .map(|p| (p.id.clone(), Ok(Value::Array(Vec::new()))))
+                            .collect();
+                    }
                     if is_auth_required_error(&msg) {
-                        self.stop_backend(AcpBackend::Antigravity);
+                        self.stop_backend(backend);
                     }
                     let err_proj = active_project
                         .and_then(|id| projects.iter().find(|p| p.id == id))
@@ -342,7 +439,7 @@ impl Engines {
                         .unwrap_or_default();
                     vec![(err_proj, Err(msg))]
                 }
-            }
+            };
         }
 
         // OpenCode: pick one macOS-sandbox engine to share `session/list` queries against OpenCode's DB.
@@ -422,7 +519,7 @@ impl Engines {
 
     /// Stops all ACP engines for `project` (e.g. when the project is deleted).
     pub fn stop(&self, project: &str) {
-        for backend in [AcpBackend::OpenCode, AcpBackend::Antigravity] {
+        for &backend in AcpBackend::ALL {
             let key = (backend, project.to_string());
             if let Some(engine) = self.running.lock().unwrap().remove(&key) {
                 let _ = engine.stop();
@@ -482,18 +579,54 @@ impl Launch {
             .collect();
 
         match backend {
-            AcpBackend::Antigravity => {
-                let binary = antigravity::binary();
+            AcpBackend::Antigravity | AcpBackend::Claude | AcpBackend::Codex => {
+                let provider = backend.subscription_provider().expect("subscription provider");
+                let cmd = providers::acp_command(provider);
                 let fingerprint = json!({
-                    "backend": "antigravity",
+                    "backend": provider.id(),
                     "main": main,
                     "related": related,
-                    "binary": binary,
+                    "command": cmd.as_ref().map(|c| (&c.program, &c.args)),
                 })
                 .to_string();
                 Ok(Self {
                     backend,
                     config: Value::Null,
+                    fingerprint,
+                    main,
+                    related,
+                })
+            }
+            AcpBackend::OpenCodeGo => {
+                // Scope OpenCode strictly to the `opencode-go` subscription provider and require
+                // ACP permission prompts on every mutating/external tool so Model 2 supervision
+                // evaluates every call through `superviser-guard`, `superviser-scan`, and judge.
+                let mut config = project.opencode_config(&opencode::mcp_servers());
+                if let Some(obj) = config.as_object_mut() {
+                    obj.insert("enabled_providers".into(), json!(["opencode-go"]));
+                    let perm = obj
+                        .entry("permission")
+                        .or_insert_with(|| json!({}))
+                        .as_object_mut();
+                    if let Some(perm) = perm {
+                        for key in ["bash", "edit", "webfetch", "external_directory"] {
+                            if perm.get(key).and_then(Value::as_str) != Some("deny") {
+                                perm.insert(key.into(), json!("ask"));
+                            }
+                        }
+                    }
+                }
+                let binary = opencode::binary();
+                let fingerprint = json!({
+                    "backend": "opencode-go",
+                    "project": project,
+                    "config": config,
+                    "binary": binary,
+                })
+                .to_string();
+                Ok(Self {
+                    backend,
+                    config,
                     fingerprint,
                     main,
                     related,
@@ -575,19 +708,33 @@ impl Launch {
             .append(true)
             .open(app.paths.logs().join(self.backend.log_file_name()))?;
         let (mut command, vm) = match self.backend {
-            AcpBackend::Antigravity => {
-                let binary = antigravity::binary().context(
-                    "Antigravity CLI (`agy`) wasn't found on PATH or in ~/.local/bin. Install it to use your Antigravity subscription.",
-                )?;
-                let mut cmd = std::process::Command::new(binary);
-                cmd.args(["acp", "--sandbox", "--stdio"]);
-                for rel in &self.related {
-                    cmd.arg("--add-dir").arg(&rel.path);
+            AcpBackend::Antigravity
+            | AcpBackend::Claude
+            | AcpBackend::Codex
+            | AcpBackend::OpenCodeGo => {
+                let provider = self
+                    .backend
+                    .subscription_provider()
+                    .expect("subscription provider");
+                let spec = providers::acp_command(provider).with_context(|| {
+                    if providers::cli_binary(provider).is_some() {
+                        provider.adapter_missing_hint().to_string()
+                    } else {
+                        provider.install_hint().to_string()
+                    }
+                })?;
+                let mut cmd = std::process::Command::new(&spec.program);
+                cmd.args(&spec.args);
+                if self.backend == AcpBackend::Antigravity {
+                    for rel in &self.related {
+                        cmd.arg("--add-dir").arg(&rel.path);
+                    }
+                }
+                if self.backend == AcpBackend::OpenCodeGo && !self.config.is_null() {
+                    cmd.env("OPENCODE_CONFIG_CONTENT", self.config.to_string());
                 }
                 cmd.current_dir(&self.main);
-                // Strip host-injected isolation vars (e.g. from T3 Code / IDE) and ensure the
-                // login-shell PATH is set so `agy` sees the user's real Google OAuth/Keychain login.
-                antigravity::sanitize_command_env(&mut cmd);
+                providers::sanitize_command_env(provider, &mut cmd);
                 (cmd, None)
             }
             AcpBackend::OpenCode => match project.isolation {
@@ -779,6 +926,7 @@ impl Engine {
         drop(slot);
         if changed && let Some(bus) = bus {
             bus.emit(AppEvent::Acp(AcpEvent::ModelsUpdated {
+                backend: self.backend,
                 project: self.project.clone(),
                 models: next_models,
                 current: next_current,
@@ -842,12 +990,12 @@ impl Engine {
         match answer.map_err(|_| anyhow::anyhow!("{label} stopped"))? {
             Ok(val) => Ok(val),
             Err(e) => {
-                if self.backend == AcpBackend::Antigravity && is_auth_required_error(&e) {
-                    // Never keep an unauthenticated Antigravity process cached: once the user
-                    // finishes `agy acp --login`, the next call should start a fresh process.
+                if self.backend.is_subscription() && is_auth_required_error(&e) {
+                    // Never keep an unauthenticated subscription harness process cached: once the
+                    // user finishes signing in, the next call should start a fresh process.
                     self.alive.store(false, Ordering::SeqCst);
                     if let Some(app) = self.app.as_ref().and_then(Weak::upgrade) {
-                        app.engines.stop_backend(AcpBackend::Antigravity);
+                        app.engines.stop_backend(self.backend);
                     }
                 }
                 Err(anyhow::anyhow!("{e}"))
@@ -902,7 +1050,7 @@ impl Engine {
             (Some("session/request_permission"), Some(id)) => {
                 let params = message["params"].clone();
                 let id = id.clone();
-                if self.backend == AcpBackend::Antigravity
+                if self.backend.is_subscription()
                     && let Some(app) = self.app.as_ref().and_then(Weak::upgrade)
                 {
                     let engine = self.clone();
@@ -959,6 +1107,11 @@ impl Engine {
             return;
         };
 
+        let fallback_model = self
+            .backend
+            .subscription_provider()
+            .map(|p| p.id().to_string())
+            .unwrap_or_else(|| "external".to_string());
         let model_label = self
             .session_models
             .lock()
@@ -966,7 +1119,7 @@ impl Engine {
             .get(&session)
             .cloned()
             .filter(|m| !m.is_empty())
-            .unwrap_or_else(|| "antigravity".to_string());
+            .unwrap_or(fallback_model);
         let user_task = self
             .session_tasks
             .lock()
@@ -1204,7 +1357,22 @@ impl Engine {
                 images.to_vec(),
                 Some(format!("{}/{model}", opencode::PROVIDER_ID)),
             ),
-            AcpBackend::Antigravity => (
+            AcpBackend::OpenCodeGo => {
+                let formatted = if model.is_empty() {
+                    None
+                } else if model.contains('/') {
+                    Some(model.to_string())
+                } else {
+                    Some(format!("opencode-go/{model}"))
+                };
+                (
+                    session.to_string(),
+                    text.to_string(),
+                    images.to_vec(),
+                    formatted,
+                )
+            }
+            AcpBackend::Antigravity | AcpBackend::Claude | AcpBackend::Codex => (
                 session.to_string(),
                 text.to_string(),
                 images.to_vec(),
@@ -1225,14 +1393,15 @@ impl Engine {
                         .request("session/set_config_option", choose, Some(REQUEST_TIMEOUT))
                         .await
                     {
-                        if engine.backend == AcpBackend::Antigravity {
+                        if engine.backend.is_subscription() {
                             let fallback = json!({ "sessionId": session, "modelId": model_val });
                             if let Err(e2) = engine
                                 .request("session/set_model", fallback, Some(REQUEST_TIMEOUT))
                                 .await
                             {
                                 tracing::debug!(
-                                    "antigravity model selection fallback ({model_val}): {e:#} / {e2:#}"
+                                    "{} model selection fallback ({model_val}): {e:#} / {e2:#}",
+                                    engine.backend.label()
                                 );
                             }
                         } else {
@@ -1361,22 +1530,35 @@ pub(crate) fn normalize_acp_tool_call(tool_call: &Value) -> NormalizedToolCall {
     let canonical_name = if kind == "execute"
         || matches!(
             raw_lower.as_str(),
-            "bash" | "shell" | "run_command" | "terminal" | "exec_command"
+            "bash" | "shell" | "local_shell" | "run_command" | "terminal" | "exec_command"
         ) {
         "bash".to_string()
     } else if kind == "edit"
         || matches!(
             raw_lower.as_str(),
-            "edit" | "write" | "edit_file" | "write_file" | "patch" | "apply_patch" | "multiedit"
+            "edit"
+                | "write"
+                | "edit_file"
+                | "write_file"
+                | "patch"
+                | "apply_patch"
+                | "multiedit"
+                | "notebookedit"
         ) {
         "edit".to_string()
     } else if kind == "fetch"
         || matches!(
             raw_lower.as_str(),
-            "webfetch" | "websearch" | "search_web" | "read_url_content" | "fetch_url"
+            "webfetch"
+                | "web_fetch"
+                | "websearch"
+                | "web_search"
+                | "search_web"
+                | "read_url_content"
+                | "fetch_url"
         ) {
         "webfetch".to_string()
-    } else if matches!(raw_lower.as_str(), "task" | "subagent" | "invoke_subagent") {
+    } else if matches!(raw_lower.as_str(), "task" | "agent" | "subagent" | "invoke_subagent") {
         "subagent".to_string()
     } else if kind == "read" || raw_lower == "read_file" {
         "read".to_string()
@@ -1670,9 +1852,18 @@ fn normalize_session_cwd(raw: &str) -> PathBuf {
 /// Routes a flat ACP `session/list` array into per-project session lists by matching each
 /// session's normalized `cwd` against each project's main folder (preferring exact matches,
 /// then the deepest containing project directory). Deduplicates by `sessionId` per project.
+#[cfg(test)]
 fn group_sessions_by_project(
     projects: &[Project],
     raw_sessions: &Value,
+) -> Vec<(String, Result<Value, String>)> {
+    group_sessions_by_project_with_fallback(projects, raw_sessions, None)
+}
+
+fn group_sessions_by_project_with_fallback(
+    projects: &[Project],
+    raw_sessions: &Value,
+    fallback_project: Option<&str>,
 ) -> Vec<(String, Result<Value, String>)> {
     let project_roots: Vec<(String, PathBuf)> = projects
         .iter()
@@ -1692,25 +1883,27 @@ fn group_sessions_by_project(
         let Some(sid) = session["sessionId"].as_str() else {
             continue;
         };
-        let Some(raw_cwd) = session["cwd"].as_str().filter(|s| !s.is_empty()) else {
-            continue;
-        };
-        let session_cwd = normalize_session_cwd(raw_cwd);
-        // Prefer an exact folder match, then the most specific ancestor project folder.
-        let matched_pid = project_roots
-            .iter()
-            .find(|(_, root)| *root == session_cwd)
-            .or_else(|| {
+        let matched_pid: Option<&str> = match session["cwd"].as_str().filter(|s| !s.is_empty()) {
+            Some(raw_cwd) => {
+                let session_cwd = normalize_session_cwd(raw_cwd);
+                // Prefer an exact folder match, then the most specific ancestor project folder.
                 project_roots
                     .iter()
-                    .filter(|(_, root)| session_cwd.starts_with(root))
-                    .max_by_key(|(_, root)| root.as_os_str().len())
-            })
-            .map(|(pid, _)| pid);
+                    .find(|(_, root)| *root == session_cwd)
+                    .or_else(|| {
+                        project_roots
+                            .iter()
+                            .filter(|(_, root)| session_cwd.starts_with(root))
+                            .max_by_key(|(_, root)| root.as_os_str().len())
+                    })
+                    .map(|(pid, _)| pid.as_str())
+            }
+            None => fallback_project.filter(|pid| per_project.contains_key(*pid)),
+        };
 
         if let Some(pid) = matched_pid
             && seen_ids
-                .entry(pid.clone())
+                .entry(pid.to_string())
                 .or_default()
                 .insert(sid.to_string())
             && let Some(list) = per_project.get_mut(pid)
@@ -1850,12 +2043,64 @@ mod tests {
             ("/workspace".into(), vec!["/folders/docs".into()])
         );
 
-        // Antigravity always runs on the host (Model 2) so it uses host paths.
-        let agy_launch = Launch { backend: AcpBackend::Antigravity, ..launch };
-        assert_eq!(
-            agy_launch.folders(&proj),
-            ("/Users/dev/app".into(), vec!["/Users/dev/docs".into()])
-        );
+        // All subscription harnesses run on the host (Model 2) so they use host paths.
+        for backend in [
+            AcpBackend::Antigravity,
+            AcpBackend::Claude,
+            AcpBackend::Codex,
+            AcpBackend::OpenCodeGo,
+        ] {
+            assert!(backend.is_subscription());
+            let sub_launch = Launch {
+                backend,
+                config: Value::Null,
+                fingerprint: String::new(),
+                main: PathBuf::from("/Users/dev/app"),
+                related: vec![Folder {
+                    path: PathBuf::from("/Users/dev/docs"),
+                    writable: false,
+                }],
+            };
+            assert_eq!(
+                sub_launch.folders(&proj),
+                ("/Users/dev/app".into(), vec!["/Users/dev/docs".into()])
+            );
+        }
+    }
+
+    #[test]
+    fn normalizes_claude_codex_and_antigravity_tool_calls() {
+        let claude_bash = json!({
+            "toolCallId": "cl1",
+            "name": "Bash",
+            "rawInput": { "command": "cargo test" }
+        });
+        assert_eq!(normalize_acp_tool_call(&claude_bash).canonical_name, "bash");
+
+        let codex_shell = json!({
+            "toolCallId": "cx1",
+            "name": "local_shell",
+            "rawInput": { "command": "git status" }
+        });
+        assert_eq!(normalize_acp_tool_call(&codex_shell).canonical_name, "bash");
+
+        let claude_nb = json!({
+            "toolCallId": "cl2",
+            "name": "NotebookEdit",
+            "rawInput": {}
+        });
+        assert_eq!(normalize_acp_tool_call(&claude_nb).canonical_name, "edit");
+
+        let claude_agent = json!({
+            "toolCallId": "cl3",
+            "name": "Agent",
+            "rawInput": {}
+        });
+        assert_eq!(normalize_acp_tool_call(&claude_agent).canonical_name, "subagent");
+
+        assert!(is_auth_required_error("Not logged in. Run `claude auth login`."));
+        assert!(is_auth_required_error("Error: no active login for codex"));
+        assert!(is_method_not_supported_error("JSON-RPC -32601 Method not found"));
     }
 
     #[test]

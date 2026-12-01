@@ -58,11 +58,11 @@ pub const HARNESS_CONCEPT: ConceptGuide = ConceptGuide {
     badge: "Concept",
     summary: "An agent harness is the app or CLI that wraps an AI model so it can read files, edit code, and run commands for you.",
     details: &[
-        "Model vs. harness: the model (e.g. Qwen or Llama) only predicts text. The harness sends your prompt, exposes tools like file editing and shell commands, runs them, and loops the results back.",
-        "Built-in vs. external: Chat Mode uses Agent Superviser's built-in Entropy harness. Server Mode lets you connect external harnesses like Pi, OpenCode, Codex CLI, or Claude Code.",
-        "Why route through Agent Superviser: every tool call from an external harness passes through the local safety guard, and project-scoped launches keep it inside a sandbox.",
+        "Model vs. harness: the model (e.g. Qwen, Claude, or Gemini) only predicts text. The harness sends your prompt, exposes tools like file editing and shell commands, runs them, and loops the results back.",
+        "Subscription harnesses in Chat (Models → Subscriptions): add Antigravity, Claude, Codex, or OpenCode Go to bring your existing cloud/API subscriptions *into* Agent Superviser Chat while Superviser checks every tool call.",
+        "Third-party harnesses on your local server (Server Mode → Connect): point Pi, OpenCode, Codex CLI, or Claude Code *at* Agent Superviser's localhost API so they run your downloaded local Mac models behind the safety guard.",
     ],
-    tip: Some("Tip: Lightweight harnesses like Pi use ~1k tokens of system prompt, leaving more context for your code on local models."),
+    tip: Some("Tip: Use Models → Subscriptions for cloud subscriptions in Chat, and Server → Connect to serve local Mac models to external CLIs."),
     related: &["context-window", "runtime", "safety-guard"],
 };
 
