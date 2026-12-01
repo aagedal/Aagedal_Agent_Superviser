@@ -191,15 +191,14 @@ pub fn has_delta_token(event: &Value) -> bool {
             }
         }
     }
-    if let Some(kind) = event.get("type").and_then(Value::as_str) {
-        if kind == "content_block_delta"
-            || kind == "response.output_text.delta"
-            || kind == "response.function_call_arguments.delta"
-        {
-            return true;
-        }
-    }
-    false
+    matches!(
+        event.get("type").and_then(Value::as_str),
+        Some(
+            "content_block_delta"
+                | "response.output_text.delta"
+                | "response.function_call_arguments.delta"
+        )
+    )
 }
 
 /// Identifies a human-friendly client/harness label from incoming HTTP headers.
