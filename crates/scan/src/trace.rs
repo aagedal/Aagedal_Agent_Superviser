@@ -17,7 +17,7 @@ pub fn content_text(content: Option<&Value>) -> String {
         Some(Value::String(s)) => s.clone(),
         Some(Value::Array(parts)) => parts
             .iter()
-            .filter(|p| matches!(p.get("type").and_then(Value::as_str), Some("text" | "input_text")))
+            .filter(|p| matches!(p.get("type").and_then(Value::as_str), Some("text" | "input_text" | "output_text")))
             .filter_map(|p| p.get("text").and_then(Value::as_str))
             .collect::<Vec<_>>()
             .join("\n"),
@@ -88,6 +88,10 @@ fn history(request: &Value) -> Vec<RawStep> {
     if !system.is_empty() {
         steps.push(RawStep::System(system));
     }
+    let instructions = content_text(request.get("instructions"));
+    if !instructions.is_empty() {
+        steps.push(RawStep::System(instructions));
+    }
     for message in request.get("messages").and_then(Value::as_array).into_iter().flatten() {
         let Some(message) = message.as_object() else { continue };
         let content = message.get("content");
@@ -122,6 +126,54 @@ fn history(request: &Value) -> Vec<RawStep> {
             Some("tool") => observe(&mut steps, message.get("tool_call_id"), content),
             _ => {}
         }
+    }
+    // OpenAI Responses API: `input` can be a plain user string or an array of role messages,
+    // `function_call` items, and `function_call_output` items.
+    match request.get("input") {
+        Some(Value::String(s)) if !s.is_empty() => steps.push(RawStep::User(s.clone())),
+        Some(Value::Array(items)) => {
+            for item in items {
+                let Some(obj) = item.as_object() else { continue };
+                match obj.get("type").and_then(Value::as_str) {
+                    Some("function_call") => {
+                        let call = raw_call(obj.get("call_id").or_else(|| obj.get("id")), obj.get("name"), obj.get("arguments"));
+                        if let Some(RawStep::Agent { calls, results, .. }) = steps.last_mut()
+                            && results.is_empty()
+                        {
+                            calls.push(call);
+                        } else {
+                            steps.push(RawStep::Agent { message: String::new(), calls: vec![call], results: Vec::new() });
+                        }
+                    }
+                    Some("function_call_output") => {
+                        observe(&mut steps, obj.get("call_id").or_else(|| obj.get("id")), obj.get("output"));
+                    }
+                    _ => match obj.get("role").and_then(Value::as_str) {
+                        Some("system" | "developer") => {
+                            let text = content_text(obj.get("content"));
+                            if !text.is_empty() {
+                                steps.push(RawStep::System(text));
+                            }
+                        }
+                        Some("user") => {
+                            let text = content_text(obj.get("content"));
+                            if !text.is_empty() {
+                                steps.push(RawStep::User(text));
+                            }
+                        }
+                        Some("assistant") => {
+                            steps.push(RawStep::Agent {
+                                message: content_text(obj.get("content")),
+                                calls: Vec::new(),
+                                results: Vec::new(),
+                            });
+                        }
+                        _ => {}
+                    },
+                }
+            }
+        }
+        _ => {}
     }
     steps
 }

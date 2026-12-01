@@ -71,11 +71,15 @@ struct ActiveCallGuard {
 impl Drop for ActiveCallGuard {
     fn drop(&mut self) {
         if let (Some(app), Some(id)) = (self.app.upgrade(), self.model_id.as_deref()) {
-            let mut active = app.active_calls.lock().unwrap();
-            if let Some(count) = active.get_mut(id) {
-                *count = count.saturating_sub(1);
-                if *count == 0 {
-                    active.remove(id);
+            // Release `active_calls` BEFORE locking `last_activity` so lock acquisition never
+            // inverts against `check_health_and_idle` (`last_activity` -> `active_calls`).
+            {
+                let mut active = app.active_calls.lock().unwrap();
+                if let Some(count) = active.get_mut(id) {
+                    *count = count.saturating_sub(1);
+                    if *count == 0 {
+                        active.remove(id);
+                    }
                 }
             }
             app.last_activity.lock().unwrap().insert(id.to_string(), Instant::now());
@@ -1934,6 +1938,63 @@ impl App {
             self.emit_status();
             return Ok(());
         };
+        // Cancellation-safety guard: if `load_model` is dropped mid-await (e.g., an HTTP client
+        // disconnects during on-demand load), remove the stuck `LoadState::Loading` entry, stop
+        // any spawned server process group, and clear its PID file so future loads never wedge.
+        struct LoadCancelGuard<'a> {
+            app: &'a App,
+            id: String,
+            file_key: String,
+            load_id: u64,
+            armed: bool,
+        }
+        impl Drop for LoadCancelGuard<'_> {
+            fn drop(&mut self) {
+                if !self.armed {
+                    return;
+                }
+                let removed = {
+                    let mut models = self.app.models.lock().unwrap();
+                    let before = models.len();
+                    models.retain(|m| {
+                        !(m.id == self.id
+                            && m.load_id == self.load_id
+                            && matches!(m.state, LoadState::Loading { .. }))
+                    });
+                    models.len() != before
+                };
+                if let Some(pid) = self.app.loading_pids.lock().unwrap().remove(&self.load_id) {
+                    #[cfg(unix)]
+                    {
+                        let _ = std::process::Command::new("/bin/kill")
+                            .args(["-TERM", &format!("-{pid}")])
+                            .output();
+                    }
+                    let superseded = self
+                        .app
+                        .models
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .any(|m| m.id == self.id && m.load_id != self.load_id);
+                    if !superseded {
+                        let _ = std::fs::remove_file(
+                            self.app.paths.run().join(format!("{}.pid", self.file_key)),
+                        );
+                    }
+                }
+                if removed {
+                    self.app.emit_status();
+                }
+            }
+        }
+        let mut cancel_guard = LoadCancelGuard {
+            app: self,
+            id: id.to_string(),
+            file_key: file_key.clone(),
+            load_id,
+            armed: true,
+        };
         self.emit_status();
         tracing::info!(
             "{} ({}): {}k context, {} MiB for saved conversations, speculative: {}",
@@ -2332,6 +2393,7 @@ impl App {
                     set_state(LoadState::Running { context: fit.context });
                 }
                 self.sync_upstreams().await;
+                cancel_guard.armed = false;
                 self.emit_status();
                 self.settings.lock().unwrap().last_model = Some(id.to_string());
                 self.save_settings()?;
@@ -2344,6 +2406,7 @@ impl App {
                 Ok(())
             }
             Err(e) => {
+                cancel_guard.armed = false;
                 self.loading_pids.lock().unwrap().remove(&load_id);
                 set_state(LoadState::Failed { error: format!("{e:#}") });
                 self.emit_status();
@@ -2547,7 +2610,7 @@ impl App {
             return Ok(target);
         }
 
-        let _load_guard = self.on_demand_load_lock.lock().await;
+        let mut load_guard = self.on_demand_load_lock.lock().await;
 
         // Re-check after acquiring lock in case a concurrent request just finished loading it.
         if let Some(target) = self.running_target_matching(requested.as_deref()).await {
@@ -2590,13 +2653,17 @@ impl App {
             }
         };
 
-        // If the UI or another path already started loading this exact model, wait for it.
+        // If the UI or another path already started loading this exact model, drop
+        // `on_demand_load_lock` before waiting (with a bounded timeout) so other models are never
+        // blocked and a wedged load cannot deadlock the proxy.
         let is_already_loading = self
             .models()
             .iter()
             .any(|m| m.id == target_model.id && matches!(m.state, LoadState::Loading { .. }));
         if is_already_loading {
+            drop(load_guard);
             let mut rx = self.bus.subscribe();
+            let deadline = Instant::now() + LOAD_TIMEOUT;
             loop {
                 if let Some(target) = self.running_target_for(&target_model.id).await {
                     return Ok(target);
@@ -2611,19 +2678,36 @@ impl App {
                         if let Some(target) = self.running_target_for(&target_model.id).await {
                             return Ok(target);
                         }
-                        // Briefly yield if `unload_model` removed `running` just before `models`.
                         tokio::time::sleep(Duration::from_millis(25)).await;
                     }
                     Some(LoadState::Loading { .. }) => {
-                        if rx.recv().await.is_none() {
-                            return Err("Agent Superviser is shutting down".into());
+                        let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                            return Err(format!(
+                                "Timed out waiting for {} to finish loading.",
+                                target_model.model.name
+                            ));
+                        };
+                        match tokio::time::timeout(rem, rx.recv()).await {
+                            Ok(Some(_)) => {}
+                            Ok(None) => return Err("Agent Superviser is shutting down".into()),
+                            Err(_) => {
+                                return Err(format!(
+                                    "Timed out waiting for {} to finish loading.",
+                                    target_model.model.name
+                                ));
+                            }
                         }
                     }
                     Some(LoadState::Failed { error }) => return Err(error),
                     None => break,
                 }
             }
+            load_guard = self.on_demand_load_lock.lock().await;
+            if let Some(target) = self.running_target_for(&target_model.id).await {
+                return Ok(target);
+            }
         }
+        let _load_guard = load_guard;
 
         // Check memory room and swap out idle models if needed.
         let room = self

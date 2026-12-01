@@ -158,27 +158,46 @@ pub fn parse_unified_diff(raw: &str) -> DiffReport {
 
 /// Computes the full working-tree diff (`git diff HEAD` plus newly created untracked text files).
 pub async fn working_tree_diff(root: &Path) -> anyhow::Result<DiffReport> {
-    let diff_out = run_output("git", &["diff", "--no-color", "HEAD"], root, GIT_TIMEOUT).await;
+    let diff_out = run_output("git", &["diff", "--no-ext-diff", "--no-textconv", "--no-color", "HEAD"], root, GIT_TIMEOUT).await;
     let mut raw = match diff_out {
         Ok(out) if out.status.success() => String::from_utf8_lossy(&out.stdout).into_owned(),
         _ => {
             // Fallback for repos without an initial commit yet.
-            run_output("git", &["diff", "--no-color"], root, GIT_TIMEOUT)
+            run_output("git", &["diff", "--no-ext-diff", "--no-textconv", "--no-color"], root, GIT_TIMEOUT)
                 .await
                 .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
                 .unwrap_or_default()
         }
     };
 
-    // Include untracked non-ignored files as synthetic added-file diffs (capped per file).
+    // Include untracked non-ignored files as synthetic added-file diffs (capped per file,
+    // refusing symlinks and checking size before reading so huge files/symlinks cannot OOM or leak).
     if let Ok(out) =
-        run_output("git", &["ls-files", "--others", "--exclude-standard"], root, GIT_TIMEOUT).await
+        run_output("git", &["ls-files", "-z", "--others", "--exclude-standard"], root, GIT_TIMEOUT).await
         && out.status.success()
     {
         let untracked = String::from_utf8_lossy(&out.stdout);
-        for rel in untracked.lines().filter(|l| !l.trim().is_empty()).take(40) {
+        for rel in untracked.split('\0').filter(|l| !l.is_empty()).take(40) {
             let full = root.join(rel);
-            let Ok(bytes) = std::fs::read(&full) else { continue };
+            let Ok(meta) = std::fs::symlink_metadata(&full) else { continue };
+            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                continue;
+            }
+            if meta.len() > 256_000 {
+                if !raw.is_empty() && !raw.ends_with('\n') {
+                    raw.push('\n');
+                }
+                raw.push_str(&format!(
+                    "diff --git a/{rel} b/{rel}\nnew file\nBinary or large file ({} bytes)\n",
+                    meta.len()
+                ));
+                continue;
+            }
+            let Ok(file) = std::fs::File::open(&full) else { continue };
+            let mut bytes = Vec::with_capacity(meta.len().min(256_001) as usize);
+            if std::io::Read::read_to_end(&mut std::io::Read::take(file, 256_001), &mut bytes).is_err() {
+                continue;
+            }
             if bytes.len() > 256_000 || bytes.contains(&0) {
                 if !raw.is_empty() && !raw.ends_with('\n') {
                     raw.push('\n');
@@ -255,13 +274,22 @@ fn host_path() -> String {
 }
 
 /// Builds a host command with the resolved executable path, an enriched `PATH`,
-/// and non-interactive git prompts disabled.
+/// non-interactive git prompts disabled, and repo-local command-execution hooks neutralized
+/// so a sandboxed agent with write access to the repo cannot execute unsandboxed host commands
+/// via `.git/config` or `.git/hooks`.
 fn host_command(program: &str, cwd: &Path) -> Command {
     let bin = resolve_program(program).unwrap_or_else(|| std::path::PathBuf::from(program));
     let mut cmd = Command::new(bin);
     cmd.current_dir(cwd)
         .env("PATH", host_path())
         .env("GIT_TERMINAL_PROMPT", "0");
+    if program == "git" {
+        cmd.env_remove("GIT_EXTERNAL_DIFF").args([
+            "-c", "core.fsmonitor=false",
+            "-c", "core.hooksPath=/dev/null",
+            "-c", "core.pager=cat",
+        ]);
+    }
     cmd
 }
 
@@ -447,7 +475,10 @@ pub async fn push(root: &Path) -> anyhow::Result<PushResult> {
     } else {
         remotes[0].clone()
     };
-    let out = run_output("git", &["push", "-u", &remote, "HEAD"], root, GIT_TIMEOUT).await?;
+    if remote.starts_with('-') {
+        bail!("Refusing unsafe Git remote name `{remote}`.");
+    }
+    let out = run_output("git", &["push", "-u", "--", &remote, "HEAD"], root, GIT_TIMEOUT).await?;
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
         bail!("git push failed: {stderr}");
@@ -595,7 +626,7 @@ async fn working_diff_summary(root: &Path, max_chars: usize) -> anyhow::Result<S
     if short_txt.is_empty() {
         bail!("There are no uncommitted changes to describe.");
     }
-    let diff = run_output("git", &["diff", "HEAD"], root, Duration::from_secs(10))
+    let diff = run_output("git", &["diff", "--no-ext-diff", "--no-textconv", "HEAD"], root, Duration::from_secs(10))
         .await
         .ok()
         .filter(|o| o.status.success())
@@ -615,14 +646,14 @@ async fn working_diff_summary(root: &Path, max_chars: usize) -> anyhow::Result<S
 
 async fn branch_summary(root: &Path) -> (Vec<String>, String) {
     // Compare against origin/HEAD (or main/master) if available; otherwise last 10 commits.
-    let base = default_base_ref(root).await;
+    let base = default_base_ref(root).await.filter(|b| !b.starts_with('-'));
     let range = base
         .as_deref()
         .map(|b| format!("{b}..HEAD"))
         .unwrap_or_else(|| "HEAD~10..HEAD".into());
     let log_out = run_output(
         "git",
-        &["log", "--format=%s", "-n", "15", &range],
+        &["log", "--format=%s", "-n", "15", &range, "--"],
         root,
         Duration::from_secs(5),
     )
@@ -661,7 +692,7 @@ async fn branch_summary(root: &Path) -> (Vec<String>, String) {
     let stat = if let Some(b) = base {
         run_output(
             "git",
-            &["diff", "--stat", &format!("{b}...HEAD")],
+            &["diff", "--no-ext-diff", "--no-textconv", "--stat", &format!("{b}...HEAD"), "--"],
             root,
             Duration::from_secs(5),
         )

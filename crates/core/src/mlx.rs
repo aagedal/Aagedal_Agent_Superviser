@@ -707,8 +707,9 @@ pub fn runtime_status(paths: &Paths) -> MlxRuntimeStatus {
     }
 }
 
-const UV_RELEASE_URL_ARM64: &str =
-    "https://github.com/astral-sh/uv/releases/latest/download/uv-aarch64-apple-darwin.tar.gz";
+/// Pinned `uv` release version for reproducible, checksum-verified bootstrapping.
+const UV_PINNED_VERSION: &str = "0.13.11";
+const UV_ARCHIVE_NAME_ARM64: &str = "uv-aarch64-apple-darwin.tar.gz";
 
 fn find_extracted_uv(root: &Path) -> Option<PathBuf> {
     let direct = root.join("uv");
@@ -724,13 +725,18 @@ fn find_extracted_uv(root: &Path) -> Option<PathBuf> {
     None
 }
 
+fn parse_sha256_file(text: &str) -> Option<String> {
+    let hex = text.split_whitespace().next()?.trim().to_ascii_lowercase();
+    (hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit())).then_some(hex)
+}
+
 async fn ensure_uv(paths: &Paths) -> anyhow::Result<PathBuf> {
     if let Some(existing) = find_uv(paths) {
         return Ok(existing);
     }
     let target = paths.managed_uv();
     if let Some(parent) = target.parent() {
-        std::fs::create_dir_all(parent)?;
+        crate::paths::private_dir(parent)?;
     }
     std::fs::create_dir_all(&paths.cache)?;
 
@@ -740,20 +746,83 @@ async fn ensure_uv(paths: &Paths) -> anyhow::Result<PathBuf> {
     std::fs::create_dir_all(&tmp_dir)?;
 
     let result: anyhow::Result<PathBuf> = async {
-        tracing::info!("bootstrapping standalone uv into {}", target.display());
+        let download_url = format!(
+            "https://github.com/astral-sh/uv/releases/download/{UV_PINNED_VERSION}/{UV_ARCHIVE_NAME_ARM64}"
+        );
+        let release_api_url = format!(
+            "https://api.github.com/repos/astral-sh/uv/releases/tags/{UV_PINNED_VERSION}"
+        );
+        let sha_url = format!("{download_url}.sha256");
+        tracing::info!(
+            "bootstrapping pinned standalone uv {UV_PINNED_VERSION} into {}",
+            target.display()
+        );
         let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(120))
             .user_agent("AgentSuperviser")
             .build()
             .context("creating HTTP client for uv download")?;
+
+        // Obtain the expected SHA-256 digest from GitHub's release API metadata (or companion .sha256).
+        let expected_sha = {
+            let api_sha = match client
+                .get(&release_api_url)
+                .header("Accept", "application/vnd.github+json")
+                .send()
+                .await
+            {
+                Ok(resp) if resp.status().is_success() => resp
+                    .json::<serde_json::Value>()
+                    .await
+                    .ok()
+                    .and_then(|v| {
+                        v.get("assets")?
+                            .as_array()?
+                            .iter()
+                            .find(|a| a.get("name").and_then(|n| n.as_str()) == Some(UV_ARCHIVE_NAME_ARM64))
+                            .and_then(|a| a.get("digest")?.as_str())
+                            .and_then(|d| d.strip_prefix("sha256:"))
+                            .and_then(parse_sha256_file)
+                    }),
+                _ => None,
+            };
+            match api_sha {
+                Some(sha) => sha,
+                None => {
+                    let sha_text = client
+                        .get(&sha_url)
+                        .send()
+                        .await
+                        .context("downloading uv SHA-256 checksum")?
+                        .error_for_status()
+                        .context("uv SHA-256 download returned error status")?
+                        .text()
+                        .await
+                        .context("reading uv SHA-256 checksum")?;
+                    parse_sha256_file(&sha_text)
+                        .context("uv SHA-256 checksum file did not contain a valid 64-hex digest")?
+                }
+            }
+        };
+
         let resp = client
-            .get(UV_RELEASE_URL_ARM64)
+            .get(&download_url)
             .send()
             .await
             .context("downloading uv release archive")?
             .error_for_status()
             .context("uv release download returned error status")?;
         let bytes = resp.bytes().await.context("reading uv release archive")?;
+        let actual_sha = {
+            use sha2::{Digest, Sha256};
+            hex::encode(Sha256::digest(&bytes))
+        };
+        if actual_sha != expected_sha {
+            bail!(
+                "SHA-256 mismatch for uv {UV_PINNED_VERSION}: expected {expected_sha}, got {actual_sha}"
+            );
+        }
+
         let archive = tmp_dir.join("uv.tar.gz");
         std::fs::write(&archive, &bytes).context("writing uv archive")?;
 
@@ -775,16 +844,22 @@ async fn ensure_uv(paths: &Paths) -> anyhow::Result<PathBuf> {
             );
         }
 
+        let canon_extract = std::fs::canonicalize(&extract_dir)?;
         let extracted = find_extracted_uv(&extract_dir)
             .context("downloaded uv archive did not contain a `uv` binary")?;
+        let canon_extracted = std::fs::canonicalize(&extracted)?;
+        anyhow::ensure!(
+            canon_extracted.starts_with(&canon_extract),
+            "extracted uv binary points outside extraction directory"
+        );
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&extracted, std::fs::Permissions::from_mode(0o755));
+            let _ = std::fs::set_permissions(&canon_extracted, std::fs::Permissions::from_mode(0o755));
         }
 
         let staged = target.with_extension(format!("tmp-{}", hex::encode(nonce)));
-        std::fs::copy(&extracted, &staged).context("staging uv binary")?;
+        std::fs::copy(&canon_extracted, &staged).context("staging uv binary")?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -879,7 +954,11 @@ where
                     let trimmed = line.trim();
                     if !trimmed.is_empty() {
                         if stderr_tail.len() > 4096 {
-                            stderr_tail.drain(..stderr_tail.len() - 2048);
+                            let mut cut = stderr_tail.len() - 2048;
+                            while cut < stderr_tail.len() && !stderr_tail.is_char_boundary(cut) {
+                                cut += 1;
+                            }
+                            stderr_tail.drain(..cut);
                         }
                         stderr_tail.push_str(trimmed);
                         stderr_tail.push('\n');
@@ -1189,18 +1268,88 @@ pub struct MlxServer {
     log_file: PathBuf,
 }
 
+/// Tiny inline Python launcher that enforces constant-time Bearer / `x-api-key` authentication
+/// on `mlx_lm.server.APIHandler` (reading the secret from `SUPERVISER_MLX_API_KEY_FILE` so it
+/// never appears in `ps` argv) so sandboxed agents on localhost cannot bypass the guard.
+const MLX_LM_AUTH_WRAPPER: &str = r#"import hmac, os, sys
+import mlx_lm.server as s
+key_path = os.environ.get("SUPERVISER_MLX_API_KEY_FILE", "")
+expected = open(key_path, "r", encoding="utf-8").read().strip() if key_path else ""
+if expected:
+    def _ok(h):
+        auth = h.headers.get("Authorization") or ""
+        tok = auth[7:] if auth.lower().startswith("bearer ") else (h.headers.get("x-api-key") or "")
+        return hmac.compare_digest(tok, expected)
+    def _wrap(fn):
+        def inner(self, *a, **kw):
+            if not _ok(self):
+                self.send_response(401)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(b'{"error":{"message":"unauthorized"}}')
+                return
+            return fn(self, *a, **kw)
+        return inner
+    for m in ("do_GET", "do_POST", "do_PUT", "do_DELETE", "do_OPTIONS"):
+        if hasattr(s.APIHandler, m):
+            setattr(s.APIHandler, m, _wrap(getattr(s.APIHandler, m)))
+sys.argv = ["mlx_lm.server"] + sys.argv[1:]
+s.main()
+"#;
+
+/// Locates the Python interpreter backing an `MlxLm` runtime so we can launch `mlx_lm.server`
+/// through [`MLX_LM_AUTH_WRAPPER`].
+fn mlx_lm_python(runtime: &MlxRuntime) -> Option<PathBuf> {
+    if runtime.prefix_args.len() == 2
+        && runtime.prefix_args[0] == "-m"
+        && runtime.prefix_args[1] == "mlx_lm.server"
+    {
+        return Some(runtime.program.clone());
+    }
+    let dir = runtime.program.parent()?;
+    for name in ["python3", "python"] {
+        let candidate = dir.join(name);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
 impl MlxServer {
     pub async fn start(config: MlxServerConfig) -> anyhow::Result<Self> {
         if let Some(parent) = config.log_file.parent() {
-            std::fs::create_dir_all(parent)?;
+            crate::paths::private_dir(parent)?;
         }
         let api_key = std::fs::read_to_string(&config.api_key_file)
             .ok()
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
-        let log = std::fs::File::create(&config.log_file)?;
-        let mut cmd = tokio::process::Command::new(&config.runtime.program);
-        cmd.args(args(&config))
+        let log = {
+            let mut opts = std::fs::OpenOptions::new();
+            opts.create(true).write(true).truncate(true);
+            #[cfg(unix)]
+            std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
+            opts.open(&config.log_file)?
+        };
+        let full_args = args(&config);
+        let mut cmd = if config.runtime.kind == MlxBackendKind::MlxLm
+            && api_key.is_some()
+            && let Some(py) = mlx_lm_python(&config.runtime)
+        {
+            let server_args = &full_args[config.runtime.prefix_args.len()..];
+            let mut c = tokio::process::Command::new(&py);
+            c.arg("-c")
+                .arg(MLX_LM_AUTH_WRAPPER)
+                .args(server_args)
+                .env("SUPERVISER_MLX_API_KEY_FILE", &config.api_key_file);
+            c
+        } else {
+            let mut c = tokio::process::Command::new(&config.runtime.program);
+            c.args(&full_args);
+            c
+        };
+        cmd
             // Keep MLX servers strictly offline and isolated from user site-packages.
             .env("HF_HUB_OFFLINE", "1")
             .env("TRANSFORMERS_OFFLINE", "1")

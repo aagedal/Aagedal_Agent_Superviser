@@ -151,30 +151,50 @@ fn target_llama_asset_suffix() -> Option<&'static str> {
     }
 }
 
+const LLAMA_DOWNLOAD_PREFIX: &str = "https://github.com/ggml-org/llama.cpp/releases/download/";
+
+fn is_safe_llama_tag(tag: &str) -> bool {
+    let Some(rest) = tag.strip_prefix('b').or_else(|| tag.strip_prefix('B')) else {
+        return false;
+    };
+    !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn is_safe_asset_name(name: &str) -> bool {
+    !name.is_empty()
+        && !name.contains('/')
+        && !name.contains('\\')
+        && !name.contains("..")
+        && !name.contains('\0')
+}
+
 fn select_latest_llama_release(
     releases: &[GitHubRelease],
     asset_suffix: &str,
 ) -> Option<LlamaReleaseAsset> {
     releases
         .iter()
-        .filter(|r| !r.draft)
+        .filter(|r| !r.draft && is_safe_llama_tag(&r.tag_name))
         .filter_map(|r| {
             let build = runtime::parse_llama_build(&r.tag_name)?;
             let asset = r.assets.iter().find(|a| {
-                a.name.starts_with("llama-") && a.name.ends_with(asset_suffix)
+                is_safe_asset_name(&a.name)
+                    && a.name.starts_with("llama-")
+                    && a.name.ends_with(asset_suffix)
+                    && a.browser_download_url.starts_with(LLAMA_DOWNLOAD_PREFIX)
             })?;
             let sha256 = asset
                 .digest
                 .as_deref()
                 .and_then(|d| d.strip_prefix("sha256:"))
                 .map(|h| h.trim().to_ascii_lowercase())
-                .filter(|h| h.len() == 64 && h.chars().all(|c| c.is_ascii_hexdigit()));
+                .filter(|h| h.len() == 64 && h.chars().all(|c| c.is_ascii_hexdigit()))?;
             Some(LlamaReleaseAsset {
                 tag: r.tag_name.clone(),
                 build,
                 name: asset.name.clone(),
                 url: asset.browser_download_url.clone(),
-                sha256,
+                sha256: Some(sha256),
             })
         })
         .max_by_key(|a| a.build)
@@ -327,9 +347,11 @@ pub async fn update_llama_cpp(paths: &Paths) -> anyhow::Result<Option<String>> {
         drop(file);
 
         let actual_sha = hex::encode(hasher.finalize());
-        if let Some(expected_sha) = &latest.sha256
-            && actual_sha != *expected_sha
-        {
+        let expected_sha = latest
+            .sha256
+            .as_deref()
+            .context("refusing to install llama.cpp archive without a SHA-256 digest")?;
+        if actual_sha != expected_sha {
             bail!(
                 "SHA-256 mismatch for {}: expected {expected_sha}, got {actual_sha}",
                 latest.name
@@ -354,8 +376,14 @@ pub async fn update_llama_cpp(paths: &Paths) -> anyhow::Result<Option<String>> {
             );
         }
 
+        let canon_extract = std::fs::canonicalize(&extract_dir)?;
         let extracted_bin = find_extracted_llama_server(&extract_dir)
             .context("downloaded llama.cpp archive did not contain llama-server")?;
+        let canon_bin = std::fs::canonicalize(&extracted_bin)?;
+        anyhow::ensure!(
+            canon_bin.starts_with(&canon_extract),
+            "extracted llama-server points outside extraction directory"
+        );
         let src_dir = extracted_bin
             .parent()
             .context("extracted llama-server has no parent directory")?;
@@ -363,19 +391,24 @@ pub async fn update_llama_cpp(paths: &Paths) -> anyhow::Result<Option<String>> {
         let staged_dir = tmp_root.join("staged");
         std::fs::create_dir_all(&staged_dir)?;
         let staged_bin = staged_dir.join("llama-server");
-        std::fs::copy(&extracted_bin, &staged_bin).context("copying llama-server")?;
+        std::fs::copy(&canon_bin, &staged_bin).context("copying llama-server")?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(&staged_bin, std::fs::Permissions::from_mode(0o755))?;
         }
 
-        // Copy all sibling shared libraries (following symlinks so every @rpath soname resolves).
+        // Copy all sibling shared libraries (resolving symlinks only if they stay inside extract_dir).
         for entry in std::fs::read_dir(src_dir)?.flatten() {
             let path = entry.path();
             let Some(name) = path.file_name().and_then(|n| n.to_str()) else { continue };
-            if (name.ends_with(".dylib") || name == "LICENSE") && path.is_file() {
-                let _ = std::fs::copy(&path, staged_dir.join(name));
+            if (name.ends_with(".dylib") || name == "LICENSE")
+                && path.is_file()
+                && let Ok(canon) = std::fs::canonicalize(&path)
+                && canon.starts_with(&canon_extract)
+            {
+                std::fs::copy(&canon, staged_dir.join(name))
+                    .with_context(|| format!("copying {name}"))?;
             }
         }
         std::fs::write(staged_dir.join("VERSION"), format!("{}\n", latest.tag))?;
@@ -647,15 +680,36 @@ mod tests {
             "tag_name": "b12868",
             "draft": false,
             "assets": [
-              {"name": "llama-b12868-bin-macos-arm64.tar.gz", "browser_download_url": "https://example.invalid/b12868.tar.gz", "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}
+              {"name": "llama-b12868-bin-macos-arm64.tar.gz", "browser_download_url": "https://github.com/ggml-org/llama.cpp/releases/download/b12868/llama-b12868-bin-macos-arm64.tar.gz", "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}
             ]
           },
           {
             "tag_name": "b12870",
             "draft": false,
             "assets": [
-              {"name": "llama-b12870-bin-macos-arm64.tar.gz", "browser_download_url": "https://example.invalid/b12870.tar.gz", "digest": "sha256:1851d7467a18c632bf720b7c99b2d32f181c51be6210e33e03ed6db8e8063660"},
-              {"name": "llama-b12870-bin-macos-x64.tar.gz", "browser_download_url": "https://example.invalid/b12870-x64.tar.gz"}
+              {"name": "llama-b12870-bin-macos-arm64.tar.gz", "browser_download_url": "https://github.com/ggml-org/llama.cpp/releases/download/b12870/llama-b12870-bin-macos-arm64.tar.gz", "digest": "sha256:1851d7467a18c632bf720b7c99b2d32f181c51be6210e33e03ed6db8e8063660"},
+              {"name": "llama-b12870-bin-macos-x64.tar.gz", "browser_download_url": "https://github.com/ggml-org/llama.cpp/releases/download/b12870/llama-b12870-bin-macos-x64.tar.gz"}
+            ]
+          },
+          {
+            "tag_name": "b99999/../../keys",
+            "draft": false,
+            "assets": [
+              {"name": "llama-b99999-bin-macos-arm64.tar.gz", "browser_download_url": "https://github.com/ggml-org/llama.cpp/releases/download/b99999/llama-b99999-bin-macos-arm64.tar.gz", "digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}
+            ]
+          },
+          {
+            "tag_name": "b99998",
+            "draft": false,
+            "assets": [
+              {"name": "llama-b99998-bin-macos-arm64.tar.gz", "browser_download_url": "https://evil.invalid/b99998.tar.gz", "digest": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"}
+            ]
+          },
+          {
+            "tag_name": "b99997",
+            "draft": false,
+            "assets": [
+              {"name": "llama-b99997-bin-macos-arm64.tar.gz", "browser_download_url": "https://github.com/ggml-org/llama.cpp/releases/download/b99997/llama-b99997-bin-macos-arm64.tar.gz"}
             ]
           }
         ]"#;

@@ -117,15 +117,43 @@ impl CheckpointStore {
         to_chat: &str,
         up_to_msg_index: usize,
     ) {
-        let _guard = self.lock.lock().unwrap();
-        let src = self.load_unlocked(project_id, from_chat);
-        let kept: Vec<TurnCheckpoint> = src
-            .checkpoints
-            .into_iter()
-            .filter(|c| c.msg_index <= up_to_msg_index)
-            .collect();
-        if !kept.is_empty() {
-            let _ = self.save_unlocked(project_id, to_chat, &ChatCheckpoints { checkpoints: kept });
+        self.copy_for_fork_and_pin(None, project_id, from_chat, to_chat, up_to_msg_index);
+    }
+
+    /// Copies checkpoints up to `up_to_msg_index` when a chat is forked and pins Git refs for
+    /// `to_chat` when `project_root` is provided so deleting `from_chat` cannot allow `git gc`
+    /// to prune the forked chat's checkpoint trees.
+    pub fn copy_for_fork_and_pin(
+        &self,
+        project_root: Option<&Path>,
+        project_id: &str,
+        from_chat: &str,
+        to_chat: &str,
+        up_to_msg_index: usize,
+    ) {
+        let kept = {
+            let _guard = self.lock.lock().unwrap();
+            let src = self.load_unlocked(project_id, from_chat);
+            let kept: Vec<TurnCheckpoint> = src
+                .checkpoints
+                .into_iter()
+                .filter(|c| c.msg_index <= up_to_msg_index)
+                .collect();
+            if !kept.is_empty() {
+                let _ = self.save_unlocked(
+                    project_id,
+                    to_chat,
+                    &ChatCheckpoints {
+                        checkpoints: kept.clone(),
+                    },
+                );
+            }
+            kept
+        };
+        if let Some(root) = project_root {
+            for cp in kept {
+                pin_git_ref(root, &Self::ref_name(project_id, to_chat, cp.msg_index), &cp.tree_sha);
+            }
         }
     }
 
@@ -246,7 +274,7 @@ impl CheckpointStore {
         }
         let out = git_cmd(project_root)
             .env("GIT_INDEX_FILE", &tmp_index)
-            .args(["diff", "--no-color", "--cached", &base_tree])
+            .args(["diff", "--no-ext-diff", "--no-textconv", "--no-color", "--cached", &base_tree])
             .output()
             .context("running git diff between chat checkpoint and working tree")?;
         let _ = std::fs::remove_file(&tmp_index);
@@ -287,7 +315,17 @@ fn unique_temp_index(kind: &str) -> PathBuf {
 fn git_cmd(root: &Path) -> Command {
     let git = find_program("git").unwrap_or_else(|| PathBuf::from("git"));
     let mut cmd = Command::new(git);
-    cmd.current_dir(root);
+    // Neutralize repo-local command-execution hooks & filters so host-side checkpointing
+    // cannot execute unsandboxed commands planted in `.git/config` or `.git/hooks`.
+    cmd.current_dir(root)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env_remove("GIT_EXTERNAL_DIFF")
+        .args([
+            "-c", "core.fsmonitor=false",
+            "-c", "core.hooksPath=/dev/null",
+            "-c", "core.pager=cat",
+            "-c", "core.autocrlf=false",
+        ]);
     cmd
 }
 
@@ -299,11 +337,24 @@ fn delete_git_ref(root: &Path, refname: &str) {
     let _ = git_cmd(root).args(["update-ref", "-d", refname]).output();
 }
 
+/// Returns `true` only when `root` IS the Git repository toplevel (not a subdirectory of a
+/// parent monorepo), ensuring `ls-files`/`ls-tree`/`checkout-index` paths match 1:1 and can
+/// never delete or overwrite sibling folders outside `root`.
 fn is_git_repo(root: &Path) -> bool {
-    git_cmd(root)
-        .args(["rev-parse", "--is-inside-work-tree"])
+    let Ok(out) = git_cmd(root)
+        .args(["rev-parse", "--show-toplevel"])
         .output()
-        .is_ok_and(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).trim() == "true")
+    else {
+        return false;
+    };
+    if !out.status.success() {
+        return false;
+    }
+    let top = PathBuf::from(String::from_utf8_lossy(&out.stdout).trim());
+    match (std::fs::canonicalize(&top), std::fs::canonicalize(root)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
 }
 
 /// Captures tracked + untracked (non-ignored) files into a Git tree SHA using a temporary index.
@@ -357,6 +408,12 @@ fn restore_git_tree(root: &Path, tree_sha: &str) -> anyhow::Result<()> {
         .args(["ls-files", "-z", "--cached", "--others", "--exclude-standard"])
         .output()
         .context("listing current workspace files")?;
+    if !cur_out.status.success() {
+        bail!(
+            "git ls-files failed: {}",
+            String::from_utf8_lossy(&cur_out.stderr).trim()
+        );
+    }
     let current_paths: Vec<String> = String::from_utf8_lossy(&cur_out.stdout)
         .split('\0')
         .filter(|s| !s.is_empty())

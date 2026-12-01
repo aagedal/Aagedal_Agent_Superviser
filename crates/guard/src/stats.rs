@@ -846,45 +846,90 @@ impl RequestTracker {
                 inner.latency_count = inner.latency_count.saturating_add(1);
             }
 
-            // Per-client accumulation.
-            let client_entry = inner
-                .clients
-                .entry(self.client.clone())
-                .or_insert_with(|| ClientStats {
-                    name: self.client.clone(),
-                    user_agent: self.user_agent.clone(),
-                    requests: 0,
-                    model_requests: 0,
-                    errors: 0,
-                    prompt_tokens: 0,
-                    completion_tokens: 0,
-                    cached_tokens: 0,
-                    last_seen_unix_secs: now_unix,
-                    last_model: None,
-                    last_endpoint: self.endpoint.clone(),
-                });
-            client_entry.requests = client_entry.requests.saturating_add(1);
-            if self.is_model_request {
-                client_entry.model_requests = client_entry.model_requests.saturating_add(1);
-            }
-            if is_error || self.is_unauthorized {
-                client_entry.errors = client_entry.errors.saturating_add(1);
-            }
-            client_entry.prompt_tokens = client_entry.prompt_tokens.saturating_add(p_tok);
-            client_entry.completion_tokens = client_entry.completion_tokens.saturating_add(c_tok);
-            client_entry.cached_tokens = client_entry.cached_tokens.saturating_add(cache_tok);
-            client_entry.last_seen_unix_secs = now_unix;
-            client_entry.last_endpoint = self.endpoint.clone();
-            if self.model.is_some() {
-                client_entry.last_model = self.model.clone();
+            // Per-client accumulation (bounded; skip creating brand-new client rows for
+            // unauthenticated 401 floods so untrusted callers cannot OOM the map).
+            const MAX_TRACKED_CLIENTS: usize = 128;
+            const MAX_TRACKED_MODELS: usize = 128;
+            const MAX_FIELD_CHARS: usize = 256;
+            let trunc = |s: &str| -> String {
+                if s.chars().count() > MAX_FIELD_CHARS {
+                    s.chars().take(MAX_FIELD_CHARS).collect()
+                } else {
+                    s.to_string()
+                }
+            };
+            let client_key = trunc(&self.client);
+            // Allow bounded client tracking (including showing misconfigured 401 clients in the UI),
+            // while never letting unauthenticated 401 floods grow the map or evict authenticated clients.
+            let can_insert_client = if inner.clients.contains_key(&client_key)
+                || inner.clients.len() < MAX_TRACKED_CLIENTS
+            {
+                true
+            } else if !self.is_unauthorized {
+                if let Some(oldest_key) = inner
+                    .clients
+                    .iter()
+                    .min_by(|a, b| a.1.last_seen_unix_secs.total_cmp(&b.1.last_seen_unix_secs))
+                    .map(|(k, _)| k.clone())
+                {
+                    inner.clients.remove(&oldest_key);
+                }
+                true
+            } else {
+                false
+            };
+            if can_insert_client {
+                let client_entry = inner
+                    .clients
+                    .entry(client_key.clone())
+                    .or_insert_with(|| ClientStats {
+                        name: client_key,
+                        user_agent: self.user_agent.as_deref().map(trunc),
+                        requests: 0,
+                        model_requests: 0,
+                        errors: 0,
+                        prompt_tokens: 0,
+                        completion_tokens: 0,
+                        cached_tokens: 0,
+                        last_seen_unix_secs: now_unix,
+                        last_model: None,
+                        last_endpoint: trunc(&self.endpoint),
+                    });
+                client_entry.requests = client_entry.requests.saturating_add(1);
+                if self.is_model_request {
+                    client_entry.model_requests = client_entry.model_requests.saturating_add(1);
+                }
+                if is_error || self.is_unauthorized {
+                    client_entry.errors = client_entry.errors.saturating_add(1);
+                }
+                client_entry.prompt_tokens = client_entry.prompt_tokens.saturating_add(p_tok);
+                client_entry.completion_tokens = client_entry.completion_tokens.saturating_add(c_tok);
+                client_entry.cached_tokens = client_entry.cached_tokens.saturating_add(cache_tok);
+                client_entry.last_seen_unix_secs = now_unix;
+                client_entry.last_endpoint = trunc(&self.endpoint);
+                if let Some(m) = &self.model {
+                    client_entry.last_model = Some(trunc(m));
+                }
             }
 
-            // Per-model accumulation (for model requests that named a model).
+            // Per-model accumulation (for model requests that named a model, bounded).
             if self.is_model_request
+                && !self.is_unauthorized
                 && let Some(model_name) = &self.model
                 && !model_name.is_empty()
             {
-                let m = inner.models.entry(model_name.clone()).or_default();
+                let model_key = trunc(model_name);
+                if !inner.models.contains_key(&model_key)
+                    && inner.models.len() >= MAX_TRACKED_MODELS
+                    && let Some(oldest_key) = inner
+                        .models
+                        .iter()
+                        .min_by(|a, b| a.1.last_seen_unix_secs.total_cmp(&b.1.last_seen_unix_secs))
+                        .map(|(k, _)| k.clone())
+                {
+                    inner.models.remove(&oldest_key);
+                }
+                let m = inner.models.entry(model_key).or_default();
                 m.requests = m.requests.saturating_add(1);
                 if is_error {
                     m.errors = m.errors.saturating_add(1);

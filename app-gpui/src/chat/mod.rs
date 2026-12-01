@@ -409,9 +409,14 @@ impl ChatWindow {
         let mut rx = backend.app.bus.subscribe();
         cx.spawn_in(window, async move |this, cx| {
             while let Some(event) = rx.recv().await {
-                let _ = this.update_in(cx, |this, window, cx| {
-                    this.handle_app_event(event, window, cx);
-                });
+                if this
+                    .update_in(cx, |this, window, cx| {
+                        this.handle_app_event(event, window, cx);
+                    })
+                    .is_err()
+                {
+                    break;
+                }
             }
         })
         .detach();
@@ -2792,15 +2797,21 @@ impl Render for ChatWindow {
                         } else {
                             0
                         };
-                        let session_auto_allow =
-                            is_builtin && self.backend.app.chats.is_auto_allow_session();
+                        let active_chat_id = self.active_session.as_deref();
+                        let session_auto_allow = is_builtin
+                            && active_chat_id
+                                .is_some_and(|cid| self.backend.app.chats.is_auto_allow_session_for(cid));
                         let session_prefixes = if is_builtin {
-                            self.backend.app.chats.session_allowed_prefixes()
+                            active_chat_id
+                                .map(|cid| self.backend.app.chats.session_allowed_prefixes_for(cid))
+                                .unwrap_or_default()
                         } else {
                             Vec::new()
                         };
                         let session_tools = if is_builtin {
-                            self.backend.app.chats.session_allowed_tools()
+                            active_chat_id
+                                .map(|cid| self.backend.app.chats.session_allowed_tools_for(cid))
+                                .unwrap_or_default()
                         } else {
                             Vec::new()
                         };
@@ -3201,10 +3212,12 @@ impl Render for ChatWindow {
                                                                                 .tooltip(session_override_tip.clone())
                                                                                 .on_click(cx.listener(
                                                                                     |this, _, _, cx| {
-                                                                                        this.backend
-                                                                                            .app
-                                                                                            .chats
-                                                                                            .clear_session_approvals();
+                                                                                        if let Some(cid) = this.active_session.as_deref() {
+                                                                                            this.backend
+                                                                                                .app
+                                                                                                .chats
+                                                                                                .clear_session_approvals_for(cid);
+                                                                                        }
                                                                                         cx.notify();
                                                                                     },
                                                                                 )),

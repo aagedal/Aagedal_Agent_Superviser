@@ -459,7 +459,8 @@ async fn forward_inner(state: &Arc<AppState>, request: Request) -> Response {
     if model.is_some() {
         tracker.set_model(model.clone());
     }
-    if request_json.as_ref().and_then(|r| r.get("stream")).and_then(Value::as_bool) == Some(true) {
+    let requested_stream = request_json.as_ref().and_then(|r| r.get("stream")).and_then(Value::as_bool) == Some(true);
+    if requested_stream {
         tracker.set_streaming(true);
     }
     // Register active call BEFORE yielding or releasing the upstream check so an on-demand
@@ -588,12 +589,13 @@ async fn forward_inner(state: &Arc<AppState>, request: Request) -> Response {
             headers.append(name.clone(), value.clone());
         }
     }
-    let is_sse = upstream_response
+    let is_sse_header = upstream_response
         .headers()
         .get(header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.split(';').next())
         .is_some_and(|v| v.trim().eq_ignore_ascii_case("text/event-stream"));
+    let is_sse = is_sse_header || (requested_stream && status.is_success());
     if is_sse {
         tracker.set_streaming(true);
     }
@@ -661,13 +663,24 @@ async fn forward_inner(state: &Arc<AppState>, request: Request) -> Response {
             })
         }
         // Whole response: guard it, and only re-serialize when something changed, so
-        // untouched bodies stay byte-identical.
+        // untouched bodies stay byte-identical. Cap response size and fail closed on
+        // unparseable 2xx model responses so malformed/BOM/SSE bodies cannot bypass the guard.
         Some(mut guard) => {
-            let data = match upstream_response.bytes().await {
-                Ok(data) => data,
-                Err(e) => return fail(tracker, StatusCode::BAD_GATEWAY, &format!("upstream error: {e}")),
-            };
-            let out_body = match serde_json::from_slice::<Value>(&data) {
+            let mut stream = upstream_response.bytes_stream();
+            let mut buf = Vec::new();
+            while let Some(chunk) = stream.next().await {
+                let chunk = match chunk {
+                    Ok(chunk) => chunk,
+                    Err(e) => return fail(tracker, StatusCode::BAD_GATEWAY, &format!("upstream error: {e}")),
+                };
+                if buf.len().saturating_add(chunk.len()) > MAX_BODY {
+                    return fail(tracker, StatusCode::BAD_GATEWAY, "upstream response body too large");
+                }
+                buf.extend_from_slice(&chunk);
+            }
+            let data = Bytes::from(buf);
+            let json_slice = data.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&data);
+            let out_body = match serde_json::from_slice::<Value>(json_slice) {
                 Ok(mut response) if response.is_object() => {
                     let mut sample = UsageSample::default();
                     sample.absorb_json(&response);
@@ -679,6 +692,24 @@ async fn forward_inner(state: &Arc<AppState>, request: Request) -> Response {
                     } else {
                         tracker.add_bytes_out(data.len() as u64);
                         Body::from(data)
+                    }
+                }
+                _ if status.is_success() && is_model_endpoint => {
+                    // Check if an upstream mislabelled an SSE stream without text/event-stream.
+                    let trimmed = json_slice.iter().skip_while(|b| b.is_ascii_whitespace()).copied().collect::<Vec<u8>>();
+                    if trimmed.starts_with(b"data:") || trimmed.starts_with(b"event:") {
+                        let mut rewriter = SseRewriter::new(guard);
+                        let mut out = rewriter.feed(&data).await;
+                        out.extend(rewriter.finish().await);
+                        tracker.absorb_usage(rewriter.usage());
+                        tracker.add_bytes_out(out.len() as u64);
+                        Body::from(out)
+                    } else {
+                        return fail(
+                            tracker,
+                            StatusCode::BAD_GATEWAY,
+                            "upstream model response was not a valid JSON object",
+                        );
                     }
                 }
                 _ => {

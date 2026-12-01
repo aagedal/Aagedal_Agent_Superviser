@@ -141,6 +141,9 @@ impl MainWindow {
         cx.spawn(async move |this, cx| {
             let mut last_progress = std::time::Instant::now();
             while let Some(event) = rx.recv().await {
+                if this.upgrade().is_none() {
+                    break;
+                }
                 let notify = match &event {
                     AppEvent::LoadProgress { .. } | AppEvent::ProxyStats => {
                         if last_progress.elapsed().as_millis() >= 100 {
@@ -168,17 +171,22 @@ impl MainWindow {
                     _ => false,
                 };
                 if notify {
-                    let _ = this.update(cx, |this, cx| {
-                        if let AppEvent::Mode(mode) = event {
-                            if mode == AppMode::Server {
-                                this.settings_overlay_open = false;
-                            } else {
-                                this.show_server_model_popover = false;
+                    let alive = this
+                        .update(cx, |this, cx| {
+                            if let AppEvent::Mode(mode) = event {
+                                if mode == AppMode::Server {
+                                    this.settings_overlay_open = false;
+                                } else {
+                                    this.show_server_model_popover = false;
+                                }
+                                this.copied_url = false;
                             }
-                            this.copied_url = false;
-                        }
-                        cx.notify();
-                    });
+                            cx.notify();
+                        })
+                        .is_ok();
+                    if !alive {
+                        break;
+                    }
                 }
             }
         })

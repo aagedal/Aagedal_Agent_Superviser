@@ -114,7 +114,8 @@ impl SetupWindow {
         let mut rx = backend.app.bus.subscribe();
         cx.spawn(async move |this, cx| {
             while let Some(event) = rx.recv().await {
-                let _ = this.update(cx, |this, cx| match event {
+                if this
+                    .update(cx, |this, cx| match event {
                     AppEvent::Download(dl) => {
                         let terminal = dl.finished || dl.error.is_some();
                         if terminal {
@@ -157,7 +158,11 @@ impl SetupWindow {
                         cx.notify();
                     }
                     _ => {}
-                });
+                })
+                .is_err()
+                {
+                    break;
+                }
             }
         })
         .detach();

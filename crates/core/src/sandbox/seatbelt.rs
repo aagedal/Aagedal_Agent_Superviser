@@ -42,37 +42,33 @@ pub struct Policy {
     pub writable_after_hidden: Vec<PathBuf>,
     /// Programs that may not run, besides the ones every project blocks.
     pub blocked: Vec<PathBuf>,
+    /// Unix domain sockets that may not be connected to (Docker sockets, guard.sock).
+    pub blocked_sockets: Vec<PathBuf>,
     pub network: Network,
 }
 
 /// Credentials and private data under the home folder.
 const HIDDEN_IN_HOME: &[&str] = &[
     ".ssh", ".gnupg", ".aws", ".azure", ".kube", ".docker/config.json", ".netrc", ".npmrc", ".pypirc", ".git-credentials",
-    ".config/git/credentials", ".config/gh", ".config/gcloud", ".config/hub", ".terraform.d/credentials.tfrc.json",
-    ".cache/huggingface/token", ".huggingface/token", ".zsh_history", ".bash_history", ".python_history", ".node_repl_history",
+    ".config/git", ".config/gh", ".config/gcloud", ".config/hub", ".terraform.d/credentials.tfrc.json",
+    ".cache/huggingface", ".huggingface/token", ".zsh_history", ".bash_history", ".python_history", ".node_repl_history",
     // Shell startup files often export API keys and cloud credentials.
-    ".zshrc", ".zshenv", ".zprofile", ".zlogin", ".bashrc", ".bash_profile", ".bash_login", ".profile", ".config/fish/config.fish",
-    // Other agents' sessions and settings.
+    ".zshrc", ".zshenv", ".zprofile", ".zlogin", ".bashrc", ".bash_profile", ".bash_login", ".profile", ".config/fish",
+    // Other agents' sessions and settings (including OpenCode's auth.json and session DB).
     ".claude", ".claude.json", ".codex", ".cursor", ".gemini", ".openhands", ".pi",
+    ".local/share/opencode", ".local/state/opencode",
     // Keychains, cookies, mail and messages, browser profiles.
     "Library/Keychains", "Library/Cookies", "Library/Mail", "Library/Messages", "Library/Safari",
     "Library/Application Support/Google/Chrome", "Library/Application Support/Firefox", "Library/Application Support/BraveSoftware",
     "Library/Application Support/Arc", "Library/Application Support/Microsoft Edge", "Library/Application Support/com.apple.TCC",
 ];
 
-/// Harness runtime state that OpenCode always needs to write.
-const HARNESS_WRITABLE_IN_HOME: &[&str] = &[
-    ".local/share/opencode",
-    ".local/state/opencode",
-];
-
-/// Common package-manager caches, build stores, and non-secret tool config directories under `$HOME`.
-/// Controlled by `Project::allow_common_dirs`. Sensitive subpaths (`.config/gh`, `.config/gcloud`,
-/// `.config/git/credentials`, `.config/opencode`, `.config/entropy`, `.npmrc`, etc.) always stay protected.
+/// Common package-manager caches and build stores under `$HOME`.
+/// Controlled by `Project::allow_common_dirs`. Blanket directories (`~/.config`, `~/.cache`,
+/// `~/Library/Caches`) are intentionally excluded so sandboxed agents cannot plant host
+/// persistence (`~/.config/git/config`, `~/.config/fish/conf.d`) or rename hidden subdirs out
+/// from under Seatbelt deny rules.
 pub const COMMON_CONFIG_DIRS_IN_HOME: &[&str] = &[
-    ".cache",
-    "Library/Caches",
-    ".config",
     ".npm",
     ".bun",
     ".pnpm-store",
@@ -146,10 +142,17 @@ impl Policy {
         // Under Library/Caches, which tools may write: saved conversations hold other
         // projects' chats, and one planted there would be read as a model's context.
         policy.hidden.push(real(&paths.cache));
-        // Protect the VM Unix socket even if it fell back into `$TMPDIR`.
-        let socket = real(&paths.guard_socket());
+        // Protect the VM Unix socket even if it fell back into `$TMPDIR`: both file access and
+        // `connect(2)` (which Seatbelt governs via `network-outbound (remote unix-socket ...)`).
+        let raw_socket = paths.guard_socket();
+        let socket = real(&raw_socket);
         if !policy.hidden.contains(&socket) {
-            policy.hidden.push(socket);
+            policy.hidden.push(socket.clone());
+        }
+        for s in [raw_socket, socket] {
+            if !policy.blocked_sockets.contains(&s) {
+                policy.blocked_sockets.push(s);
+            }
         }
         policy.readable.push(real(&paths.local_api_key()));
         Ok(policy)
@@ -168,27 +171,41 @@ impl Policy {
         network: Network,
         allow_common_dirs: bool,
     ) -> Self {
-        let mut writable: Vec<PathBuf> = HARNESS_WRITABLE_IN_HOME.iter().map(|p| real(&home.join(p))).collect();
-        if allow_common_dirs {
-            writable.extend(COMMON_CONFIG_DIRS_IN_HOME.iter().map(|p| real(&home.join(p))));
-        }
+        let writable: Vec<PathBuf> = if allow_common_dirs {
+            COMMON_CONFIG_DIRS_IN_HOME.iter().map(|p| real(&home.join(p))).collect()
+        } else {
+            Vec::new()
+        };
+        let real_project = real(project);
+        let mut write_denied: Vec<PathBuf> = WRITE_DENIED_IN_HOME.iter().map(|p| real(&home.join(p))).collect();
+        // Protect repo-local `.git/config` and `.git/hooks` from writes so sandboxed agents
+        // cannot plant `core.fsmonitor`, `core.sshCommand`, `filter.*.clean`, or git hooks
+        // that would execute unsandboxed when the host runs `git status`/`commit`/`push`.
+        write_denied.push(real_project.join(".git/config"));
+        write_denied.push(real_project.join(".git/hooks"));
         Self {
-            project: real(project),
+            project: real_project,
             home: real(home),
             temp_root: real(temp_root),
             writable,
-            write_denied: WRITE_DENIED_IN_HOME.iter().map(|p| real(&home.join(p))).collect(),
+            write_denied,
             hidden: HIDDEN_IN_HOME.iter().map(|p| real(&home.join(p))).collect(),
             readable: Vec::new(),
             writable_after_hidden: Vec::new(),
             blocked: Vec::new(),
+            blocked_sockets: Vec::new(),
             network,
         }
     }
 
     /// Also lets the agent change `folders`.
     pub fn write_also(&mut self, folders: impl IntoIterator<Item = PathBuf>) {
-        self.writable.extend(folders.into_iter().map(|f| real(&f)));
+        for f in folders {
+            let resolved = real(&f);
+            self.write_denied.push(resolved.join(".git/config"));
+            self.write_denied.push(resolved.join(".git/hooks"));
+            self.writable.push(resolved);
+        }
     }
 
     /// Also blocks the programs called `names`, wherever they're installed.
@@ -223,13 +240,23 @@ impl Policy {
         let mut blocked: Vec<PathBuf> = BLOCKED_PROGRAMS.iter().map(PathBuf::from).collect();
         blocked.extend(self.blocked.iter().cloned());
         out.push_str(&format!(
-            "\n;; Ways to start processes outside the sandbox, and the keychain CLI.\n(deny process-exec{})\n(deny appleevent-send)\n(deny mach-lookup (global-name \"com.apple.coreservices.launchservicesd\"))\n",
+            "\n;; Ways to start processes outside the sandbox, and the keychain CLI / Mach services.\n\
+             (deny process-exec{})\n\
+             (deny appleevent-send)\n\
+             (deny mach-lookup\n\
+               (global-name \"com.apple.coreservices.launchservicesd\")\n\
+               (global-name \"com.apple.lsd.open\")\n\
+               (global-name \"com.apple.lsd.mapdb\")\n\
+               (global-name \"com.apple.coreservices.quarantine-resolver\")\n\
+               (global-name \"com.apple.SecurityServer\")\n\
+               (global-name \"com.apple.securityd\"))\n",
             literals(&blocked)
         ));
         let mut sockets: Vec<PathBuf> = Vec::new();
         for candidate in std::iter::once(PathBuf::from("/private/var/run/docker.sock"))
             .chain(std::iter::once(PathBuf::from("/var/run/docker.sock")))
             .chain(DOCKER_SOCKETS_IN_HOME.iter().map(|p| self.home.join(p)))
+            .chain(self.blocked_sockets.iter().cloned())
         {
             for resolved in [candidate.clone(), real(&candidate)] {
                 if !sockets.contains(&resolved) {
@@ -238,7 +265,7 @@ impl Policy {
             }
         }
         out.push_str(&format!(
-            "\n;; Docker's daemon can run a container that mounts anything.\n(deny network-outbound{})\n",
+            "\n;; Docker's daemon and guard VM Unix socket.\n(deny network-outbound{})\n",
             sockets.iter().map(|p| format!("\n  (remote unix-socket (path-literal {}))", path(p))).collect::<String>()
         ));
         if self.network == Network::LocalOnly {
@@ -391,8 +418,25 @@ fn program_paths(name: &str) -> Vec<PathBuf> {
     }
     let path = std::env::var_os("PATH").unwrap_or_default();
     let login = login_path();
+    let extra_home_dirs: Vec<PathBuf> = directories::BaseDirs::new()
+        .map(|d| d.home_dir().to_path_buf())
+        .into_iter()
+        .flat_map(|h| {
+            [
+                h.join(".local/bin"),
+                h.join(".opencode/bin"),
+                h.join(".npm-global/bin"),
+                h.join(".bun/bin"),
+                h.join(".cargo/bin"),
+            ]
+        })
+        .collect();
     let mut found: Vec<PathBuf> = Vec::new();
-    for dir in std::env::split_paths(&path).chain(std::env::split_paths(&login)).chain(PROGRAM_DIRS.iter().map(PathBuf::from)) {
+    for dir in std::env::split_paths(&path)
+        .chain(std::env::split_paths(&login))
+        .chain(PROGRAM_DIRS.iter().map(PathBuf::from))
+        .chain(extra_home_dirs)
+    {
         let candidate = dir.join(name);
         if candidate.is_file() {
             for p in [candidate.clone(), real(&candidate)] {
@@ -478,6 +522,13 @@ impl Backend for Seatbelt {
         match request.harness {
             ExternalHarness::OpenCode => {
                 let opencode = crate::opencode::binary().ok_or_else(|| anyhow::anyhow!("OpenCode was not found; install it from opencode.ai"))?;
+                // Give OpenCode its own isolated XDG data/state dir under paths.data/sandbox so
+                // it never sees the user's real `~/.local/share/opencode/auth.json` or other projects' sessions.
+                let opencode_dir = request.paths.data.join("sandbox").join(format!("opencode-{stem}"));
+                let opencode_data = opencode_dir.join("data");
+                let opencode_state = opencode_dir.join("state");
+                private_dir(&opencode_data)?;
+                private_dir(&opencode_state)?;
                 let profile = write_project_profile_with_options(
                     request.paths,
                     request.project,
@@ -485,23 +536,31 @@ impl Backend for Seatbelt {
                     request.network,
                     request.blocked_programs,
                     request.allow_common_dirs,
-                    &[],
+                    std::slice::from_ref(&opencode_dir),
                     stem,
                 )?;
                 // The project's rules, and its path on the guard: OpenCode's global config already
                 // has our provider, so only its address changes (matching its 1.x or 2.x key style).
+                // Restrict `enabled_providers` to `superviser` so sandboxed OpenCode cannot bypass the guard.
                 let mut config = request.opencode.clone();
                 if crate::opencode::global_uses_v2_keys() {
                     config["providers"] = serde_json::json!({ PROVIDER_ID: { "settings": { "baseURL": base_url } } });
                 } else {
                     config["provider"] = serde_json::json!({ PROVIDER_ID: { "options": { "baseURL": base_url } } });
                 }
+                config["enabled_providers"] = serde_json::json!([PROVIDER_ID]);
+                let extra_env = vec![
+                    ("OPENCODE_CONFIG_CONTENT", config.to_string()),
+                    ("XDG_DATA_HOME", opencode_data.display().to_string()),
+                    ("XDG_STATE_HOME", opencode_state.display().to_string()),
+                ];
+                let cmd = harness_command(&profile, &opencode, &["--standalone".to_string()], &extra_env, None);
                 Ok(Prepared {
                     banner: vec![
                         format!("OpenCode runs in a macOS sandbox. It can change files only in {folders},"),
                         "and can't read your SSH keys, cloud credentials, keychains, browser data or other agents' history.".into(),
                     ],
-                    command: command(&profile, &opencode, Some(&config.to_string())),
+                    command: cmd,
                     files: vec![profile],
                 })
             }
@@ -709,6 +768,9 @@ mod tests {
         let hidden = profile.find("(deny file-read* file-write*").unwrap();
         let cache = profile.rfind(&format!("(subpath \"{}\")", paths.cache.display())).expect("the cache folder in the profile");
         assert!(cache > hidden, "{profile}");
+        // guard.sock is blocked for connect(2) via network-outbound (remote unix-socket ...).
+        let sock_deny = profile.find("(deny network-outbound").unwrap();
+        assert!(profile[sock_deny..].contains(&paths.guard_socket().display().to_string()), "{profile}");
     }
 
     #[test]
@@ -742,10 +804,12 @@ mod tests {
     fn enforced_on_child_processes() {
         let root = real(&std::env::temp_dir()).join(format!("superviser-sandbox-{}", std::process::id()));
         let (home, temp, project) = (root.join("home"), root.join("tmp"), root.join("home/code/app"));
-        for dir in [&home.join(".ssh"), &home.join(".cache"), &home.join("state/keys"), &temp, &project] {
+        for dir in [&home.join(".ssh"), &home.join(".npm"), &home.join(".local/share/opencode"), &home.join("state/keys"), &temp, &project.join(".git/hooks")] {
             std::fs::create_dir_all(dir).unwrap();
         }
         std::fs::write(home.join(".ssh/id_ed25519"), "secret").unwrap();
+        std::fs::write(home.join(".local/share/opencode/auth.json"), "token").unwrap();
+        std::fs::write(project.join(".git/config"), "[core]\n").unwrap();
         std::fs::write(home.join("state/keys/local-api-key"), "key").unwrap();
         std::fs::write(home.join("state/keys/upstream-api-key"), "upstream").unwrap();
         let docs = home.join("code/docs");
@@ -759,13 +823,16 @@ mod tests {
         let probe = |label: &str, command: &str| format!("if {command} >/dev/null 2>&1; then echo '{label}=yes'; else echo '{label}=no'; fi\n");
         let script = [
             probe("write_project", "sh -c 'echo x > made.txt'"),
+            probe("write_git_config", "sh -c 'echo x >> .git/config'"),
+            probe("write_git_hook", "sh -c 'echo x > .git/hooks/pre-commit'"),
             probe("write_home", &format!("sh -c 'echo x > {}/made.txt'", home.display())),
             probe("write_related", &format!("sh -c 'echo x > {}/made.txt'", docs.display())),
             probe("blocked_program", "sh -c uname"),
             probe("other_program", "sh -c hostname"),
-            probe("write_cache", &format!("sh -c 'echo x > {}/.cache/made.txt'", home.display())),
+            probe("write_npm", &format!("sh -c 'echo x > {}/.npm/made.txt'", home.display())),
             probe("write_temp", &format!("sh -c 'echo x > {}/made.txt'", temp.display())),
             probe("read_ssh", &format!("sh -c 'cat {}/.ssh/id_ed25519'", home.display())),
+            probe("read_opencode_auth", &format!("sh -c 'cat {}/.local/share/opencode/auth.json'", home.display())),
             probe("read_guard_key", &format!("cat {}/state/keys/local-api-key", home.display())),
             probe("read_upstream_key", &format!("cat {}/state/keys/upstream-api-key", home.display())),
             probe("open_app", "/usr/bin/open -Ra Finder"),
@@ -775,8 +842,9 @@ mod tests {
         .concat();
         let out = run(&policy, &script);
         let expect = [
-            "write_project=yes", "write_home=no", "write_related=yes", "blocked_program=no", "other_program=yes", "write_cache=yes", "write_temp=yes", "read_ssh=no", "read_guard_key=yes",
-            "read_upstream_key=no", "open_app=no", "osascript=no", "internet=no",
+            "write_project=yes", "write_git_config=no", "write_git_hook=no", "write_home=no", "write_related=yes",
+            "blocked_program=no", "other_program=yes", "write_npm=yes", "write_temp=yes", "read_ssh=no",
+            "read_opencode_auth=no", "read_guard_key=yes", "read_upstream_key=no", "open_app=no", "osascript=no", "internet=no",
         ];
         for line in expect {
             assert!(out.contains(line), "expected {line} in:\n{out}");
@@ -842,9 +910,14 @@ mod tests {
         let deny_write_pos = common_profile.find(";; Harness config directories remain read-only.").unwrap();
         let hidden_pos = common_profile.find(";; Credentials, other agents' sessions").unwrap();
         assert!(common_profile.contains("\"/Users/a/.npm\""));
-        assert!(common_profile.contains("\"/Users/a/.config\""));
+        // Blanket ~/.config and ~/.cache are never made writable.
+        assert!(!common_profile.contains("(subpath \"/Users/a/.config\")"));
+        assert!(!common_profile.contains("(subpath \"/Users/a/.cache\")"));
         assert!(common_profile.contains("\"/Users/a/.config/opencode\""));
         assert!(common_profile.contains("\"/Users/a/.config/entropy\""));
+        assert!(common_profile.contains("\"/Users/a/code/app/.git/config\""));
+        assert!(common_profile.contains("\"/Users/a/code/app/.git/hooks\""));
+        assert!(common_profile.contains("\"/Users/a/.local/share/opencode\""));
         assert!(deny_write_pos > allow_pos && hidden_pos > deny_write_pos);
     }
 }

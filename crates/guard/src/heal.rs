@@ -217,6 +217,11 @@ impl TextHealer {
     }
 
     fn drain(&mut self, tools: &Tools, at_end: bool) -> (String, Vec<Healed>) {
+        // Cap held bytes for an unclosed `<tool_call>` / `<function=` tag so a pathological
+        // stream cannot grow RAM without bound or re-parse O(N²) JSON on every token.
+        const MAX_HEAL_HELD_BYTES: usize = 512 * 1024;
+        const DEFER_PARSE_THRESHOLD: usize = 128;
+
         let mut out = String::new();
         let mut calls = Vec::new();
         let mut from = self.done;
@@ -230,7 +235,30 @@ impl TextHealer {
                 self.done = end;
                 break;
             };
-            match parse(&self.text[start..], tools, at_end) {
+            let slice = &self.text[start..];
+            if !at_end && slice.len() > MAX_HEAL_HELD_BYTES {
+                // Too large without closing: treat opener as ordinary text.
+                from = start + 1;
+                continue;
+            }
+            // While streaming a long tool call, avoid O(N²) full JSON/XML re-parsing on every
+            // token before the closing delimiter has arrived (once the opening prefix looks plausible).
+            if !at_end && slice.len() > DEFER_PARSE_THRESHOLD {
+                let waiting_for_close = if let Some(after) = slice.strip_prefix(WRAPPER) {
+                    let trimmed = after.trim_start();
+                    (trimmed.starts_with('{') || trimmed.starts_with(FUNCTION)) && !slice.contains(WRAPPER_END)
+                } else if slice.starts_with(FUNCTION) {
+                    !slice.contains(FUNCTION_END)
+                } else {
+                    false
+                };
+                if waiting_for_close {
+                    out.push_str(&self.text[self.done..start]);
+                    self.done = start;
+                    break;
+                }
+            }
+            match parse(slice, tools, at_end) {
                 Err(Stop::More) => {
                     out.push_str(&self.text[self.done..start]);
                     self.done = start;
@@ -241,9 +269,13 @@ impl TextHealer {
                 Ok((call, length)) => {
                     // A whole call to an undeclared tool stays text, and so does anything in it.
                     if tools.declares(&call.name) {
+                        // Advance Markdown code state only up to `start` and skip the removed
+                        // call body so backticks inside healed arguments don't corrupt later calls.
+                        let _ = self.in_code_at(start);
                         out.push_str(&self.text[self.done..start]);
                         calls.push(call);
                         self.done = start + length;
+                        self.code_pos = self.done;
                     }
                     from = start + length;
                 }

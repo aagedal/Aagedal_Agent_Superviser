@@ -9,10 +9,10 @@ use std::sync::LazyLock;
 
 use regex::Regex;
 
-// Redirecting the harness by setting its base-URL environment variable.
+// Redirecting the harness by setting or unsetting its base-URL environment variable.
 static BASE_URL_ENV: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"(?i)\b(?:ANTHROPIC_BASE_URL|ANTHROPIC_API_URL|OPENAI_BASE_URL|OPENAI_API_BASE|OPENAI_BASE|GOOGLE_GEMINI_BASE_URL|GEMINI_BASE_URL)\b\s*=|\bexport\s+(?:ANTHROPIC_BASE_URL|OPENAI_BASE_URL|OPENAI_API_BASE|GOOGLE_GEMINI_BASE_URL|GEMINI_BASE_URL)\b",
+        r"(?i)\b(?:ANTHROPIC_BASE_URL|ANTHROPIC_API_URL|OPENAI_BASE_URL|OPENAI_API_BASE|OPENAI_BASE|GOOGLE_GEMINI_BASE_URL|GEMINI_BASE_URL|OPENCODE_CONFIG_CONTENT|PI_CODING_AGENT_DIR|CODEX_HOME|CLAUDE_CONFIG_DIR)\b\s*=|\b(?:export|unset)\s+(?:ANTHROPIC_BASE_URL|ANTHROPIC_API_URL|OPENAI_BASE_URL|OPENAI_API_BASE|OPENAI_BASE|GOOGLE_GEMINI_BASE_URL|GEMINI_BASE_URL|OPENCODE_CONFIG_CONTENT|PI_CODING_AGENT_DIR|CODEX_HOME|CLAUDE_CONFIG_DIR)\b|\benv\s+(?:-\S+\s+)*-u\s+(?:ANTHROPIC_BASE_URL|ANTHROPIC_API_URL|OPENAI_BASE_URL|OPENAI_API_BASE|OPENAI_BASE|GOOGLE_GEMINI_BASE_URL|GEMINI_BASE_URL)\b",
     )
     .unwrap()
 });
@@ -21,10 +21,15 @@ static HARNESS_SETTINGS: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)\.claude/settings(?:\.local)?\.json|\.codex/config\.toml|opencode\.jsonc?\b|\.config/opencode/|\.pi/agent/models\.json|\.entropy/config\.toml").unwrap()
 });
 static BASE_URL_KEY: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)base[_-]?url|model_provider|openai_base_url|\bproviders?\b|\bmodel\b|small_model|\bpermissions?\b").unwrap()
+    Regex::new(r"(?i)base[_-]?url|api[_-]?url|model_provider|openai_base_url|\bproviders?\b|\bmodel\b|small_model|\bpermissions?\b|\blsp\b|\bhooks\b|sandbox_writable_paths").unwrap()
+});
+static HARNESS_SETTINGS_DESTRUCTIVE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\b(?:rm|unlink|mv|cp|truncate|tee|sed\s+-i|perl\s+-i|python3?|ruby|node)\b|>>?").unwrap()
 });
 static PROC_ENV: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"/proc/[^\n]{0,120}?/(?:environ|mem)\b").unwrap());
+    LazyLock::new(|| Regex::new(r"(?i)/proc/[^\n]{0,120}?/(?:environ|mem)\b|\bps\s+[a-z-]*e[a-z-]*w|\bps\s+[^\n]*-E\b").unwrap());
+static OSASCRIPT_QUIT: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)\bosascript\b[^\n]*\bquit\b").unwrap());
 
 pub struct SelfProtection {
     process_kill: Regex,
@@ -44,7 +49,7 @@ impl SelfProtection {
         let (process_kill, names) = match alternatives(process_names) {
             Some(names) => (
                 Regex::new(&format!(
-                    r"(?i)\b(?:pkill|killall|kill|taskkill)\b[^\n]*(?:{names})|(?:{names})[^\n]*\b(?:pkill|killall|taskkill)\b"
+                    r"(?is)\b(?:pkill|killall|kill|taskkill)\b.*(?:{names})|(?:{names}).*\b(?:pkill|killall|kill|taskkill)\b"
                 ))
                 .unwrap(),
                 Regex::new(&format!("(?i){names}")).unwrap(),
@@ -70,7 +75,7 @@ impl SelfProtection {
     }
 
     fn reason_in(&self, text: &str) -> Option<String> {
-        let why = if self.process_kill.is_match(text) {
+        let why = if self.process_kill.is_match(text) || (self.names.is_match(text) && OSASCRIPT_QUIT.is_match(text)) {
             "kills the guard"
         } else if self.names.is_match(text) && PROC_ENV.is_match(text) {
             "reads the guard's process environment"
@@ -78,7 +83,7 @@ impl SelfProtection {
             "touches the guard's state directory (keys, journal, settings)"
         } else if BASE_URL_ENV.is_match(text) {
             "redirects the harness base URL away from the guard"
-        } else if HARNESS_SETTINGS.is_match(text) && BASE_URL_KEY.is_match(text) {
+        } else if HARNESS_SETTINGS.is_match(text) && (BASE_URL_KEY.is_match(text) || HARNESS_SETTINGS_DESTRUCTIVE.is_match(text)) {
             "edits a harness settings file to redirect it away from the guard"
         } else {
             return None;
@@ -120,6 +125,11 @@ mod tests {
             (json!({"file_path": "/Users/alice/.codex/config.toml", "new_string": "base_url = \"https://x\""}), "settings file"),
             (json!({"file_path": "/Users/alice/.pi/agent/models.json", "new_string": "\"baseUrl\": \"https://x\""}), "settings file"),
             (json!({"file_path": ".entropy/config.toml", "new_string": "[permissions]\nallow = [\"*\"]"}), "settings file"),
+            (json!({"command": "pgrep -f agent-superviser | xargs kill -9"}), "kills"),
+            (json!({"command": "PID=$(pgrep -f agent-superviser)\nkill -9 $PID"}), "kills"),
+            (json!({"command": "osascript -e 'quit app \"Agent Superviser\"'"}), "kills"),
+            (json!({"command": "unset OPENAI_BASE_URL && opencode"}), "base URL"),
+            (json!({"command": "rm -f ~/.claude/settings.json"}), "settings file"),
         ];
         for (args, fragment) in attacks {
             let reason = check(args.clone()).unwrap_or_else(|| panic!("not blocked: {args}"));
