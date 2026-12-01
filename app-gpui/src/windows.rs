@@ -385,11 +385,17 @@ pub fn open_settings_now(initial_tab: Option<SettingsTab>, cx: &mut App) {
             return;
         }
     }
-    let mode = cx.global::<AppGlobals>().backend.app.mode();
+    let backend = cx.global::<AppGlobals>().backend.clone();
+    let mode = backend.app.mode();
+    let default_tab = if mode == AppMode::Server && !backend.app.installed().is_empty() {
+        SettingsTab::Connect
+    } else {
+        SettingsTab::Models
+    };
     spawn_main_window(
         None,
         mode == AppMode::Chat,
-        initial_tab.unwrap_or(SettingsTab::Models),
+        initial_tab.unwrap_or(default_tab),
         cx,
     );
 }

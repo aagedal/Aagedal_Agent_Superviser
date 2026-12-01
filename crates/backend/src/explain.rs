@@ -271,6 +271,7 @@ pub async fn ask_model_to_explain(
 
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(60))
+        .user_agent("AgentSuperviser/internal")
         .build()?;
     let response = client
         .post(&url)

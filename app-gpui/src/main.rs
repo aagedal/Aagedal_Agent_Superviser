@@ -403,6 +403,7 @@ fn main() {
                         }
                         AppEvent::Download(dl) => dl.finished || dl.error.is_some(),
                         AppEvent::LoadProgress { .. }
+                        | AppEvent::ProxyStats
                         | AppEvent::Providers
                         | AppEvent::Reasoning
                         | AppEvent::Acp(_)

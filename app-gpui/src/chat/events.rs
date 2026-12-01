@@ -47,7 +47,10 @@ impl ChatWindow {
                 self.sync_selected_model();
                 cx.notify();
             }
-            AppEvent::GuardCall(_) | AppEvent::Download(_) | AppEvent::Mode(_) => {}
+            AppEvent::GuardCall(_)
+            | AppEvent::ProxyStats
+            | AppEvent::Download(_)
+            | AppEvent::Mode(_) => {}
         }
     }
 

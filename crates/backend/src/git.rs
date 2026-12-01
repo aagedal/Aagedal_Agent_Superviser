@@ -739,6 +739,7 @@ async fn complete_short(
 
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(60))
+        .user_agent("AgentSuperviser/internal")
         .build()?;
     let response = client
         .post(&url)

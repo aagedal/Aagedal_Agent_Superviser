@@ -17,11 +17,16 @@ pub mod project;
 pub mod proxy;
 pub mod rewrite;
 pub mod selfprotect;
+pub mod stats;
 
 pub use guard::{CallEvent, Config, Guard, Review, Verdict};
 pub use judge::{Judge, JudgeOptions};
 pub use project::ProjectRules;
 pub use proxy::{GuardServer, LoadModelHook, ProxyOptions, UpstreamTarget};
+pub use stats::{
+    ActiveRequestInfo, ApiProtocol, ClientStats, ModelStats, ProxyStatsSnapshot, RequestLogEntry,
+    StatsHook,
+};
 
 /// `value` as JSON without whitespace, non-ASCII kept as is.
 pub(crate) fn compact_json(value: &serde_json::Value) -> String {

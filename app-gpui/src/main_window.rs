@@ -142,7 +142,7 @@ impl MainWindow {
             let mut last_progress = std::time::Instant::now();
             while let Some(event) = rx.recv().await {
                 let notify = match &event {
-                    AppEvent::LoadProgress { .. } => {
+                    AppEvent::LoadProgress { .. } | AppEvent::ProxyStats => {
                         if last_progress.elapsed().as_millis() >= 100 {
                             last_progress = std::time::Instant::now();
                             true
@@ -790,6 +790,12 @@ impl MainWindow {
             .any(|m| !matches!(m.state, LoadState::Failed { .. }));
 
         let guard_url = self.backend.app.guard_url();
+        let proxy_stats = self.backend.app.proxy_stats();
+        let active_reqs = proxy_stats
+            .as_ref()
+            .map_or(0, |s| s.active_requests.len());
+        let total_reqs = proxy_stats.as_ref().map_or(0, |s| s.total_requests);
+        let last_tps = proxy_stats.as_ref().and_then(|s| s.last_tok_per_sec);
         let blocked = self
             .backend
             .app
@@ -815,6 +821,58 @@ impl MainWindow {
                         .on_click(cx.listener(|this, _, _, _| {
                             this.backend.spawn_unload_model(None);
                         })),
+                )
+            })
+            .when(active_reqs > 0 || total_reqs > 0, |row| {
+                let (dot_col, bg_col, text_col, label) = if active_reqs > 0 {
+                    (
+                        p.accent,
+                        p.accent.opacity(0.16),
+                        p.accent,
+                        format!(
+                            "{active_reqs} active{}",
+                            if total_reqs > 0 {
+                                format!(" · {total_reqs} req")
+                            } else {
+                                String::new()
+                            }
+                        ),
+                    )
+                } else {
+                    let speed = last_tps
+                        .map(|t| format!(" · {t:.0} t/s"))
+                        .unwrap_or_default();
+                    (
+                        p.good,
+                        p.chip,
+                        p.muted,
+                        format!(
+                            "{total_reqs} req{}{speed}",
+                            if total_reqs == 1 { "" } else { "s" }
+                        ),
+                    )
+                };
+                row.child(
+                    h_flex()
+                        .id("toolbar-traffic-badge")
+                        .cursor_pointer()
+                        .gap_1p5()
+                        .items_center()
+                        .px_2()
+                        .py_0p5()
+                        .rounded(px(6.0))
+                        .bg(bg_col)
+                        .hover(|s| s.bg(p.chip))
+                        .text_xs()
+                        .text_color(text_col)
+                        .tooltip(|w, cx| {
+                            Tooltip::new("Open Connect & live server statistics").build(w, cx)
+                        })
+                        .on_click(cx.listener(|_, _, _, cx| {
+                            open_settings(Some(SettingsTab::Connect), cx);
+                        }))
+                        .child(div().size(px(6.0)).rounded_full().bg(dot_col))
+                        .child(label),
                 )
             })
             .when_some(guard_url, |row, url| {
