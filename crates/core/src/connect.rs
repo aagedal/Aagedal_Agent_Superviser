@@ -188,31 +188,37 @@ pub fn guides(params: &ConnectParams<'_>) -> Vec<HarnessGuide> {
 
     let codex_toml = format!(
         "model_provider = \"superviser\"\n\
-         model = \"{model}\"\n\n\
+         model = \"{}\"\n\n\
          [model_providers.superviser]\n\
          name = \"Agent Superviser (local, guarded)\"\n\
-         base_url = \"{base_url}\"\n\
+         base_url = \"{}\"\n\
          env_key = \"SUPERVISER_API_KEY\"\n\
-         wire_api = \"chat\"\n"
+         wire_api = \"chat\"\n",
+        toml_escape(model),
+        toml_escape(base_url),
     );
 
+    let sh_anthropic_base = shell_quote(anthropic_base_url);
+    let sh_base = shell_quote(base_url);
+    let sh_key = shell_quote(params.api_key);
+    let sh_model = shell_quote(model);
+
     let claude_snippet = format!(
-        "export ANTHROPIC_BASE_URL=\"{anthropic_base_url}\"\n\
-         export ANTHROPIC_AUTH_TOKEN=\"{key}\"\n\
-         export ANTHROPIC_API_KEY=\"{key}\"\n\
+        "export ANTHROPIC_BASE_URL={sh_anthropic_base}\n\
+         export ANTHROPIC_AUTH_TOKEN={sh_key}\n\
+         export ANTHROPIC_API_KEY={sh_key}\n\
          export CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1\n\
-         claude --model \"{model}\"",
-        key = params.api_key
+         claude --model {sh_model}",
     );
 
     let env_snippet = format!(
-        "export OPENAI_BASE_URL=\"{base_url}\"\n\
-         export OPENAI_API_KEY=\"{key}\"\n\
-         export SUPERVISER_API_KEY=\"{key}\"\n\
-         export ANTHROPIC_BASE_URL=\"{anthropic_base_url}\"\n\
-         export ANTHROPIC_API_KEY=\"{key}\"\n\
-         # Model id: {model}",
-        key = params.api_key
+        "export OPENAI_BASE_URL={sh_base}\n\
+         export OPENAI_API_KEY={sh_key}\n\
+         export SUPERVISER_API_KEY={sh_key}\n\
+         export ANTHROPIC_BASE_URL={sh_anthropic_base}\n\
+         export ANTHROPIC_API_KEY={sh_key}\n\
+         # Model id: {}",
+        model.replace(['\r', '\n'], " "),
     );
 
     vec![
@@ -424,28 +430,217 @@ pub fn apply_pi_settings(original: &str, default_model: &str) -> anyhow::Result<
     Ok(root.to_string())
 }
 
-fn toml_escape(s: &str) -> String {
-    s.replace('\\', "\\\\")
-        .replace('"', "\\\"")
-        .replace('\n', "\\n")
-        .replace('\r', "\\r")
-        .replace('\t', "\\t")
+fn shell_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', r"'\''"))
 }
 
-fn toml_table_header(trimmed: &str) -> Option<&str> {
+pub(crate) fn toml_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 || c as u32 == 0x7F => {
+                out.push_str(&format!("\\u{:04X}", c as u32));
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Splits a TOML table header like `[model_providers."superviser"]` into normalized unquoted key segments.
+fn toml_table_segments(trimmed: &str) -> Option<Vec<String>> {
     if !trimmed.starts_with('[') {
         return None;
     }
-    let without_comment = trimmed.split('#').next().unwrap_or(trimmed).trim();
-    if without_comment.starts_with('[') && without_comment.ends_with(']') {
-        Some(without_comment)
-    } else {
+    let is_array = trimmed.starts_with("[[");
+    let mut inner = if is_array { &trimmed[2..] } else { &trimmed[1..] };
+    // Strip trailing comment outside quotes and match closing `]` or `]]`.
+    let mut in_double = false;
+    let mut in_single = false;
+    let mut escape = false;
+    let mut end_idx = None;
+    let bytes = inner.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_double {
+            if escape {
+                escape = false;
+            } else if b == b'\\' {
+                escape = true;
+            } else if b == b'"' {
+                in_double = false;
+            }
+        } else if in_single {
+            if b == b'\'' {
+                in_single = false;
+            }
+        } else {
+            match b {
+                b'"' => in_double = true,
+                b'\'' => in_single = true,
+                b'#' => break,
+                b']' => {
+                    if is_array {
+                        if bytes.get(i + 1) == Some(&b']') {
+                            let rest = inner[i + 2..].trim();
+                            if rest.is_empty() || rest.starts_with('#') {
+                                end_idx = Some(i);
+                            }
+                            break;
+                        }
+                    } else {
+                        let rest = inner[i + 1..].trim();
+                        if rest.is_empty() || rest.starts_with('#') {
+                            end_idx = Some(i);
+                        }
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    inner = inner[..end_idx?].trim();
+    if inner.is_empty() {
+        return None;
+    }
+    let mut segs = Vec::new();
+    let mut cur = String::new();
+    let mut chars = inner.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '.' => {
+                segs.push(cur.trim().to_string());
+                cur.clear();
+            }
+            '"' => {
+                while let Some(q) = chars.next() {
+                    if q == '\\' {
+                        if let Some(esc) = chars.next() {
+                            cur.push(esc);
+                        }
+                    } else if q == '"' {
+                        break;
+                    } else {
+                        cur.push(q);
+                    }
+                }
+            }
+            '\'' => {
+                for q in chars.by_ref() {
+                    if q == '\'' {
+                        break;
+                    }
+                    cur.push(q);
+                }
+            }
+            other => cur.push(other),
+        }
+    }
+    segs.push(cur.trim().to_string());
+    if segs.iter().any(|s| s.is_empty()) {
         None
+    } else {
+        Some(segs)
     }
 }
 
-fn is_toml_table_header(trimmed: &str) -> bool {
-    toml_table_header(trimmed).is_some()
+/// Tracks multi-line TOML constructs (`"""`, `'''`, `[`..`]`) across lines so lines inside a
+/// multi-line string or array are never mistaken for `[table]` headers or top-level assignments.
+#[derive(Default)]
+struct TomlLineState {
+    in_triple_double: bool,
+    in_triple_single: bool,
+    bracket_depth: usize,
+}
+
+impl TomlLineState {
+    fn at_top_level(&self) -> bool {
+        !self.in_triple_double && !self.in_triple_single && self.bracket_depth == 0
+    }
+
+    fn feed_line(&mut self, line: &str) {
+        let bytes = line.as_bytes();
+        let mut i = 0;
+        let mut in_double = false;
+        let mut in_single = false;
+        let mut escape = false;
+        while i < bytes.len() {
+            if self.in_triple_double {
+                if escape {
+                    escape = false;
+                    i += 1;
+                } else if bytes[i] == b'\\' {
+                    escape = true;
+                    i += 1;
+                } else if bytes[i..].starts_with(b"\"\"\"") {
+                    self.in_triple_double = false;
+                    i += 3;
+                } else {
+                    i += 1;
+                }
+                continue;
+            }
+            if self.in_triple_single {
+                if bytes[i..].starts_with(b"'''") {
+                    self.in_triple_single = false;
+                    i += 3;
+                } else {
+                    i += 1;
+                }
+                continue;
+            }
+            if in_double {
+                if escape {
+                    escape = false;
+                } else if bytes[i] == b'\\' {
+                    escape = true;
+                } else if bytes[i] == b'"' {
+                    in_double = false;
+                }
+                i += 1;
+                continue;
+            }
+            if in_single {
+                if bytes[i] == b'\'' {
+                    in_single = false;
+                }
+                i += 1;
+                continue;
+            }
+            if bytes[i] == b'#' {
+                break;
+            }
+            if bytes[i..].starts_with(b"\"\"\"") {
+                self.in_triple_double = true;
+                i += 3;
+            } else if bytes[i..].starts_with(b"'''") {
+                self.in_triple_single = true;
+                i += 3;
+            } else if bytes[i] == b'"' {
+                in_double = true;
+                i += 1;
+            } else if bytes[i] == b'\'' {
+                in_single = true;
+                i += 1;
+            } else if bytes[i] == b'[' {
+                self.bracket_depth += 1;
+                i += 1;
+            } else if bytes[i] == b']' {
+                self.bracket_depth = self.bracket_depth.saturating_sub(1);
+                i += 1;
+            } else {
+                i += 1;
+            }
+        }
+    }
 }
 
 fn toml_assignment_key(trimmed: &str) -> Option<&str> {
@@ -478,17 +673,32 @@ pub fn apply_codex_config(original: &str, params: &AutoSetupParams) -> String {
         original.lines().collect()
     };
 
+    // Precompute parsed table headers only for lines that start at top-level (not inside a
+    // multi-line string or array value).
+    let mut state = TomlLineState::default();
+    let mut line_headers: Vec<Option<Vec<String>>> = Vec::with_capacity(lines.len());
+    let mut line_top_level: Vec<bool> = Vec::with_capacity(lines.len());
+    for &line in &lines {
+        let top_level = state.at_top_level();
+        line_top_level.push(top_level);
+        let header = if top_level { toml_table_segments(line.trim()) } else { None };
+        let is_header = header.is_some();
+        line_headers.push(header);
+        if !is_header {
+            state.feed_line(line);
+        }
+    }
+
     // Split into top-level lines (before first `[table]`) and table sections.
-    let first_table = lines
-        .iter()
-        .position(|l| is_toml_table_header(l.trim()))
-        .unwrap_or(lines.len());
+    let first_table = line_headers.iter().position(|h| h.is_some()).unwrap_or(lines.len());
 
     let mut top: Vec<String> = Vec::new();
     let mut saw_provider = false;
     let mut saw_model = false;
-    for &line in &lines[..first_table] {
-        match toml_assignment_key(line.trim()) {
+    for idx in 0..first_table {
+        let line = lines[idx];
+        let key = if line_top_level[idx] { toml_assignment_key(line.trim()) } else { None };
+        match key {
             Some("model_provider") => {
                 if !saw_provider {
                     top.push(provider_line.clone());
@@ -516,22 +726,19 @@ pub fn apply_codex_config(original: &str, params: &AutoSetupParams) -> String {
         top.insert(insert_at, provider_line);
     }
 
-    // Walk remaining lines, replacing `[model_providers.superviser]` and any nested subtables
-    // like `[model_providers.superviser.http_headers]` so we never leave duplicate keys behind.
-    let target_header = format!("[model_providers.{}]", opencode::PROVIDER_ID);
-    let target_subtable_prefix = format!("[model_providers.{}.", opencode::PROVIDER_ID);
+    // Walk remaining lines, replacing `[model_providers.superviser]` (including quoted forms like
+    // `[model_providers."superviser"]`) and any nested subtables so we never leave duplicate keys.
     let mut rest: Vec<String> = Vec::new();
     let mut replaced_section = false;
     let mut i = first_table;
     while i < lines.len() {
-        let trimmed = lines[i].trim();
-        let header = toml_table_header(trimmed);
-        let is_target = header == Some(target_header.as_str());
-        let is_subtable = header.is_some_and(|h| h.starts_with(&target_subtable_prefix));
+        let header = line_headers[i].as_deref();
+        let is_target = matches!(header, Some([a, b]) if a == "model_providers" && b == opencode::PROVIDER_ID);
+        let is_subtable = matches!(header, Some([a, b, ..]) if header.unwrap().len() > 2 && a == "model_providers" && b == opencode::PROVIDER_ID);
         if is_target || is_subtable {
             // Skip all lines until the next table header.
             i += 1;
-            while i < lines.len() && !is_toml_table_header(lines[i].trim()) {
+            while i < lines.len() && line_headers[i].is_none() {
                 i += 1;
             }
             if is_target && !replaced_section {
@@ -754,9 +961,12 @@ pub fn is_configured(harness: AutoSetupHarness) -> bool {
                 })
         }
         AutoSetupHarness::Codex => {
-            let target = format!("[model_providers.{}]", opencode::PROVIDER_ID);
-            text.lines()
-                .any(|l| toml_table_header(l.trim()) == Some(target.as_str()))
+            text.lines().any(|l| {
+                matches!(
+                    toml_table_segments(l.trim()).as_deref(),
+                    Some([a, b]) if a == "model_providers" && b == opencode::PROVIDER_ID
+                )
+            })
         }
         AutoSetupHarness::ClaudeCode => {
             jsonc_parser::parse_to_serde_value::<Value>(&text, &ParseOptions::default())
@@ -816,8 +1026,8 @@ mod tests {
         assert!(list[0].snippet.contains("\"qwen3-27b\""));
         assert!(list[1].snippet.contains("\"superviser/qwen3-27b\""));
         assert!(list[2].snippet.contains("base_url = \"http://127.0.0.1:8787/v1\""));
-        assert!(list[3].snippet.contains("ANTHROPIC_BASE_URL=\"http://127.0.0.1:8787\""));
-        assert!(list[4].snippet.contains("OPENAI_BASE_URL=\"http://127.0.0.1:8787/v1\""));
+        assert!(list[3].snippet.contains("ANTHROPIC_BASE_URL='http://127.0.0.1:8787'"));
+        assert!(list[4].snippet.contains("OPENAI_BASE_URL='http://127.0.0.1:8787/v1'"));
     }
 
     #[test]
@@ -831,8 +1041,30 @@ mod tests {
             project_name: Some("my-site"),
         });
         assert!(list[0].snippet.contains("\"baseUrl\": \"http://127.0.0.1:8787/projects/ab12/v1\""));
-        assert!(list[3].snippet.contains("ANTHROPIC_BASE_URL=\"http://127.0.0.1:8787/projects/ab12\""));
+        assert!(list[3].snippet.contains("ANTHROPIC_BASE_URL='http://127.0.0.1:8787/projects/ab12'"));
         assert!(list.iter().all(|g| g.notes.contains("my-site")));
+    }
+
+    #[test]
+    fn codex_config_handles_quoted_headers_and_multiline_strings() {
+        let original = r#"note = """
+[model_providers.fake]
+model = "stay"
+"""
+
+[model_providers."superviser"]
+name = "old"
+base_url = "http://old"
+
+[other]
+enabled = true
+"#;
+        let updated = apply_codex_config(original, &sample_params());
+        assert!(updated.contains("[model_providers.fake]"));
+        assert!(updated.contains("model = \"stay\""));
+        assert!(!updated.contains("base_url = \"http://old\""));
+        assert!(updated.contains("[model_providers.superviser]"));
+        assert!(updated.contains("[other]"));
     }
 
     #[test]

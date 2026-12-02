@@ -80,7 +80,12 @@ pub fn alias(repo: &str) -> String {
         .or_else(|| name.strip_suffix("-MLX"))
         .or_else(|| name.strip_suffix("-mlx"))
         .unwrap_or(name);
-    name.to_ascii_lowercase()
+    let cleaned: String = name
+        .to_ascii_lowercase()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | ':' | '+'))
+        .collect();
+    if cleaned.is_empty() { "model".into() } else { cleaned }
 }
 
 /// Format-aware alias: appends `-mlx` for MLX models when the name doesn't already carry `mlx`,
@@ -152,10 +157,11 @@ pub fn list(paths: &Paths) -> Vec<InstalledModel> {
         }
         let Ok(entries) = std::fs::read_dir(&dir) else { continue };
         for entry in entries.flatten() {
+            let Ok(ft) = entry.file_type() else { continue };
             let path = entry.path();
-            if path.is_dir() {
+            if ft.is_dir() {
                 stack.push((path, depth + 1));
-            } else if path.file_name().is_some_and(|n| n == MANIFEST) {
+            } else if ft.is_file() && path.file_name().is_some_and(|n| n == MANIFEST) {
                 match read_manifest(&path) {
                     Ok(model) => found.push(model),
                     Err(e) => tracing::warn!("skipping {}: {e:#}", path.display()),
@@ -179,10 +185,16 @@ pub fn find(paths: &Paths, id: &str) -> Option<InstalledModel> {
 
 pub fn remove(paths: &Paths, id: &str) -> anyhow::Result<()> {
     let model = find(paths, id).with_context(|| format!("{id} is not installed"))?;
-    // Only ever delete inside the models directory.
-    anyhow::ensure!(model.dir.starts_with(paths.models()), "refusing to delete {}", model.dir.display());
-    std::fs::remove_dir_all(&model.dir)?;
-    prune_empty_ancestors(model.dir.parent(), &paths.models());
+    // Only ever delete inside the canonical models directory (never via symlink escape).
+    let canon_root = std::fs::canonicalize(paths.models())?;
+    let canon_dir = std::fs::canonicalize(&model.dir)?;
+    anyhow::ensure!(
+        canon_dir.starts_with(&canon_root) && canon_dir != canon_root,
+        "refusing to delete {}",
+        model.dir.display()
+    );
+    std::fs::remove_dir_all(&canon_dir)?;
+    prune_empty_ancestors(canon_dir.parent(), &canon_root);
     Ok(())
 }
 
@@ -350,22 +362,22 @@ fn missing_bytes(dir: &Path, model: &CatalogModel) -> u64 {
         .quant
         .files
         .iter()
-        .map(|file| {
+        .fold(0u64, |acc, file| {
             let dest = local_file_dest(dir, model, &file.path);
             let have = match std::fs::metadata(&dest) {
                 Ok(m) if m.len() == file.size => file.size,
                 _ => std::fs::metadata(hub::part_path(&dest)).map_or(0, |m| m.len()),
             };
-            file.size.saturating_sub(have)
+            acc.saturating_add(file.size.saturating_sub(have))
         })
-        .sum()
 }
 
 /// Refuses a download that wouldn't fit, before it starts rather than when the disk is full.
 fn check_space(name: &str, missing: u64, free: u64) -> anyhow::Result<()> {
-    if missing > 0 && missing + SPARE_DISK > free {
+    let needed = missing.saturating_add(SPARE_DISK);
+    if missing > 0 && needed > free {
         let gb = |bytes: u64| bytes as f64 / 1e9;
-        anyhow::bail!("Not enough disk space for {name}: it needs {:.1} GB more, and {:.1} GB is free", gb(missing + SPARE_DISK), gb(free));
+        anyhow::bail!("Not enough disk space for {name}: it needs {:.1} GB more, and {:.1} GB is free", gb(needed), gb(free));
     }
     Ok(())
 }

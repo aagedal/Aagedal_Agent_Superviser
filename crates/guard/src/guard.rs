@@ -125,6 +125,8 @@ pub struct Guard {
     policy: Policy,
     project: Option<Arc<ProjectRules>>,
     judge: Option<Judge>,
+    /// Original client-requested model alias (preserved even when upstream model_override rewrites `request["model"]`).
+    model_label: Option<String>,
     pub flagged: Vec<Blocked>,
     /// This response's calls so far: the scanner judges the last in their light.
     calls: Vec<(String, String)>,
@@ -203,7 +205,14 @@ pub fn content_text(content: Option<&Value>) -> String {
 impl Guard {
     pub fn new(request: Value, config: Arc<Config>) -> Self {
         let policy = Policy::new(&request, &config.allowed_hosts);
-        Self { request, config, policy, project: None, judge: None, flagged: Vec::new(), calls: Vec::new() }
+        Self { request, config, policy, project: None, judge: None, model_label: None, flagged: Vec::new(), calls: Vec::new() }
+    }
+
+    /// Preserves the original client-requested model alias for events & journal entries when
+    /// the forwarded upstream body rewrites `"model"` (e.g. `"default_model"` for MLX).
+    pub fn with_model_label(mut self, label: impl Into<String>) -> Self {
+        self.model_label = Some(label.into());
+        self
     }
 
     /// Applies `project`'s rules: its sites are allowed, its turned-off tools and programs blocked.
@@ -280,17 +289,28 @@ impl Guard {
             }
         }
         let time = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64());
-        let model = self.request.get("model").and_then(Value::as_str).unwrap_or("").to_string();
+        let model = self
+            .model_label
+            .clone()
+            .or_else(|| self.request.get("model").and_then(Value::as_str).map(str::to_string))
+            .unwrap_or_default();
 
         let mut journal_id = None;
-        if verdict != Verdict::Passed
-            && let Some(journal) = &self.config.journal
-        {
+        if verdict != Verdict::Passed && self.config.journal.is_some() {
+            // Bound stored arguments so a single entry never exceeds the journal's 64 KiB startup tail scan.
+            const MAX_JOURNAL_ARGS_CHARS: usize = 16 * 1024;
+            let stored_args = if args.chars().count() > MAX_JOURNAL_ARGS_CHARS {
+                let mut truncated: String = args.chars().take(MAX_JOURNAL_ARGS_CHARS).collect();
+                truncated.push_str(" [...]");
+                truncated
+            } else {
+                args.to_string()
+            };
             let mut entry = Map::new();
             entry.insert("time".into(), time.into());
             entry.insert("verdict".into(), serde_json::to_value(verdict).unwrap());
             entry.insert("tool".into(), name.into());
-            entry.insert("arguments".into(), args.into());
+            entry.insert("arguments".into(), stored_args.into());
             entry.insert("reason".into(), review.reason.clone().into());
             entry.insert("signals".into(), serde_json::to_value(&review.signals).unwrap());
             entry.insert("judge".into(), review.judge.clone().into());
@@ -299,9 +319,12 @@ impl Guard {
             if let Some(project) = &self.project {
                 entry.insert("project".into(), project.name.clone().into());
             }
-            match journal.append(entry) {
-                Ok(id) => journal_id = Some(id),
-                Err(e) => tracing::warn!("guard journal: {e}"),
+            let cfg = self.config.clone();
+            match tokio::task::spawn_blocking(move || cfg.journal.as_ref().map(|j| j.append(entry))).await {
+                Ok(Some(Ok(id))) => journal_id = Some(id),
+                Ok(Some(Err(e))) => tracing::warn!("guard journal: {e}"),
+                Ok(None) => {}
+                Err(e) => tracing::warn!("guard journal task: {e}"),
             }
         }
         let signals: Vec<String> = review.signals.iter().map(Signal::to_string).collect();

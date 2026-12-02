@@ -106,18 +106,50 @@ if [ -z "$IDENTITY" ]; then
   fi
 fi
 
+NOTARY_KEYCHAIN=""
+TEMP_NOTARY_DIR=""
+cleanup_notary() {
+  if [ -n "$TEMP_NOTARY_DIR" ] && [ -d "$TEMP_NOTARY_DIR" ]; then
+    rm -rf "$TEMP_NOTARY_DIR"
+  fi
+}
+trap cleanup_notary EXIT
+
 if [ "$NO_NOTARIZE" -eq 0 ]; then
   if [ -z "$NOTARY_PROFILE" ]; then
     if [ -z "$APPLE_ID" ] || [ -z "$APPLE_TEAM_ID" ] || [ -z "$APPLE_PASSWORD" ]; then
       echo "Notarization credentials missing. Pass --notary-profile <name>, or --apple-id / --team-id / --password-file (or set NOTARY_PROFILE / APPLE_ID / APPLE_TEAM_ID / APPLE_PASSWORD)." >&2
       exit 1
     fi
+    # Store credentials in a short-lived private keychain so `--password` is not exposed in
+    # `ps` argv for the duration of the 1-hour `notarytool submit --wait` invocation.
+    TEMP_NOTARY_DIR="$(mktemp -d "${TMPDIR:-/tmp}/superviser-notary.XXXXXX")"
+    chmod 700 "$TEMP_NOTARY_DIR"
+    TEMP_NOTARY_KEYCHAIN="$TEMP_NOTARY_DIR/notary.keychain-db"
+    TEMP_NOTARY_PW="$(openssl rand -base64 24)"
+    TEMP_NOTARY_PROFILE="superviser-notary-$$"
+    if security create-keychain -p "$TEMP_NOTARY_PW" "$TEMP_NOTARY_KEYCHAIN" >/dev/null 2>&1 \
+      && security set-keychain-settings -lut 3600 "$TEMP_NOTARY_KEYCHAIN" >/dev/null 2>&1 \
+      && security unlock-keychain -p "$TEMP_NOTARY_PW" "$TEMP_NOTARY_KEYCHAIN" >/dev/null 2>&1 \
+      && xcrun notarytool store-credentials "$TEMP_NOTARY_PROFILE" \
+        --apple-id "$APPLE_ID" \
+        --team-id "$APPLE_TEAM_ID" \
+        --password "$APPLE_PASSWORD" \
+        --keychain "$TEMP_NOTARY_KEYCHAIN" >/dev/null 2>&1; then
+      NOTARY_PROFILE="$TEMP_NOTARY_PROFILE"
+      NOTARY_KEYCHAIN="$TEMP_NOTARY_KEYCHAIN"
+      unset APPLE_PASSWORD
+    fi
   fi
 fi
 
 notary_auth_args() {
   if [ -n "$NOTARY_PROFILE" ]; then
-    printf '%s\0' --keychain-profile "$NOTARY_PROFILE"
+    if [ -n "$NOTARY_KEYCHAIN" ]; then
+      printf '%s\0' --keychain-profile "$NOTARY_PROFILE" --keychain "$NOTARY_KEYCHAIN"
+    else
+      printf '%s\0' --keychain-profile "$NOTARY_PROFILE"
+    fi
   else
     printf '%s\0' --apple-id "$APPLE_ID" --password "$APPLE_PASSWORD" --team-id "$APPLE_TEAM_ID"
   fi

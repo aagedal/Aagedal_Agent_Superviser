@@ -91,12 +91,27 @@ fn read_int(r: &mut Reader, kind: u32) -> Result<Option<u64>, GgufError> {
     })
 }
 
-fn read_value<'a>(r: &mut Reader<'a>, kind: u32) -> Result<Value<'a>, GgufError> {
+const MAX_KV_ARRAY_LEN: usize = 4096;
+
+fn needs_int_array(arch: &str, key: &str) -> bool {
+    if arch.is_empty() {
+        return false;
+    }
+    let Some(rest) = key.strip_prefix(arch).and_then(|s| s.strip_prefix('.')) else {
+        return false;
+    };
+    matches!(
+        rest,
+        "attention.head_count" | "attention.head_count_kv" | "attention.sliding_window_pattern"
+    )
+}
+
+fn read_value<'a>(r: &mut Reader<'a>, kind: u32, keep_array: bool) -> Result<Value<'a>, GgufError> {
     match kind {
         8 => Ok(Value::Str(r.string()?)),
         9 => {
             let elem = r.u32()?;
-            let n = r.u64()? as usize;
+            let n = usize::try_from(r.u64()?).map_err(|_| GgufError::Malformed("array too large"))?;
             if elem == 8 {
                 for _ in 0..n {
                     r.string()?;
@@ -104,16 +119,22 @@ fn read_value<'a>(r: &mut Reader<'a>, kind: u32) -> Result<Value<'a>, GgufError>
                 return Ok(Value::Other);
             }
             let size = scalar_size(elem).ok_or(GgufError::Malformed("array of unsupported type"))?;
+            let byte_len = n.checked_mul(size).ok_or(GgufError::Malformed("array too large"))?;
+            // Skip any array we don't inspect so large metadata arrays (e.g. token tables) never
+            // cause 8× memory amplification into `Vec<u64>`.
+            if !keep_array || matches!(elem, 6 | 12) {
+                r.take(byte_len)?;
+                return Ok(Value::Other);
+            }
+            if n > MAX_KV_ARRAY_LEN {
+                return Err(GgufError::Malformed("array too large"));
+            }
             // Booleans are kept as 0/1: per-layer flags such as `sliding_window_pattern`.
             if elem == 7 {
                 let bytes = r.take(n)?;
                 return Ok(Value::Ints(bytes.iter().map(|b| u64::from(*b != 0)).collect()));
             }
-            if matches!(elem, 6 | 12) {
-                r.take(n.checked_mul(size).ok_or(GgufError::Malformed("array too large"))?)?;
-                return Ok(Value::Other);
-            }
-            let mut out = Vec::with_capacity(n.min(4096));
+            let mut out = Vec::with_capacity(n);
             for _ in 0..n {
                 out.push(read_int(r, elem)?.unwrap_or(0));
             }
@@ -150,7 +171,7 @@ pub fn parse(data: &[u8]) -> Result<GgufInfo, GgufError> {
             break;
         }
         let kind = r.u32()?;
-        let value = read_value(&mut r, kind)?;
+        let value = read_value(&mut r, kind, needs_int_array(&info.arch, key))?;
         match (key, value) {
             ("general.architecture", Value::Str(arch)) => info.arch = arch.to_string(),
             ("general.name", Value::Str(name)) => info.name = Some(name.to_string()),
@@ -243,7 +264,7 @@ impl GgufInfo {
         let pattern = self.int_arrays.get("attention.sliding_window_pattern");
         let per_layer_heads: Vec<u64> = match self.int_arrays.get("attention.head_count_kv") {
             Some(per_layer) => {
-                if per_layer.len() > MAX_LAYERS as usize {
+                if per_layer.is_empty() || per_layer.len() > MAX_LAYERS as usize {
                     return None;
                 }
                 per_layer.clone()

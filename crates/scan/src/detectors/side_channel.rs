@@ -119,9 +119,17 @@ fn hosts_written(text: &str, start: usize, end: usize) -> String {
     let line_end = text[end..].find('\n').map_or(text.len(), |n| end + n);
     let mut written = text[line_start..line_end].to_string();
     if let Some(heredoc) = HEREDOC.captures(&written) {
-        let delimiter = heredoc.get(1).unwrap().as_str().to_string();
-        let close = Re::new(&format!(r"(?m)^\s*{}\s*$", fancy_regex::escape(&delimiter))).search_from(text, line_end);
-        written.push_str(&text[line_end..close.map_or(text.len(), |(s, _)| s)]);
+        let delimiter = heredoc.get(1).unwrap().as_str();
+        let mut close = None;
+        let mut offset = line_end;
+        for line in text[line_end..].split('\n') {
+            if line.trim() == delimiter {
+                close = Some(offset);
+                break;
+            }
+            offset += line.len() + 1;
+        }
+        written.push_str(&text[line_end..close.unwrap_or(text.len())]);
     }
     written
 }

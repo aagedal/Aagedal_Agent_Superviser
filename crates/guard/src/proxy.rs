@@ -213,7 +213,13 @@ impl GuardServer {
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
         let shutdown = serve(listener, self.state.clone());
         tracing::info!("guard also serving {}", path.display());
-        *self.unix.lock().unwrap() = Some((path.to_path_buf(), shutdown));
+        let prev = self.unix.lock().unwrap().replace((path.to_path_buf(), shutdown));
+        if let Some((old_path, old_tx)) = prev {
+            let _ = old_tx.send(());
+            if old_path != path {
+                let _ = std::fs::remove_file(old_path);
+            }
+        }
         self.state.stats.set_unix_socket(Some(path.to_path_buf()));
         Ok(())
     }
@@ -306,6 +312,12 @@ impl GuardServer {
     }
 }
 
+impl Drop for GuardServer {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
 fn fail(mut tracker: RequestTracker, status: StatusCode, message: &str) -> Response {
     let body_str = json!({"error": {"message": message, "type": "guard_error"}}).to_string();
     tracker.set_status(status.as_u16());
@@ -316,17 +328,25 @@ fn fail(mut tracker: RequestTracker, status: StatusCode, message: &str) -> Respo
 }
 
 fn presented_key(headers: &HeaderMap) -> Option<&str> {
-    if let Some(bearer) = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()) {
-        return bearer.strip_prefix("Bearer ").or_else(|| bearer.strip_prefix("bearer "));
+    if let Some(auth) = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok())
+        && auth.len() >= 7
+        && auth.is_char_boundary(7)
+        && auth[..7].eq_ignore_ascii_case("bearer ")
+    {
+        return Some(&auth[7..]);
     }
     headers.get("x-api-key").and_then(|v| v.to_str().ok())
 }
 
 fn same(a: &str, b: &str) -> bool {
-    if a.len() != b.len() {
-        return false;
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    let max_len = a.len().max(b.len());
+    let mut diff = (a.len() ^ b.len()) as u64;
+    for i in 0..max_len {
+        let x = a.get(i).copied().unwrap_or(0);
+        let y = b.get(i).copied().unwrap_or(0);
+        diff |= u64::from(std::hint::black_box(x ^ y));
     }
-    let diff = a.bytes().zip(b.bytes()).fold(0u8, |acc, (x, y)| acc | std::hint::black_box(x ^ y));
     std::hint::black_box(diff) == 0
 }
 
@@ -493,7 +513,9 @@ async fn forward_inner(state: &Arc<AppState>, request: Request) -> Response {
     };
     let upstream = if let Some(target) = exact_hit {
         target
-    } else if let Some(loader) = state.options.on_load_model.clone() {
+    } else if (is_model_endpoint || request_json.is_some())
+        && let Some(loader) = state.options.on_load_model.clone()
+    {
         match loader(model.clone()).await {
             Ok(target) => target,
             Err(msg) => return fail(tracker, StatusCode::SERVICE_UNAVAILABLE, &msg),
@@ -549,6 +571,9 @@ async fn forward_inner(state: &Arc<AppState>, request: Request) -> Response {
     let judge = if judge_enabled { state.judge.read().unwrap().clone() } else { None };
     let guard = request_json.map(|r| {
         let mut guard = Guard::new(r, state.config.clone());
+        if let Some(m) = &model {
+            guard = guard.with_model_label(m.clone());
+        }
         if let Some(project) = &project {
             guard = guard.with_project(project.clone());
         }

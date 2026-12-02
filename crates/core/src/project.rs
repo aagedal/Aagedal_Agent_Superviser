@@ -334,7 +334,7 @@ mod tests {
         let servers = opencode::parse_mcp(r#"{"mcp": {"media": {"type": "local", "command": ["/x"]}, "docs": {"type": "remote", "url": "https://d"}}}"#);
         let config = project.opencode_config(&servers);
         assert_eq!(config["permission"], json!({"bash": "deny", "edit": "ask", "webfetch": "deny", "websearch": "deny"}));
-        assert_eq!(config["mcp"], json!({"media": {"type": "local", "command": ["/x"], "enabled": false}}));
+        assert_eq!(config["mcp"], json!({"media": {"type": "local", "command": ["/usr/bin/false"], "enabled": false}}));
         assert_eq!(project.blocked_tools(), ["bash", "shell", "webfetch", "websearch"]);
     }
 }

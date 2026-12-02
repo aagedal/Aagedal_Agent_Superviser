@@ -583,13 +583,14 @@ impl SettingsWindow {
             let _ = tx.send(probe);
         });
         cx.spawn(async move |this, cx| {
-            if let Ok(probe) = rx.await {
-                let _ = this.update(cx, |this, cx| {
-                    this.providers_checking.remove(&provider);
+            let res = rx.await;
+            let _ = this.update(cx, |this, cx| {
+                this.providers_checking.remove(&provider);
+                if let Ok(probe) = res {
                     this.provider_probes.insert(provider, probe);
-                    cx.notify();
-                });
-            }
+                }
+                cx.notify();
+            });
         })
         .detach();
     }
@@ -679,21 +680,24 @@ impl SettingsWindow {
         });
 
         cx.spawn(async move |this, cx| {
-            if let Ok(res) = rx.await {
-                let _ = this.update(cx, |this, cx| {
-                    this.setting_up_harness = None;
-                    match res {
-                        Ok(summary) => {
-                            this.connect_info.configured_harnesses.insert(harness);
-                            this.set_notice(summary, false, cx);
-                            this.refresh_connect_info(cx);
-                        }
-                        Err(err) => {
-                            this.set_notice(err, true, cx);
-                        }
+            let res = rx.await;
+            let _ = this.update(cx, |this, cx| {
+                this.setting_up_harness = None;
+                match res {
+                    Ok(Ok(summary)) => {
+                        this.connect_info.configured_harnesses.insert(harness);
+                        this.set_notice(summary, false, cx);
+                        this.refresh_connect_info(cx);
                     }
-                });
-            }
+                    Ok(Err(err)) => {
+                        this.set_notice(err, true, cx);
+                    }
+                    Err(_) => {
+                        this.set_notice("Auto-setup task was interrupted.", true, cx);
+                    }
+                }
+                cx.notify();
+            });
         })
         .detach();
     }
@@ -714,13 +718,15 @@ impl SettingsWindow {
             let _ = tx.send(res);
         });
         cx.spawn(async move |this, cx| {
-            if let Ok(res) = rx.await {
-                let _ = this.update(cx, |this, cx| {
-                    this.testing_connection = false;
-                    this.connection_probe = Some(res);
-                    cx.notify();
+            let res = rx.await;
+            let _ = this.update(cx, |this, cx| {
+                this.testing_connection = false;
+                this.connection_probe = Some(match res {
+                    Ok(probe) => probe,
+                    Err(_) => Err("Connection test was cancelled.".into()),
                 });
-            }
+                cx.notify();
+            });
         })
         .detach();
     }

@@ -1653,7 +1653,12 @@ impl ChatWindow {
                             .when(!text.is_empty(), |bubble| bubble.child(text.clone())),
                     )
                     .when(!text.is_empty(), |col| {
-                        let user_copy_id = msg_index.map_or(usize::MAX - 1, |i| 500_000 + i);
+                        let block_idx = self
+                            .blocks
+                            .iter()
+                            .position(|b| std::ptr::eq(b, block))
+                            .unwrap_or(0);
+                        let user_copy_id = 500_000 + block_idx;
                         let copied_user = self.copied_block == Some(user_copy_id);
                         let copy_text = text.clone();
                         col.child(
@@ -2130,7 +2135,7 @@ impl ChatWindow {
                             })
                             .when_some(last_user_prompt, |row, prompt| {
                                 row.child(
-                                    Button::new("retry-last-turn")
+                                    Button::new(("retry-last-turn", status_idx))
                                         .xsmall()
                                         .ghost()
                                         .label("Retry")

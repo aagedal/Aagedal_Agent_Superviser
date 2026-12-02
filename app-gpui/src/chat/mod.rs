@@ -210,6 +210,7 @@ pub struct ChatWindow {
     diff_scope: DiffScope,
     diff_report: Option<DiffReport>,
     diff_loading: bool,
+    diff_gen: u64,
     diff_error: Option<String>,
     diff_selected_file: Option<String>,
     // In-chat transcript find bar (⌘⌥F)
@@ -575,6 +576,7 @@ impl ChatWindow {
             diff_scope: DiffScope::WorkingTree,
             diff_report: None,
             diff_loading: false,
+            diff_gen: 0,
             diff_error: None,
             diff_selected_file: None,
             show_transcript_find: false,

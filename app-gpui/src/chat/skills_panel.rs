@@ -171,6 +171,7 @@ impl ChatWindow {
         let Some(editor) = self.skill_editor.as_ref() else {
             return;
         };
+        let target_editor_id = editor.body_input.entity_id();
         let name_hint = editor.name_input.read(cx).value().trim().to_string();
         let desc_hint = editor.desc_input.read(cx).value().trim().to_string();
         let body_hint = editor.body_input.read(cx).value().trim().to_string();
@@ -211,32 +212,41 @@ impl ChatWindow {
         });
 
         cx.spawn_in(window, async move |this, cx| {
-            let Ok(result) = rx.await else {
-                return;
-            };
+            let result = rx.await;
             let _ = this.update_in(cx, |this, window, cx| {
                 this.skill_drafting = false;
-                match result {
-                    Ok((slug, desc, body)) => {
-                        if let Some(editor) = &this.skill_editor {
-                            if editor.name_input.read(cx).value().trim().is_empty() && !slug.is_empty() {
+                let same_editor = this
+                    .skill_editor
+                    .as_ref()
+                    .is_some_and(|e| e.body_input.entity_id() == target_editor_id);
+                if same_editor {
+                    match result {
+                        Ok(Ok((slug, desc, body))) => {
+                            if let Some(editor) = &this.skill_editor {
+                                if editor.name_input.read(cx).value().trim().is_empty() && !slug.is_empty() {
+                                    editor
+                                        .name_input
+                                        .update(cx, |s, cx| s.set_value(slug, window, cx));
+                                }
+                                if !desc.is_empty() {
+                                    editor
+                                        .desc_input
+                                        .update(cx, |s, cx| s.set_value(desc, window, cx));
+                                }
                                 editor
-                                    .name_input
-                                    .update(cx, |s, cx| s.set_value(slug, window, cx));
+                                    .body_input
+                                    .update(cx, |s, cx| s.set_value(body, window, cx));
                             }
-                            if !desc.is_empty() {
-                                editor
-                                    .desc_input
-                                    .update(cx, |s, cx| s.set_value(desc, window, cx));
-                            }
-                            editor
-                                .body_input
-                                .update(cx, |s, cx| s.set_value(body, window, cx));
+                            this.skill_notice =
+                                Some(("Draft ready — review and click Save skill.".into(), false));
                         }
-                        this.skill_notice = Some(("Draft ready — review and click Save skill.".into(), false));
-                    }
-                    Err(err) => {
-                        this.skill_notice = Some((err, true));
+                        Ok(Err(err)) => {
+                            this.skill_notice = Some((err, true));
+                        }
+                        Err(_) => {
+                            this.skill_notice =
+                                Some(("Skill drafting task failed unexpectedly.".into(), true));
+                        }
                     }
                 }
                 cx.notify();

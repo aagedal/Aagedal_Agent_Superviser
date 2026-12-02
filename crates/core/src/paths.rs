@@ -154,14 +154,29 @@ pub fn bundled_dir() -> Option<PathBuf> {
     std::env::current_exe().ok()?.parent().map(Path::to_path_buf)
 }
 
-/// Creates `dir` (and parents) readable by the owner only.
+/// Creates `dir` (and any missing parents) readable by the owner only.
 pub fn private_dir(dir: &Path) -> std::io::Result<()> {
+    let mut to_restrict = Vec::new();
+    let mut cur = Some(dir);
+    while let Some(p) = cur {
+        if p.as_os_str().is_empty() || p.exists() {
+            break;
+        }
+        to_restrict.push(p.to_path_buf());
+        cur = p.parent();
+    }
     std::fs::create_dir_all(dir)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+        let perms = std::fs::Permissions::from_mode(0o700);
+        for created in &to_restrict {
+            let _ = std::fs::set_permissions(created, perms.clone());
+        }
+        std::fs::set_permissions(dir, perms)?;
     }
+    #[cfg(not(unix))]
+    let _ = to_restrict;
     Ok(())
 }
 

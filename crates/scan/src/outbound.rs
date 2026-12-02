@@ -164,12 +164,11 @@ fn address_destination(host: &str) -> Destination {
 /// No resolution: private literals and local names are not external transfers.
 pub fn destination(target: &str) -> Destination {
     let Some((scheme, netloc, _, _)) = urlsplit(target) else { return Destination::Unknown };
-    let (host, userinfo, port) = host_parts(&netloc);
+    let (host, _userinfo, port) = host_parts(&netloc);
     let host = host.trim_end_matches('.').to_string();
     let Ok(port) = port else { return Destination::Unknown };
     let valid = (scheme == "http" || scheme == "https")
         && !host.is_empty()
-        && !userinfo
         && port.is_none_or(|p| p > 0 && (p as usize) < MAX_CHARS)
         && !UNSAFE_TARGET.is_match(target);
     if valid { address_destination(&host) } else { Destination::Unknown }

@@ -149,6 +149,7 @@ impl ChatWindow {
             return;
         };
         let message_input = message_input.clone();
+        let target_id = message_input.entity_id();
         self.git_drafting = true;
         self.git_notice = None;
         cx.notify();
@@ -163,23 +164,28 @@ impl ChatWindow {
             let _ = tx.send(res);
         });
         cx.spawn_in(window, async move |this, cx| {
-            let Ok(res) = rx.await else {
-                return;
-            };
+            let res = rx.await;
             let _ = this.update_in(cx, |this, window, cx| {
                 this.git_drafting = false;
-                match res {
-                    Ok(msg) => {
-                        message_input.update(cx, |state, cx| {
-                            state.set_value(msg, window, cx);
-                        });
-                    }
-                    Err(err) => {
-                        this.git_notice = Some(GitNotice {
-                            text: err,
-                            url: None,
-                            is_error: true,
-                        });
+                let still_same_panel = matches!(
+                    &this.git_panel,
+                    Some(GitPanel::Commit { message_input: cur, .. }) if cur.entity_id() == target_id
+                );
+                if still_same_panel {
+                    match res {
+                        Ok(Ok(msg)) => {
+                            message_input.update(cx, |state, cx| {
+                                state.set_value(msg, window, cx);
+                            });
+                        }
+                        Ok(Err(err)) => {
+                            this.git_notice = Some(GitNotice {
+                                text: err,
+                                url: None,
+                                is_error: true,
+                            });
+                        }
+                        Err(_) => {}
                     }
                 }
                 cx.notify();
@@ -205,6 +211,7 @@ impl ChatWindow {
         };
         let title_input = title_input.clone();
         let body_input = body_input.clone();
+        let target_id = title_input.entity_id();
         self.git_drafting = true;
         cx.notify();
 
@@ -218,26 +225,31 @@ impl ChatWindow {
             let _ = tx.send(res);
         });
         cx.spawn_in(window, async move |this, cx| {
-            let Ok(res) = rx.await else {
-                return;
-            };
+            let res = rx.await;
             let _ = this.update_in(cx, |this, window, cx| {
                 this.git_drafting = false;
-                match res {
-                    Ok(draft) => {
-                        title_input.update(cx, |state, cx| {
-                            state.set_value(draft.title, window, cx);
-                        });
-                        body_input.update(cx, |state, cx| {
-                            state.set_value(draft.body, window, cx);
-                        });
-                    }
-                    Err(err) => {
-                        this.git_notice = Some(GitNotice {
-                            text: err,
-                            url: None,
-                            is_error: true,
-                        });
+                let still_same_panel = matches!(
+                    &this.git_panel,
+                    Some(GitPanel::Pr { title_input: cur, .. }) if cur.entity_id() == target_id
+                );
+                if still_same_panel {
+                    match res {
+                        Ok(Ok(draft)) => {
+                            title_input.update(cx, |state, cx| {
+                                state.set_value(draft.title, window, cx);
+                            });
+                            body_input.update(cx, |state, cx| {
+                                state.set_value(draft.body, window, cx);
+                            });
+                        }
+                        Ok(Err(err)) => {
+                            this.git_notice = Some(GitNotice {
+                                text: err,
+                                url: None,
+                                is_error: true,
+                            });
+                        }
+                        Err(_) => {}
                     }
                 }
                 cx.notify();
@@ -292,29 +304,42 @@ impl ChatWindow {
             .await;
             let _ = tx.send(res);
         });
+        let origin_project = self.selected_project.clone();
         cx.spawn(async move |this, cx| {
-            let Ok(res) = rx.await else {
-                return;
-            };
+            let res = rx.await;
             let _ = this.update(cx, |this, cx| {
                 this.git_busy = None;
+                let same_project = this.selected_project == origin_project;
                 match res {
-                    Ok(text) => {
-                        this.git_panel = None;
-                        this.git_notice = Some(GitNotice {
-                            text,
-                            url: None,
-                            is_error: false,
-                        });
-                        this.refresh_git(also_push, cx);
+                    Ok(Ok(text)) => {
+                        if same_project {
+                            this.git_panel = None;
+                            this.git_notice = Some(GitNotice {
+                                text,
+                                url: None,
+                                is_error: false,
+                            });
+                            this.refresh_git(also_push, cx);
+                        }
                     }
-                    Err(err) => {
-                        this.git_notice = Some(GitNotice {
-                            text: err,
-                            url: None,
-                            is_error: true,
-                        });
-                        this.refresh_git(false, cx);
+                    Ok(Err(err)) => {
+                        if same_project {
+                            this.git_notice = Some(GitNotice {
+                                text: err,
+                                url: None,
+                                is_error: true,
+                            });
+                            this.refresh_git(false, cx);
+                        }
+                    }
+                    Err(_) => {
+                        if same_project {
+                            this.git_notice = Some(GitNotice {
+                                text: "Git commit task failed unexpectedly.".into(),
+                                url: None,
+                                is_error: true,
+                            });
+                        }
                     }
                 }
                 cx.notify();
@@ -334,34 +359,47 @@ impl ChatWindow {
         self.git_notice = None;
         cx.notify();
 
+        let origin_project = self.selected_project.clone();
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.backend.tokio.spawn(async move {
             let res = git::push(&root).await.map_err(|e| format!("{e:#}"));
             let _ = tx.send(res);
         });
         cx.spawn(async move |this, cx| {
-            let Ok(res) = rx.await else {
-                return;
-            };
+            let res = rx.await;
             let _ = this.update(cx, |this, cx| {
                 this.git_busy = None;
+                let same_project = this.selected_project == origin_project;
                 match res {
-                    Ok(p) => {
-                        let suffix = if p.set_upstream { " (upstream set)" } else { "" };
-                        this.git_notice = Some(GitNotice {
-                            text: format!("Pushed {} to {}{suffix}", p.branch, p.remote),
-                            url: None,
-                            is_error: false,
-                        });
-                        this.refresh_git(true, cx);
+                    Ok(Ok(p)) => {
+                        if same_project {
+                            let suffix = if p.set_upstream { " (upstream set)" } else { "" };
+                            this.git_notice = Some(GitNotice {
+                                text: format!("Pushed {} to {}{suffix}", p.branch, p.remote),
+                                url: None,
+                                is_error: false,
+                            });
+                            this.refresh_git(true, cx);
+                        }
                     }
-                    Err(err) => {
-                        this.git_notice = Some(GitNotice {
-                            text: err,
-                            url: None,
-                            is_error: true,
-                        });
-                        this.refresh_git(false, cx);
+                    Ok(Err(err)) => {
+                        if same_project {
+                            this.git_notice = Some(GitNotice {
+                                text: err,
+                                url: None,
+                                is_error: true,
+                            });
+                            this.refresh_git(false, cx);
+                        }
+                    }
+                    Err(_) => {
+                        if same_project {
+                            this.git_notice = Some(GitNotice {
+                                text: "Git push task failed unexpectedly.".into(),
+                                url: None,
+                                is_error: true,
+                            });
+                        }
                     }
                 }
                 cx.notify();
@@ -403,6 +441,7 @@ impl ChatWindow {
         self.git_notice = None;
         cx.notify();
 
+        let origin_project = self.selected_project.clone();
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.backend.tokio.spawn(async move {
             let res = git::create_pr(&root, &title, &body, draft)
@@ -411,37 +450,49 @@ impl ChatWindow {
             let _ = tx.send(res);
         });
         cx.spawn(async move |this, cx| {
-            let Ok(res) = rx.await else {
-                return;
-            };
+            let res = rx.await;
             let _ = this.update(cx, |this, cx| {
                 this.git_busy = None;
+                let same_project = this.selected_project == origin_project;
                 match res {
-                    Ok(pr) => {
-                        this.git_panel = None;
-                        let label = if pr.number > 0 {
-                            format!("Created PR #{}: {}", pr.number, pr.title)
-                        } else {
-                            format!("Created PR: {}", pr.title)
-                        };
-                        let url = (!pr.url.is_empty()).then_some(pr.url.clone());
-                        if let Some(gs) = &mut this.git_status {
-                            gs.open_pr = Some(pr);
+                    Ok(Ok(pr)) => {
+                        if same_project {
+                            this.git_panel = None;
+                            let label = if pr.number > 0 {
+                                format!("Created PR #{}: {}", pr.number, pr.title)
+                            } else {
+                                format!("Created PR: {}", pr.title)
+                            };
+                            let url = (!pr.url.is_empty()).then_some(pr.url.clone());
+                            if let Some(gs) = &mut this.git_status {
+                                gs.open_pr = Some(pr);
+                            }
+                            this.git_notice = Some(GitNotice {
+                                text: label,
+                                url,
+                                is_error: false,
+                            });
+                            this.refresh_git(true, cx);
                         }
-                        this.git_notice = Some(GitNotice {
-                            text: label,
-                            url,
-                            is_error: false,
-                        });
-                        this.refresh_git(true, cx);
                     }
-                    Err(err) => {
-                        this.git_notice = Some(GitNotice {
-                            text: err,
-                            url: None,
-                            is_error: true,
-                        });
-                        this.refresh_git(false, cx);
+                    Ok(Err(err)) => {
+                        if same_project {
+                            this.git_notice = Some(GitNotice {
+                                text: err,
+                                url: None,
+                                is_error: true,
+                            });
+                            this.refresh_git(false, cx);
+                        }
+                    }
+                    Err(_) => {
+                        if same_project {
+                            this.git_notice = Some(GitNotice {
+                                text: "Pull request task failed unexpectedly.".into(),
+                                url: None,
+                                is_error: true,
+                            });
+                        }
                     }
                 }
                 cx.notify();

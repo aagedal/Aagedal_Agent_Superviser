@@ -130,6 +130,8 @@ struct TrackerState {
 #[derive(Default)]
 pub struct SubagentTracker {
     state: Mutex<TrackerState>,
+    /// Serializes per-session disk writes so concurrent updates cannot clobber newer snapshots.
+    persist_lock: Mutex<()>,
     /// Direct cancellation channels for built-in/app-managed sub-agents.
     cancels: Mutex<HashMap<String, watch::Sender<bool>>>,
     /// Optional directory for persisting `<project>/<parent_session>.json`.
@@ -202,6 +204,7 @@ impl SubagentTracker {
         let Some(path) = self.session_file(project, parent_session) else {
             return;
         };
+        let _io_guard = self.persist_lock.lock().unwrap();
         let snapshot: Vec<SubagentRecord> = {
             let st = self.state.lock().unwrap();
             st.order
@@ -437,117 +440,125 @@ impl SubagentTracker {
             return;
         };
 
-        let already_tracked = self.state.lock().unwrap().records.contains_key(call_id);
-        if !already_tracked && !looks_like_subagent_call(update) {
-            return;
-        }
+        self.hydrate_session(project, session);
+        let updated = {
+            let mut st = self.state.lock().unwrap();
+            let already_tracked = st.records.contains_key(call_id);
+            if !already_tracked && !looks_like_subagent_call(update) {
+                return;
+            }
+            if !already_tracked {
+                st.order.push(call_id.to_string());
+            }
+            let rec = st.records.entry(call_id.to_string()).or_insert_with(|| SubagentRecord {
+                id: call_id.to_string(),
+                project: project.to_string(),
+                parent_session: session.to_string(),
+                child_session: None,
+                role: "Sub-agent".into(),
+                title: "Delegated task".into(),
+                prompt: String::new(),
+                model: default_model.clone(),
+                state: SubagentState::Running,
+                started_ms: now_ms(),
+                finished_ms: None,
+                steps: Vec::new(),
+                live_text: None,
+                result: None,
+                error: None,
+                tokens: None,
+                mode: None,
+                patch_path: None,
+                patch_status: None,
+                follow_ups: Vec::new(),
+                cancellable: false,
+            });
 
-        let existing = self.get(call_id);
-        let mut rec = existing.unwrap_or_else(|| SubagentRecord {
-            id: call_id.to_string(),
-            project: project.to_string(),
-            parent_session: session.to_string(),
-            child_session: None,
-            role: "Sub-agent".into(),
-            title: "Delegated task".into(),
-            prompt: String::new(),
-            model: default_model.clone(),
-            state: SubagentState::Running,
-            started_ms: now_ms(),
-            finished_ms: None,
-            steps: Vec::new(),
-            live_text: None,
-            result: None,
-            error: None,
-            tokens: None,
-            mode: None,
-            patch_path: None,
-            patch_status: None,
-            follow_ups: Vec::new(),
-            cancellable: false,
-        });
-
-        let raw_in = &update["rawInput"];
-        if let Some(role) = raw_in["subagent_type"]
-            .as_str()
-            .or_else(|| raw_in["subagentType"].as_str())
-            .or_else(|| raw_in["role"].as_str())
-            .filter(|s| !s.trim().is_empty())
-        {
-            rec.role = title_case_role(role);
-        }
-        if let Some(desc) = raw_in["description"]
-            .as_str()
-            .or_else(|| raw_in["title"].as_str())
-            .filter(|s| !s.trim().is_empty())
-        {
-            rec.title = desc.trim().to_string();
-        } else if rec.title == "Delegated task"
-            && let Some(t) = update["title"].as_str()
-            && !t.trim().is_empty()
-            && !t.eq_ignore_ascii_case("task")
-            && !t.eq_ignore_ascii_case("subagent")
-        {
-            rec.title = t.trim().to_string();
-        }
-        if let Some(prompt) = raw_in["prompt"]
-            .as_str()
-            .or_else(|| raw_in["task"].as_str())
-            .filter(|s| !s.trim().is_empty())
-        {
-            rec.prompt = prompt.trim().to_string();
-        }
-        if rec.model.is_none() {
-            rec.model = default_model;
-        }
-
-        // Extract child session id and nested step summaries when OpenCode includes them.
-        if let Some(child_sid) = extract_child_session_id(update) {
-            rec.child_session = Some(child_sid);
-        }
-        let extracted_steps = extract_summary_steps(update);
-        if !extracted_steps.is_empty() {
-            rec.steps = extracted_steps;
-        }
-
-        // Extract textual content / output.
-        let text = extract_tool_content_text(update);
-        if !text.is_empty() {
-            if rec.child_session.is_none()
-                && let Some(sid) = parse_task_id_from_text(&text)
+            let raw_in = &update["rawInput"];
+            if let Some(role) = raw_in["subagent_type"]
+                .as_str()
+                .or_else(|| raw_in["subagentType"].as_str())
+                .or_else(|| raw_in["role"].as_str())
+                .filter(|s| !s.trim().is_empty())
             {
-                rec.child_session = Some(sid);
+                rec.role = title_case_role(role);
             }
-            if matches!(update["status"].as_str(), Some("failed")) {
-                rec.error = Some(text);
-            } else if matches!(update["status"].as_str(), Some("completed")) {
-                rec.result = Some(text);
-                rec.live_text = None;
-            } else {
-                rec.live_text = Some(text);
+            if let Some(desc) = raw_in["description"]
+                .as_str()
+                .or_else(|| raw_in["title"].as_str())
+                .filter(|s| !s.trim().is_empty())
+            {
+                rec.title = desc.trim().to_string();
+            } else if rec.title == "Delegated task"
+                && let Some(t) = update["title"].as_str()
+                && !t.trim().is_empty()
+                && !t.eq_ignore_ascii_case("task")
+                && !t.eq_ignore_ascii_case("subagent")
+            {
+                rec.title = t.trim().to_string();
             }
-        }
+            if let Some(prompt) = raw_in["prompt"]
+                .as_str()
+                .or_else(|| raw_in["task"].as_str())
+                .filter(|s| !s.trim().is_empty())
+            {
+                rec.prompt = prompt.trim().to_string();
+            }
+            if rec.model.is_none() {
+                rec.model = default_model;
+            }
 
-        match update["status"].as_str() {
-            Some("completed") => {
-                rec.state = SubagentState::Completed;
-                rec.finished_ms.get_or_insert_with(now_ms);
+            // Extract child session id and nested step summaries when OpenCode includes them.
+            if let Some(child_sid) = extract_child_session_id(update) {
+                rec.child_session = Some(child_sid);
             }
-            Some("failed") => {
-                rec.state = SubagentState::Failed;
-                rec.finished_ms.get_or_insert_with(now_ms);
+            let extracted_steps = extract_summary_steps(update);
+            if !extracted_steps.is_empty() {
+                rec.steps = extracted_steps;
             }
-            Some("cancelled") => {
-                rec.state = SubagentState::Cancelled;
-                rec.finished_ms.get_or_insert_with(now_ms);
-            }
-            Some("in_progress") | Some("pending") => {
-                rec.state = SubagentState::Running;
-            }
-            _ => {}
-        }
 
-        self.upsert(rec, bus);
+            // Extract textual content / output.
+            let text = extract_tool_content_text(update);
+            if !text.is_empty() {
+                if rec.child_session.is_none()
+                    && let Some(sid) = parse_task_id_from_text(&text)
+                {
+                    rec.child_session = Some(sid);
+                }
+                if matches!(update["status"].as_str(), Some("failed")) {
+                    rec.error = Some(text);
+                } else if matches!(update["status"].as_str(), Some("completed")) {
+                    rec.result = Some(text);
+                    rec.live_text = None;
+                } else {
+                    rec.live_text = Some(text);
+                }
+            }
+
+            match update["status"].as_str() {
+                Some("completed") => {
+                    rec.state = SubagentState::Completed;
+                    rec.finished_ms.get_or_insert_with(now_ms);
+                }
+                Some("failed") => {
+                    rec.state = SubagentState::Failed;
+                    rec.finished_ms.get_or_insert_with(now_ms);
+                }
+                Some("cancelled") => {
+                    rec.state = SubagentState::Cancelled;
+                    rec.finished_ms.get_or_insert_with(now_ms);
+                }
+                Some("in_progress") | Some("pending") => {
+                    rec.state = SubagentState::Running;
+                }
+                _ => {}
+            }
+
+            rec.clone()
+        };
+
+        self.persist_session(&updated.project, &updated.parent_session);
+        bus.emit(AppEvent::Subagent(Box::new(updated)));
     }
 
     fn ingest_child_session_update(&self, id: &str, update: &Value, bus: &EventBus) {

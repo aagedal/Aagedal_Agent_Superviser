@@ -102,33 +102,57 @@ pub fn probe_auth() -> AuthState {
         Err(_) => return AuthState::Unknown,
     };
 
+    // Drain stdout and stderr concurrently so large `agy models` output cannot fill the OS pipe
+    // buffer and deadlock while we poll `try_wait`.
+    const MAX_CAPTURE_BYTES: u64 = 2 * 1024 * 1024;
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let stdout_handle = std::thread::spawn(move || {
+        use std::io::Read;
+        let mut buf = Vec::new();
+        if let Some(pipe) = stdout_pipe {
+            let _ = pipe.take(MAX_CAPTURE_BYTES).read_to_end(&mut buf);
+        }
+        buf
+    });
+    let stderr_handle = std::thread::spawn(move || {
+        use std::io::Read;
+        let mut buf = Vec::new();
+        if let Some(pipe) = stderr_pipe {
+            let _ = pipe.take(MAX_CAPTURE_BYTES).read_to_end(&mut buf);
+        }
+        buf
+    });
+
     let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
+    let status = loop {
         match child.try_wait() {
-            Ok(Some(_)) => break,
+            Ok(Some(status)) => break Some(status),
             Ok(None) => {
                 if Instant::now() >= deadline {
                     let _ = child.kill();
                     let _ = child.wait();
-                    return AuthState::Unknown;
+                    break None;
                 }
-                std::thread::sleep(Duration::from_millis(50));
+                std::thread::sleep(Duration::from_millis(25));
             }
             Err(_) => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return AuthState::Unknown;
+                break None;
             }
         }
-    }
+    };
 
-    match child.wait_with_output() {
-        Ok(out) => {
-            let stdout = String::from_utf8_lossy(&out.stdout);
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            classify_probe_output(out.status.success(), &stdout, &stderr)
+    let stdout_bytes = stdout_handle.join().unwrap_or_default();
+    let stderr_bytes = stderr_handle.join().unwrap_or_default();
+    match status {
+        Some(status) => {
+            let stdout = String::from_utf8_lossy(&stdout_bytes);
+            let stderr = String::from_utf8_lossy(&stderr_bytes);
+            classify_probe_output(status.success(), &stdout, &stderr)
         }
-        Err(_) => AuthState::Unknown,
+        None => AuthState::Unknown,
     }
 }
 

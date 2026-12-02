@@ -624,7 +624,13 @@ pub fn open_logs_folder(cx: &App) {
     } else {
         "xdg-open"
     };
-    if let Err(e) = std::process::Command::new(opener).arg(&logs).status() {
+    if let Err(e) = std::process::Command::new(opener)
+        .arg(&logs)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+    {
         tracing::warn!("could not open logs folder {}: {e:#}", logs.display());
     }
 }

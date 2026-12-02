@@ -174,6 +174,8 @@ pub struct Engine {
     cwd: String,
     folders: Vec<String>,
     alive: AtomicBool,
+    /// Set once `child.wait()` has reaped the process, preventing stale PID escalation kills.
+    reaped: Arc<AtomicBool>,
     /// Child process group id while running, `0` once reaped.
     pid: AtomicU32,
     /// The VM it runs in (`container` and the VM's name), stopped with it.
@@ -860,6 +862,7 @@ impl Engine {
             asks: Mutex::new(HashMap::new()),
             busy: Mutex::new(HashMap::new()),
             alive: AtomicBool::new(true),
+            reaped: Arc::new(AtomicBool::new(false)),
             pid: AtomicU32::new(child.id().unwrap_or(0)),
             vm,
         });
@@ -902,6 +905,7 @@ impl Engine {
             }
             reader.asks.lock().unwrap().clear();
             let _ = child.wait().await;
+            reader.reaped.store(true, Ordering::SeqCst);
             reader.pid.store(0, Ordering::SeqCst);
         });
         let init = json!({
@@ -962,14 +966,25 @@ impl Engine {
         if pid != 0 {
             let pgid = format!("-{pid}");
             let _ = std::process::Command::new("/bin/kill").args(["-TERM", &pgid]).status();
-            // Escalate to SIGKILL asynchronously if the child process group ignores SIGTERM.
+            // Escalate to SIGKILL asynchronously if the child process group ignores SIGTERM,
+            // but stop immediately once `child.wait()` reaps it so a recycled PID is never hit.
+            let reaped = self.reaped.clone();
             std::thread::spawn(move || {
-                std::thread::sleep(Duration::from_millis(1500));
+                let deadline = Instant::now() + Duration::from_millis(1500);
+                while Instant::now() < deadline {
+                    if reaped.load(Ordering::SeqCst) {
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                if reaped.load(Ordering::SeqCst) {
+                    return;
+                }
                 let alive = std::process::Command::new("/bin/kill")
                     .args(["-0", &pid.to_string()])
                     .status()
                     .is_ok_and(|s| s.success());
-                if alive {
+                if alive && !reaped.load(Ordering::SeqCst) {
                     let _ = std::process::Command::new("/bin/kill").args(["-KILL", &pgid]).status();
                 }
             });
@@ -1298,14 +1313,27 @@ impl Engine {
 
     /// Loads `session` without showing its replay, unless this process has it open already.
     async fn ensure_open(&self, session: &str) -> anyhow::Result<()> {
+        struct QuietGuard<'a> {
+            quiet: &'a Mutex<HashSet<String>>,
+            session: String,
+        }
+        impl Drop for QuietGuard<'_> {
+            fn drop(&mut self) {
+                self.quiet.lock().unwrap().remove(&self.session);
+            }
+        }
+
         if self.open.lock().unwrap().contains(session) {
             return Ok(());
         }
         self.quiet.lock().unwrap().insert(session.to_string());
+        let _quiet_guard = QuietGuard {
+            quiet: &self.quiet,
+            session: session.to_string(),
+        };
         let params = json!({ "sessionId": session, "cwd": self.cwd, "mcpServers": [] });
-        let loaded = self.request("session/load", params, Some(REQUEST_TIMEOUT)).await;
-        self.quiet.lock().unwrap().remove(session);
-        let result = loaded?;
+        let result = self.request("session/load", params, Some(REQUEST_TIMEOUT)).await?;
+        drop(_quiet_guard);
         let bus = self.app.as_ref().and_then(Weak::upgrade).map(|a| a.bus.clone());
         self.record_models(bus.as_ref(), &result);
         self.open.lock().unwrap().insert(session.to_string());
@@ -2255,6 +2283,7 @@ mod tests {
             available_models: Mutex::new((Vec::new(), None)),
             subagents: Arc::new(SubagentTracker::default()),
             alive: AtomicBool::new(true),
+            reaped: Arc::new(AtomicBool::new(false)),
             pid: AtomicU32::new(child.id().unwrap_or(0)),
             vm: None,
             cwd: "/tmp".into(),
