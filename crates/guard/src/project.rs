@@ -19,8 +19,13 @@ pub struct ProjectRules {
     pub judge: Option<bool>,
 }
 
-/// Argument keys that hold a shell command.
-const COMMAND_KEYS: &[&str] = &["command", "cmd", "script", "shell_command", "bash", "commands", "chars", "code"];
+/// Argument keys that hold a shell command (matched case-insensitively with underscores removed).
+const COMMAND_KEYS: &[&str] = &["command", "cmd", "script", "shellcommand", "bash", "commands", "chars", "code", "input", "keystrokes", "textinput"];
+
+fn key_is_command(key: &str) -> bool {
+    let norm: String = key.chars().filter(|c| *c != '_' && *c != '-').map(|c| c.to_ascii_lowercase()).collect();
+    COMMAND_KEYS.contains(&norm.as_str())
+}
 
 fn shell_quote_word(word: &str) -> String {
     if word.is_empty() {
@@ -48,9 +53,111 @@ fn contains_word_ci(text: &str, needle: &str) -> bool {
         if before_ok && after_ok {
             return true;
         }
-        from = start + 1;
+        let step = hay[start..].chars().next().map_or(1, char::len_utf8);
+        from = start + step;
     }
     false
+}
+
+/// Checks whether a parsed command indirectly invokes another command via constructs that
+/// `shell::parse` does not expand into child `Command` nodes (`env -S`, `eval`, `xargs`,
+/// `find -exec`, `sh -c -- ...`, `sh <<< ...`, or piping into a shell).
+fn indirect_exec_subtext(command: &shell::Command) -> Vec<String> {
+    let mut out = Vec::new();
+    let words = &command.words;
+    // Check `env -S "..."` (env is stripped by argv() when -S takes a value)
+    for pair in words.windows(2) {
+        if pair[0] == "-S" || pair[0] == "--split-string" {
+            out.push(pair[1].clone());
+        }
+    }
+    let Some(name) = command.name() else { return out };
+    let argv: Vec<&str> = command.argv().into_iter().map(|(w, _)| w).collect();
+    match name {
+        "eval" if argv.len() > 1 => out.push(argv[1..].join(" ")),
+        "xargs" => {
+            // Find the first non-flag operand in xargs
+            let mut skip_next = false;
+            for arg in argv.iter().skip(1) {
+                if skip_next {
+                    skip_next = false;
+                    continue;
+                }
+                if matches!(*arg, "-I" | "-L" | "-n" | "-P" | "-s" | "-d" | "-E" | "-a" | "-J") {
+                    skip_next = true;
+                    continue;
+                }
+                if arg.starts_with('-') {
+                    continue;
+                }
+                out.push((*arg).to_string());
+                break;
+            }
+        }
+        "find" => {
+            for (idx, arg) in argv.iter().enumerate() {
+                if matches!(*arg, "-exec" | "-execdir" | "-ok" | "-okdir")
+                    && let Some(target) = argv.get(idx + 1)
+                {
+                    out.push((*target).to_string());
+                }
+            }
+        }
+        "sh" | "bash" | "zsh" | "dash" | "ksh" => {
+            // Handle `bash -c -- 'cmd'` where `--` prevented nested parsing
+            let mut saw_c = false;
+            let mut saw_dd = false;
+            for arg in argv.iter().skip(1) {
+                if *arg == "--" {
+                    saw_dd = true;
+                    continue;
+                }
+                if saw_c && saw_dd {
+                    out.push((*arg).to_string());
+                    break;
+                }
+                if arg.starts_with('-') && arg[1..].contains('c') {
+                    saw_c = true;
+                }
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+fn collect_command_texts(value: &Value, out: &mut Vec<String>, blocked: &[String], project_name: &str) -> Result<(), String> {
+    match value {
+        Value::Object(map) => {
+            for (k, v) in map {
+                if key_is_command(k) {
+                    match v {
+                        Value::String(s) => out.push(s.clone()),
+                        Value::Array(words) => {
+                            let strs: Vec<&str> = words.iter().filter_map(Value::as_str).collect();
+                            if let Some(first) = strs.first() {
+                                let base = first.rsplit('/').next().unwrap_or(first);
+                                if blocked.iter().any(|p| p.eq_ignore_ascii_case(base)) {
+                                    return Err(format!("`{base}` is blocked for project {project_name}"));
+                                }
+                            }
+                            out.push(strs.into_iter().map(shell_quote_word).collect::<Vec<_>>().join(" "));
+                        }
+                        other => collect_command_texts(other, out, blocked, project_name)?,
+                    }
+                } else if matches!(v, Value::Object(_) | Value::Array(_)) {
+                    collect_command_texts(v, out, blocked, project_name)?;
+                }
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                collect_command_texts(item, out, blocked, project_name)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
 }
 
 impl ProjectRules {
@@ -62,34 +169,62 @@ impl ProjectRules {
         if self.blocked_programs.is_empty() {
             return None;
         }
-        let Ok(Value::Object(args)) = serde_json::from_str::<Value>(args) else { return None };
-        for key in COMMAND_KEYS {
-            let text = match args.get(*key) {
-                Some(Value::String(text)) => text.clone(),
-                Some(Value::Array(words)) => {
-                    let strs: Vec<&str> = words.iter().filter_map(Value::as_str).collect();
-                    if let Some(first) = strs.first() {
-                        let base = first.rsplit('/').next().unwrap_or(first);
-                        if self.blocked_programs.iter().any(|p| p.eq_ignore_ascii_case(base)) {
-                            return Some(format!("`{base}` is blocked for project {}", self.name));
-                        }
-                    }
-                    strs.into_iter().map(shell_quote_word).collect::<Vec<_>>().join(" ")
+        let mut texts = Vec::new();
+        match serde_json::from_str::<Value>(args) {
+            Ok(Value::Object(map)) => {
+                if let Err(reason) = collect_command_texts(&Value::Object(map), &mut texts, &self.blocked_programs, &self.name) {
+                    return Some(reason);
                 }
-                _ => continue,
-            };
-            // Nested commands (`sh -c '…'`, substitutions) are listed too.
-            let script = shell::parse(&text);
-            if let Some(program) = script.commands().filter_map(|c| c.name()).find(|n| self.blocked_programs.iter().any(|p| p.eq_ignore_ascii_case(n))) {
-                return Some(format!("`{program}` is blocked for project {}", self.name));
             }
-            // If shell parsing bailed on an unsupported construct (e.g. `f() { ... }` or `case`),
-            // fall back to a word-boundary check so blocked programs don't fail open.
-            if !script.complete
-                && let Some(program) = self.blocked_programs.iter().find(|p| contains_word_ci(&text, p))
-            {
-                return Some(format!("`{program}` is blocked for project {}", self.name));
+            _ => {
+                // Malformed or non-object JSON: fall back to word-boundary check so blocked programs don't fail open.
+                if let Some(program) = self.blocked_programs.iter().find(|p| contains_word_ci(args, p)) {
+                    return Some(format!("`{program}` is blocked for project {}", self.name));
+                }
+                return None;
             }
+        }
+        for text in texts {
+            if let Some(reason) = self.check_shell_text(&text, 0) {
+                return Some(reason);
+            }
+        }
+        None
+    }
+
+    fn check_shell_text(&self, text: &str, depth: usize) -> Option<String> {
+        if depth > 4 {
+            return self.blocked_programs.iter().find(|p| contains_word_ci(text, p)).map(|program| {
+                format!("`{program}` is blocked for project {}", self.name)
+            });
+        }
+        // Nested commands (`sh -c '…'`, substitutions) are listed too.
+        let script = shell::parse(text);
+        let mut has_pipe_to_shell = false;
+        for cmd in script.commands() {
+            if let Some(program) = cmd.name() {
+                if self.blocked_programs.iter().any(|p| p.eq_ignore_ascii_case(program)) {
+                    return Some(format!("`{program}` is blocked for project {}", self.name));
+                }
+                if matches!(program, "sh" | "bash" | "zsh" | "dash" | "ksh")
+                    && (text.contains("<<<") || text.contains('|'))
+                {
+                    has_pipe_to_shell = true;
+                }
+            }
+            for sub in indirect_exec_subtext(cmd) {
+                if let Some(reason) = self.check_shell_text(&sub, depth + 1) {
+                    return Some(reason);
+                }
+            }
+        }
+        // If shell parsing bailed on an unsupported construct (e.g. `f() { ... }` or `case`)
+        // or feeds stdin/here-string into a shell (`echo 'ssh host' | sh`, `bash <<< 'ssh host'`),
+        // fall back to a word-boundary check so blocked programs don't fail open.
+        if (!script.complete || has_pipe_to_shell)
+            && let Some(program) = self.blocked_programs.iter().find(|p| contains_word_ci(text, p))
+        {
+            return Some(format!("`{program}` is blocked for project {}", self.name));
         }
         None
     }
@@ -139,6 +274,13 @@ mod tests {
         assert!(check("f() { ssh host; }; f").is_some());
         assert!(check("case x in x) ssh host;; esac").is_some());
         assert!(rules().check("exec_command", r#"{"cmd": ["bash", "-lc", "echo it's; ssh host"]}"#).is_some());
+        // Indirect invocation bypasses are also blocked.
+        assert!(check("env -S 'ssh host'").is_some());
+        assert!(check("bash -c -- 'ssh host'").is_some());
+        assert!(check("bash <<< 'ssh host'").is_some());
+        assert!(check("eval 'ssh host'").is_some());
+        assert!(check("echo host | xargs ssh").is_some());
+        assert!(check("echo 'ssh host' | sh").is_some());
     }
 
     #[test]

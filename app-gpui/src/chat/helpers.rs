@@ -519,7 +519,14 @@ pub(super) fn parse_session_timestamp(val: &Value) -> Option<u64> {
 
 pub(super) fn parse_rfc3339_secs(s: &str) -> Option<u64> {
     let bytes = s.as_bytes();
-    if bytes.len() < 19 || bytes[4] != b'-' || bytes[7] != b'-' || bytes[13] != b':' || bytes[16] != b':' {
+    if bytes.len() < 19
+        || !bytes[..19].iter().all(u8::is_ascii)
+        || bytes[4] != b'-'
+        || bytes[7] != b'-'
+        || !matches!(bytes[10], b'T' | b't' | b' ')
+        || bytes[13] != b':'
+        || bytes[16] != b':'
+    {
         return None;
     }
     let year: i64 = s[0..4].parse().ok()?;
@@ -528,6 +535,14 @@ pub(super) fn parse_rfc3339_secs(s: &str) -> Option<u64> {
     let hour: i64 = s[11..13].parse().ok()?;
     let min: i64 = s[14..16].parse().ok()?;
     let sec: i64 = s[17..19].parse().ok()?;
+    if !(1..=12).contains(&month)
+        || !(1..=31).contains(&day)
+        || !(0..=23).contains(&hour)
+        || !(0..=59).contains(&min)
+        || !(0..=60).contains(&sec)
+    {
+        return None;
+    }
     // Howard Hinnant's civil-from-days inverse (UTC).
     let y = year - i64::from(month <= 2);
     let era = y.div_euclid(400);
@@ -1125,5 +1140,14 @@ mod work_group_tests {
         assert!(handoff.contains("User: Fix the failing parser test."));
         assert!(handoff.contains("Assistant: I found the bug in line 42."));
         assert!(!handoff.contains("internal reasoning"));
+    }
+
+    #[test]
+    fn parse_rfc3339_secs_handles_non_ascii_and_invalid_ranges_without_panicking() {
+        assert!(parse_rfc3339_secs("2026-01-01é12:00:00").is_none());
+        assert!(parse_rfc3339_secs("2026-01-01T12:00:0é").is_none());
+        assert!(parse_rfc3339_secs("2026-13-01T12:00:00Z").is_none());
+        assert!(parse_rfc3339_secs("2026-01-01T25:00:00Z").is_none());
+        assert!(parse_rfc3339_secs("2026-01-01T12:00:00Z").is_some());
     }
 }

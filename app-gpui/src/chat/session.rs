@@ -1300,7 +1300,6 @@ impl ChatWindow {
                 return;
             };
             let _ = this.update_in(cx, |this, window, cx| {
-                this.creating_session = false;
                 if this.chat_gen != my_chat {
                     if let Ok(target_session) = result {
                         this.working_since_by_session
@@ -1310,10 +1309,12 @@ impl ChatWindow {
                             .entry(target_session)
                             .or_insert(WorkingPhase::ReadingPrompt);
                     }
-                    this.buffered_events.clear();
                     return;
                 }
                 let cancelled = this.send_gen != my_send;
+                if !cancelled {
+                    this.creating_session = false;
+                }
                 match result {
                     Ok(target_session) => {
                         if let Some(provider) = this.engine.subscription() {
@@ -1321,7 +1322,6 @@ impl ChatWindow {
                         }
                         if cancelled {
                             this.cancel_remote(&pid, &target_session);
-                            this.buffered_events.clear();
                             return;
                         }
                         this.archived.remove(&(pid.clone(), target_session.clone()));
@@ -1348,6 +1348,9 @@ impl ChatWindow {
                         cx.notify();
                     }
                     Err(err) => {
+                        if cancelled {
+                            return;
+                        }
                         if let Some(provider) = this.engine.subscription()
                             && superviser_backend::acp::is_auth_required_error(&err)
                         {
@@ -1375,12 +1378,10 @@ impl ChatWindow {
                         }
                         this.busy = false;
                         this.working_since = None;
-                        if !cancelled {
-                            this.blocks.push(ChatBlock::StatusNote {
-                                text: err,
-                                is_error: true,
-                            });
-                        }
+                        this.blocks.push(ChatBlock::StatusNote {
+                            text: err,
+                            is_error: true,
+                        });
                         cx.notify();
                     }
                 }
@@ -1536,11 +1537,10 @@ impl ChatWindow {
                 return;
             };
             let _ = this.update_in(cx, |this, window, cx| {
-                this.compacting = false;
                 if this.chat_gen != my_chat {
-                    cx.notify();
                     return;
                 }
+                this.compacting = false;
                 match result {
                     Ok(Some(chat)) => {
                         this.replay_builtin_chat(&chat);
@@ -1606,10 +1606,6 @@ impl ChatWindow {
             .or_else(|| self.selected_model.clone());
         match superviser_backend::agent::fork(&self.backend.app, &pid, &sid, keep_messages) {
             Ok(forked) => {
-                self.backend
-                    .app
-                    .checkpoints
-                    .copy_for_fork(&pid, &sid, &forked.id, keep_messages);
                 if let Some(mid) = inherited_model {
                     let _ = self.backend.app.set_chat_model(&pid, &forked.id, Some(mid));
                 }

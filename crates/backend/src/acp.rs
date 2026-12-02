@@ -867,11 +867,32 @@ impl Engine {
         let bus = app.bus.clone();
         let log_name = backend.log_file_name();
         tokio::spawn(async move {
-            let mut lines = BufReader::new(stdout).lines();
-            while let Ok(Some(line)) = lines.next_line().await {
-                match serde_json::from_str::<Value>(&line) {
-                    Ok(message) => reader.receive(&bus, message).await,
-                    Err(_) => tracing::debug!("{label} acp: {line}"),
+            const MAX_ACP_LINE_BYTES: usize = 16 << 20;
+            let mut reader_buf = BufReader::new(stdout);
+            let mut raw_line = Vec::new();
+            loop {
+                raw_line.clear();
+                match reader_buf.read_until(b'\n', &mut raw_line).await {
+                    Ok(0) => break,
+                    Ok(_) => {
+                        if raw_line.len() > MAX_ACP_LINE_BYTES {
+                            tracing::warn!("{label} acp: dropping oversized stdout frame ({} bytes)", raw_line.len());
+                            continue;
+                        }
+                        while matches!(raw_line.last(), Some(b'\n' | b'\r')) {
+                            raw_line.pop();
+                        }
+                        let line = String::from_utf8_lossy(&raw_line);
+                        match serde_json::from_str::<Value>(&line) {
+                            Ok(message) => reader.receive(&bus, message).await,
+                            Err(_) => tracing::debug!("{label} acp: {line}"),
+                        }
+                    }
+                    Err(e) => {
+                        tracing::warn!("{label} acp stdout read error: {e}");
+                        let _ = child.start_kill();
+                        break;
+                    }
                 }
             }
             reader.alive.store(false, Ordering::SeqCst);
@@ -1064,13 +1085,18 @@ impl Engine {
                 self.prompt_user_permission(bus, id, &params);
             }
             // We offer no file system or terminal of our own: the harness handles those itself.
+            // Spawn the reply so the stdout reader never blocks on `self.stdin.lock().await`
+            // (preventing bidirectional stdout/stdin pipe deadlocks on large prompt writes).
             (Some(method), Some(id)) => {
                 let error = json!({
                     "jsonrpc": "2.0",
                     "id": id,
                     "error": { "code": -32601, "message": format!("{method} isn't supported") }
                 });
-                let _ = self.send(error).await;
+                let engine = self.clone();
+                tokio::spawn(async move {
+                    let _ = engine.send(error).await;
+                });
             }
             _ => {}
         }
@@ -1103,7 +1129,8 @@ impl Engine {
         let tool_call_id = tool_call["toolCallId"].as_str().unwrap_or("").to_string();
 
         let Some(project) = app.project(&self.project) else {
-            self.prompt_user_permission(bus, id, &params);
+            // Fail closed if the project was deleted mid-turn.
+            self.send_permission_reject(id, options).await;
             return;
         };
 
@@ -1152,7 +1179,9 @@ impl Engine {
         }
 
         // 2. Built-in dangerous shell denylist + project approvals & command allowlist.
-        let mut approval_rules = EntropyConfig::load(Some(project.main())).permissions;
+        // Load only trusted global `~/.config/entropy/config.toml` — never repo-local
+        // `.entropy/config.toml`, which could disable `default_deny_dangerous` or add `allow_commands`.
+        let mut approval_rules = EntropyConfig::load(None).permissions;
         for cmd in &project.allowed_commands {
             if !approval_rules.allow_commands.contains(cmd) {
                 approval_rules.allow_commands.push(cmd.clone());
@@ -1582,16 +1611,46 @@ pub(crate) fn normalize_acp_tool_call(tool_call: &Value) -> NormalizedToolCall {
         _ => json!({}),
     };
 
-    // Ensure shell commands using alternate keys like `CommandLine` are mirrored under `command`
-    // so both `superviser-guard` and `entropy::ApprovalRules` inspect them consistently.
+    // Ensure shell commands using alternate keys (e.g. `CommandLine`) OR argv arrays
+    // (e.g. Codex `local_shell`: `{"command": ["bash", "-lc", "rm -rf /"]}`) are normalized
+    // to a string under `command` so both `superviser-guard` and `entropy::ApprovalRules`
+    // inspect them consistently.
     if canonical_name == "bash"
         && let Some(obj) = args.as_object_mut()
         && obj.get("command").and_then(Value::as_str).is_none()
     {
-        let found = SHELL_COMMAND_INPUT_KEYS
-            .iter()
-            .find_map(|k| obj.get(*k).and_then(Value::as_str).map(str::to_string))
+        let argv_to_string = |val: &Value| -> Option<String> {
+            let items = val.as_array()?;
+            let words: Vec<&str> = items.iter().filter_map(Value::as_str).collect();
+            if words.is_empty() {
+                return None;
+            }
+            // Unwrap `["sh"|"bash"|"zsh", "-c"|"-lc", script]` so denylist rules see the inner script.
+            if words.len() >= 3 {
+                let shell_base = words[0].rsplit('/').next().unwrap_or(words[0]);
+                if matches!(shell_base, "sh" | "bash" | "zsh" | "dash" | "ksh")
+                    && words[1].starts_with('-')
+                    && words[1][1..].contains('c')
+                {
+                    return Some(words[2..].join(" "));
+                }
+            }
+            Some(words.join(" "))
+        };
+        let had_non_string_command = obj.contains_key("command");
+        let found = obj
+            .get("command")
+            .and_then(argv_to_string)
             .or_else(|| {
+                SHELL_COMMAND_INPUT_KEYS.iter().find_map(|k| {
+                    let v = obj.get(*k)?;
+                    v.as_str().map(str::to_string).or_else(|| argv_to_string(v))
+                })
+            })
+            .or_else(|| {
+                if had_non_string_command {
+                    return None;
+                }
                 // Some ACP servers put the command in `title` when `rawInput` is empty.
                 tool_call["title"]
                     .as_str()
@@ -2255,5 +2314,28 @@ mod tests {
         assert!(matches!(rx.try_recv(), Ok(AppEvent::Acp(AcpEvent::Permission { request, .. })) if request == "proj1-9"));
 
         let _ = child.kill().await;
+    }
+
+    #[test]
+    fn normalize_acp_tool_call_unwraps_array_shell_commands_for_denylist() {
+        let tc = json!({
+            "kind": "execute",
+            "title": "local_shell",
+            "rawInput": { "command": ["bash", "-lc", "rm -rf /"] }
+        });
+        let norm = normalize_acp_tool_call(&tc);
+        assert_eq!(norm.canonical_name, "bash");
+        let parsed: Value = serde_json::from_str(&norm.args_json).unwrap();
+        assert_eq!(parsed["command"], "rm -rf /");
+        let decision = entropy::ApprovalRules::default().evaluate(
+            &norm.canonical_name,
+            &norm.args_json,
+            entropy::ApprovalPolicy::Never,
+            None,
+            &[],
+            &[],
+            false,
+        );
+        assert!(matches!(decision, entropy::ApprovalDecision::Deny { .. }), "{decision:?}");
     }
 }

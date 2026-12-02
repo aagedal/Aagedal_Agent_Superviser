@@ -91,7 +91,7 @@ pub fn preferred<'a>(labels: impl IntoIterator<Item = &'a str>) -> Option<&'a st
 
 fn strip_gguf(path: &str) -> &str {
     match path.len().checked_sub(5) {
-        Some(len) if path[len..].eq_ignore_ascii_case(".gguf") => &path[..len],
+        Some(len) if path.is_char_boundary(len) && path[len..].eq_ignore_ascii_case(".gguf") => &path[..len],
         _ => path,
     }
 }

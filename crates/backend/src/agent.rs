@@ -150,13 +150,51 @@ pub fn search_chats(
     results
 }
 
+const MAX_WORKTREE_PATCH_BYTES: u64 = 4 * 1024 * 1024;
+
+/// Validates that `patch_path` is a regular (non-symlink) `entropy-out-wt-*.txt` file directly
+/// inside the canonicalized OS temp directory, preventing prompt-injected sub-agent output from
+/// causing arbitrary host file reads, deletes, or `git apply` calls.
+fn validate_worktree_patch_path(patch_path: &Path) -> anyhow::Result<PathBuf> {
+    let meta = std::fs::symlink_metadata(patch_path)
+        .with_context(|| format!("Patch file is no longer on disk ({}).", patch_path.display()))?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        bail!("Refusing non-regular or symlink worktree patch path.");
+    }
+    let name = patch_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .context("Invalid worktree patch filename.")?;
+    if !name.starts_with("entropy-out-wt-")
+        || !name.ends_with(".txt")
+        || name.contains('/')
+        || name.contains('\\')
+        || name.contains("..")
+    {
+        bail!("Refusing unexpected worktree patch filename.");
+    }
+    let canon_tmp = std::fs::canonicalize(std::env::temp_dir())
+        .context("resolving temp directory for worktree patch validation")?;
+    let canon_patch = std::fs::canonicalize(patch_path)
+        .with_context(|| format!("resolving worktree patch {}", patch_path.display()))?;
+    if canon_patch.parent() != Some(canon_tmp.as_path()) {
+        bail!("Refusing worktree patch outside temp directory.");
+    }
+    Ok(canon_patch)
+}
+
 /// Reads and parses a saved worktree sub-agent unified diff patch into a [`crate::git::DiffReport`].
 pub fn preview_worktree_patch(patch_path: &Path) -> anyhow::Result<crate::git::DiffReport> {
-    if !patch_path.is_file() {
-        bail!("Patch file is no longer on disk ({}).", patch_path.display());
+    let safe_path = validate_worktree_patch_path(patch_path)?;
+    let meta = std::fs::metadata(&safe_path)?;
+    if meta.len() > MAX_WORKTREE_PATCH_BYTES {
+        bail!(
+            "Worktree patch is too large to preview ({} bytes).",
+            meta.len()
+        );
     }
-    let raw = std::fs::read_to_string(patch_path)
-        .with_context(|| format!("reading worktree patch {}", patch_path.display()))?;
+    let raw = std::fs::read_to_string(&safe_path)
+        .with_context(|| format!("reading worktree patch {}", safe_path.display()))?;
     Ok(crate::git::parse_unified_diff(&raw))
 }
 
@@ -178,6 +216,10 @@ pub async fn apply_worktree_patch(
         rec.project == project_id,
         "sub-agent does not belong to the selected project"
     );
+    anyhow::ensure!(
+        rec.mode.as_deref() == Some("worktree"),
+        "only worktree sub-agents can apply patches"
+    );
     let patch_raw = rec
         .patch_path
         .as_deref()
@@ -189,7 +231,7 @@ pub async fn apply_worktree_patch(
     if rec.patch_status.as_deref() == Some("discarded") {
         bail!("This worktree patch was already discarded.");
     }
-    let patch_path = PathBuf::from(patch_raw);
+    let patch_path = validate_worktree_patch_path(Path::new(patch_raw))?;
     let summary = entropy::git::apply_patch_file(project.main(), &patch_path).await?;
     app.subagents.update_with(subagent_id, &app.bus, |r| {
         r.patch_status = Some("applied".into());
@@ -203,8 +245,11 @@ pub fn discard_worktree_patch(app: &App, subagent_id: &str) -> anyhow::Result<()
         .subagents
         .get(subagent_id)
         .context("that sub-agent is no longer available")?;
-    if let Some(raw) = rec.patch_path.as_deref().filter(|s| !s.trim().is_empty()) {
-        let _ = std::fs::remove_file(raw);
+    if rec.mode.as_deref() == Some("worktree")
+        && let Some(raw) = rec.patch_path.as_deref().filter(|s| !s.trim().is_empty())
+        && let Ok(safe_path) = validate_worktree_patch_path(Path::new(raw))
+    {
+        let _ = std::fs::remove_file(safe_path);
     }
     app.subagents.update_with(subagent_id, &app.bus, |r| {
         r.patch_status = Some("discarded".into());
@@ -222,10 +267,14 @@ pub struct PendingToolApproval {
 
 type ApprovalMap = Arc<Mutex<HashMap<(String, String), PendingToolApproval>>>;
 
-/// Active harness turns, tool-approval channels, and warm per-project stdio LSP managers.
+/// Active harness turns, per-chat isolated approval sessions, and warm per-project stdio LSP managers.
 #[derive(Default)]
 pub struct Chats {
-    sessions: SessionManager,
+    /// Isolated per-chat `SessionManager` instances so "Allow for this session" never leaks across
+    /// chats or projects.
+    sessions: Mutex<HashMap<String, Arc<SessionManager>>>,
+    /// Maps each chat id with a `SessionManager` to its owning project id for cleanup on project removal.
+    chat_projects: Mutex<HashMap<String, String>>,
     pending_approvals: ApprovalMap,
     /// Active turn chat ids mapped to their owning project id.
     active_turns: Mutex<HashMap<String, String>>,
@@ -234,8 +283,19 @@ pub struct Chats {
 }
 
 impl Chats {
+    fn session_for(&self, chat: &str) -> Arc<SessionManager> {
+        let mut map = self.sessions.lock().unwrap();
+        map.entry(chat.to_string())
+            .or_insert_with(|| Arc::new(SessionManager::default()))
+            .clone()
+    }
+
+    fn existing_session(&self, chat: &str) -> Option<Arc<SessionManager>> {
+        self.sessions.lock().unwrap().get(chat).cloned()
+    }
+
     pub fn busy(&self, chat: &str) -> bool {
-        self.sessions.busy(chat)
+        self.existing_session(chat).is_some_and(|s| s.busy(chat))
     }
 
     pub fn any_busy(&self) -> bool {
@@ -243,7 +303,7 @@ impl Chats {
     }
 
     pub fn busy_since(&self, chat: &str) -> Option<Instant> {
-        self.sessions.busy_since(chat)
+        self.existing_session(chat).and_then(|s| s.busy_since(chat))
     }
 
     /// Pending tool approvals currently awaiting a yes/no answer for `chat`.
@@ -275,23 +335,28 @@ impl Chats {
 
     pub fn stop(&self, chat: &str) {
         self.clear_approvals_for_chat(chat);
-        self.sessions.stop(chat);
+        if let Some(session) = self.existing_session(chat) {
+            session.stop(chat);
+        }
     }
 
     /// Sends a Pi-style mid-turn steering message to a running chat.
     pub fn steer(&self, chat: &str, message: Value) -> bool {
-        self.sessions.steer(chat, message)
+        self.existing_session(chat).is_some_and(|s| s.steer(chat, message))
     }
 
     /// Queues a follow-up message drained only after the current turn finishes its tool work.
     pub fn follow_up(&self, chat: &str, message: Value) -> bool {
-        self.sessions.follow_up(chat, message)
+        self.existing_session(chat).is_some_and(|s| s.follow_up(chat, message))
     }
 
     /// Stops `chat` and marks it deleted so an active turn won't save its file back to disk.
     pub fn stop_and_delete(&self, chat: &str) {
         self.clear_approvals_for_chat(chat);
-        self.sessions.stop_and_delete(chat);
+        self.chat_projects.lock().unwrap().remove(chat);
+        if let Some(session) = self.sessions.lock().unwrap().remove(chat) {
+            session.stop_and_delete(chat);
+        }
     }
 
     /// Returns (or lazily initializes) a warm [`LspManager`] for `project_id` when either
@@ -320,9 +385,9 @@ impl Chats {
         Some(mgr)
     }
 
-    /// Stops every active turn for `project` and marks them deleted.
+    /// Stops every active turn for `project` and clears its chats' session approvals.
     pub fn stop_project(&self, project: &str) {
-        let chats_for_project: HashSet<String> = {
+        let mut chats_for_project: HashSet<String> = {
             let mut active = self.active_turns.lock().unwrap();
             let ids: HashSet<String> = active
                 .iter()
@@ -332,6 +397,15 @@ impl Chats {
             active.retain(|_, p| p.as_str() != project);
             ids
         };
+        {
+            let mut map = self.chat_projects.lock().unwrap();
+            for (c, p) in map.iter() {
+                if p == project {
+                    chats_for_project.insert(c.clone());
+                }
+            }
+            map.retain(|_, p| p != project);
+        }
         if !chats_for_project.is_empty() {
             self.pending_approvals
                 .lock()
@@ -339,15 +413,28 @@ impl Chats {
                 .retain(|(c, _), _| !chats_for_project.contains(c));
         }
         self.lsp_managers.lock().unwrap().remove(project);
-        self.sessions.stop_project(project);
+        let removed: Vec<Arc<SessionManager>> = {
+            let mut map = self.sessions.lock().unwrap();
+            chats_for_project
+                .iter()
+                .filter_map(|c| map.remove(c))
+                .collect()
+        };
+        for session in removed {
+            session.stop_project(project);
+        }
     }
 
     /// Stops every active turn (when the app quits).
     pub fn stop_all(&self) {
         self.pending_approvals.lock().unwrap().clear();
         self.active_turns.lock().unwrap().clear();
+        self.chat_projects.lock().unwrap().clear();
         self.lsp_managers.lock().unwrap().clear();
-        self.sessions.stop_all();
+        let all: Vec<Arc<SessionManager>> = self.sessions.lock().unwrap().drain().map(|(_, s)| s).collect();
+        for session in all {
+            session.stop_all();
+        }
     }
 
     pub fn answer(&self, chat: &str, call: &str, allow: bool) {
@@ -355,19 +442,20 @@ impl Chats {
     }
 
     /// Answers a pending tool approval and, when `allow` is true, atomically registers any
-    /// session-scoped command-prefix, tool, or auto-allow rule BEFORE resuming the turn loop.
+    /// session-scoped command-prefix, tool, or auto-allow rule on THIS chat's session only.
     pub fn answer_with_scope(&self, chat: &str, call: &str, allow: bool, scope: ApprovalScope) {
+        let session = self.session_for(chat);
         if allow {
             match scope {
                 ApprovalScope::Once => {}
                 ApprovalScope::CommandPrefix(prefix) => {
-                    self.sessions.allow_command_prefix(prefix);
+                    session.allow_command_prefix(prefix);
                 }
                 ApprovalScope::Tool(tool_name) => {
-                    self.sessions.allow_tool(tool_name);
+                    session.allow_tool(tool_name);
                 }
                 ApprovalScope::Session => {
-                    self.sessions.set_auto_allow_session(true);
+                    session.set_auto_allow_session(true);
                 }
             }
         }
@@ -375,35 +463,36 @@ impl Chats {
             .lock()
             .unwrap()
             .remove(&(chat.to_string(), call.to_string()));
-        self.sessions.answer(chat, call, allow);
+        session.answer(chat, call, allow);
     }
 
-    pub fn allow_command_prefix(&self, prefix: impl Into<String>) {
-        self.sessions.allow_command_prefix(prefix);
+    pub fn is_auto_allow_session_for(&self, chat: &str) -> bool {
+        self.existing_session(chat).is_some_and(|s| s.is_auto_allow_session())
     }
 
-    pub fn allow_tool(&self, tool_name: impl Into<String>) {
-        self.sessions.allow_tool(tool_name);
+    pub fn session_allowed_prefixes_for(&self, chat: &str) -> Vec<String> {
+        self.existing_session(chat)
+            .map(|s| s.session_allowed_prefixes())
+            .unwrap_or_default()
     }
 
-    pub fn set_auto_allow_session(&self, enabled: bool) {
-        self.sessions.set_auto_allow_session(enabled);
+    pub fn session_allowed_tools_for(&self, chat: &str) -> Vec<String> {
+        self.existing_session(chat)
+            .map(|s| s.session_allowed_tools())
+            .unwrap_or_default()
     }
 
-    pub fn is_auto_allow_session(&self) -> bool {
-        self.sessions.is_auto_allow_session()
-    }
-
-    pub fn session_allowed_prefixes(&self) -> Vec<String> {
-        self.sessions.session_allowed_prefixes()
-    }
-
-    pub fn session_allowed_tools(&self) -> Vec<String> {
-        self.sessions.session_allowed_tools()
+    pub fn clear_session_approvals_for(&self, chat: &str) {
+        if let Some(session) = self.existing_session(chat) {
+            session.clear_session_approvals();
+        }
     }
 
     pub fn clear_session_approvals(&self) {
-        self.sessions.clear_session_approvals();
+        let all: Vec<Arc<SessionManager>> = self.sessions.lock().unwrap().values().cloned().collect();
+        for session in all {
+            session.clear_session_approvals();
+        }
     }
 }
 
@@ -499,7 +588,13 @@ pub fn send_with_options(
         }
         None => Chat::new(&project.id),
     };
-    let (stopped, steer_rx, follow_up_rx) = app.chats.sessions.begin_turn(&chat.id, &project.id)?;
+    let session = app.chats.session_for(&chat.id);
+    let (stopped, steer_rx, follow_up_rx) = session.begin_turn(&chat.id, &project.id)?;
+    app.chats
+        .chat_projects
+        .lock()
+        .unwrap()
+        .insert(chat.id.clone(), project.id.clone());
     app.chats
         .active_turns
         .lock()
@@ -514,7 +609,7 @@ pub fn send_with_options(
     if let Err(e) = store.save(&mut chat) {
         app.chats.clear_approvals_for_chat(&chat.id);
         app.chats.active_turns.lock().unwrap().remove(&chat.id);
-        app.chats.sessions.end_turn(&chat.id);
+        session.end_turn(&chat.id);
         return Err(e);
     }
     let id = chat.id.clone();
@@ -535,13 +630,14 @@ pub fn send_with_options(
 
     struct ActiveTurnGuard {
         app: Arc<App>,
+        session: Arc<SessionManager>,
         chat_id: String,
     }
     impl Drop for ActiveTurnGuard {
         fn drop(&mut self) {
             self.app.chats.clear_approvals_for_chat(&self.chat_id);
             self.app.chats.active_turns.lock().unwrap().remove(&self.chat_id);
-            self.app.chats.sessions.end_turn(&self.chat_id);
+            self.session.end_turn(&self.chat_id);
         }
     }
 
@@ -549,6 +645,7 @@ pub fn send_with_options(
         let _awake = Awake::hold();
         let turn_guard = ActiveTurnGuard {
             app: app.clone(),
+            session: session.clone(),
             chat_id: chat.id.clone(),
         };
         let cp_store = app.checkpoints.clone();
@@ -610,10 +707,20 @@ pub async fn compact(app: &App, project_id: &str, chat_id: &str, model: &str) ->
     Ok(summary)
 }
 
-/// Creates a branched copy of `chat_id` keeping the first `keep_messages` messages.
+/// Creates a branched copy of `chat_id` keeping the first `keep_messages` messages, and
+/// copies/pins its workspace checkpoints so `git gc` or deleting the source chat never prunes them.
 pub fn fork(app: &App, project_id: &str, chat_id: &str, keep_messages: usize) -> anyhow::Result<Chat> {
     let store = ChatStore::in_data_dir(&app.paths.data);
-    store.fork(project_id, chat_id, keep_messages)
+    let forked = store.fork(project_id, chat_id, keep_messages)?;
+    let root = app.project(project_id).map(|p| p.main().to_path_buf());
+    app.checkpoints.copy_for_fork_and_pin(
+        root.as_deref(),
+        project_id,
+        chat_id,
+        &forked.id,
+        keep_messages,
+    );
+    Ok(forked)
 }
 
 struct IsolationRuntime {
@@ -637,7 +744,11 @@ async fn run_project_turn(
     let (model_alias, context_window, reasoning_effort) = model_info;
     let main = std::fs::canonicalize(project.main())
         .with_context(|| format!("{} is gone", project.main().display()))?;
-    let entropy_cfg = EntropyConfig::load(Some(&main));
+    // Load only the trusted global `~/.config/entropy/config.toml` (which Seatbelt marks
+    // write-denied) — NEVER merge untrusted repo-local `<project>/.entropy/config.toml`, which
+    // could spawn unsandboxed host LSPs, widen sandbox_writable_paths, disable the dangerous
+    // command denylist, or run unapproved hooks.
+    let entropy_cfg = EntropyConfig::load(None);
     let related: Vec<Folder> = project
         .related()
         .iter()
@@ -738,8 +849,9 @@ async fn run_project_turn(
 
     let runner_for_extras = runner.clone();
     let runner_for_subagents = runner.clone();
+    let session = app.chats.session_for(&chat.id);
     let mut workspace = Workspace::new(&ws_folders, runner, edits)?
-        .with_read_tracker(app.chats.sessions.file_tracker())
+        .with_read_tracker(session.file_tracker())
         .with_allowed_read_files(prompt_cfg.skills.iter().map(|s| s.path.clone()));
     if let Some(mapper) = path_mapper {
         workspace = workspace.with_path_mapper(mapper);
@@ -787,26 +899,14 @@ async fn run_project_turn(
         }
     }
 
-    let subagent_sandbox = if project.isolation == Isolation::MacosSandbox
-        && project.blocked_programs.is_empty()
-    {
-        match project.network {
-            Network::LocalOnly => SandboxMode::Workspace,
-            Network::Internet => SandboxMode::WorkspaceNet,
-        }
-    } else {
-        // Fail closed for Linux VM or custom blocked_programs: worktree file edits still work
-        // safely inside the ephemeral worktree without downgrading shell isolation.
-        SandboxMode::Off
-    };
+    // Fail closed for worktree shell execution: Entropy's generic `SandboxedShellRunner` uses a
+    // weaker Seatbelt profile that omits Superviser's app-secret, Keychain, browser, and
+    // LaunchServices/Docker protections. Worktree file edits still work safely inside the
+    // ephemeral worktree without downgrading shell isolation.
     let subagent_caps = SubagentCapabilities {
         runner: runner_for_subagents,
-        sandbox: subagent_sandbox,
-        sandbox_writable_paths: entropy_cfg
-            .sandbox_writable_paths
-            .iter()
-            .filter_map(|p| entropy::expand_sandbox_path(p, &main))
-            .collect(),
+        sandbox: SandboxMode::Off,
+        sandbox_writable_paths: Vec::new(),
         allow_worktree: edits && !options.plan_mode,
         rules: approval_rules.clone(),
     };
@@ -872,7 +972,7 @@ async fn run_project_turn(
         hooks,
         max_steps: MAX_STEPS,
     };
-    run_turn(&app.chats.sessions, sink, cfg, chat, stopped, steer_rx, follow_up_rx).await
+    run_turn(&session, sink, cfg, chat, stopped, steer_rx, follow_up_rx).await
 }
 
 struct BusEventSink {
@@ -1194,8 +1294,23 @@ impl SubagentObserver for BackendSubagentObserver<'_> {
                 usage,
                 child_chat,
             } => {
-                let patch_path = extract_worktree_patch_path(&result)
-                    .map(|p| p.to_string_lossy().into_owned());
+                // Only accept a saved patch path for `worktree` sub-agents, and validate that it
+                // resolves to a real `entropy-out-wt-*.txt` file inside the OS temp directory so
+                // prompt-injected sub-agent prose can never plant an arbitrary host path.
+                let is_worktree = self
+                    .app
+                    .subagents
+                    .get(&id)
+                    .and_then(|r| r.mode)
+                    .as_deref()
+                    == Some("worktree");
+                let patch_path = if is_worktree {
+                    extract_worktree_patch_path(&result)
+                        .and_then(|p| validate_worktree_patch_path(&p).ok())
+                        .map(|p| p.to_string_lossy().into_owned())
+                } else {
+                    None
+                };
                 self.app.subagents.update_with(&id, &self.app.bus, |rec| {
                     rec.state = SubagentState::Completed;
                     rec.finished_ms = Some(now_ms());
@@ -1720,9 +1835,9 @@ mod tests {
     #[test]
     fn chats_tracks_and_clears_scoped_session_approvals() {
         let chats = Chats::default();
-        assert!(!chats.is_auto_allow_session());
-        assert!(chats.session_allowed_prefixes().is_empty());
-        assert!(chats.session_allowed_tools().is_empty());
+        assert!(!chats.is_auto_allow_session_for("c1"));
+        assert!(chats.session_allowed_prefixes_for("c1").is_empty());
+        assert!(chats.session_allowed_tools_for("c1").is_empty());
 
         chats.answer_with_scope(
             "c1",
@@ -1734,17 +1849,49 @@ mod tests {
         // Denying never grants session scope even if a scope was passed.
         chats.answer_with_scope("c1", "call-3", false, ApprovalScope::Session);
 
-        assert_eq!(chats.session_allowed_prefixes(), vec!["cargo fmt".to_string()]);
-        assert_eq!(chats.session_allowed_tools(), vec!["edit".to_string()]);
-        assert!(!chats.is_auto_allow_session());
+        assert_eq!(chats.session_allowed_prefixes_for("c1"), vec!["cargo fmt".to_string()]);
+        assert_eq!(chats.session_allowed_tools_for("c1"), vec!["edit".to_string()]);
+        assert!(!chats.is_auto_allow_session_for("c1"));
 
         chats.answer_with_scope("c1", "call-4", true, ApprovalScope::Session);
-        assert!(chats.is_auto_allow_session());
+        assert!(chats.is_auto_allow_session_for("c1"));
+        // Approvals granted in chat c1 MUST NOT leak into another chat/project c2.
+        assert!(!chats.is_auto_allow_session_for("c2"));
+        assert!(chats.session_allowed_prefixes_for("c2").is_empty());
+        assert!(chats.session_allowed_tools_for("c2").is_empty());
 
-        chats.clear_session_approvals();
-        assert!(!chats.is_auto_allow_session());
-        assert!(chats.session_allowed_prefixes().is_empty());
-        assert!(chats.session_allowed_tools().is_empty());
+        chats.clear_session_approvals_for("c1");
+        assert!(!chats.is_auto_allow_session_for("c1"));
+        assert!(chats.session_allowed_prefixes_for("c1").is_empty());
+        assert!(chats.session_allowed_tools_for("c1").is_empty());
+    }
+
+    #[test]
+    fn validate_worktree_patch_path_confines_to_temp_dir_and_rejects_symlinks() {
+        // Arbitrary host file outside temp dir is rejected.
+        assert!(validate_worktree_patch_path(Path::new("/etc/hosts")).is_err());
+
+        // Unexpected filename inside temp dir is rejected.
+        let bad = std::env::temp_dir().join(format!("not-a-patch-{}.txt", std::process::id()));
+        std::fs::write(&bad, "x").unwrap();
+        assert!(validate_worktree_patch_path(&bad).is_err());
+        let _ = std::fs::remove_file(&bad);
+
+        // Valid regular `entropy-out-wt-*.txt` directly in temp dir succeeds.
+        let good = std::env::temp_dir().join(format!("entropy-out-wt-test-{}.txt", std::process::id()));
+        std::fs::write(&good, "diff --git a/a b/a\n").unwrap();
+        assert!(validate_worktree_patch_path(&good).is_ok());
+
+        // Symlink with a matching name pointing elsewhere is rejected.
+        #[cfg(unix)]
+        {
+            let link = std::env::temp_dir().join(format!("entropy-out-wt-link-{}.txt", std::process::id()));
+            let _ = std::fs::remove_file(&link);
+            std::os::unix::fs::symlink(&good, &link).unwrap();
+            assert!(validate_worktree_patch_path(&link).is_err());
+            let _ = std::fs::remove_file(&link);
+        }
+        let _ = std::fs::remove_file(&good);
     }
 
     #[test]
@@ -1878,7 +2025,7 @@ mod tests {
         run_git(&["add", "hello.txt"]);
         run_git(&["commit", "-m", "init"]);
 
-        let patch_path = root.join("subagent.patch");
+        let patch_path = std::env::temp_dir().join(format!("entropy-out-wt-apply-{}.txt", std::process::id()));
         std::fs::write(
             &patch_path,
             "diff --git a/hello.txt b/hello.txt\n--- a/hello.txt\n+++ b/hello.txt\n@@ -1 +1,2 @@\n line1\n+line2\n",
@@ -1895,6 +2042,7 @@ mod tests {
         assert!(summary.contains("hello.txt"), "{summary}");
         assert_eq!(std::fs::read_to_string(root.join("hello.txt")).unwrap(), "line1\nline2\n");
 
+        let _ = std::fs::remove_file(&patch_path);
         let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -18,8 +18,12 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 TARGET=""
 REFRESH=0
-PYTHON_VERSION="3.12"
-UV_URL_ARM64="https://github.com/astral-sh/uv/releases/latest/download/uv-aarch64-apple-darwin.tar.gz"
+PYTHON_VERSION="${PYTHON_VERSION:-3.12.9}"
+UV_VERSION="${UV_VERSION:-0.13.11}"
+UV_ARCHIVE_NAME="uv-aarch64-apple-darwin.tar.gz"
+UV_URL_ARM64="https://github.com/astral-sh/uv/releases/download/${UV_VERSION}/${UV_ARCHIVE_NAME}"
+UV_SHA256_URL="${UV_URL_ARM64}.sha256"
+MLX_LM_SPEC="${MLX_LM_SPEC:-mlx-lm}"
 
 while [ "$#" -gt 0 ]; do
   case "$1" in
@@ -81,10 +85,26 @@ trap 'rm -rf "$TMP_DIR"' EXIT
 STAGE="$TMP_DIR/mlx"
 mkdir -p "$STAGE"
 
-# Fetch standalone arm64 uv so the bundled binary is always self-contained and arm64.
-echo "Downloading standalone uv ($UV_URL_ARM64)..."
-UV_ARCHIVE="$TMP_DIR/uv.tar.gz"
+# Fetch pinned standalone arm64 uv and verify its SHA-256 digest before extraction.
+echo "Downloading pinned standalone uv ${UV_VERSION} ($UV_URL_ARM64)..."
+UV_ARCHIVE="$TMP_DIR/$UV_ARCHIVE_NAME"
+UV_SHA_FILE="$TMP_DIR/${UV_ARCHIVE_NAME}.sha256"
 curl --fail --location --silent --show-error --output "$UV_ARCHIVE" "$UV_URL_ARM64"
+if [ -n "${UV_SHA256:-}" ]; then
+  EXPECTED_UV_SHA="$UV_SHA256"
+else
+  curl --fail --location --silent --show-error --output "$UV_SHA_FILE" "$UV_SHA256_URL"
+  EXPECTED_UV_SHA="$(awk '{print tolower($1)}' "$UV_SHA_FILE")"
+fi
+if [ "${#EXPECTED_UV_SHA}" -ne 64 ]; then
+  echo "Invalid or missing SHA-256 checksum for uv ${UV_VERSION}: '$EXPECTED_UV_SHA'" >&2
+  exit 1
+fi
+ACTUAL_UV_SHA="$(shasum -a 256 "$UV_ARCHIVE" | awk '{print tolower($1)}')"
+if [ "$ACTUAL_UV_SHA" != "$EXPECTED_UV_SHA" ]; then
+  echo "SHA-256 mismatch for uv ${UV_VERSION}: expected $EXPECTED_UV_SHA, got $ACTUAL_UV_SHA" >&2
+  exit 1
+fi
 mkdir -p "$TMP_DIR/uv-extract"
 tar -xzf "$UV_ARCHIVE" -C "$TMP_DIR/uv-extract"
 UV_EXTRACTED="$(find "$TMP_DIR/uv-extract" -maxdepth 2 -type f -name uv | head -n 1)"
@@ -116,8 +136,13 @@ if [ -f "$STAGE/python/bin/$PY_VER_BIN" ]; then
 fi
 
 # Install mlx-lm directly into the standalone Python tree (no pyvenv.cfg, zero build-machine paths).
-echo "Installing latest mlx-lm into standalone Python..."
-"$STAGE/uv" pip install --break-system-packages --python "$STAGE/python/bin/python3" --upgrade --no-compile mlx-lm
+# If a hash-locked requirements file exists at app-gpui/mlx-requirements.lock, enforce --require-hashes.
+echo "Installing ${MLX_LM_SPEC} into standalone Python..."
+if [ -f "$ROOT/app-gpui/mlx-requirements.lock" ]; then
+  "$STAGE/uv" pip install --break-system-packages --python "$STAGE/python/bin/python3" --no-compile --require-hashes -r "$ROOT/app-gpui/mlx-requirements.lock"
+else
+  "$STAGE/uv" pip install --break-system-packages --python "$STAGE/python/bin/python3" --upgrade --no-compile "$MLX_LM_SPEC"
+fi
 
 # Verify relocatable import and record installed mlx-lm version.
 MLX_VERSION="$(PYTHONNOUSERSITE=1 "$STAGE/python/bin/python3" -c 'import importlib.metadata as m; print(m.version("mlx-lm"))')"

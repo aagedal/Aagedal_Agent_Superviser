@@ -361,26 +361,28 @@ fn tokenize(input: &str) -> Vec<RawToken> {
             let b = bytes[i];
             if let Some(q) = quote {
                 if q == b'"' && b == b'\\' && i + 1 < bytes.len() {
-                    i += 2;
+                    let next_len = input[i + 1..].chars().next().map_or(1, char::len_utf8);
+                    i += 1 + next_len;
                     continue;
                 }
                 if b == q {
                     quote = None;
                 }
-                i += 1;
+                i += input[i..].chars().next().map_or(1, char::len_utf8);
             } else if b == b'\'' || b == b'"' {
                 quote = Some(b);
                 i += 1;
             } else if b == b'\\' && i + 1 < bytes.len() {
-                i += 2;
+                let next_len = input[i + 1..].chars().next().map_or(1, char::len_utf8);
+                i += 1 + next_len;
             } else if b.is_ascii_whitespace()
                 || matches!(b, b'|' | b';' | b'>' | b'<' | b'&')
-                || input[i..].starts_with("2>&1")
-                || input[i..].starts_with("2>")
+                || bytes[i..].starts_with(b"2>&1")
+                || bytes[i..].starts_with(b"2>")
             {
                 break;
             } else {
-                i += 1;
+                i += input[i..].chars().next().map_or(1, char::len_utf8);
             }
         }
         tokens.push(RawToken {
@@ -1813,5 +1815,9 @@ mod tests {
         assert!(llama[0].explanation.is_some());
         assert!(llama[3].explanation.is_some());
         assert!(llama[5].explanation.is_some());
+
+        // Unquoted and backslash-escaped multi-byte UTF-8 characters must never panic.
+        let utf8 = parse_command(r#"ls ~/Dokumenter/ø && echo café \é "naïve \ü" 2>&1"#);
+        assert!(!utf8.is_empty());
     }
 }

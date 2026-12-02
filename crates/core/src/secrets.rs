@@ -17,11 +17,19 @@ pub fn generate_key(prefix: &str) -> String {
     format!("{prefix}{}", hex::encode(bytes))
 }
 
-/// The key in `path`, created atomically on first use so concurrent callers get the same key.
+/// The key in `path`, created atomically on first use so concurrent callers always get the same key.
 pub fn key_file(path: &Path, prefix: &str) -> anyhow::Result<String> {
+    let ensure_private = |p: &Path| {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o600));
+        }
+    };
     if let Ok(existing) = std::fs::read_to_string(path) {
         let existing = existing.trim();
         if !existing.is_empty() {
+            ensure_private(path);
             return Ok(existing.to_string());
         }
     }
@@ -29,17 +37,32 @@ pub fn key_file(path: &Path, prefix: &str) -> anyhow::Result<String> {
         crate::paths::private_dir(parent)?;
     }
     let key = generate_key(prefix);
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    match options.open(path) {
-        Ok(mut file) => {
-            std::io::Write::write_all(&mut file, key.as_bytes())?;
-            std::io::Write::flush(&mut file)?;
-            Ok(key)
-        }
+    // Write to a unique 0o600 temp file first, then publish with `hard_link` so `path`
+    // is never visible as a 0-byte file to a concurrent caller.
+    let mut nonce = [0u8; 8];
+    getrandom::fill(&mut nonce).expect("system randomness");
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("key");
+    let tmp = path.with_file_name(format!(".{name}.{}.{}.tmp", std::process::id(), hex::encode(nonce)));
+    let write_res = (|| -> std::io::Result<()> {
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        let mut file = options.open(&tmp)?;
+        std::io::Write::write_all(&mut file, key.as_bytes())?;
+        std::io::Write::flush(&mut file)?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e.into());
+    }
+    let link_res = std::fs::hard_link(&tmp, path);
+    let _ = std::fs::remove_file(&tmp);
+    match link_res {
+        Ok(()) => Ok(key),
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            ensure_private(path);
             let existing = std::fs::read_to_string(path)?;
             let existing = existing.trim();
             if !existing.is_empty() {

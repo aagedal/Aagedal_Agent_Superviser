@@ -100,6 +100,18 @@ pub struct ModelInfo {
     pub gated: serde_json::Value,
 }
 
+fn download_lock(dest: &Path) -> Arc<tokio::sync::Mutex<()>> {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    static LOCKS: OnceLock<Mutex<HashMap<std::path::PathBuf, Arc<tokio::sync::Mutex<()>>>>> = OnceLock::new();
+    let map = LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = map.lock().unwrap();
+    guard
+        .entry(dest.to_path_buf())
+        .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+        .clone()
+}
+
 impl Hub {
     pub fn new(token: Option<String>) -> Self {
         let client = reqwest::Client::builder()
@@ -241,29 +253,15 @@ impl Hub {
         cancel: &Arc<AtomicBool>,
         mut progress: impl FnMut(u64),
     ) -> anyhow::Result<()> {
+        let lock = download_lock(dest);
+        let _guard = lock.lock().await;
         if let Some(parent) = dest.parent() {
             tokio::fs::create_dir_all(parent).await?;
         }
         let part = part_path(dest);
-        let mut hasher = Sha256::new();
-        let mut have = 0u64;
-        if let Ok(mut existing) = tokio::fs::File::open(&part).await {
-            let mut buf = vec![0u8; 1 << 20];
-            loop {
-                if cancel.load(Ordering::Relaxed) {
-                    bail!("download cancelled");
-                }
-                let n = existing.read(&mut buf).await?;
-                if n == 0 {
-                    break;
-                }
-                hasher.update(&buf[..n]);
-                have += n as u64;
-            }
-        }
+        let mut have = tokio::fs::metadata(&part).await.map(|m| m.len()).unwrap_or(0);
         if have > file.size {
             tokio::fs::remove_file(&part).await?;
-            hasher = Sha256::new();
             have = 0;
         }
         progress(have);
@@ -278,9 +276,15 @@ impl Hub {
                 request = request.header(reqwest::header::RANGE, format!("bytes={have}-"));
             }
             let response = request.send().await?.error_for_status()?;
-            if have > 0 && response.status() != reqwest::StatusCode::PARTIAL_CONTENT {
-                // The server ignored the range: start over.
-                hasher = Sha256::new();
+            let expected_range_prefix = format!("bytes {have}-");
+            let range_matches = response.status() == reqwest::StatusCode::PARTIAL_CONTENT
+                && response
+                    .headers()
+                    .get(reqwest::header::CONTENT_RANGE)
+                    .and_then(|v| v.to_str().ok())
+                    .is_some_and(|v| v.trim().starts_with(&expected_range_prefix));
+            if have > 0 && !range_matches {
+                // The server ignored the range or returned an unexpected offset: start over.
                 have = 0;
             }
             let mut out = tokio::fs::OpenOptions::new()
@@ -316,7 +320,6 @@ impl Hub {
                     tokio::fs::remove_file(&part).await.ok();
                     bail!("{} exceeded expected size ({} bytes)", file.path, file.size);
                 }
-                hasher.update(&chunk);
                 out.write_all(&chunk).await?;
                 have = next_have;
                 progress(have);
@@ -324,10 +327,26 @@ impl Hub {
             out.flush().await?;
         }
 
-        if have != file.size {
-            bail!("{} ended after {have} of {} bytes", file.path, file.size);
+        // Verify final on-disk size and SHA-256 directly from `.part` before renaming to eliminate
+        // TOCTOU between resume read, append, and rename.
+        let on_disk = tokio::fs::metadata(&part).await?.len();
+        if on_disk != file.size {
+            bail!("{} ended after {on_disk} of {} bytes", file.path, file.size);
         }
         if let Some(expected) = &file.sha256 {
+            let mut verify = tokio::fs::File::open(&part).await?;
+            let mut hasher = Sha256::new();
+            let mut buf = vec![0u8; 1 << 20];
+            loop {
+                if cancel.load(Ordering::Relaxed) {
+                    bail!("download cancelled");
+                }
+                let n = verify.read(&mut buf).await?;
+                if n == 0 {
+                    break;
+                }
+                hasher.update(&buf[..n]);
+            }
             let actual = hex::encode(hasher.finalize());
             if !actual.eq_ignore_ascii_case(expected) {
                 tokio::fs::remove_file(&part).await.ok();
