@@ -420,9 +420,10 @@ impl ChatWindow {
                     cx.notify();
                 }
             }
-            ChatEvent::Sources { chat, .. } => {
-                // Phase 3 renders deterministic offline source cards + clickable browser links.
+            ChatEvent::Sources { chat, citations } => {
                 if self.active_session.as_deref() == Some(chat.as_str()) {
+                    self.citations_by_msg.insert(citations.msg_index, citations);
+                    self.scroll_if_following();
                     cx.notify();
                 }
             }

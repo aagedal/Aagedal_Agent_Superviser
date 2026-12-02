@@ -459,6 +459,20 @@ impl ChatWindow {
                 .collect(),
             _ => HashSet::new(),
         };
+        self.citations_by_msg = match (&self.selected_project, &session_id) {
+            (Some(pid), Some(sid)) => self
+                .backend
+                .app
+                .knowledge
+                .citations
+                .list(pid, sid)
+                .into_iter()
+                .map(|t| (t.msg_index, t))
+                .collect(),
+            _ => HashMap::new(),
+        };
+        self.expanded_citation = None;
+        self.expanded_consulted_msgs.clear();
         if !self.creating_session {
             self.buffered_events.clear();
         }

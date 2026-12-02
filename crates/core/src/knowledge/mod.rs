@@ -903,6 +903,14 @@ fn infer_name_and_date_from_filename(stem: &str) -> (String, Option<String>) {
     (stem.to_string(), None)
 }
 
+/// Available disk bytes on the volume storing offline knowledge libraries (counting macOS
+/// purgeable space, matching Finder and model downloads).
+pub fn available_disk_space(paths: &Paths) -> Option<u64> {
+    let dir = paths.knowledge();
+    let _ = std::fs::create_dir_all(&dir);
+    crate::installed::available_space(&dir)
+}
+
 /// Current Unix timestamp in seconds.
 pub fn now_unix_secs() -> u64 {
     SystemTime::now()

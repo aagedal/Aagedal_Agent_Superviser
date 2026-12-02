@@ -205,6 +205,10 @@ pub struct ChatWindow {
     // Turn checkpoints & Rewind menu
     checkpoints: HashSet<usize>,
     rewind_menu_msg: Option<usize>,
+    // Deterministic offline knowledge citations recorded per assistant turn
+    citations_by_msg: HashMap<usize, superviser_backend::TurnCitations>,
+    expanded_citation: Option<(usize, u32)>,
+    expanded_consulted_msgs: HashSet<usize>,
     // Multi-scope Diff Review Drawer
     show_diff_drawer: bool,
     diff_scope: DiffScope,
@@ -572,6 +576,9 @@ impl ChatWindow {
             queue_paused: false,
             checkpoints: HashSet::new(),
             rewind_menu_msg: None,
+            citations_by_msg: HashMap::new(),
+            expanded_citation: None,
+            expanded_consulted_msgs: HashSet::new(),
             show_diff_drawer: false,
             diff_scope: DiffScope::WorkingTree,
             diff_report: None,

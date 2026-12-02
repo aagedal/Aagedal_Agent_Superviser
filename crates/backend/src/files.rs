@@ -241,6 +241,24 @@ pub fn open_url(url: &str) -> std::io::Result<()> {
     if !url.starts_with("https://") {
         return Err(std::io::Error::other("only https links"));
     }
+    spawn_system_open(url)
+}
+
+/// Opens a strictly loopback `http://127.0.0.1:<port>/...` URL (such as a local `kiwix-serve`
+/// offline article) in the user's default web browser.
+pub fn open_local_url(url: &str) -> std::io::Result<()> {
+    let Some(rest) = url.strip_prefix("http://127.0.0.1:") else {
+        return Err(std::io::Error::other("only http://127.0.0.1:<port> links"));
+    };
+    let port_end = rest.find('/').unwrap_or(rest.len());
+    let port_str = &rest[..port_end];
+    if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(std::io::Error::other("invalid localhost port"));
+    }
+    spawn_system_open(url)
+}
+
+fn spawn_system_open(url: &str) -> std::io::Result<()> {
     let opener = if cfg!(target_os = "macos") {
         "/usr/bin/open"
     } else if cfg!(windows) {
@@ -270,5 +288,14 @@ mod tests {
         assert_eq!(short_editor_label("Visual Studio Code"), "VS Code");
         assert_eq!(short_editor_label("Sublime Text"), "Sublime");
         assert_eq!(short_editor_label("Zed"), "Zed");
+    }
+
+    #[test]
+    fn open_local_url_rejects_non_loopback_urls() {
+        assert!(open_local_url("https://example.com").is_err());
+        assert!(open_local_url("http://example.com:8080/a").is_err());
+        assert!(open_local_url("http://127.0.0.1/no-port").is_err());
+        assert!(open_local_url("http://127.0.0.1:abc/content").is_err());
+        assert!(open_local_url("file:///etc/passwd").is_err());
     }
 }

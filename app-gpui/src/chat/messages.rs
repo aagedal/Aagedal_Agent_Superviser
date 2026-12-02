@@ -1782,6 +1782,9 @@ impl ChatWindow {
                     && !self.compacting)
                     .then(|| msg_index.map(|i| i + 1))
                     .flatten();
+                let turn_citations = (*msg_index)
+                    .and_then(|idx| self.citations_by_msg.get(&idx))
+                    .cloned();
                 v_flex()
                     .w_full()
                     .flex_shrink_0()
@@ -1796,6 +1799,9 @@ impl ChatWindow {
                                         .selectable(true),
                                 ),
                         )
+                    })
+                    .when_some(turn_citations, |col, citations| {
+                        col.child(self.render_offline_sources_card(block_id, citations, cx))
                     })
                     .when(show_actions, |col| {
                         let mentioned = self
@@ -2556,5 +2562,259 @@ impl ChatWindow {
                     )
             })
             .child(card)
+    }
+
+    /// Lazily starts `kiwix-serve` (if needed) and opens an offline ZIM article in the default
+    /// web browser using its port-independent `(book, path, section)` citation coordinates.
+    pub(super) fn open_knowledge_citation(
+        &mut self,
+        book: String,
+        path: String,
+        section: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let rx = self.backend.open_knowledge_article(book, path, section);
+        cx.spawn(async move |this, cx| {
+            if let Ok(Err(err)) = rx.await {
+                let _ = this.update(cx, |this, cx| {
+                    this.blocks.push(ChatBlock::StatusNote {
+                        text: format!("Couldn't open offline article: {err}"),
+                        is_error: true,
+                    });
+                    this.scroll_if_following();
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn render_offline_sources_card(
+        &self,
+        block_id: usize,
+        turn: superviser_backend::TurnCitations,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let is_dark = cx.theme().mode == ThemeMode::Dark;
+        let p = palette(is_dark);
+        let msg_idx = turn.msg_index;
+        let explicit = turn.has_explicit_citations();
+        let primary: Vec<superviser_backend::KnowledgeCitation> = if explicit {
+            turn.cited_sources().into_iter().cloned().collect()
+        } else {
+            turn.sources.clone()
+        };
+        let extra: Vec<superviser_backend::KnowledgeCitation> = if explicit {
+            turn.uncited_sources().into_iter().cloned().collect()
+        } else {
+            Vec::new()
+        };
+        let extra_expanded = self.expanded_consulted_msgs.contains(&msg_idx);
+        let selected_citation = self
+            .expanded_citation
+            .filter(|(m, _)| *m == msg_idx)
+            .and_then(|(_, rid)| turn.sources.iter().find(|s| s.ref_id == rid))
+            .cloned();
+
+        let render_chip = |cite: superviser_backend::KnowledgeCitation,
+                           chip_id: usize,
+                           cx: &mut Context<Self>| {
+            let is_open = self.expanded_citation == Some((msg_idx, cite.ref_id));
+            let ref_id = cite.ref_id;
+            let mut label = format!("[{}] {}", cite.ref_id, cite.article_title);
+            if let Some(sec) = &cite.section {
+                label.push_str(&format!(" § {sec}"));
+            }
+            let mut source_tag = cite.library_title.clone();
+            if let Some(date) = &cite.release_date {
+                source_tag.push_str(&format!(" · {date}"));
+            }
+            let book_open = cite.book.clone();
+            let path_open = cite.path.clone();
+            let sec_open = cite.section.clone();
+
+            h_flex()
+                .px_2()
+                .py(px(2.0))
+                .gap_1p5()
+                .items_center()
+                .rounded(px(6.0))
+                .bg(if is_open { p.bg } else { p.panel })
+                .border_1()
+                .border_color(if is_open { p.accent } else { p.line })
+                .child(
+                    Button::new(("kcite-pill", chip_id))
+                        .ghost()
+                        .xsmall()
+                        .label(format!("{label} ({source_tag})"))
+                        .tooltip("Click to preview contextual excerpt")
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if this.expanded_citation == Some((msg_idx, ref_id)) {
+                                this.expanded_citation = None;
+                            } else {
+                                this.expanded_citation = Some((msg_idx, ref_id));
+                            }
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    Button::new(("kcite-open", chip_id))
+                        .ghost()
+                        .xsmall()
+                        .label("Open ↗")
+                        .tooltip("Open full offline article in default browser")
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.open_knowledge_citation(
+                                book_open.clone(),
+                                path_open.clone(),
+                                sec_open.clone(),
+                                cx,
+                            );
+                        })),
+                )
+        };
+
+        v_flex()
+            .w_full()
+            .p_2p5()
+            .gap_1p5()
+            .rounded(px(8.0))
+            .bg(p.panel)
+            .border_1()
+            .border_color(p.line)
+            .child(
+                h_flex()
+                    .justify_between()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                            .text_color(p.accent)
+                            .child(if explicit {
+                                "Offline sources"
+                            } else {
+                                "Consulted offline pages"
+                            }),
+                    )
+                    .when(!extra.is_empty(), |row| {
+                        let count = extra.len();
+                        let arrow = if extra_expanded { "▾" } else { "▸" };
+                        row.child(
+                            Button::new(("kcite-extra-toggle", block_id))
+                                .ghost()
+                                .xsmall()
+                                .label(format!("Also consulted ({count}) {arrow}"))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if !this.expanded_consulted_msgs.remove(&msg_idx) {
+                                        this.expanded_consulted_msgs.insert(msg_idx);
+                                    }
+                                    cx.notify();
+                                })),
+                        )
+                    }),
+            )
+            .when(!explicit, |col| {
+                col.child(div().text_xs().text_color(p.muted).child(
+                    "The agent visited these pages to find your answer, but the answer may draw from only some of them or from the model's own knowledge.",
+                ))
+            })
+            .child(
+                h_flex()
+                    .flex_wrap()
+                    .gap_1p5()
+                    .items_center()
+                    .children(primary.into_iter().enumerate().map(|(i, cite)| {
+                        let chip_id = block_id.saturating_mul(64).saturating_add(i);
+                        render_chip(cite, chip_id, cx)
+                    })),
+            )
+            .when(extra_expanded && !extra.is_empty(), |col| {
+                col.child(
+                    v_flex()
+                        .pt_1()
+                        .gap_1()
+                        .border_t_1()
+                        .border_color(p.line)
+                        .child(div().text_xs().text_color(p.muted).child(
+                            "Visited during research (not explicitly cited inline):",
+                        ))
+                        .child(
+                            h_flex()
+                                .flex_wrap()
+                                .gap_1p5()
+                                .items_center()
+                                .children(extra.into_iter().enumerate().map(|(i, cite)| {
+                                    let chip_id =
+                                        block_id.saturating_mul(64).saturating_add(32 + i);
+                                    render_chip(cite, chip_id, cx)
+                                })),
+                        ),
+                )
+            })
+            .when_some(selected_citation, |col, cite| {
+                let book_btn = cite.book.clone();
+                let path_btn = cite.path.clone();
+                let sec_btn = cite.section.clone();
+                let mut meta = cite.library_title.clone();
+                if let Some(d) = &cite.release_date {
+                    meta.push_str(&format!(" · {d}"));
+                }
+                if let Some(sec) = &cite.section {
+                    meta.push_str(&format!(" · Section: {sec}"));
+                }
+                col.child(
+                    v_flex()
+                        .mt_1()
+                        .p_2p5()
+                        .gap_1p5()
+                        .rounded(px(6.0))
+                        .bg(p.bg)
+                        .border_1()
+                        .border_color(p.line)
+                        .child(
+                            h_flex()
+                                .justify_between()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    v_flex()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                .child(format!(
+                                                    "[{}] {}",
+                                                    cite.ref_id, cite.article_title
+                                                )),
+                                        )
+                                        .child(div().text_xs().text_color(p.muted).child(meta)),
+                                )
+                                .child(
+                                    Button::new(("kcite-card-open", block_id))
+                                        .primary()
+                                        .xsmall()
+                                        .label("Open full article ↗")
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.open_knowledge_citation(
+                                                book_btn.clone(),
+                                                path_btn.clone(),
+                                                sec_btn.clone(),
+                                                cx,
+                                            );
+                                        })),
+                                ),
+                        )
+                        .when(!cite.excerpt.is_empty(), |card| {
+                            card.child(
+                                div()
+                                    .text_xs()
+                                    .text_color(p.text)
+                                    .child(cite.excerpt.clone()),
+                            )
+                        }),
+                )
+            })
     }
 }
