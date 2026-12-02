@@ -1,6 +1,7 @@
-//! Settings → Learn tab: visual map of how local AI concepts connect (harness, tokens,
-//! embeddings, context window, quantization, GGUF, MLX, runtimes, KV cache, speculative
-//! decoding — n-gram, MTP, DSpark, DFlash, Eagle-3) plus an interactive shell command explorer.
+//! Settings → Learn tab: visual map of how local AI concepts connect (harness, inference,
+//! tokens, embeddings, context window, quantization, MoE, GGUF, MLX, inference engines/runtimes,
+//! KV cache, hybrid & sparse attention, speculative decoding — n-gram, MTP, DSpark, DFlash,
+//! Eagle-3) plus an interactive shell command explorer.
 
 use gpui_kit::SharedString;
 use superviser_backend::explain::{self, TokenKind};
@@ -17,18 +18,28 @@ const MAP_LAYERS: &[(&str, &str, &[&str])] = &[
     ),
     (
         "2. Model & Format",
-        "How neural weights are compressed and packaged on disk",
-        &["quantization", "gguf", "mlx"],
+        "How neural weights are structured, compressed, and packaged on disk",
+        &["quantization", "moe", "gguf", "mlx"],
     ),
     (
-        "3. Local Engine",
-        "Loads weights into RAM / unified memory and runs GPU math",
-        &["runtime"],
+        "3. Inference & Engine",
+        "Loads weights into RAM / unified memory and runs GPU math to generate tokens",
+        &["inference", "runtime"],
     ),
     (
-        "4. Speed Accelerators",
-        "Reuses past work and drafts ahead without changing output",
-        &["kv-cache", "speculative", "ngram", "mtp", "dspark", "dflash", "eagle3"],
+        "4. Speed & Long-Context Accelerators",
+        "Reuses past work, trims attention cost, and drafts ahead without changing output",
+        &[
+            "kv-cache",
+            "hybrid-attention",
+            "sparse-attention",
+            "speculative",
+            "ngram",
+            "mtp",
+            "dspark",
+            "dflash",
+            "eagle3",
+        ],
     ),
 ];
 

@@ -1515,6 +1515,9 @@ fn lookup_single_flag(cmd: &str, flag: &str) -> Option<&'static str> {
         ("llama-server", "--flash-attn") => Some("Enables Flash Attention for faster, lower-memory long-context inference."),
         ("llama-server", "--cache-type-k" | "--cache-type-v") => Some("Sets the quantization format for the KV cache (e.g. `q8_0` halves KV-cache RAM)."),
         ("mlx_lm" | "mlx_lm.server", "--kv-bits") => Some("Quantizes the MLX KV cache to the given bit-width (e.g. `8`) to save unified memory."),
+        ("mlx_lm" | "mlx_lm.server" | "mlx_lm.server_v2", "--prefill-step-size") => Some("Prompt tokens processed per prefill chunk (keeping this around `512` caps peak attention RAM when KV cache is quantized)."),
+        ("mlx_lm" | "mlx_lm.server", "--draft-model") => Some("Smaller companion MLX model used to draft candidate tokens for speculative decoding."),
+        ("mlx_lm" | "mlx_lm.server_v2", "--prompt-cache-bytes") => Some("Maximum unified memory budget reserved for cached prompt prefixes."),
 
         // rm / cp / mv / mkdir / ln / chmod / chown / rsync / diff / patch
         ("rm" | "cp", "-r" | "-R" | "--recursive") => Some("Applies recursively to folders and everything inside them."),
