@@ -20,6 +20,8 @@ pub const PREFERRED: &[&str] = &[
     "Q4_K_S",
     "UD-Q4_K_S",
     "MXFP4_MOE",
+    "NVFP4_MOE",
+    "NVFP4",
     "IQ4_XS",
     "UD-IQ4_XS",
     "IQ4_NL",
@@ -31,7 +33,7 @@ pub const PREFERRED: &[&str] = &[
 // The quant label at the end of a GGUF file stem, e.g. `UD-Q4_K_XL` in
 // `GLM-5.3-Flash-UD-Q4_K_XL-00001-of-00004`.
 static LABEL: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)(?:^|[-_.])((?:UD-)?(?:I?Q\d(?:_[A-Z0-9]+)*|TQ\d_\d|MXFP4(?:_MOE)?|BF16|F16|F32))$").unwrap()
+    Regex::new(r"(?i)(?:^|[-_.])((?:UD-)?(?:I?Q\d(?:_[A-Z0-9]+)*|TQ\d_\d|(?:MX|NV)FP4(?:_MOE)?|BF16|F16|F32))$").unwrap()
 });
 static SHARD: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"-\d{5}-of-\d{5}$").unwrap());
 static FIRST_SHARD: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)-0*1-of-\d{5}\.gguf$").unwrap());
@@ -68,7 +70,7 @@ pub fn label(path: &str) -> Option<String> {
 pub fn bits(label: &str) -> Option<u32> {
     let label = label.to_ascii_uppercase();
     let label = label.strip_prefix("UD-").unwrap_or(&label);
-    if let Some(rest) = label.strip_prefix("MXFP") {
+    if let Some(rest) = label.strip_prefix("MXFP").or_else(|| label.strip_prefix("NVFP")) {
         return rest.chars().next()?.to_digit(10);
     }
     if label.starts_with("BF") || label.starts_with('F') {
@@ -175,6 +177,7 @@ mod tests {
         assert_eq!(label("model-bf16.gguf").as_deref(), Some("BF16"));
         assert_eq!(label("Qwen3.5-4B-IQ4_XS.gguf").as_deref(), Some("IQ4_XS"));
         assert_eq!(label("x-UD-TQ1_0.gguf").as_deref(), Some("UD-TQ1_0"));
+        assert_eq!(label("Muse-Spark-NVFP4.gguf").as_deref(), Some("NVFP4"));
         assert_eq!(label("README.md"), None);
     }
 
@@ -183,7 +186,7 @@ mod tests {
         for low in ["Q2_K", "UD-Q2_K_XL", "Q3_K_M", "IQ3_XXS", "UD-IQ1_S", "TQ1_0", "IQ2_M"] {
             assert!(!allowed(low), "{low} must not be offered");
         }
-        for ok in ["Q4_K_M", "UD-Q4_K_XL", "IQ4_XS", "MXFP4_MOE", "Q5_K_M", "Q8_0", "BF16"] {
+        for ok in ["Q4_K_M", "UD-Q4_K_XL", "IQ4_XS", "MXFP4_MOE", "NVFP4", "NVFP4_MOE", "Q5_K_M", "Q8_0", "BF16"] {
             assert!(allowed(ok), "{ok} should be offered");
         }
     }

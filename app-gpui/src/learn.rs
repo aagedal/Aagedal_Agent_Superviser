@@ -66,6 +66,22 @@ pub const HARNESS_CONCEPT: ConceptGuide = ConceptGuide {
     related: &["context-window", "runtime", "safety-guard"],
 };
 
+pub const INFERENCE_CONCEPT: ConceptGuide = ConceptGuide {
+    id: "inference",
+    short_name: "Inference",
+    category: ConceptCategory::Core,
+    title: "What is inference?",
+    badge: "Core process",
+    summary: "Inference is running an already-trained AI model on your prompt to predict and generate a reply — as opposed to training, which builds the model's weights in the first place.",
+    details: &[
+        "Two phases — prefill and decode: first the model processes your whole prompt in parallel (prefill, compute-bound and fast). Then it predicts one token at a time, feeding each output token back in (decode, memory-bandwidth-bound).",
+        "Local vs. cloud inference: running inference locally on your Mac keeps code and prompts private with zero per-token API fees; cloud subscriptions run inference on remote datacenter GPUs.",
+        "What governs speed: model size and quantization set how many bytes the GPU reads per token, while the KV cache and speculative decoding cut redundant work across turns.",
+    ],
+    tip: Some("Tip: When you see prompt tok/s vs. generation tok/s, prompt speed is prefill and generation speed is decode."),
+    related: &["runtime", "token", "kv-cache", "quantization", "speculative"],
+};
+
 pub const TOKEN_CONCEPT: ConceptGuide = ConceptGuide {
     id: "token",
     short_name: "Token",
@@ -79,7 +95,7 @@ pub const TOKEN_CONCEPT: ConceptGuide = ConceptGuide {
         "Speed is measured in tok/s: prompt processing (prefill) reads hundreds to thousands of tokens per second; generation (decode) writes tokens one pass at a time — unless accelerated by speculative decoding.",
     ],
     tip: Some("Tip: Compact prompts and focused file reads save both context space and prefill time."),
-    related: &["context-window", "embedding", "kv-cache", "speculative"],
+    related: &["inference", "context-window", "embedding", "kv-cache", "speculative"],
 };
 
 pub const CONTEXT_WINDOW_CONCEPT: ConceptGuide = ConceptGuide {
@@ -122,12 +138,29 @@ pub const QUANTIZATION_CONCEPT: ConceptGuide = ConceptGuide {
     badge: "Compression",
     summary: "Quantization compresses a model's numeric weights from 16-bit precision down to 4–8 bits so large, capable models fit into your Mac's memory and run much faster.",
     details: &[
-        "Size vs. fidelity: an 8-bit quant (Q8_0 / MLX-8bit) is nearly indistinguishable from full 16-bit at half the RAM; modern 4-bit quants (Q4_K_M, UD-Q4_K_XL, MXFP4, MLX-4bit) shrink memory ~4× with very little quality drop.",
+        "Size vs. fidelity: an 8-bit quant (Q8_0 / MLX-8bit) is nearly indistinguishable from full 16-bit at half the RAM; modern 4-bit quants (Q4_K_M, UD-Q4_K_XL, MLX-4bit) shrink memory ~4× with very little quality drop.",
+        "Microscaling FP4 (MXFP4 & NVFP4): newer floating-point 4-bit formats attach fine-grained block/global scales to each tiny group of weights — preserving accuracy on large MoE models while staying 4-bit.",
         "Why 4-bit is the floor here: below 4 bits (2-bit / 3-bit), coding accuracy and tool-calling reliability degrade noticeably, so Agent Superviser enforces a 4-bit minimum.",
         "KV-cache quantization too: quantizing the KV cache to 8-bit (`q8_0` / `--kv-bits 8`) halves the memory needed for long contexts.",
     ],
     tip: Some("Tip: A larger model at 4-bit (e.g. 27B–32B Q4) usually beats a much smaller model at 8-bit or FP16 for coding tasks."),
-    related: &["gguf", "mlx", "kv-cache", "context-window"],
+    related: &["gguf", "mlx", "moe", "kv-cache", "context-window"],
+};
+
+pub const MOE_CONCEPT: ConceptGuide = ConceptGuide {
+    id: "moe",
+    short_name: "MoE",
+    category: ConceptCategory::Models,
+    title: "What is Mixture of Experts (MoE)?",
+    badge: "Architecture",
+    summary: "A Mixture-of-Experts model splits its feed-forward layers into many specialist sub-networks (experts) and activates only a small subset for each token.",
+    details: &[
+        "Total vs. active parameters: a model labeled like `80B-A3B` holds 80 billion weights in memory, but only reads ~3 billion active weights per token — giving the knowledge of a huge model at the decode speed of a small one.",
+        "RAM still follows total size: because any token can route to different experts, all expert weights stay loaded in unified memory (making 4-bit quants like Q4_K_M, MXFP4, and NVFP4 especially valuable).",
+        "Routed + shared experts: modern coding MoEs (Qwen3.5/Qwen4, DeepSeek, GLM) pair a learned router with 1–2 always-on shared experts so common syntax stays fast and consistent.",
+    ],
+    tip: Some("Tip: MoE models shine on Macs with generous unified memory (32–128 GB+) — big capacity, fast tok/s."),
+    related: &["inference", "quantization", "hybrid-attention", "sparse-attention", "runtime"],
 };
 
 pub const GGUF_CONCEPT: ConceptGuide = ConceptGuide {
@@ -154,28 +187,28 @@ pub const MLX_CONCEPT: ConceptGuide = ConceptGuide {
     badge: "Apple Silicon",
     summary: "MLX is Apple's open-source machine learning framework designed specifically for Apple Silicon unified memory, running models stored as Hugging Face `safetensors` folders.",
     details: &[
-        "Zero-copy unified memory: CPU and GPU share the same memory pool on M-series Macs, so MLX runs natively on Metal without copying tensors back and forth.",
-        "Folder layout: an MLX model is a directory containing `config.json`, tokenizer files, and one or more `.safetensors` weight shards (often 4-bit, 8-bit, or MXFP4).",
+        "Zero-copy unified memory: CPU and GPU share the same memory pool on M-series Macs, so MLX runs natively on Metal — including fused Metal kernels for sparse attention (QSA/DSA) — without copying tensors back and forth.",
+        "Folder layout: an MLX model is a directory containing `config.json`, tokenizer files, and one or more `.safetensors` weight shards (often 4-bit, 8-bit, MXFP4, or NVFP4).",
         "Bundled & auto-updated: Agent Superviser bundles a standalone Apple Silicon MLX runtime (`mlx-lm`) and keeps it up to date weekly alongside `llama.cpp`.",
     ],
     tip: Some("Tip: On Apple Silicon Macs, MLX models can be very fast and often support brand-new architectures on release day."),
-    related: &["runtime", "quantization", "gguf", "kv-cache"],
+    related: &["runtime", "quantization", "gguf", "sparse-attention", "kv-cache"],
 };
 
 pub const RUNTIME_CONCEPT: ConceptGuide = ConceptGuide {
     id: "runtime",
-    short_name: "Runtime",
+    short_name: "Inference Engine",
     category: ConceptCategory::Models,
-    title: "What is an inference runtime?",
-    badge: "Engine",
-    summary: "The runtime is the local engine (`llama.cpp` for GGUF, `mlx-lm` for MLX) that loads model weights into memory, runs GPU math, and serves completions over localhost.",
+    title: "What is an inference engine (runtime)?",
+    badge: "Runtime",
+    summary: "An inference engine (also called a runtime) is the local software (`llama.cpp` for GGUF, `mlx-lm` for MLX) that loads model weights into memory, runs GPU math for inference, and serves completions over localhost.",
     details: &[
         "Two bundled engines: `llama-server` (from llama.cpp) powers GGUF models; `mlx_lm.server` powers Apple Silicon MLX models. Agent Superviser picks the right one automatically.",
-        "Private behind the guard: runtimes bind strictly to `127.0.0.1` on a private port with an internal key. Harnesses talk to the safety guard, never directly to the raw model server.",
+        "Private behind the guard: engines bind strictly to `127.0.0.1` on a private port with an internal key. Harnesses talk to the safety guard, never directly to the raw model server.",
         "Weekly auto-updates: both `llama.cpp` and `mlx-lm` update in the background once a week into app storage without interrupting loaded models.",
     ],
     tip: Some("Tip: Check Settings → Models → On this Mac to see active runtime versions or trigger an immediate update check."),
-    related: &["gguf", "mlx", "harness", "kv-cache", "speculative"],
+    related: &["inference", "gguf", "mlx", "harness", "kv-cache", "speculative"],
 };
 
 pub const KV_CACHE_CONCEPT: ConceptGuide = ConceptGuide {
@@ -191,7 +224,39 @@ pub const KV_CACHE_CONCEPT: ConceptGuide = ConceptGuide {
         "Why hit rate drops: starting a new chat, compacting history, switching models, or editing an earlier message changes the prompt prefix, so the model recomputes from that point on.",
     ],
     tip: Some("Tip: Keeping one conversation going without switching models mid-chat keeps KV-cache hit rates high (often 80–98%)."),
-    related: &["token", "context-window", "runtime", "quantization"],
+    related: &["inference", "token", "context-window", "hybrid-attention", "sparse-attention", "runtime", "quantization"],
+};
+
+pub const HYBRID_ATTENTION_CONCEPT: ConceptGuide = ConceptGuide {
+    id: "hybrid-attention",
+    short_name: "Hybrid Attention",
+    category: ConceptCategory::Speed,
+    title: "What is hybrid & linear attention?",
+    badge: "Long context",
+    summary: "Hybrid architectures mix mostly constant-memory linear/recurrent layers (like Gated DeltaNet or Mamba) with occasional full attention layers so long contexts stay fast and lean in RAM.",
+    details: &[
+        "Why standard attention gets heavy: every full-attention layer stores a growing KV cache for every token in the conversation, eating gigabytes at 128k–256k context.",
+        "3:1 linear-to-full mix: architectures like Qwen3.5 and Qwen4 replace 3 out of every 4 layers with fixed-size recurrent state, cutting KV-cache memory ~4× while keeping strong exact recall on the full-attention layers.",
+        "Automatic sizing: Agent Superviser inspects `layer_types` and `full_attention_interval` before loading so hybrid models get much larger safe context windows automatically.",
+    ],
+    tip: Some("Tip: Hybrid models let a Mac hold 128k–256k tokens in far less memory than classic all-attention transformers."),
+    related: &["kv-cache", "sparse-attention", "context-window", "moe", "inference"],
+};
+
+pub const SPARSE_ATTENTION_CONCEPT: ConceptGuide = ConceptGuide {
+    id: "sparse-attention",
+    short_name: "Sparse Attention",
+    category: ConceptCategory::Speed,
+    title: "What is sparse attention (QSA / DSA)?",
+    badge: "Long context",
+    summary: "Sparse attention uses a lightweight learned indexer to pick only the most relevant blocks of past context for each token instead of computing attention over every single earlier token.",
+    details: &[
+        "Top-k block lookup: on long prompts, Qwen Sparse Attention (QSA in Qwen4) and DeepSeek Sparse Attention (DSA in DeepSeek-V3.2 / GLM-5.2) score compressed key blocks with a fast indexer and attend only to the highest-scoring blocks.",
+        "Fused Metal kernels: `mlx-lm` executes sparse prefill and decode in custom fused Metal kernels, slashing long-context latency without throwing away distant file details.",
+        "Complements hybrid layers: pairing linear-attention layers with periodic sparse-attention layers keeps both memory usage and long-context compute time low.",
+    ],
+    tip: None,
+    related: &["hybrid-attention", "kv-cache", "mlx", "moe", "inference"],
 };
 
 pub const SPECULATIVE_DECODING_CONCEPT: ConceptGuide = ConceptGuide {
@@ -207,7 +272,7 @@ pub const SPECULATIVE_DECODING_CONCEPT: ConceptGuide = ConceptGuide {
         "Automatic fallback: if a model doesn't support a draft mode, Agent Superviser steps down automatically (Draft + n-gram → Draft → n-gram → standard) while loading.",
     ],
     tip: Some("Tip: Stacking a neural drafter (like MTP or DSpark) with n-gram lookup speeds up both brand-new code and repetitive edits."),
-    related: &["ngram", "mtp", "dspark", "token", "runtime"],
+    related: &["inference", "ngram", "mtp", "dspark", "token", "runtime"],
 };
 
 pub const NGRAM_CONCEPT: ConceptGuide = ConceptGuide {
@@ -301,14 +366,18 @@ pub const SAFETY_GUARD_CONCEPT: ConceptGuide = ConceptGuide {
 /// Ordered catalog of all learning concepts shown in Settings → Learn.
 pub const ALL_CONCEPTS: &[&ConceptGuide] = &[
     &HARNESS_CONCEPT,
+    &INFERENCE_CONCEPT,
     &TOKEN_CONCEPT,
     &CONTEXT_WINDOW_CONCEPT,
     &EMBEDDING_CONCEPT,
     &QUANTIZATION_CONCEPT,
+    &MOE_CONCEPT,
     &GGUF_CONCEPT,
     &MLX_CONCEPT,
     &RUNTIME_CONCEPT,
     &KV_CACHE_CONCEPT,
+    &HYBRID_ATTENTION_CONCEPT,
+    &SPARSE_ATTENTION_CONCEPT,
     &SPECULATIVE_DECODING_CONCEPT,
     &NGRAM_CONCEPT,
     &MTP_CONCEPT,

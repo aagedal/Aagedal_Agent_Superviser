@@ -176,6 +176,7 @@ fn detect_quant(
                 if let Some(bits) = u64_field(q, "bits").and_then(|b| u32::try_from(b).ok()) {
                     let label = match mode.as_deref() {
                         Some("mxfp4") => "MLX-MXFP4".to_string(),
+                        Some("nvfp4") => "MLX-NVFP4".to_string(),
                         Some("mxfp8") => "MLX-MXFP8".to_string(),
                         _ => format!("MLX-{bits}bit"),
                     };
@@ -183,6 +184,9 @@ fn detect_quant(
                 }
                 if matches!(mode.as_deref(), Some("mxfp4")) {
                     return (Some(4), "MLX-MXFP4".to_string());
+                }
+                if matches!(mode.as_deref(), Some("nvfp4")) {
+                    return (Some(4), "MLX-NVFP4".to_string());
                 }
                 if matches!(mode.as_deref(), Some("mxfp8")) {
                     return (Some(8), "MLX-MXFP8".to_string());
@@ -194,6 +198,7 @@ fn detect_quant(
     let lower = name_hint.to_ascii_lowercase();
     for (pat, bits, label) in [
         ("mxfp4", 4u32, "MLX-MXFP4"),
+        ("nvfp4", 4, "MLX-NVFP4"),
         ("mxfp8", 8, "MLX-MXFP8"),
         ("2bit", 2, "MLX-2bit"),
         ("2-bit", 2, "MLX-2bit"),
@@ -252,10 +257,17 @@ fn estimate_kv_cache(
         return None;
     }
 
-    // Multi-head latent attention (DeepSeek-style).
+    // Multi-head latent attention (DeepSeek-style, including DSA sparse indexer cache if present).
     if let Some(rank) = u64_field(text, "kv_lora_rank").or_else(|| u64_field(root, "kv_lora_rank")) {
         let rope = u64_field(text, "qk_rope_head_dim").unwrap_or(64);
-        let per_layer = rank.checked_mul(2)?.checked_add(rope)?.checked_mul(F16)?;
+        let dsa_index = u64_field(text, "index_head_dim")
+            .or_else(|| u64_field(text, "indexer_head_dim"))
+            .unwrap_or(0);
+        let per_layer = rank
+            .checked_mul(2)?
+            .checked_add(rope)?
+            .checked_add(dsa_index)?
+            .checked_mul(F16)?;
         return Some(KvCache { per_token: active_layers.checked_mul(per_layer)?, fixed: 0 });
     }
 
@@ -274,15 +286,32 @@ fn estimate_kv_cache(
     let window = u64_field(text, "sliding_window").or_else(|| u64_field(root, "sliding_window"));
     let window_cells = window.and_then(|w| w.checked_add(SWA_BATCH));
 
+    // Sparse-attention block indexer cache per full-attention layer (e.g. Qwen4 QSA stores raw keys
+    // and pooled block keys in the indexer cache alongside the main attention KV cache).
+    let indexer_per_token = u64_field(text, "indexer_head_dim")
+        .or_else(|| u64_field(root, "indexer_head_dim"))
+        .and_then(|dim| {
+            let idx_kv = u64_field(text, "indexer_kv_heads")
+                .or_else(|| u64_field(root, "indexer_kv_heads"))
+                .unwrap_or(1);
+            idx_kv.checked_mul(dim)?.checked_mul(2)?.checked_mul(F16)
+        })
+        .unwrap_or(0);
+
     let layer_types: Option<Vec<&str>> = text
         .get("layer_types")
         .or_else(|| root.get("layer_types"))
         .and_then(Value::as_array)
-        .map(|arr| arr.iter().filter_map(Value::as_str).collect());
+        .map(|arr| arr.iter().filter_map(Value::as_str).collect::<Vec<_>>())
+        .filter(|arr| !arr.is_empty());
 
-    let full_interval = u64_field(text, "full_attention_interval");
-    let swa_pattern = u64_field(text, "sliding_window_pattern");
     let arch_lower = arch.to_ascii_lowercase();
+    // Qwen4 (`qwen4_exp`) defaults to 1 full/sparse QSA layer every 4 layers when `layer_types`
+    // and `full_attention_interval` are omitted from `config.json`.
+    let full_interval = u64_field(text, "full_attention_interval")
+        .or_else(|| u64_field(root, "full_attention_interval"))
+        .or_else(|| (layer_types.is_none() && arch_lower.starts_with("qwen4")).then_some(4));
+    let swa_pattern = u64_field(text, "sliding_window_pattern");
 
     let mut cache = KvCache::default();
     for idx in 0..active_layers as usize {
@@ -299,14 +328,18 @@ fn estimate_kv_cache(
                     }
                 }
                 _ => {
-                    let delta = kv_heads.checked_mul(global_head_dim)?.checked_mul(2)?.checked_mul(F16)?;
+                    let delta = kv_heads
+                        .checked_mul(global_head_dim)?
+                        .checked_mul(2)?
+                        .checked_mul(F16)?
+                        .checked_add(indexer_per_token)?;
                     cache.per_token = cache.per_token.checked_add(delta)?;
                     continue;
                 }
             }
         }
 
-        // Qwen3.5 hybrid architectures: only every `full_attention_interval`-th layer keeps KV cache.
+        // Qwen3.5 / Qwen4 hybrid architectures: only every `full_attention_interval`-th layer keeps KV cache.
         if let Some(n) = full_interval
             && n > 0
             && !(idx as u64 + 1).is_multiple_of(n)
@@ -326,7 +359,11 @@ fn estimate_kv_cache(
             let delta = kv_heads.checked_mul(head_dim)?.checked_mul(2)?.checked_mul(F16)?.checked_mul(cells)?;
             cache.fixed = cache.fixed.checked_add(delta)?;
         } else {
-            let delta = kv_heads.checked_mul(global_head_dim)?.checked_mul(2)?.checked_mul(F16)?;
+            let delta = kv_heads
+                .checked_mul(global_head_dim)?
+                .checked_mul(2)?
+                .checked_mul(F16)?
+                .checked_add(indexer_per_token)?;
             cache.per_token = cache.per_token.checked_add(delta)?;
         }
     }
@@ -1157,7 +1194,15 @@ pub fn args(config: &MlxServerConfig) -> Vec<String> {
                 "INFO".into(),
             ]);
             if config.kv == KvType::Q8 {
-                out.extend(["--kv-bits".into(), "8".into()]);
+                // Attention on a quantized MLX KV cache is unfused, allocating a
+                // `prefill_step_size × context_length` score matrix; keeping step size at 512
+                // avoids eating back the memory saved by 8-bit KV quantization (per mlx-lm SERVER.md).
+                out.extend([
+                    "--kv-bits".into(),
+                    "8".into(),
+                    "--prefill-step-size".into(),
+                    "512".into(),
+                ]);
             }
             if let Some(s) = config.sampling {
                 out.extend(["--temp".into(), s.temperature.to_string()]);
@@ -1211,7 +1256,7 @@ pub fn parse_fatal_load_error(log: &str) -> Option<String> {
                 && let Some(arch) = rest.strip_suffix(" not supported.")
             {
                 return Some(format!(
-                    "MLX runtime (mlx-lm) does not support model architecture `{arch}` yet."
+                    "MLX runtime (mlx-lm) does not support model architecture `{arch}` yet — check Settings → Models → On this Mac for an update."
                 ));
             }
             if !detail.is_empty() {
@@ -1223,7 +1268,7 @@ pub fn parse_fatal_load_error(log: &str) -> Option<String> {
             let rest = &line[idx + "ValueError: Model type ".len()..];
             if let Some(arch) = rest.trim().strip_suffix(" not supported.") {
                 return Some(format!(
-                    "MLX runtime (mlx-lm) does not support model architecture `{arch}` yet."
+                    "MLX runtime (mlx-lm) does not support model architecture `{arch}` yet — check Settings → Models → On this Mac for an update."
                 ));
             }
         }
@@ -1651,6 +1696,46 @@ mod tests {
     }
 
     #[test]
+    fn parses_qwen4_exp_sparse_qsa_and_nvfp4() {
+        let qwen4 = json!({
+            "model_type": "qwen4_exp",
+            "text_config": {
+                "num_hidden_layers": 16,
+                "num_attention_heads": 24,
+                "num_key_value_heads": 2,
+                "head_dim": 256,
+                "indexer_n_heads": 8,
+                "indexer_kv_heads": 1,
+                "indexer_head_dim": 128,
+                "layer_types": [],
+                "max_position_embeddings": 262144
+            },
+            "quantization": { "mode": "nvfp4" }
+        });
+        let parsed = MlxConfig::parse(&qwen4, "mlx-community/Qwen4-Flash-NVFP4").unwrap();
+        assert_eq!(parsed.arch, "qwen4_exp");
+        assert_eq!(parsed.bits, Some(4));
+        assert_eq!(parsed.quant_label, "MLX-NVFP4");
+        assert!(parsed.is_quant_allowed());
+        // 16 layers with default full_attention_interval=4 -> 4 QSA layers.
+        // Each QSA layer: main KV (2 * 256 * 2 * 2 = 2048) + indexer KV (1 * 128 * 2 * 2 = 512) = 2560 B/tok.
+        assert_eq!(parsed.kv, Some(KvCache { per_token: 4 * (2 * 256 * 4 + 128 * 4), fixed: 0 }));
+
+        // Name-hint fallback for NVFP4 when config.json has no quantization block.
+        let hint_only = json!({
+            "model_type": "muse_spark",
+            "num_hidden_layers": 2,
+            "num_attention_heads": 8,
+            "num_key_value_heads": 2,
+            "head_dim": 128
+        });
+        let parsed_hint = MlxConfig::parse(&hint_only, "meta-models/Muse-Spark-Open-816B-A42B-NVFP4").unwrap();
+        assert_eq!(parsed_hint.bits, Some(4));
+        assert_eq!(parsed_hint.quant_label, "MLX-NVFP4");
+        assert!(parsed_hint.is_quant_allowed());
+    }
+
+    #[test]
     fn evaluates_local_mlx_dir_and_catches_missing_shards() {
         let dir = std::env::temp_dir().join(format!("superviser-mlx-eval-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -1720,6 +1805,7 @@ mod tests {
             ["--host", "127.0.0.1"],
             ["--port", "9001"],
             ["--kv-bits", "8"],
+            ["--prefill-step-size", "512"],
             ["--temp", "0.7"],
             ["--top-p", "0.9"],
             ["--top-k", "20"],
