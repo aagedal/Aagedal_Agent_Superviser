@@ -126,6 +126,11 @@ impl Paths {
         self.knowledge().join("state.json")
     }
 
+    /// Persisted per-chat offline knowledge citations (`<data>/knowledge/citations/<project>/<chat>.json`).
+    pub fn knowledge_citations_dir(&self) -> PathBuf {
+        self.knowledge().join("citations")
+    }
+
     pub fn settings(&self) -> PathBuf {
         self.data.join("settings.json")
     }

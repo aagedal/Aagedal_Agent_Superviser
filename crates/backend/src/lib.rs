@@ -11,6 +11,7 @@ pub mod events;
 pub mod explain;
 pub mod files;
 pub mod git;
+pub mod knowledge;
 pub mod skills;
 pub mod state;
 pub mod subagents;
@@ -20,6 +21,9 @@ pub use agent::{ApprovalScope, TurnOptions};
 pub use attachments::ImageAttachment;
 pub use checkpoints::{CheckpointStore, TurnCheckpoint};
 pub use events::{AcpEvent, AppEvent, ChatEvent, DownloadEvent, EventBus};
+pub use knowledge::{
+    CitationStore, KnowledgeCitation, KnowledgeManager, KnowledgeToolProvider, TurnCitations,
+};
 pub use state::{
     App, AppMode, DEFAULT_GUARD_PORT, GuardProbeResult, GuardTotals, JUDGE_DOWNLOAD, JUDGE_NAME,
     JudgeStatus, LoadState, LoadedModel, ReasoningLevel, Room, ServerStatus, Settings,

@@ -426,6 +426,8 @@ pub struct App {
     pub subagents: Arc<crate::subagents::SubagentTracker>,
     /// Turn-level Git workspace checkpoints for `/rewind` and "This Chat" diff view.
     pub checkpoints: Arc<crate::checkpoints::CheckpointStore>,
+    /// Offline Kiwix ZIM knowledge libraries, lazy `kiwix-serve` lifecycle, and per-chat citations.
+    pub knowledge: Arc<crate::knowledge::KnowledgeManager>,
     /// The model each chat uses, by `project/chat`: switching a chat's model makes the next
     /// reply read the whole chat again, so each keeps its own.
     chat_models: Mutex<HashMap<String, String>>,
@@ -470,13 +472,18 @@ impl App {
                 conversations.clear();
             }
         }
+        let bus = EventBus::new();
+        let knowledge = Arc::new(crate::knowledge::KnowledgeManager::new(
+            paths.clone(),
+            bus.clone(),
+        ));
         Ok(Self {
             conversations,
             hardware: Hardware::detect(),
             catalog: Catalog::bundled(),
             settings: Mutex::new(settings),
             guard: Mutex::new(None),
-            bus: EventBus::new(),
+            bus,
             running: tokio::sync::Mutex::new(HashMap::new()),
             models: Mutex::new(Vec::new()),
             last_activity: Mutex::new(HashMap::new()),
@@ -498,6 +505,7 @@ impl App {
             engines: crate::acp::Engines::default(),
             subagents: Arc::new(crate::subagents::SubagentTracker::in_dir(paths.subagents_dir())),
             checkpoints: Arc::new(crate::checkpoints::CheckpointStore::in_dir(paths.checkpoints_dir())),
+            knowledge,
             chat_models: Mutex::new(
                 std::fs::read_to_string(paths.chat_models())
                     .ok()
@@ -3060,6 +3068,7 @@ impl App {
         entropy::Chat::delete_all_in(&self.paths.data, id);
         self.checkpoints.delete_project(project_root.as_deref(), id);
         self.subagents.delete_project(id);
+        self.knowledge.citations.delete_project(id);
         let sandbox_dir = self.paths.data.join("sandbox");
         for stem in [format!("chat-{id}.sb"), format!("acp-{id}.sb"), format!("{id}.sb")] {
             let _ = std::fs::remove_file(sandbox_dir.join(stem));
@@ -3173,6 +3182,7 @@ impl App {
             self.remember_pid("judge", None);
             judge.stop().await;
         }
+        self.knowledge.stop_server().await;
         // Catch any server whose lock timed out (e.g. mid-`start_judge`).
         runtime::stop_leftovers(&self.paths.run(), &self.paths.upstream_api_key().display().to_string());
         if let Some(guard) = self.guard.lock().unwrap().as_mut() {

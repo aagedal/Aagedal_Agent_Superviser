@@ -78,6 +78,8 @@ pub enum ChatEvent {
     Metrics { chat: String, metrics: entropy::TurnMetrics },
     /// Informational status notice (e.g. automatic context compaction).
     Notice { chat: String, text: String },
+    /// Deterministic offline knowledge sources recorded for the assistant turn that just ended.
+    Sources { chat: String, citations: crate::knowledge::TurnCitations },
     /// The turn started or ended (with what went wrong, if something did).
     State { chat: String, busy: bool, error: Option<String> },
 }
@@ -109,6 +111,8 @@ pub enum AppEvent {
     Providers,
     Judge,
     Reasoning,
+    /// Offline Kiwix knowledge libraries, settings, or update status changed.
+    Knowledge,
     Mode(AppMode),
     Download(DownloadEvent),
     Acp(AcpEvent),

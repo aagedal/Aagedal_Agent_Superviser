@@ -385,7 +385,8 @@ impl SettingsWindow {
                     | AppEvent::Projects
                     | AppEvent::Providers
                     | AppEvent::Judge
-                    | AppEvent::Reasoning => {
+                    | AppEvent::Reasoning
+                    | AppEvent::Knowledge => {
                         cx.notify();
                     }
                     AppEvent::Acp(_) | AppEvent::Chat(_) | AppEvent::Subagent(_) => {}
