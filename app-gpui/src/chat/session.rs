@@ -473,9 +473,10 @@ impl ChatWindow {
         };
         self.expanded_citation = None;
         self.expanded_consulted_msgs.clear();
-        if !self.creating_session {
-            self.buffered_events.clear();
-        }
+        // Switching chats detaches from any pending draft session creation so buffered events
+        // never get stuck intercepting all live updates across chats.
+        self.creating_session = false;
+        self.buffered_events.clear();
 
         // Immediately restore known busy state for this session before async load returns.
         if let Some(sid) = session_id.as_deref()
@@ -1310,11 +1311,27 @@ impl ChatWindow {
         });
 
         cx.spawn_in(window, async move |this, cx| {
-            let Ok(result) = rx.await else {
-                return;
+            let result = match rx.await {
+                Ok(result) => result,
+                Err(_) => {
+                    let _ = this.update_in(cx, |this, _window, cx| {
+                        if this.send_gen == my_send {
+                            this.creating_session = false;
+                            this.buffered_events.clear();
+                            this.busy = false;
+                            this.working_since = None;
+                            cx.notify();
+                        }
+                    });
+                    return;
+                }
             };
             let _ = this.update_in(cx, |this, window, cx| {
                 if this.chat_gen != my_chat {
+                    if this.send_gen == my_send {
+                        this.creating_session = false;
+                        this.buffered_events.clear();
+                    }
                     if let Ok(target_session) = result {
                         this.working_since_by_session
                             .entry(target_session.clone())
@@ -1704,6 +1721,10 @@ impl ChatWindow {
         self.engine = pending.to;
         self.active_session = None;
         self.draft_open = true;
+        self.busy = false;
+        self.working_since = None;
+        self.creating_session = false;
+        self.buffered_events.clear();
         self.usage = None;
         self.sessions_error = None;
         self.pending_send = None;

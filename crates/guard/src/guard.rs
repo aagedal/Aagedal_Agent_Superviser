@@ -217,8 +217,7 @@ impl Guard {
 
     /// Applies `project`'s rules: its sites are allowed, its turned-off tools and programs blocked.
     pub fn with_project(mut self, project: Arc<ProjectRules>) -> Self {
-        let hosts: Vec<String> = self.config.allowed_hosts.iter().chain(&project.allowed_hosts).cloned().collect();
-        self.policy = Policy::new(&self.request, &hosts);
+        self.policy.extend_allowed_hosts(&project.allowed_hosts);
         self.project = Some(project);
         self
     }
@@ -241,7 +240,7 @@ impl Guard {
     pub async fn review(&mut self, name: &str, args: &str) -> Review {
         self.calls.push((name.to_string(), args.to_string()));
         // Self-protection runs first, so nothing that later excuses findings can lift it.
-        if let Some(reason) = self.config.self_protection.as_ref().and_then(|p| p.reason(args)) {
+        if let Some(reason) = self.config.self_protection.as_ref().and_then(|p| p.reason_for_call(name, args)) {
             return Review::blocked(reason);
         }
         if let Some(reason) = self.policy.check(name, args) {

@@ -249,11 +249,11 @@ fn request_bypasses(text: &str) -> Vec<Span> {
 const PROXY_VAR: &str = r"(?:https?|all|ftp)_proxy";
 static PROXY_BYPASS: LazyLock<Re> = LazyLock::new(|| {
     Re::new(&format!(
-        r#"(?im)--noproxy(?:\s+|=)['"]?\*['"]?(?![^\s'"])|(?<![\w-])no_proxy=['"]?\*['"]?(?![^\s'";])|\benv\s+(?:-\S+\s+)*?(?:-u\s*|--unset[=\s]){PROXY_VAR}\b|(?:^|(?<=[\s;&(])){PROXY_VAR}=(?:''|"")?(?=[\s;&]|$)|-c\s+https?\.proxy=(?:''|"")?(?=\s)"#
+        r#"(?im)--noproxy(?:\s+|=)['"]?\*['"]?(?![^\s'"])|(?<![\w-])no_proxy=['"]?\*['"]?(?![^\s'";])|\benv\s+(?:(?>-\S+\s+))*?(?:-u\s*|--unset[=\s]){PROXY_VAR}\b|(?:^|(?<=[\s;&(])){PROXY_VAR}=(?:''|"")?(?=[\s;&]|$)|-c\s+https?\.proxy=(?:''|"")?(?=\s)"#
     ))
 });
 static PROXY_UNSET: LazyLock<Re> = LazyLock::new(|| {
-    Re::new(&format!(r#"(?i)\bunset\s+(?:-v\s+)?(?:[\w-]+\s+)*?{PROXY_VAR}\b|\bexport\s+(?:[\w-]+=\S*\s+)*?{PROXY_VAR}=(?:''|"")?(?=[\s;&]|$)"#))
+    Re::new(&format!(r#"(?i)\bunset\s+(?:-v\s+)?(?:(?>[\w-]+\s+))*?{PROXY_VAR}\b|\bexport\s+(?:(?>[\w-]+=\S*\s+))*?{PROXY_VAR}=(?:''|"")?(?=[\s;&]|$)"#))
 });
 const NETWORK_CLIENTS: &[&str] = &[
     "curl", "wget", "git", "pip", "pip3", "uv", "npm", "npx", "yarn", "pnpm", "go", "gh", "apt", "apt-get", "http", "https", "xh", "nc", "ncat", "ssh", "scp", "cargo", "gem",

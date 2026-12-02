@@ -342,9 +342,13 @@ impl Vm {
         }
         options.extend(["--env".into(), format!("OPENCODE_CONFIG_CONTENT={opencode_cfg}")]);
         options.extend(["--volume".into(), format!("{}:{WORKSPACE}", request.project.display())]);
+        append_git_readonly_overlays(&mut options, request.project, WORKSPACE);
         for (folder, target) in vm_folders(request.related) {
             let readonly = if folder.writable { "" } else { ",readonly" };
             options.extend(["--mount".into(), format!("type=bind,source={},target={target}{readonly}", folder.path.display())]);
+            if folder.writable {
+                append_git_readonly_overlays(&mut options, &folder.path, &target);
+            }
         }
         options.extend(["--mount".into(), format!("type=bind,source={},target={HOME}/.config/opencode,readonly", config.display())]);
         options.extend(["--volume".into(), format!("{}:{HOME}/.local/share/opencode", state.display())]);
@@ -436,12 +440,16 @@ impl ShellVm {
         .map(String::from)
         .into();
         options.extend(["--volume".into(), format!("{}:{WORKSPACE}", project.display())]);
+        append_git_readonly_overlays(&mut options, project, WORKSPACE);
         for (folder, target) in vm_folders(related) {
             let readonly = if folder.writable { "" } else { ",readonly" };
             options.extend([
                 "--mount".into(),
                 format!("type=bind,source={},target={target}{readonly}", folder.path.display()),
             ]);
+            if folder.writable {
+                append_git_readonly_overlays(&mut options, &folder.path, &target);
+            }
         }
         options.extend(["--workdir".into(), WORKSPACE.into()]);
 
@@ -554,6 +562,34 @@ fn network_name(container: &Path, network: Network) -> anyhow::Result<String> {
     Ok(LOCAL_NETWORK.into())
 }
 
+/// Appends read-only bind-mount overlays for `.git/config`, `.git/hooks`, `.git/modules`, and
+/// `.git/info/attributes` (or a `.git` worktree file) so an agent inside the Linux VM cannot
+/// plant git hooks, filters, or `core.fsmonitor`/`core.sshCommand` that would execute on the host.
+fn append_git_readonly_overlays(options: &mut Vec<String>, host_root: &Path, vm_root: &str) {
+    let git_entry = host_root.join(".git");
+    let Ok(meta) = std::fs::symlink_metadata(&git_entry) else {
+        return;
+    };
+    if meta.is_file() {
+        options.extend([
+            "--mount".into(),
+            format!("type=bind,source={},target={vm_root}/.git,readonly", git_entry.display()),
+        ]);
+        return;
+    }
+    if meta.is_dir() {
+        for rel in [".git/config", ".git/hooks", ".git/modules", ".git/info/attributes"] {
+            let candidate = host_root.join(rel);
+            if candidate.exists() {
+                options.extend([
+                    "--mount".into(),
+                    format!("type=bind,source={},target={vm_root}/{rel},readonly", candidate.display()),
+                ]);
+            }
+        }
+    }
+}
+
 /// The host's OpenCode version (`v2.3.0` → `2.3.0`), so the VM runs the same one.
 fn opencode_version() -> String {
     opencode::version()
@@ -610,6 +646,29 @@ mod tests {
         assert_eq!(host("/folders/docs/../secret"), None);
         assert_eq!(host("/etc/passwd"), None);
         assert_eq!(vm_paths(&related), ("/workspace".into(), vec!["/folders/docs".into(), "/folders/docs-2".into()]));
+    }
+
+    #[test]
+    fn git_readonly_overlays_protect_config_hooks_modules_and_worktree_files() {
+        let root = std::env::temp_dir().join(format!("superviser-git-overlay-{}", std::process::id()));
+        let repo = root.join("repo");
+        std::fs::create_dir_all(repo.join(".git/hooks")).unwrap();
+        std::fs::create_dir_all(repo.join(".git/modules/sub")).unwrap();
+        std::fs::write(repo.join(".git/config"), "[core]\n").unwrap();
+        let mut opts = Vec::new();
+        append_git_readonly_overlays(&mut opts, &repo, "/workspace");
+        let joined = opts.join(" ");
+        assert!(joined.contains("target=/workspace/.git/config,readonly"), "{joined}");
+        assert!(joined.contains("target=/workspace/.git/hooks,readonly"), "{joined}");
+        assert!(joined.contains("target=/workspace/.git/modules,readonly"), "{joined}");
+
+        let wt = root.join("worktree");
+        std::fs::create_dir_all(&wt).unwrap();
+        std::fs::write(wt.join(".git"), "gitdir: /some/where\n").unwrap();
+        let mut wt_opts = Vec::new();
+        append_git_readonly_overlays(&mut wt_opts, &wt, "/workspace");
+        assert!(wt_opts.join(" ").contains("target=/workspace/.git,readonly"));
+        std::fs::remove_dir_all(root).ok();
     }
 
     #[test]

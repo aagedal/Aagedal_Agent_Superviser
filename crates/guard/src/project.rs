@@ -20,7 +20,10 @@ pub struct ProjectRules {
 }
 
 /// Argument keys that hold a shell command (matched case-insensitively with underscores removed).
-const COMMAND_KEYS: &[&str] = &["command", "cmd", "script", "shellcommand", "bash", "commands", "chars", "code", "input", "keystrokes", "textinput"];
+const COMMAND_KEYS: &[&str] = &[
+    "command", "cmd", "script", "shellcommand", "bash", "commands", "chars", "code", "input",
+    "keystrokes", "textinput", "shell", "exec", "run", "program", "executable", "args", "argv",
+];
 
 fn key_is_command(key: &str) -> bool {
     let norm: String = key.chars().filter(|c| *c != '_' && *c != '-').map(|c| c.to_ascii_lowercase()).collect();
@@ -65,23 +68,42 @@ fn contains_word_ci(text: &str, needle: &str) -> bool {
 fn indirect_exec_subtext(command: &shell::Command) -> Vec<String> {
     let mut out = Vec::new();
     let words = &command.words;
-    // Check `env -S "..."` (env is stripped by argv() when -S takes a value)
+    // Check `env -S "..."`, `env -S"..."`, `env --split-string "..."`, `env --split-string="..."`
+    for word in words {
+        if let Some(val) = word.strip_prefix("--split-string=")
+            && !val.is_empty()
+        {
+            out.push(val.to_string());
+        } else if let Some(val) = word.strip_prefix("-S")
+            && !val.is_empty()
+        {
+            out.push(val.to_string());
+        }
+    }
     for pair in words.windows(2) {
         if pair[0] == "-S" || pair[0] == "--split-string" {
             out.push(pair[1].clone());
         }
     }
     let Some(name) = command.name() else { return out };
+    let lower = name.to_ascii_lowercase();
     let argv: Vec<&str> = command.argv().into_iter().map(|(w, _)| w).collect();
-    match name {
+    match lower.as_str() {
         "eval" if argv.len() > 1 => out.push(argv[1..].join(" ")),
         "xargs" => {
-            // Find the first non-flag operand in xargs
+            // Find the first non-flag operand in xargs and reconstruct the full remaining command
+            // so `xargs sh -c 'ssh host'` or `xargs env ssh` is inspected in full.
             let mut skip_next = false;
-            for arg in argv.iter().skip(1) {
+            for (idx, arg) in argv.iter().enumerate().skip(1) {
                 if skip_next {
                     skip_next = false;
                     continue;
+                }
+                if *arg == "--" {
+                    if idx + 1 < argv.len() {
+                        out.push(argv[idx + 1..].iter().map(|w| shell_quote_word(w)).collect::<Vec<_>>().join(" "));
+                    }
+                    break;
                 }
                 if matches!(*arg, "-I" | "-L" | "-n" | "-P" | "-s" | "-d" | "-E" | "-a" | "-J") {
                     skip_next = true;
@@ -90,33 +112,40 @@ fn indirect_exec_subtext(command: &shell::Command) -> Vec<String> {
                 if arg.starts_with('-') {
                     continue;
                 }
-                out.push((*arg).to_string());
+                out.push(argv[idx..].iter().map(|w| shell_quote_word(w)).collect::<Vec<_>>().join(" "));
                 break;
             }
         }
         "find" => {
             for (idx, arg) in argv.iter().enumerate() {
                 if matches!(*arg, "-exec" | "-execdir" | "-ok" | "-okdir")
-                    && let Some(target) = argv.get(idx + 1)
+                    && idx + 1 < argv.len()
                 {
-                    out.push((*target).to_string());
+                    let end = argv[idx + 1..]
+                        .iter()
+                        .position(|w| matches!(*w, ";" | "+"))
+                        .map(|p| idx + 1 + p)
+                        .unwrap_or(argv.len());
+                    if end > idx + 1 {
+                        out.push(argv[idx + 1..end].iter().map(|w| shell_quote_word(w)).collect::<Vec<_>>().join(" "));
+                    }
                 }
             }
         }
-        "sh" | "bash" | "zsh" | "dash" | "ksh" => {
-            // Handle `bash -c -- 'cmd'` where `--` prevented nested parsing
+        "sh" | "bash" | "zsh" | "dash" | "ksh" | "ash" => {
+            // Handle `bash -c -- 'cmd'` or `sh -c -e 'cmd'` where flags after `-c` prevented nested parsing
             let mut saw_c = false;
             let mut saw_dd = false;
             for arg in argv.iter().skip(1) {
-                if *arg == "--" {
+                if !saw_dd && *arg == "--" {
                     saw_dd = true;
                     continue;
                 }
-                if saw_c && saw_dd {
+                if saw_c && (saw_dd || !arg.starts_with('-')) {
                     out.push((*arg).to_string());
                     break;
                 }
-                if arg.starts_with('-') && arg[1..].contains('c') {
+                if !saw_dd && arg.starts_with('-') && arg[1..].contains('c') {
                     saw_c = true;
                 }
             }
@@ -206,7 +235,8 @@ impl ProjectRules {
                 if self.blocked_programs.iter().any(|p| p.eq_ignore_ascii_case(program)) {
                     return Some(format!("`{program}` is blocked for project {}", self.name));
                 }
-                if matches!(program, "sh" | "bash" | "zsh" | "dash" | "ksh")
+                let prog_lower = program.to_ascii_lowercase();
+                if matches!(prog_lower.as_str(), "sh" | "bash" | "zsh" | "dash" | "ksh" | "ash")
                     && (text.contains("<<<") || text.contains('|'))
                 {
                     has_pipe_to_shell = true;
@@ -281,6 +311,16 @@ mod tests {
         assert!(check("eval 'ssh host'").is_some());
         assert!(check("echo host | xargs ssh").is_some());
         assert!(check("echo 'ssh host' | sh").is_some());
+        // Multi-token xargs / find -exec, attached env -S, uppercase shells, and alternate keys.
+        assert!(check("echo 1 | xargs -I{} sh -c 'ssh host'").is_some());
+        assert!(check("echo host | xargs env ssh").is_some());
+        assert!(check("find . -maxdepth 0 -exec sh -c 'ssh host' ';'").is_some());
+        assert!(check("env -S'ssh host'").is_some());
+        assert!(check("env --split-string='ssh host'").is_some());
+        assert!(check("EVAL 'ssh host'").is_some());
+        assert!(check("XARGS ssh").is_some());
+        assert!(check("BASH <<< 'ssh host'").is_some());
+        assert!(rules().check("run", r#"{"executable": "ssh", "args": ["host"]}"#).is_some());
     }
 
     #[test]

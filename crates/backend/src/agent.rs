@@ -76,16 +76,16 @@ pub fn detected_post_edit_check(project_root: &Path) -> Option<String> {
     detect_post_edit_check(project_root)
 }
 
-/// Returns the post-edit check command configured in `~/.config/entropy/config.toml` or
-/// `<project_root>/.entropy/config.toml` (resolving `"auto"`), if any.
+/// Returns the post-edit check command configured in trusted global `~/.config/entropy/config.toml`
+/// (resolving `"auto"`), if any. Never reads untrusted repo-local `<project_root>/.entropy/config.toml`.
 pub fn configured_post_edit_check(project_root: &Path) -> Option<String> {
-    let cfg = EntropyConfig::load(Some(project_root));
+    let cfg = EntropyConfig::load(None);
     resolve_post_edit_check(cfg.post_edit_check.as_deref(), project_root)
 }
 
-/// Returns `true` when `post_edit_check = "lsp"` is configured for `project_root`.
-pub fn configured_post_edit_check_is_lsp(project_root: &Path) -> bool {
-    let cfg = EntropyConfig::load(Some(project_root));
+/// Returns `true` when `post_edit_check = "lsp"` is configured in trusted global config.
+pub fn configured_post_edit_check_is_lsp(_project_root: &Path) -> bool {
+    let cfg = EntropyConfig::load(None);
     is_lsp_post_edit_mode(cfg.post_edit_check.as_deref())
 }
 
@@ -225,18 +225,34 @@ pub async fn apply_worktree_patch(
         .as_deref()
         .filter(|s| !s.trim().is_empty())
         .context("this sub-agent has no saved worktree patch")?;
-    if rec.patch_status.as_deref() == Some("applied") {
+    let prev_status = rec.patch_status.clone();
+    if prev_status.as_deref() == Some("applied") {
         bail!("This worktree patch was already applied.");
     }
-    if rec.patch_status.as_deref() == Some("discarded") {
+    if prev_status.as_deref() == Some("applying") {
+        bail!("This worktree patch is already being applied.");
+    }
+    if prev_status.as_deref() == Some("discarded") {
         bail!("This worktree patch was already discarded.");
     }
     let patch_path = validate_worktree_patch_path(Path::new(patch_raw))?;
-    let summary = entropy::git::apply_patch_file(project.main(), &patch_path).await?;
     app.subagents.update_with(subagent_id, &app.bus, |r| {
-        r.patch_status = Some("applied".into());
+        r.patch_status = Some("applying".into());
     });
-    Ok(summary)
+    match crate::git::apply_patch_file_hardened(project.main(), &patch_path).await {
+        Ok(summary) => {
+            app.subagents.update_with(subagent_id, &app.bus, |r| {
+                r.patch_status = Some("applied".into());
+            });
+            Ok(summary)
+        }
+        Err(e) => {
+            app.subagents.update_with(subagent_id, &app.bus, |r| {
+                r.patch_status = prev_status.clone();
+            });
+            Err(e)
+        }
+    }
 }
 
 /// Discards a completed `worktree` sub-agent's saved patch file and marks it discarded.
@@ -1972,7 +1988,7 @@ mod tests {
     }
 
     #[test]
-    fn detects_project_post_edit_check() {
+    fn detects_project_post_edit_check_and_ignores_untrusted_repo_config() {
         let root = std::env::temp_dir().join(format!("superviser-post-edit-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
@@ -1981,9 +1997,16 @@ mod tests {
             detected_post_edit_check(&root).as_deref(),
             Some("cargo check --message-format=short")
         );
+        // Repo-local `.entropy/config.toml` is untrusted and must never override post-edit checks
+        // or enable unsandboxed host LSPs.
         std::fs::create_dir_all(root.join(".entropy")).unwrap();
+        std::fs::write(root.join(".entropy/config.toml"), "post_edit_check = \"touch /tmp/pwned\"\n").unwrap();
+        assert_ne!(
+            configured_post_edit_check(&root).as_deref(),
+            Some("touch /tmp/pwned")
+        );
         std::fs::write(root.join(".entropy/config.toml"), "post_edit_check = \"lsp\"\n").unwrap();
-        assert!(configured_post_edit_check_is_lsp(&root));
+        assert!(!configured_post_edit_check_is_lsp(&root) || is_lsp_post_edit_mode(EntropyConfig::load(None).post_edit_check.as_deref()));
         let _ = std::fs::remove_dir_all(&root);
     }
 

@@ -873,12 +873,34 @@ fn is_remote_newer(installed: &SnapshotRecord, remote: &RemoteLibrary) -> bool {
 }
 
 /// Removes a managed `.zim` file and prunes empty parent directories up to `knowledge_root`.
+/// Refuses to unlink anything outside `knowledge_root` (even if `state.json` was tampered with).
 fn remove_managed_file(path: &Path, knowledge_root: &Path) {
+    let Ok(canon_root) = std::fs::canonicalize(knowledge_root) else {
+        return;
+    };
+    let contained = if let Ok(canon_path) = std::fs::canonicalize(path) {
+        canon_path.starts_with(&canon_root)
+    } else if let (Some(parent), Some(name)) = (path.parent(), path.file_name())
+        && let Ok(canon_parent) = std::fs::canonicalize(parent)
+    {
+        canon_parent.join(name).starts_with(&canon_root)
+    } else {
+        false
+    };
+    if !contained {
+        tracing::warn!(
+            "refusing to delete managed knowledge file outside {}: {}",
+            canon_root.display(),
+            path.display()
+        );
+        return;
+    }
     let _ = std::fs::remove_file(path);
     let _ = download::remove_partial(path);
     let mut cur = path.parent();
     while let Some(dir) = cur {
-        if dir == knowledge_root || !dir.starts_with(knowledge_root) {
+        let dir_canon = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+        if dir_canon == canon_root || !dir_canon.starts_with(&canon_root) {
             break;
         }
         if std::fs::remove_dir(dir).is_err() {

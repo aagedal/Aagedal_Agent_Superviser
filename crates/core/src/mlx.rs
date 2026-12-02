@@ -1266,13 +1266,14 @@ pub struct MlxServer {
     pub alias: String,
     pub context: u64,
     api_key: Option<String>,
+    _ephemeral_key_file: Option<crate::secrets::EphemeralKeyFile>,
     client: reqwest::Client,
     log_file: PathBuf,
 }
 
 impl Drop for MlxServer {
     fn drop(&mut self) {
-        if !self.stopped {
+        if !self.stopped && self.child.id().is_some() {
             crate::runtime::kill_process_group_sync(self.pgid);
         }
     }
@@ -1285,27 +1286,60 @@ const MLX_LM_AUTH_WRAPPER: &str = r#"import hmac, os, sys
 import mlx_lm.server as s
 key_path = os.environ.get("SUPERVISER_MLX_API_KEY_FILE", "")
 expected = open(key_path, "r", encoding="utf-8").read().strip() if key_path else ""
-if expected:
-    def _ok(h):
-        auth = h.headers.get("Authorization") or ""
-        tok = auth[7:] if auth.lower().startswith("bearer ") else (h.headers.get("x-api-key") or "")
-        return hmac.compare_digest(tok, expected)
-    def _wrap(fn):
-        def inner(self, *a, **kw):
-            if not _ok(self):
-                self.send_response(401)
-                self.send_header("Content-Type", "application/json")
-                self.end_headers()
-                self.wfile.write(b'{"error":{"message":"unauthorized"}}')
-                return
-            return fn(self, *a, **kw)
-        return inner
-    for m in ("do_GET", "do_POST", "do_PUT", "do_DELETE", "do_OPTIONS"):
-        if hasattr(s.APIHandler, m):
-            setattr(s.APIHandler, m, _wrap(getattr(s.APIHandler, m)))
+if not expected:
+    raise SystemExit("SUPERVISER_MLX_API_KEY_FILE is missing or empty; refusing to start unauthenticated")
+def _ok(h):
+    auth = h.headers.get("Authorization") or ""
+    tok = auth[7:] if auth.lower().startswith("bearer ") else (h.headers.get("x-api-key") or "")
+    return hmac.compare_digest(tok, expected)
+def _wrap(fn):
+    def inner(self, *a, **kw):
+        if not _ok(self):
+            self.send_response(401)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(b'{"error":{"message":"unauthorized"}}')
+            return
+        return fn(self, *a, **kw)
+    return inner
+for m in ("do_GET", "do_POST", "do_PUT", "do_DELETE", "do_OPTIONS"):
+    if hasattr(s.APIHandler, m):
+        setattr(s.APIHandler, m, _wrap(getattr(s.APIHandler, m)))
 sys.argv = ["mlx_lm.server"] + sys.argv[1:]
 s.main()
 "#;
+
+/// Parses a `#!` Python shebang from an entrypoint script (e.g. Homebrew, pipx, or uv tool
+/// `mlx_lm.server` shims) so we invoke the exact virtualenv Python that has `mlx_lm` installed.
+fn shebang_python(script: &Path) -> Option<PathBuf> {
+    use std::io::BufRead;
+    let file = std::fs::File::open(script).ok()?;
+    let mut reader = std::io::BufReader::new(file);
+    let mut first = String::new();
+    let n = reader.read_line(&mut first).ok()?;
+    if n == 0 {
+        return None;
+    }
+    let rest = first.strip_prefix("#!")?.trim();
+    if rest.is_empty() {
+        return None;
+    }
+    let mut parts = rest.split_whitespace();
+    let interp = parts.next()?;
+    let candidate = if interp.ends_with("/env") {
+        // `#!/usr/bin/env [-S] python3` — ignore flags and resolve binary on PATH if present.
+        let bin = parts.find(|p| !p.starts_with('-'))?;
+        if bin.contains('/') {
+            PathBuf::from(bin)
+        } else {
+            crate::paths::find_program(bin)?
+        }
+    } else {
+        PathBuf::from(interp)
+    };
+    let name = candidate.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    (name.starts_with("python") && candidate.is_file()).then_some(candidate)
+}
 
 /// Locates the Python interpreter backing an `MlxLm` runtime so we can launch `mlx_lm.server`
 /// through [`MLX_LM_AUTH_WRAPPER`].
@@ -1316,11 +1350,18 @@ fn mlx_lm_python(runtime: &MlxRuntime) -> Option<PathBuf> {
     {
         return Some(runtime.program.clone());
     }
-    let dir = runtime.program.parent()?;
-    for name in ["python3", "python"] {
-        let candidate = dir.join(name);
-        if candidate.is_file() {
-            return Some(candidate);
+    let canonical = std::fs::canonicalize(&runtime.program).ok();
+    if let Some(py) = shebang_python(&runtime.program).or_else(|| canonical.as_deref().and_then(shebang_python)) {
+        return Some(py);
+    }
+    for path in [canonical.as_deref(), Some(runtime.program.as_path())].into_iter().flatten() {
+        if let Some(dir) = path.parent() {
+            for name in ["python3", "python"] {
+                let candidate = dir.join(name);
+                if candidate.is_file() {
+                    return Some(candidate);
+                }
+            }
         }
     }
     None
@@ -1332,9 +1373,14 @@ impl MlxServer {
             crate::paths::private_dir(parent)?;
         }
         let api_key = std::fs::read_to_string(&config.api_key_file)
-            .ok()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
+            .with_context(|| format!("reading MLX upstream API key file {}", config.api_key_file.display()))?
+            .trim()
+            .to_string();
+        anyhow::ensure!(
+            !api_key.is_empty(),
+            "MLX upstream API key file {} is empty; refusing to start unauthenticated",
+            config.api_key_file.display()
+        );
         let log = {
             let mut opts = std::fs::OpenOptions::new();
             opts.create(true).write(true).truncate(true);
@@ -1343,10 +1389,13 @@ impl MlxServer {
             opts.open(&config.log_file)?
         };
         let full_args = args(&config);
-        let mut cmd = if config.runtime.kind == MlxBackendKind::MlxLm
-            && api_key.is_some()
-            && let Some(py) = mlx_lm_python(&config.runtime)
-        {
+        let mut cmd = if config.runtime.kind == MlxBackendKind::MlxLm {
+            let py = mlx_lm_python(&config.runtime).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "could not locate Python interpreter for {} to enforce upstream authentication",
+                    config.runtime.program.display()
+                )
+            })?;
             let server_args = &full_args[config.runtime.prefix_args.len()..];
             let mut c = tokio::process::Command::new(&py);
             c.arg("-c")
@@ -1371,10 +1420,8 @@ impl MlxServer {
             .kill_on_drop(true);
         // Pass the upstream API key via environment (never CLI args, so it stays out of `ps`)
         // for vllm-mlx / OpenAI-compatible MLX servers that honor `VLLM_API_KEY`.
-        if let Some(key) = &api_key
-            && matches!(config.runtime.kind, MlxBackendKind::VllmMlx)
-        {
-            cmd.env("VLLM_API_KEY", key);
+        if matches!(config.runtime.kind, MlxBackendKind::VllmMlx) {
+            cmd.env("VLLM_API_KEY", &api_key);
         }
         #[cfg(unix)]
         cmd.process_group(0);
@@ -1390,10 +1437,22 @@ impl MlxServer {
             port: config.port,
             alias: config.alias,
             context: config.context,
-            api_key,
+            api_key: Some(api_key),
+            _ephemeral_key_file: None,
             client: reqwest::Client::new(),
             log_file: config.log_file,
         })
+    }
+
+    /// Attaches an ephemeral key file whose lifetime is tied to this server instance.
+    pub fn with_ephemeral_key_file(mut self, key_file: crate::secrets::EphemeralKeyFile) -> Self {
+        self.api_key = Some(key_file.key().to_string());
+        self._ephemeral_key_file = Some(key_file);
+        self
+    }
+
+    pub fn api_key(&self) -> Option<&str> {
+        self.api_key.as_deref()
     }
 
     fn authorized(&self, request: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
@@ -1444,6 +1503,8 @@ impl MlxServer {
                 }
             }
             if let Some(status) = self.child.try_wait()? {
+                self.stopped = true;
+                self.pgid = None;
                 if let Ok(log) = crate::runtime::read_log_tail(&self.log_file, 128 * 1024)
                     && let Some(fatal) = parse_fatal_load_error(&log)
                 {
@@ -1451,10 +1512,11 @@ impl MlxServer {
                 }
                 bail!("{} exited while loading ({status})", self.kind.label());
             }
-            if let Ok(resp) = self
-                .authorized(self.client.get(&health_url).timeout(Duration::from_secs(2)))
-                .send()
-                .await
+            if crate::runtime::port_owned_by_child(self.port, self.child.id(), self.pgid).await
+                && let Ok(resp) = self
+                    .authorized(self.client.get(&health_url).timeout(Duration::from_secs(2)))
+                    .send()
+                    .await
             {
                 if resp.status().is_success() {
                     return Ok(());
@@ -1486,12 +1548,21 @@ impl MlxServer {
     }
 
     pub fn is_running(&mut self) -> bool {
-        matches!(self.child.try_wait(), Ok(None))
+        match self.child.try_wait() {
+            Ok(None) => true,
+            Ok(Some(_)) => {
+                self.stopped = true;
+                self.pgid = None;
+                false
+            }
+            Err(_) => false,
+        }
     }
 
     pub async fn stop(&mut self) {
         crate::runtime::stop_child_group(&mut self.child, self.pgid).await;
         self.stopped = true;
+        self.pgid = None;
     }
 }
 

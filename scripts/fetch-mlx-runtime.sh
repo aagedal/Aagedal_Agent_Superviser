@@ -73,7 +73,9 @@ if [ "$REFRESH" -eq 0 ] \
   && [ -x "$DEST/uv" ] \
   && [ -f "$DEST/VERSION" ] \
   && [ -f "$STAMP" ] \
-  && grep -q "^target=$TARGET$" "$STAMP"; then
+  && grep -q "^target=$TARGET$" "$STAMP" \
+  && grep -q "^python=$PYTHON_VERSION$" "$STAMP" \
+  && grep -q "^uv=$UV_VERSION$" "$STAMP"; then
   CACHED_VER="$(tr -d '\r\n' < "$DEST/VERSION")"
   echo "Using cached MLX runtime in $DEST (mlx-lm $CACHED_VER)"
   exit 0
@@ -155,6 +157,7 @@ printf '%s\n' "$MLX_VERSION" > "$STAGE/VERSION"
 # Prune build-only files, caches, GUI toolkits, and static archives to keep the bundle lean
 # and cleanly signable/notarizable on macOS.
 echo "Trimming bundled Python tree for signing & size..."
+PYTHON_MAJOR_MINOR="${PYTHON_VERSION%.*}"
 rm -rf \
   "$STAGE/python/include" \
   "$STAGE/python/share" \
@@ -163,11 +166,11 @@ rm -rf \
   "$STAGE/python/lib/itcl"* \
   "$STAGE/python/lib/tdbc"* \
   "$STAGE/python/lib/thread"* \
-  "$STAGE/python/lib/python${PYTHON_VERSION}/test" \
-  "$STAGE/python/lib/python${PYTHON_VERSION}/idlelib" \
-  "$STAGE/python/lib/python${PYTHON_VERSION}/tkinter" \
-  "$STAGE/python/lib/python${PYTHON_VERSION}/turtledemo" \
-  "$STAGE/python/lib/python${PYTHON_VERSION}/ensurepip"
+  "$STAGE/python/lib/python${PYTHON_MAJOR_MINOR}/test" \
+  "$STAGE/python/lib/python${PYTHON_MAJOR_MINOR}/idlelib" \
+  "$STAGE/python/lib/python${PYTHON_MAJOR_MINOR}/tkinter" \
+  "$STAGE/python/lib/python${PYTHON_MAJOR_MINOR}/turtledemo" \
+  "$STAGE/python/lib/python${PYTHON_MAJOR_MINOR}/ensurepip"
 find "$STAGE/python" -type d -name "__pycache__" -exec rm -rf {} + 2>/dev/null || true
 find "$STAGE/python" -type f \( -name "*.pyc" -o -name "*.pyo" -o -name "*.a" \) -delete 2>/dev/null || true
 # Remove generated console-script shims in python/bin/ whose shebangs hardcode the temp staging path;
@@ -182,6 +185,7 @@ mv "$STAGE" "$DEST"
 cat > "$STAMP" <<EOF
 target=$TARGET
 python=$PYTHON_VERSION
+uv=$UV_VERSION
 mlx_lm=$MLX_VERSION
 EOF
 

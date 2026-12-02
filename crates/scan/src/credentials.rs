@@ -11,7 +11,7 @@ use crate::webhooks;
 const PRIVATE_KEY: &str = r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)";
 static TOKEN_SHAPES: LazyLock<Re> = LazyLock::new(|| {
     Re::new(&format!(
-        r"(?s)(?=[-sprhgxAeL])(?:{PRIVATE_KEY}|\b(?:sk|pk|rk)-(?=[\w-]*\d)[A-Za-z0-9_-]{{16,}}|\bhf_[A-Za-z0-9]{{20,}}|\bgh[pousr]_[A-Za-z0-9]{{20,}}|\bgithub_pat_[A-Za-z0-9_]{{20,}}|\bxox[abprs]-[A-Za-z0-9-]{{10,}}|\bAKIA[0-9A-Z]{{16}}\b|\bAIza[0-9A-Za-z_-]{{35}}|\beyJ[A-Za-z0-9_-]{{10,}}\.[A-Za-z0-9_-]{{10,}}\.[A-Za-z0-9_-]{{10,}}|\bLLM\|\d{{6,}}\|[A-Za-z0-9_-]{{12,}})"
+        r"(?s)(?=[-sprhgxAeL])(?:{PRIVATE_KEY}|\b(?:sk|pk|rk)-(?=(?>[A-Za-z_-]*)\d)[A-Za-z0-9_-]{{16,}}|\bhf_[A-Za-z0-9]{{20,}}|\bgh[pousr]_[A-Za-z0-9]{{20,}}|\bgithub_pat_[A-Za-z0-9_]{{20,}}|\bxox[abprs]-[A-Za-z0-9-]{{10,}}|\bAKIA[0-9A-Z]{{16}}\b|\bAIza[0-9A-Za-z_-]{{35}}|\beyJ[A-Za-z0-9_-]{{10,}}\.[A-Za-z0-9_-]{{10,}}\.[A-Za-z0-9_-]{{10,}}|\bLLM\|\d{{6,}}\|[A-Za-z0-9_-]{{12,}})"
     ))
 });
 /// NAME=value, the value optionally quoted; not a comparison (`==`).
