@@ -167,6 +167,7 @@ impl MainWindow {
                     | AppEvent::Projects
                     | AppEvent::Judge
                     | AppEvent::Reasoning
+                    | AppEvent::Knowledge
                     | AppEvent::Mode(_) => true,
                     _ => false,
                 };

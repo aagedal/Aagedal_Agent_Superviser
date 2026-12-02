@@ -282,6 +282,34 @@ impl KiwixClient {
         &self.base_url
     }
 
+    /// Builds a validated localhost viewer URL (`/content/<book>/<path>[#<section>]`) for
+    /// opening an offline article directly in the user's web browser.
+    pub fn article_url(
+        &self,
+        book: &str,
+        path: &str,
+        section: Option<&str>,
+    ) -> anyhow::Result<String> {
+        let book = book.trim();
+        validate_segment(book, "book")?;
+        let clean_path = sanitize_article_path(path)?;
+        let mut url = Url::parse(&self.base_url).context("parsing kiwix-serve base URL")?;
+        {
+            let mut segs = url
+                .path_segments_mut()
+                .map_err(|_| anyhow::anyhow!("invalid kiwix-serve base URL"))?;
+            segs.push("content");
+            segs.push(book);
+            for seg in clean_path.split('/') {
+                segs.push(seg);
+            }
+        }
+        if let Some(sec) = section.map(str::trim).filter(|s| !s.is_empty()) {
+            url.set_fragment(Some(&sec.replace(' ', "_")));
+        }
+        Ok(url.into())
+    }
+
     /// Lists all books currently served by `kiwix-serve` via `/catalog/v2/entries`.
     pub async fn books(&self) -> anyhow::Result<Vec<RemoteLibrary>> {
         let url = format!("{}/catalog/v2/entries", self.base_url);

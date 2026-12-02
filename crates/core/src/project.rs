@@ -36,6 +36,7 @@ pub const TOOL_GROUPS: &[ToolGroup] = &[
     ToolGroup { key: "commands", label: "Run commands in a shell", permissions: &["bash"], names: &["bash", "shell"] },
     ToolGroup { key: "edits", label: "Change files", permissions: &["edit"], names: &["edit", "write", "patch", "apply_patch", "multiedit"] },
     ToolGroup { key: "web", label: "Fetch and search web pages", permissions: &["webfetch", "websearch"], names: &["webfetch", "websearch"] },
+    ToolGroup { key: "knowledge", label: "Search offline knowledge libraries", permissions: &[], names: &["knowledge_search", "knowledge_read"] },
     ToolGroup { key: "subagents", label: "Hand work to sub-agents", permissions: &["task"], names: &["task", "subagent"] },
 ];
 
@@ -336,5 +337,10 @@ mod tests {
         assert_eq!(config["permission"], json!({"bash": "deny", "edit": "ask", "webfetch": "deny", "websearch": "deny"}));
         assert_eq!(config["mcp"], json!({"media": {"type": "local", "command": ["/usr/bin/false"], "enabled": false}}));
         assert_eq!(project.blocked_tools(), ["bash", "shell", "webfetch", "websearch"]);
+        assert!(project.allows("knowledge"));
+        project.tools_off.push("knowledge".into());
+        assert!(!project.allows("knowledge"));
+        assert!(project.blocked_tools().contains(&"knowledge_search".to_string()));
+        assert!(project.blocked_tools().contains(&"knowledge_read".to_string()));
     }
 }

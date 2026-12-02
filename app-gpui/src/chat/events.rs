@@ -21,7 +21,7 @@ impl ChatWindow {
                 self.sync_selected_model();
                 cx.notify();
             }
-            AppEvent::LoadProgress { .. } | AppEvent::Reasoning => {
+            AppEvent::LoadProgress { .. } | AppEvent::Reasoning | AppEvent::Knowledge => {
                 cx.notify();
             }
             AppEvent::Projects => {
@@ -417,6 +417,12 @@ impl ChatWindow {
                         is_error: false,
                     });
                     self.scroll_if_following();
+                    cx.notify();
+                }
+            }
+            ChatEvent::Sources { chat, .. } => {
+                // Phase 3 renders deterministic offline source cards + clickable browser links.
+                if self.active_session.as_deref() == Some(chat.as_str()) {
                     cx.notify();
                 }
             }

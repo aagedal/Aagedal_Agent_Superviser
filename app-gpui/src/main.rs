@@ -397,6 +397,7 @@ fn main() {
                         | AppEvent::Discovery
                         | AppEvent::Projects
                         | AppEvent::Judge
+                        | AppEvent::Knowledge
                         | AppEvent::Mode(_) => true,
                         AppEvent::GuardCall(ev) => {
                             matches!(ev.verdict, Verdict::Blocked | Verdict::Flagged)

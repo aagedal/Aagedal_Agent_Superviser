@@ -720,6 +720,9 @@ pub fn fork(app: &App, project_id: &str, chat_id: &str, keep_messages: usize) ->
         &forked.id,
         keep_messages,
     );
+    app.knowledge
+        .citations
+        .copy_for_fork(project_id, chat_id, &forked.id, keep_messages);
     Ok(forked)
 }
 
@@ -945,7 +948,22 @@ async fn run_project_turn(
         }
     }
 
+    // Offline Kiwix knowledge tools are strictly read-only, so keep them available even in Plan mode.
+    let knowledge_provider = if project.allows("knowledge") && app.knowledge.has_active_libraries()
+    {
+        let provider = Arc::new(crate::knowledge::KnowledgeToolProvider::new(
+            app.knowledge.clone(),
+        ));
+        extra_tools.push(provider.clone() as Arc<dyn ToolProvider>);
+        Some(provider)
+    } else {
+        None
+    };
+
     let mut system_prompt = entropy::prompt::build(&prompt_cfg);
+    if let Some(kp) = &knowledge_provider {
+        system_prompt.push_str(&kp.prompt_guidance());
+    }
     if options.plan_mode {
         system_prompt.push_str(
             "\n\n## Plan Mode (Read-Only)\n\
@@ -972,7 +990,57 @@ async fn run_project_turn(
         hooks,
         max_steps: MAX_STEPS,
     };
-    run_turn(&session, sink, cfg, chat, stopped, steer_rx, follow_up_rx).await
+    let turn_start_len = chat.messages.len();
+    let result = run_turn(&session, sink, cfg, chat, stopped, steer_rx, follow_up_rx).await;
+
+    if let Some(kp) = knowledge_provider {
+        let sources = kp.take_recorded_citations();
+        if !sources.is_empty() {
+            let assistant_pos = chat
+                .messages
+                .iter()
+                .enumerate()
+                .skip(turn_start_len)
+                .rev()
+                .find(|(_, m)| m.get("role").and_then(Value::as_str) == Some("assistant"))
+                .map(|(idx, _)| idx);
+            if let Some(msg_index) = assistant_pos {
+                let text = assistant_message_text(&chat.messages[msg_index]);
+                let valid_ids: Vec<u32> = sources.iter().map(|s| s.ref_id).collect();
+                let cited_ref_ids = crate::knowledge::extract_cited_ref_ids(&text, &valid_ids);
+                let citations = crate::knowledge::TurnCitations {
+                    msg_index,
+                    sources,
+                    cited_ref_ids,
+                };
+                if let Err(e) =
+                    app.knowledge
+                        .citations
+                        .record(&project.id, &chat.id, citations.clone())
+                {
+                    tracing::warn!("failed to persist knowledge citations: {e:#}");
+                }
+                app.bus.emit(AppEvent::Chat(ChatEvent::Sources {
+                    chat: chat.id.clone(),
+                    citations,
+                }));
+            }
+        }
+    }
+
+    result
+}
+
+fn assistant_message_text(msg: &Value) -> String {
+    match msg.get("content") {
+        Some(Value::String(s)) => s.clone(),
+        Some(Value::Array(parts)) => parts
+            .iter()
+            .filter_map(|p| p.get("text").and_then(Value::as_str))
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => String::new(),
+    }
 }
 
 struct BusEventSink {
