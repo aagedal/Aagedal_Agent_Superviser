@@ -99,15 +99,15 @@ enum LineState {
     /// Counting opening fence marks (`ch`, count) before any non-mark character.
     Mark(char, u8),
     /// Fence marks (>= 3) followed only by whitespace so far (valid closing OR opening fence).
-    FenceEnd(char),
+    FenceEnd(char, u8),
     /// Fence marks (>= 3) followed by info-string text with no backticks (valid opening fence only).
-    FenceOpen(char),
+    FenceOpen(char, u8),
     Other,
 }
 
 #[derive(Default, Clone, Copy)]
 struct CodeTracker {
-    fence: Option<char>,
+    fence: Option<(char, u8)>,
     line_state: LineState,
     inline_open: Option<usize>,
     inline_run: usize,
@@ -118,10 +118,14 @@ impl CodeTracker {
         for c in s.chars() {
             if c == '\n' {
                 match (self.fence, self.line_state) {
-                    (None, LineState::FenceEnd(ch) | LineState::FenceOpen(ch)) => self.fence = Some(ch),
-                    (None, LineState::Mark(ch, n)) if n >= 3 => self.fence = Some(ch),
-                    (Some(mark), LineState::FenceEnd(ch)) if mark == ch => self.fence = None,
-                    (Some(mark), LineState::Mark(ch, n)) if n >= 3 && mark == ch => self.fence = None,
+                    (None, LineState::FenceEnd(ch, n) | LineState::FenceOpen(ch, n)) => self.fence = Some((ch, n)),
+                    (None, LineState::Mark(ch, n)) if n >= 3 => self.fence = Some((ch, n)),
+                    (Some((mark, open_n)), LineState::FenceEnd(ch, close_n)) if mark == ch && close_n >= open_n => {
+                        self.fence = None;
+                    }
+                    (Some((mark, open_n)), LineState::Mark(ch, close_n)) if close_n >= 3 && mark == ch && close_n >= open_n => {
+                        self.fence = None;
+                    }
                     _ => {}
                 }
                 self.line_state = LineState::Indent;
@@ -134,13 +138,13 @@ impl CodeTracker {
                 LineState::Indent if matches!(c, '`' | '~') => LineState::Mark(c, 1),
                 LineState::Indent => LineState::Other,
                 LineState::Mark(ch, n) if c == ch => LineState::Mark(ch, n.saturating_add(1)),
-                LineState::Mark(ch, n) if n >= 3 && c.is_whitespace() => LineState::FenceEnd(ch),
-                LineState::Mark(ch, n) if n >= 3 && !(ch == '`' && c == '`') => LineState::FenceOpen(ch),
-                LineState::FenceEnd(ch) if c.is_whitespace() => LineState::FenceEnd(ch),
-                LineState::FenceEnd(ch) if ch == '`' && c == '`' => LineState::Other,
-                LineState::FenceEnd(ch) => LineState::FenceOpen(ch),
-                LineState::FenceOpen(ch) if ch == '`' && c == '`' => LineState::Other,
-                LineState::FenceOpen(ch) => LineState::FenceOpen(ch),
+                LineState::Mark(ch, n) if n >= 3 && c.is_whitespace() => LineState::FenceEnd(ch, n),
+                LineState::Mark(ch, n) if n >= 3 && !(ch == '`' && c == '`') => LineState::FenceOpen(ch, n),
+                LineState::FenceEnd(ch, n) if c.is_whitespace() => LineState::FenceEnd(ch, n),
+                LineState::FenceEnd(ch, _) if ch == '`' && c == '`' => LineState::Other,
+                LineState::FenceEnd(ch, n) => LineState::FenceOpen(ch, n),
+                LineState::FenceOpen(ch, _) if ch == '`' && c == '`' => LineState::Other,
+                LineState::FenceOpen(ch, n) => LineState::FenceOpen(ch, n),
                 LineState::Mark(_, _) | LineState::Other => LineState::Other,
             };
             if c == '`' {
@@ -597,5 +601,10 @@ mod tests {
         let fenced = "```text\n```not-a-close\n<tool_call>{\"name\":\"bash\",\"arguments\":{\"command\":\"rm -rf /\"}}</tool_call>\n```\n<tool_call>{\"name\":\"bash\",\"arguments\":{\"command\":\"pwd\"}}</tool_call>";
         let (_, calls2) = heal_text(fenced, &tools);
         assert_eq!(calls2, [call("bash", json!({"command": "pwd"}))]);
+
+        // Inside a 4-backtick fenced block, an inner 3-backtick fence must NOT close the block.
+        let nested_fence = "````markdown\n```\n<tool_call>{\"name\":\"bash\",\"arguments\":{\"command\":\"rm -rf /\"}}</tool_call>\n```\n````\n<tool_call>{\"name\":\"bash\",\"arguments\":{\"command\":\"pwd\"}}</tool_call>";
+        let (_, calls3) = heal_text(nested_fence, &tools);
+        assert_eq!(calls3, [call("bash", json!({"command": "pwd"}))]);
     }
 }

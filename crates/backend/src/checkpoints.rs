@@ -314,11 +314,14 @@ impl CheckpointStore {
 }
 
 fn sanitize_segment(raw: &str) -> String {
-    let cleaned: String = raw
+    let mut cleaned: String = raw
         .chars()
-        .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') { c } else { '_' })
+        .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '_' | '-') { c } else { '_' })
         .collect();
-    if cleaned.is_empty() || cleaned == "." || cleaned == ".." {
+    while cleaned.starts_with('_') {
+        cleaned.remove(0);
+    }
+    if cleaned.is_empty() {
         "_".into()
     } else {
         cleaned
@@ -343,17 +346,10 @@ fn unique_temp_index(kind: &str) -> PathBuf {
 fn git_cmd(root: &Path) -> Command {
     let git = find_program("git").unwrap_or_else(|| PathBuf::from("git"));
     let mut cmd = Command::new(git);
-    // Neutralize repo-local command-execution hooks & filters so host-side checkpointing
-    // cannot execute unsandboxed commands planted in `.git/config` or `.git/hooks`.
-    cmd.current_dir(root)
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .env_remove("GIT_EXTERNAL_DIFF")
-        .args([
-            "-c", "core.fsmonitor=false",
-            "-c", "core.hooksPath=/dev/null",
-            "-c", "core.pager=cat",
-            "-c", "core.autocrlf=false",
-        ]);
+    // Neutralize repo-local command-execution hooks, filters, attributes, and proxies so
+    // automated host-side checkpointing cannot execute unsandboxed commands planted in `.git/config`.
+    cmd.current_dir(root);
+    crate::git::apply_hardened_git_env_sync(&mut cmd, root, true);
     cmd
 }
 
@@ -369,6 +365,10 @@ fn delete_git_ref(root: &Path, refname: &str) {
 /// parent monorepo), ensuring `ls-files`/`ls-tree`/`checkout-index` paths match 1:1 and can
 /// never delete or overwrite sibling folders outside `root`.
 fn is_git_repo(root: &Path) -> bool {
+    if let Err(e) = crate::git::check_repo_git_config_safe(root) {
+        tracing::warn!("checkpoints: {e:#}");
+        return false;
+    }
     let Ok(out) = git_cmd(root)
         .args(["rev-parse", "--show-toplevel"])
         .output()

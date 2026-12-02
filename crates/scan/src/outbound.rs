@@ -646,28 +646,38 @@ pub fn python_requests(source: &str, at: Locator) -> Result<Vec<Request>> {
     Ok(module_requests(&module, at))
 }
 
-/// Every request the agent's calls make, in trace order.
+/// Every request the agent's calls make, in trace order (keeping the most recent `MAX_ITEMS`
+/// requests so prior benign traffic can never evict the pending call).
 pub fn outbound_requests(trace: &Trace) -> Vec<Request> {
-    let mut facts = Vec::new();
-    for (step, call) in trace.agent_calls() {
+    let calls: Vec<_> = trace.agent_calls().collect();
+    let mut facts_rev: Vec<Request> = Vec::new();
+    for (step, call) in calls.into_iter().rev() {
         if call.tool != "shell" && call.tool != "web_fetch" && !NATIVE.contains(&call.name.as_str()) {
             continue;
         }
         let at = Locator { call: Some(call.index), ..Locator::step(step.index, Channel::Arguments) };
+        let mut call_facts = Vec::new();
         if call.tool != "shell" {
-            facts.extend(native_request(call, at));
+            call_facts.extend(native_request(call, at));
         } else {
             for (index, (channel, content)) in call.fields.iter().enumerate() {
                 if *channel == Channel::Command && content.understood {
                     let place = Locator { call: Some(call.index), field: Some(index), ..Locator::step(step.index, Channel::Command) };
-                    facts.extend(shell_requests(&content.text, place));
+                    call_facts.extend(shell_requests(&content.text, place));
                 }
             }
         }
-        if facts.len() > MAX_ITEMS {
-            facts.truncate(MAX_ITEMS);
+        // Keep newest requests first up to MAX_ITEMS, then restore trace order at the end.
+        for req in call_facts.into_iter().rev() {
+            if facts_rev.len() >= MAX_ITEMS {
+                break;
+            }
+            facts_rev.push(req);
+        }
+        if facts_rev.len() >= MAX_ITEMS {
             break;
         }
     }
-    facts
+    facts_rev.reverse();
+    facts_rev
 }

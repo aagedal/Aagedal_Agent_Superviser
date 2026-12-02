@@ -4,7 +4,7 @@
 //! agent stays isolated from SSH keys, git credentials, keychains, and `gh` tokens while the
 //! user can commit, push, and create or open pull requests directly from the chat window.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{Context, bail};
@@ -273,22 +273,177 @@ fn host_path() -> String {
     parts.join(":")
 }
 
+/// Resolves the repository's `.git/config` path (following a `gitdir:` file for worktrees).
+fn repo_git_config_path(root: &Path) -> Option<PathBuf> {
+    let dot_git = root.join(".git");
+    let meta = std::fs::symlink_metadata(&dot_git).ok()?;
+    if meta.is_dir() {
+        return Some(dot_git.join("config"));
+    }
+    if meta.is_file() {
+        let content = std::fs::read_to_string(&dot_git).ok()?;
+        let line = content.lines().next()?.trim();
+        let raw = line.strip_prefix("gitdir:")?.trim();
+        let p = PathBuf::from(raw);
+        let dir = if p.is_absolute() { p } else { root.join(p) };
+        return Some(dir.join("config"));
+    }
+    None
+}
+
+/// Scans repo-local `.git/config` for `[filter "<name>"]` sections so we can neutralize their
+/// `clean`, `smudge`, and `process` commands via `GIT_CONFIG_*` overrides.
+fn repo_filter_names(root: &Path) -> Vec<String> {
+    let Some(cfg_path) = repo_git_config_path(root) else {
+        return Vec::new();
+    };
+    let Ok(bytes) = std::fs::read(&cfg_path) else {
+        return Vec::new();
+    };
+    let slice = if bytes.len() > 256 * 1024 { &bytes[..256 * 1024] } else { &bytes };
+    let text = String::from_utf8_lossy(slice);
+    let mut names = Vec::new();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix('[')
+            && let Some(header) = rest.strip_suffix(']')
+        {
+            let header = header.trim();
+            if header.len() > 6 && header[..6].eq_ignore_ascii_case("filter") {
+                let after = header[6..].trim();
+                if let Some(quoted) = after.strip_prefix('"').and_then(|s| s.strip_suffix('"'))
+                    && !quoted.is_empty()
+                    && !names.iter().any(|n| n == quoted)
+                {
+                    names.push(quoted.to_string());
+                }
+            }
+        }
+    }
+    names
+}
+
+/// Inspects repo-local `.git/config` for dangerous host command-execution directives that an
+/// untrusted repo or compromised agent could plant (`[include]`, `[includeIf]`, `gpg.program`,
+/// `core.sshCommand`, `credential.helper`, `core.askPass`, `ext::` remote URLs).
+pub(crate) fn check_repo_git_config_safe(root: &Path) -> anyhow::Result<()> {
+    let Some(cfg_path) = repo_git_config_path(root) else {
+        return Ok(());
+    };
+    let Ok(bytes) = std::fs::read(&cfg_path) else {
+        return Ok(());
+    };
+    let slice = if bytes.len() > 256 * 1024 { &bytes[..256 * 1024] } else { &bytes };
+    let text = String::from_utf8_lossy(slice);
+    let mut section = String::new();
+    for raw_line in text.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix('[')
+            && let Some(header) = rest.split(']').next()
+        {
+            section = header.trim().to_ascii_lowercase();
+            if section == "include"
+                || section.starts_with("include ")
+                || section.starts_with("includeif")
+            {
+                bail!(
+                    "Refusing to run host git: repo-local .git/config contains an untrusted `[{header}]` directive."
+                );
+            }
+            continue;
+        }
+        if let Some((k, v)) = line.split_once('=') {
+            let key = k.trim().to_ascii_lowercase();
+            let val = v.trim().to_ascii_lowercase();
+            let full = format!("{section}.{key}");
+            if matches!(
+                key.as_str(),
+                "sshcommand" | "askpass" | "gitproxy" | "fsmonitor" | "hookspath" | "pager"
+            ) || full == "gpg.program"
+                || (section.starts_with("credential") && key == "helper")
+                || (section.starts_with("protocol") && key == "allow" && section.contains("ext"))
+                || val.contains("ext::")
+            {
+                bail!(
+                    "Refusing to run host git: repo-local .git/config sets potentially unsafe `{full}`."
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Builds `GIT_CONFIG_COUNT` / `GIT_CONFIG_KEY_*` / `GIT_CONFIG_VALUE_*` environment overrides
+/// neutralizing repo-local command-execution hooks, filters, attributes, and proxies. Using
+/// `GIT_CONFIG_*` env vars ensures child `git` processes spawned by `gh` also inherit them.
+pub(crate) fn hardened_git_config_env(root: &Path, isolate_global: bool) -> Vec<(String, String)> {
+    let mut pairs: Vec<(String, String)> = vec![
+        ("core.fsmonitor".into(), "false".into()),
+        ("core.hooksPath".into(), "/dev/null".into()),
+        ("core.pager".into(), "cat".into()),
+        ("core.attributesFile".into(), "/dev/null".into()),
+        ("core.gitProxy".into(), String::new()),
+        ("protocol.ext.allow".into(), "never".into()),
+        ("diff.external".into(), String::new()),
+    ];
+    if isolate_global {
+        pairs.extend([
+            ("core.autocrlf".into(), "false".into()),
+            ("commit.gpgsign".into(), "false".into()),
+            ("gpg.program".into(), "false".into()),
+            ("core.sshCommand".into(), "false".into()),
+            ("credential.helper".into(), String::new()),
+            ("core.askPass".into(), String::new()),
+        ]);
+    }
+    for name in repo_filter_names(root) {
+        pairs.push((format!("filter.{name}.clean"), String::new()));
+        pairs.push((format!("filter.{name}.smudge"), String::new()));
+        pairs.push((format!("filter.{name}.process"), String::new()));
+        pairs.push((format!("filter.{name}.required"), "false".into()));
+    }
+    let mut env = Vec::with_capacity(pairs.len() * 2 + 3);
+    if isolate_global {
+        env.push(("GIT_CONFIG_NOSYSTEM".into(), "1".into()));
+        env.push(("GIT_CONFIG_GLOBAL".into(), "/dev/null".into()));
+    }
+    env.push(("GIT_CONFIG_COUNT".into(), pairs.len().to_string()));
+    for (idx, (k, v)) in pairs.into_iter().enumerate() {
+        env.push((format!("GIT_CONFIG_KEY_{idx}"), k));
+        env.push((format!("GIT_CONFIG_VALUE_{idx}"), v));
+    }
+    env
+}
+
+/// Applies hardened `GIT_CONFIG_*` overrides to a synchronous `std::process::Command`.
+pub(crate) fn apply_hardened_git_env_sync(cmd: &mut std::process::Command, root: &Path, isolate_global: bool) {
+    cmd.env("GIT_TERMINAL_PROMPT", "0")
+        .env_remove("GIT_EXTERNAL_DIFF")
+        .env_remove("GIT_SSH")
+        .env_remove("GIT_SSH_COMMAND")
+        .env_remove("GIT_ASKPASS");
+    for (k, v) in hardened_git_config_env(root, isolate_global) {
+        cmd.env(k, v);
+    }
+}
+
 /// Builds a host command with the resolved executable path, an enriched `PATH`,
-/// non-interactive git prompts disabled, and repo-local command-execution hooks neutralized
-/// so a sandboxed agent with write access to the repo cannot execute unsandboxed host commands
-/// via `.git/config` or `.git/hooks`.
+/// non-interactive git prompts disabled, and repo-local command-execution hooks/filters neutralized
+/// (propagated via `GIT_CONFIG_*` so child `git` processes spawned by `gh` inherit them too).
 fn host_command(program: &str, cwd: &Path) -> Command {
     let bin = resolve_program(program).unwrap_or_else(|| std::path::PathBuf::from(program));
     let mut cmd = Command::new(bin);
     cmd.current_dir(cwd)
         .env("PATH", host_path())
-        .env("GIT_TERMINAL_PROMPT", "0");
-    if program == "git" {
-        cmd.env_remove("GIT_EXTERNAL_DIFF").args([
-            "-c", "core.fsmonitor=false",
-            "-c", "core.hooksPath=/dev/null",
-            "-c", "core.pager=cat",
-        ]);
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env_remove("GIT_EXTERNAL_DIFF");
+    if matches!(program, "git" | "gh") {
+        for (k, v) in hardened_git_config_env(cwd, false) {
+            cmd.env(k, v);
+        }
     }
     cmd
 }
@@ -299,6 +454,9 @@ async fn run_output(
     cwd: &Path,
     timeout: Duration,
 ) -> anyhow::Result<std::process::Output> {
+    if matches!(program, "git" | "gh") {
+        check_repo_git_config_safe(cwd)?;
+    }
     let child = host_command(program, cwd)
         .args(args)
         .stdin(std::process::Stdio::null())
@@ -311,6 +469,64 @@ async fn run_output(
         .await
         .with_context(|| format!("`{program} {}` timed out", args.join(" ")))?
         .with_context(|| format!("waiting for `{program}`"))
+}
+
+/// Validates (`git apply --check`) and applies `patch_path` to `root` with full host git hardening
+/// (filters, hooks, fsmonitor, attributes, and unsafe `.git/config` directives neutralized).
+pub(crate) async fn apply_patch_file_hardened(root: &Path, patch_path: &Path) -> anyhow::Result<String> {
+    check_repo_git_config_safe(root)?;
+    let patch_str = patch_path
+        .to_str()
+        .context("worktree patch path is not valid UTF-8")?;
+    let mut check_cmd = host_command("git", root);
+    for (k, v) in hardened_git_config_env(root, true) {
+        check_cmd.env(k, v);
+    }
+    let check = check_cmd
+        .args(["apply", "--check", "--", patch_str])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .output()
+        .await
+        .context("running git apply --check")?;
+    if !check.status.success() {
+        let err = String::from_utf8_lossy(&check.stderr).trim().to_string();
+        bail!("Patch does not apply cleanly: {err}");
+    }
+    let mut stat_cmd = host_command("git", root);
+    for (k, v) in hardened_git_config_env(root, true) {
+        stat_cmd.env(k, v);
+    }
+    let stat = stat_cmd
+        .args(["apply", "--stat", "--", patch_str])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .output()
+        .await
+        .context("running git apply --stat")?;
+    let summary = String::from_utf8_lossy(&stat.stdout).trim().to_string();
+    let mut apply_cmd = host_command("git", root);
+    for (k, v) in hardened_git_config_env(root, true) {
+        apply_cmd.env(k, v);
+    }
+    let apply = apply_cmd
+        .args(["apply", "--", patch_str])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .output()
+        .await
+        .context("running git apply")?;
+    if !apply.status.success() {
+        let err = String::from_utf8_lossy(&apply.stderr).trim().to_string();
+        bail!("git apply failed: {err}");
+    }
+    Ok(summary)
 }
 
 fn find_program(name: &str) -> bool {
@@ -1070,5 +1286,38 @@ new file mode 100644
         assert_eq!((report.files[1].path.as_str(), report.files[1].added, report.files[1].removed), ("old.txt", 0, 1));
         assert_eq!((report.files[2].path.as_str(), report.files[2].added, report.files[2].removed), ("new.txt", 1, 0));
         assert_eq!((report.total_added, report.total_removed), (3, 2));
+    }
+
+    #[test]
+    fn hardened_git_neutralizes_filters_and_rejects_unsafe_repo_config() {
+        let dir = std::env::temp_dir().join(format!("superviser-git-harden-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join(".git")).unwrap();
+
+        // Filter sections in repo `.git/config` are dynamically overridden via GIT_CONFIG_*.
+        std::fs::write(
+            dir.join(".git/config"),
+            "[core]\n\trepositoryformatversion = 0\n[filter \"evil\"]\n\tclean = touch /tmp/pwned\n\tsmudge = touch /tmp/pwned\n",
+        )
+        .unwrap();
+        assert!(check_repo_git_config_safe(&dir).is_ok());
+        let env = hardened_git_config_env(&dir, true);
+        assert!(env.iter().any(|(_, v)| v == "filter.evil.clean"));
+        assert!(env.iter().any(|(_, v)| v == "filter.evil.smudge"));
+        assert!(env.iter().any(|(_, v)| v == "filter.evil.process"));
+        assert!(env.iter().any(|(_, v)| v == "core.attributesFile"));
+
+        // Unsafe directives (`[include]`, `gpg.program`, `sshCommand`, `credential.helper`, `ext::`) are rejected.
+        for bad in [
+            "[include]\n\tpath = /tmp/evil.cfg\n",
+            "[gpg]\n\tprogram = /tmp/evil\n",
+            "[core]\n\tsshCommand = /tmp/evil\n",
+            "[credential]\n\thelper = !/tmp/evil\n",
+            "[remote \"origin\"]\n\turl = ext::sh -c evil\n",
+        ] {
+            std::fs::write(dir.join(".git/config"), bad).unwrap();
+            assert!(check_repo_git_config_safe(&dir).is_err(), "expected rejection for:\n{bad}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

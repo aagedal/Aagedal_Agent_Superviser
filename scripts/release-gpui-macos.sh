@@ -108,12 +108,16 @@ fi
 
 NOTARY_KEYCHAIN=""
 TEMP_NOTARY_DIR=""
-cleanup_notary() {
+TMP_DIR=""
+cleanup() {
   if [ -n "$TEMP_NOTARY_DIR" ] && [ -d "$TEMP_NOTARY_DIR" ]; then
     rm -rf "$TEMP_NOTARY_DIR"
   fi
+  if [ -n "$TMP_DIR" ] && [ -d "$TMP_DIR" ]; then
+    rm -rf "$TMP_DIR"
+  fi
 }
-trap cleanup_notary EXIT
+trap cleanup EXIT
 
 if [ "$NO_NOTARIZE" -eq 0 ]; then
   if [ -z "$NOTARY_PROFILE" ]; then
@@ -121,7 +125,7 @@ if [ "$NO_NOTARIZE" -eq 0 ]; then
       echo "Notarization credentials missing. Pass --notary-profile <name>, or --apple-id / --team-id / --password-file (or set NOTARY_PROFILE / APPLE_ID / APPLE_TEAM_ID / APPLE_PASSWORD)." >&2
       exit 1
     fi
-    # Store credentials in a short-lived private keychain so `--password` is not exposed in
+    # Store credentials in a short-lived private keychain so `--password` is never exposed in
     # `ps` argv for the duration of the 1-hour `notarytool submit --wait` invocation.
     TEMP_NOTARY_DIR="$(mktemp -d "${TMPDIR:-/tmp}/superviser-notary.XXXXXX")"
     chmod 700 "$TEMP_NOTARY_DIR"
@@ -139,6 +143,11 @@ if [ "$NO_NOTARIZE" -eq 0 ]; then
       NOTARY_PROFILE="$TEMP_NOTARY_PROFILE"
       NOTARY_KEYCHAIN="$TEMP_NOTARY_KEYCHAIN"
       unset APPLE_PASSWORD
+    else
+      unset APPLE_PASSWORD
+      echo "Failed to create temporary notarization keychain; refusing to pass Apple password via command-line arguments." >&2
+      echo "Store credentials in your login Keychain with 'xcrun notarytool store-credentials' and pass --notary-profile <name>." >&2
+      exit 1
     fi
   fi
 fi
@@ -151,7 +160,8 @@ notary_auth_args() {
       printf '%s\0' --keychain-profile "$NOTARY_PROFILE"
     fi
   else
-    printf '%s\0' --apple-id "$APPLE_ID" --password "$APPLE_PASSWORD" --team-id "$APPLE_TEAM_ID"
+    echo "Internal error: NOTARY_PROFILE is unset" >&2
+    exit 1
   fi
 }
 
@@ -227,7 +237,6 @@ codesign --force --options runtime --timestamp --sign "$IDENTITY" "$APP"
 codesign --verify --deep --strict --verbose=2 "$APP"
 
 TMP_DIR="$(mktemp -d)"
-trap 'rm -rf "$TMP_DIR"' EXIT
 
 if [ "$NO_NOTARIZE" -eq 0 ]; then
   APP_ZIP="$TMP_DIR/Agent-Superviser.zip"

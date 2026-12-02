@@ -287,13 +287,14 @@ pub struct LlamaServer {
     pub alias: String,
     pub context: u64,
     api_key: Option<String>,
+    _ephemeral_key_file: Option<crate::secrets::EphemeralKeyFile>,
     client: reqwest::Client,
     log_file: PathBuf,
 }
 
 impl Drop for LlamaServer {
     fn drop(&mut self) {
-        if !self.stopped {
+        if !self.stopped && self.child.id().is_some() {
             kill_process_group_sync(self.pgid);
         }
     }
@@ -598,9 +599,12 @@ pub(crate) fn kill_process_group_sync(pgid: Option<u32>) {
 /// Gracefully terminates a child's entire Unix process group (SIGTERM → brief wait → SIGKILL)
 /// so helper/worker descendants (such as Python MLX multiprocessing workers) never outlive it.
 pub(crate) async fn stop_child_group(child: &mut tokio::process::Child, pgid: Option<u32>) {
+    // Only signal the process group while `child` has not yet been reaped (`child.id().is_some()`),
+    // preventing a PID-reuse kill race against an unrelated process.
     #[cfg(unix)]
-    if let Some(pid) = child.id().or(pgid) {
-        let pg = format!("-{pid}");
+    if let Some(pid) = child.id() {
+        let target_pgid = pgid.unwrap_or(pid);
+        let pg = format!("-{target_pgid}");
         let _ = tokio::process::Command::new("/bin/kill")
             .args(["-TERM", &pg])
             .status()
@@ -620,6 +624,59 @@ pub(crate) async fn stop_child_group(child: &mut tokio::process::Child, pgid: Op
     #[cfg(not(unix))]
     let _ = pgid;
     let _ = child.kill().await;
+}
+
+/// Verifies that `port` is bound in LISTEN state by `expected_pid` (or a member of `expected_pgid`)
+/// before sending an authenticated readiness probe. Prevents a sandboxed local process from
+/// hijacking the port during model loading to capture the upstream bearer key or impersonate
+/// the model server.
+pub(crate) async fn port_owned_by_child(port: u16, expected_pid: Option<u32>, expected_pgid: Option<u32>) -> bool {
+    let Some(pid) = expected_pid else {
+        return false;
+    };
+    #[cfg(target_os = "macos")]
+    {
+        let lsof = Path::new("/usr/sbin/lsof");
+        if !lsof.is_file() {
+            return true;
+        }
+        let Ok(out) = tokio::process::Command::new(lsof)
+            .args(["-nP", &format!("-iTCP:{port}"), "-sTCP:LISTEN", "-F", "p"])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            .await
+        else {
+            return false;
+        };
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        for line in stdout.lines() {
+            if let Some(rest) = line.strip_prefix('p')
+                && let Ok(owner_pid) = rest.trim().parse::<u32>()
+            {
+                if owner_pid == pid {
+                    return true;
+                }
+                if let Some(pgid) = expected_pgid
+                    && let Ok(ps_out) = tokio::process::Command::new("/bin/ps")
+                        .args(["-o", "pgid=", "-p", &owner_pid.to_string()])
+                        .stdin(Stdio::null())
+                        .stderr(Stdio::null())
+                        .output()
+                        .await
+                    && String::from_utf8_lossy(&ps_out.stdout).trim().parse::<u32>().ok() == Some(pgid)
+                {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (port, pid, expected_pgid);
+        true
+    }
 }
 
 /// What a model reads when its reasoning budget runs out, before thinking ends: a nudge to act
@@ -750,9 +807,21 @@ impl LlamaServer {
             alias: config.alias,
             context: config.context,
             api_key,
+            _ephemeral_key_file: None,
             client: reqwest::Client::new(),
             log_file: config.log_file,
         })
+    }
+
+    /// Attaches an ephemeral key file whose lifetime is tied to this server instance.
+    pub fn with_ephemeral_key_file(mut self, key_file: crate::secrets::EphemeralKeyFile) -> Self {
+        self.api_key = Some(key_file.key().to_string());
+        self._ephemeral_key_file = Some(key_file);
+        self
+    }
+
+    pub fn api_key(&self) -> Option<&str> {
+        self.api_key.as_deref()
     }
 
     fn authorized(&self, request: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
@@ -815,9 +884,12 @@ impl LlamaServer {
         let mut last_stage = String::new();
         loop {
             if let Some(status) = self.child.try_wait()? {
+                self.stopped = true;
+                self.pgid = None;
                 bail!("llama-server exited while loading ({status})");
             }
-            if let Ok(response) = self.authorized(self.client.get(&url).timeout(Duration::from_secs(2))).send().await
+            if port_owned_by_child(self.port, self.child.id(), self.pgid).await
+                && let Ok(response) = self.authorized(self.client.get(&url).timeout(Duration::from_secs(2))).send().await
                 && response.status().is_success()
                 && response.json::<serde_json::Value>().await.is_ok_and(|v| v["status"] == "ok")
             {
@@ -847,12 +919,21 @@ impl LlamaServer {
     }
 
     pub fn is_running(&mut self) -> bool {
-        matches!(self.child.try_wait(), Ok(None))
+        match self.child.try_wait() {
+            Ok(None) => true,
+            Ok(Some(_)) => {
+                self.stopped = true;
+                self.pgid = None;
+                false
+            }
+            Err(_) => false,
+        }
     }
 
     pub async fn stop(&mut self) {
         stop_child_group(&mut self.child, self.pgid).await;
         self.stopped = true;
+        self.pgid = None;
     }
 }
 
@@ -904,6 +985,14 @@ impl ModelServer {
         match self {
             Self::Llama(_) => None,
             Self::Mlx(s) => s.upstream_model_override(),
+        }
+    }
+
+    /// Per-launch upstream bearer key for this model server, if any.
+    pub fn api_key(&self) -> Option<&str> {
+        match self {
+            Self::Llama(s) => s.api_key(),
+            Self::Mlx(s) => s.api_key(),
         }
     }
 

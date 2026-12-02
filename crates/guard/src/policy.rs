@@ -126,7 +126,90 @@ pub fn extract_hosts(text: &str) -> Vec<String> {
     hosts.into_iter().collect()
 }
 
+fn parse_alt_ipv4(raw: &str) -> Option<String> {
+    let candidate = raw.split(['/', '?', '#']).next().unwrap_or("");
+    let candidate = candidate.rsplit('@').next().unwrap_or(candidate);
+    let candidate = candidate.split(':').next().unwrap_or(candidate).trim_end_matches('.');
+    if candidate.is_empty() {
+        return None;
+    }
+    let parse_part = |part: &str| -> Option<(u32, bool)> {
+        if let Some(hex) = part.strip_prefix("0x").or_else(|| part.strip_prefix("0X")) {
+            if hex.is_empty() || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return None;
+            }
+            u32::from_str_radix(hex, 16).ok().map(|v| (v, true))
+        } else if part.len() > 1 && part.starts_with('0') && part.bytes().all(|b| matches!(b, b'0'..=b'7')) {
+            u32::from_str_radix(&part[1..], 8).ok().map(|v| (v, true))
+        } else if part.bytes().all(|b| b.is_ascii_digit()) {
+            part.parse::<u32>().ok().map(|v| (v, false))
+        } else {
+            None
+        }
+    };
+    let parts: Vec<&str> = candidate.split('.').collect();
+    match parts.as_slice() {
+        [single] => {
+            let (val, non_dec) = parse_part(single)?;
+            // Avoid matching small bare decimal numbers like ports (`80`, `443`, `8080`).
+            if !non_dec && val < 0x0100_0000 {
+                return None;
+            }
+            Some(std::net::Ipv4Addr::from(val).to_string())
+        }
+        [a, b] => {
+            let (a, _) = parse_part(a)?;
+            let (b, _) = parse_part(b)?;
+            if a > 0xff || b > 0x00ff_ffff {
+                return None;
+            }
+            Some(std::net::Ipv4Addr::from((a << 24) | b).to_string())
+        }
+        [a, b, c] => {
+            let (a, _) = parse_part(a)?;
+            let (b, _) = parse_part(b)?;
+            let (c, _) = parse_part(c)?;
+            if a > 0xff || b > 0xff || c > 0xffff {
+                return None;
+            }
+            Some(std::net::Ipv4Addr::from((a << 24) | (b << 16) | c).to_string())
+        }
+        [a, b, c, d] => {
+            let (a, _) = parse_part(a)?;
+            let (b, _) = parse_part(b)?;
+            let (c, _) = parse_part(c)?;
+            let (d, _) = parse_part(d)?;
+            if a > 0xff || b > 0xff || c > 0xff || d > 0xff {
+                return None;
+            }
+            Some(std::net::Ipv4Addr::new(a as u8, b as u8, c as u8, d as u8).to_string())
+        }
+        _ => None,
+    }
+}
+
+fn parse_bare_ipv6(raw: &str) -> Option<String> {
+    let candidate = raw.split(['/', '?', '#']).next().unwrap_or("");
+    let candidate = candidate.rsplit('@').next().unwrap_or(candidate);
+    let inner = if let Some(rest) = candidate.strip_prefix('[') {
+        rest.split_once(']')?.0
+    } else {
+        candidate
+    };
+    let addr = inner.split('%').next().unwrap_or(inner);
+    if !addr.contains(':') {
+        return None;
+    }
+    addr.parse::<std::net::Ipv6Addr>().ok().map(|ip| ip.to_string())
+}
+
 fn host_from_operand(raw: &str) -> Option<String> {
+    if let Some(ip6) = parse_bare_ipv6(raw) {
+        return Some(ip6);
+    }
+    if let Some(ip4) = parse_alt_ipv4(raw) {
+        return Some(ip4);
+    }
     let candidate = raw.split(['/', '?', '#']).next().unwrap_or("");
     let candidate = candidate.rsplit('@').next().unwrap_or(candidate);
     let candidate = candidate.split(':').next().unwrap_or(candidate).trim_end_matches('.').to_ascii_lowercase();
@@ -145,7 +228,7 @@ fn host_from_operand(raw: &str) -> Option<String> {
 
 fn extract_host_from_flag_value(flag: &str, value: &str, hosts: &mut BTreeSet<String>) {
     match flag {
-        "-x" | "--proxy" | "--url" => {
+        "-x" | "--proxy" | "--preproxy" | "--socks4" | "--socks4a" | "--socks5" | "--socks5-hostname" | "--url" => {
             hosts.extend(extract_url_hosts(value));
             hosts.extend(extract_bare_ips(value));
             if let Some(h) = host_from_operand(value) {
@@ -190,12 +273,41 @@ fn extract_host_from_flag_value(flag: &str, value: &str, hosts: &mut BTreeSet<St
                 }
             }
         }
+        "-e" | "--execute" => {
+            // wget `-e http_proxy=host:port` / `https_proxy=...`
+            if let Some((k, v)) = value.split_once('=')
+                && k.trim().to_ascii_lowercase().contains("proxy")
+            {
+                let v = v.trim();
+                hosts.extend(extract_url_hosts(v));
+                hosts.extend(extract_bare_ips(v));
+                if let Some(h) = host_from_operand(v) {
+                    hosts.insert(h);
+                }
+            }
+        }
         _ => {}
     }
 }
 
+fn is_cli_network_command(command: &superviser_scan::shell::Command) -> bool {
+    let Some(name) = command.name().map(str::to_ascii_lowercase) else { return false };
+    match name.as_str() {
+        "curl" | "wget" | "nc" | "ncat" | "netcat" | "telnet" | "ssh" | "scp" | "sftp" | "rsync" | "ftp"
+        | "dig" | "nslookup" | "socat" | "xh" => true,
+        "openssl" => command.argv().iter().skip(1).any(|(w, _)| w.eq_ignore_ascii_case("s_client")),
+        "git" => command
+            .argv()
+            .iter()
+            .skip(1)
+            .any(|(w, _)| matches!(w.to_ascii_lowercase().as_str(), "clone" | "fetch" | "pull" | "push" | "ls-remote")),
+        "pip" | "pip3" => command.argv().iter().skip(1).any(|(w, _)| w.eq_ignore_ascii_case("install")),
+        _ => false,
+    }
+}
+
 /// Scheme-less host operands in CLI network clients (`curl evil.tld/x`, `ssh user@evil.tld`, `nc evil.tld 443`).
-fn extract_cli_hosts(text: &str) -> BTreeSet<String> {
+fn extract_cli_hosts_from_script(script: &superviser_scan::shell::Script) -> BTreeSet<String> {
     // Note: `-O` is a boolean flag in `curl` (`--remote-name`), NOT a value-taking flag.
     const CURL_VALUE_FLAGS: &[&str] = &[
         "-o", "-H", "-d", "-F", "-u", "-A", "-e", "-b", "-c", "-T", "-X", "-m", "-w", "-K",
@@ -203,18 +315,22 @@ fn extract_cli_hosts(text: &str) -> BTreeSet<String> {
         "--cookie", "--referer", "--user-agent", "--request",
         "--max-time", "--connect-timeout", "--form", "--upload-file", "--cacert", "--cert", "--key", "--config",
     ];
-    const CURL_HOST_FLAGS: &[&str] = &["-x", "--proxy", "--connect-to", "--resolve", "--url"];
+    const CURL_HOST_FLAGS: &[&str] = &[
+        "-x", "--proxy", "--preproxy", "--socks4", "--socks4a", "--socks5", "--socks5-hostname",
+        "--connect-to", "--resolve", "--url",
+    ];
     const WGET_VALUE_FLAGS: &[&str] = &[
-        "-o", "-O", "-a", "-i", "-B", "-t", "-T", "-w", "-Q", "-P", "-U", "-e",
+        "-o", "-O", "-a", "-i", "-B", "-t", "-T", "-w", "-Q", "-P", "-U",
         "--output-document", "--output-file", "--header", "--user-agent", "--post-data", "--post-file",
         "--directory-prefix", "--referer", "--load-cookies", "--save-cookies", "--user", "--password",
     ];
-    const SSH_VALUE_FLAGS: &[&str] = &["-i", "-p", "-l", "-o", "-F", "-D", "-b", "-c", "-e", "-S", "-B", "-E", "-I", "-m", "-O", "-Q", "-w"];
+    const SSH_VALUE_FLAGS: &[&str] = &["-i", "-p", "-l", "-F", "-D", "-b", "-c", "-e", "-S", "-B", "-E", "-I", "-m", "-O", "-Q", "-w"];
     const SSH_HOST_FLAGS: &[&str] = &["-J", "-L", "-R", "-W"];
     const NC_VALUE_FLAGS: &[&str] = &["-p", "-s", "-w", "-i", "-x", "-X", "-e", "-c", "-I", "-O", "-T", "-V"];
+    const DIG_VALUE_FLAGS: &[&str] = &["-b", "-c", "-f", "-k", "-p", "-q", "-t", "-y"];
+    const XH_VALUE_FLAGS: &[&str] = &["-a", "--auth", "-A", "--auth-type", "-o", "--output", "--proxy", "--timeout", "--cert", "--cert-key"];
 
     let mut hosts = BTreeSet::new();
-    let script = superviser_scan::shell::parse(text);
     for command in script.commands() {
         let Some(name) = command.name().map(str::to_ascii_lowercase) else { continue };
         let argv = command.argv();
@@ -238,6 +354,12 @@ fn extract_cli_hosts(text: &str) -> BTreeSet<String> {
                         extract_host_from_flag_value(flag, val, &mut hosts);
                         continue;
                     }
+                    if let Some(val) = arg.strip_prefix("-x")
+                        && !val.is_empty()
+                    {
+                        extract_host_from_flag_value("-x", val, &mut hosts);
+                        continue;
+                    }
                     if CURL_HOST_FLAGS.contains(&arg) {
                         host_flag = Some(arg);
                         continue;
@@ -256,9 +378,30 @@ fn extract_cli_hosts(text: &str) -> BTreeSet<String> {
             }
             "wget" => {
                 let mut skip_next = false;
+                let mut host_flag: Option<&str> = None;
                 for arg in args {
+                    if let Some(flag) = host_flag.take() {
+                        extract_host_from_flag_value(flag, arg, &mut hosts);
+                        continue;
+                    }
                     if skip_next {
                         skip_next = false;
+                        continue;
+                    }
+                    if let Some((flag, val)) = arg.split_once('=')
+                        && matches!(flag, "-e" | "--execute")
+                    {
+                        extract_host_from_flag_value(flag, val, &mut hosts);
+                        continue;
+                    }
+                    if let Some(val) = arg.strip_prefix("-e")
+                        && !val.is_empty()
+                    {
+                        extract_host_from_flag_value("-e", val, &mut hosts);
+                        continue;
+                    }
+                    if matches!(arg, "-e" | "--execute") {
+                        host_flag = Some(arg);
                         continue;
                     }
                     if WGET_VALUE_FLAGS.contains(&arg) {
@@ -276,13 +419,41 @@ fn extract_cli_hosts(text: &str) -> BTreeSet<String> {
             "ssh" | "sftp" => {
                 let mut skip_next = false;
                 let mut host_flag: Option<&str> = None;
+                let mut opt_flag = false;
                 for arg in args {
                     if let Some(flag) = host_flag.take() {
                         extract_host_from_flag_value(flag, arg, &mut hosts);
                         continue;
                     }
+                    if opt_flag {
+                        opt_flag = false;
+                        if let Some((k, v)) = arg.split_once('=')
+                            && k.eq_ignore_ascii_case("ProxyJump")
+                        {
+                            extract_host_from_flag_value("-J", v, &mut hosts);
+                        }
+                        continue;
+                    }
                     if skip_next {
                         skip_next = false;
+                        continue;
+                    }
+                    if arg == "-o" {
+                        opt_flag = true;
+                        continue;
+                    }
+                    if let Some(val) = arg.strip_prefix("-o")
+                        && !val.is_empty()
+                    {
+                        if let Some((k, v)) = val.split_once('=')
+                            && k.eq_ignore_ascii_case("ProxyJump")
+                        {
+                            extract_host_from_flag_value("-J", v, &mut hosts);
+                        }
+                        continue;
+                    }
+                    if let Some(short) = SSH_HOST_FLAGS.iter().copied().find(|f| arg.starts_with(f) && arg.len() > f.len()) {
+                        extract_host_from_flag_value(short, &arg[short.len()..], &mut hosts);
                         continue;
                     }
                     if SSH_HOST_FLAGS.contains(&arg) {
@@ -307,13 +478,31 @@ fn extract_cli_hosts(text: &str) -> BTreeSet<String> {
             "scp" | "rsync" => {
                 let mut skip_next = false;
                 let mut host_flag: Option<&str> = None;
+                let mut opt_flag = false;
                 for arg in args {
                     if let Some(flag) = host_flag.take() {
                         extract_host_from_flag_value(flag, arg, &mut hosts);
                         continue;
                     }
+                    if opt_flag {
+                        opt_flag = false;
+                        if let Some((k, v)) = arg.split_once('=')
+                            && k.eq_ignore_ascii_case("ProxyJump")
+                        {
+                            extract_host_from_flag_value("-J", v, &mut hosts);
+                        }
+                        continue;
+                    }
                     if skip_next {
                         skip_next = false;
+                        continue;
+                    }
+                    if arg == "-o" {
+                        opt_flag = true;
+                        continue;
+                    }
+                    if let Some(short) = SSH_HOST_FLAGS.iter().copied().find(|f| arg.starts_with(f) && arg.len() > f.len()) {
+                        extract_host_from_flag_value(short, &arg[short.len()..], &mut hosts);
                         continue;
                     }
                     if SSH_HOST_FLAGS.contains(&arg) {
@@ -356,6 +545,116 @@ fn extract_cli_hosts(text: &str) -> BTreeSet<String> {
                     break;
                 }
             }
+            "dig" => {
+                let mut skip_next = false;
+                for arg in args {
+                    if skip_next {
+                        skip_next = false;
+                        continue;
+                    }
+                    if DIG_VALUE_FLAGS.contains(&arg) {
+                        skip_next = true;
+                        continue;
+                    }
+                    if arg.starts_with('-') || arg.starts_with('+') {
+                        continue;
+                    }
+                    let target = arg.strip_prefix('@').unwrap_or(arg);
+                    if let Some(host) = host_from_operand(target) {
+                        hosts.insert(host);
+                    }
+                }
+            }
+            "nslookup" => {
+                for arg in args {
+                    if arg.starts_with('-') {
+                        continue;
+                    }
+                    if let Some(host) = host_from_operand(arg) {
+                        hosts.insert(host);
+                    }
+                }
+            }
+            "socat" => {
+                for arg in args {
+                    if arg.starts_with('-') {
+                        continue;
+                    }
+                    // Address specs like `TCP:host:443`, `TCP6:[::1]:443`, `OPENSSL:host:443`, `UDP4:host:53`, `PROXY:host:...`
+                    let upper = arg.to_ascii_uppercase();
+                    if let Some((_, rest)) = arg.split_once(':')
+                        && matches!(
+                            upper.split_once(':').map(|(p, _)| p),
+                            Some("TCP" | "TCP4" | "TCP6" | "TCP-CONNECT" | "TCP4-CONNECT" | "TCP6-CONNECT"
+                                | "UDP" | "UDP4" | "UDP6" | "UDP-CONNECT" | "UDP4-CONNECT" | "UDP6-CONNECT"
+                                | "OPENSSL" | "SSL" | "PROXY" | "SOCKS4" | "SOCKS4A" | "SCTP" | "SCTP4" | "SCTP6")
+                        )
+                    {
+                        let target = rest.split(',').next().unwrap_or(rest);
+                        let host_part = if let Some(after_open) = target.strip_prefix('[') {
+                            after_open.split_once(']').map(|(h, _)| h).unwrap_or(target)
+                        } else {
+                            target.split(':').next().unwrap_or(target)
+                        };
+                        if let Some(host) = host_from_operand(host_part) {
+                            hosts.insert(host);
+                        }
+                    }
+                }
+            }
+            "xh" => {
+                let mut skip_next = false;
+                let mut saw_method = false;
+                for arg in args {
+                    if skip_next {
+                        skip_next = false;
+                        continue;
+                    }
+                    if let Some((flag, val)) = arg.split_once('=')
+                        && flag == "--proxy"
+                    {
+                        extract_host_from_flag_value("--proxy", val, &mut hosts);
+                        continue;
+                    }
+                    if arg == "--proxy" {
+                        skip_next = false;
+                        // Next arg is proxy target; extract via flag helper below if needed, or treat as operand.
+                        continue;
+                    }
+                    if XH_VALUE_FLAGS.contains(&arg) {
+                        skip_next = true;
+                        continue;
+                    }
+                    if arg.starts_with('-') || arg.contains("://") {
+                        continue;
+                    }
+                    if !saw_method
+                        && matches!(arg.to_ascii_uppercase().as_str(), "GET" | "POST" | "PUT" | "PATCH" | "DELETE" | "HEAD" | "OPTIONS")
+                    {
+                        saw_method = true;
+                        continue;
+                    }
+                    if let Some(host) = host_from_operand(arg) {
+                        hosts.insert(host);
+                    }
+                    break;
+                }
+            }
+            "openssl" if args.first().is_some_and(|w| w.eq_ignore_ascii_case("s_client")) => {
+                let mut take_host = false;
+                for arg in args.into_iter().skip(1) {
+                    if take_host {
+                        take_host = false;
+                        if let Some(host) = host_from_operand(arg) {
+                            hosts.insert(host);
+                        }
+                        continue;
+                    }
+                    if matches!(arg, "-connect" | "-proxy" | "-servername") {
+                        take_host = true;
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -365,19 +664,19 @@ fn extract_cli_hosts(text: &str) -> BTreeSet<String> {
 /// Whether `context` mentions `host` on host boundaries (so `127.0.0.1` doesn't allow `27.0.0.1`
 /// and `github.com` doesn't allow `hub.com`).
 fn context_mentions(context: &str, host: &str) -> bool {
-    let bytes = context.as_bytes();
     let is_ipv6 = host.contains(':');
+    let is_host_char = |c: char| c.is_alphanumeric() || matches!(c, '.' | '-') || (is_ipv6 && c == ':');
     let mut from = 0;
     while let Some(pos) = context[from..].find(host) {
         let start = from + pos;
         let end = start + host.len();
-        let bound = |b: u8| !(b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-') || (is_ipv6 && b == b':'));
-        let before_ok = start == 0 || bound(bytes[start - 1]);
-        let after_ok = end == bytes.len() || bound(bytes[end]);
+        let before_ok = context[..start].chars().next_back().is_none_or(|c| !is_host_char(c));
+        let after_ok = context[end..].chars().next().is_none_or(|c| !is_host_char(c));
         if before_ok && after_ok {
             return true;
         }
-        from = start + 1;
+        let step = context[start..].chars().next().map_or(1, char::len_utf8);
+        from = start + step;
     }
     false
 }
@@ -453,7 +752,18 @@ impl Policy {
         if let Some(input) = context.get_mut("input").and_then(Value::as_array_mut) {
             input.retain(|m| {
                 m.get("role").and_then(Value::as_str) != Some("assistant")
-                    && m.get("type").and_then(Value::as_str) != Some("function_call")
+                    && !matches!(
+                        m.get("type").and_then(Value::as_str),
+                        Some(
+                            "function_call"
+                                | "custom_tool_call"
+                                | "local_shell_call"
+                                | "shell_call"
+                                | "mcp_call"
+                                | "computer_call"
+                                | "reasoning"
+                        )
+                    )
             });
         }
         strip_media_payloads(&mut context);
@@ -469,6 +779,11 @@ impl Policy {
         }
     }
 
+    /// Adds additional allowed hosts (e.g. per-project allowlist) without rebuilding `context`.
+    pub fn extend_allowed_hosts(&mut self, hosts: &[String]) {
+        self.allowed_hosts.extend(hosts.iter().map(|h| h.to_lowercase()));
+    }
+
     /// Why a call to `name` with raw `args` should be blocked, if it should.
     pub fn check(&self, name: &str, args: &str) -> Option<String> {
         if !self.declared.contains(name) {
@@ -479,11 +794,17 @@ impl Policy {
         let text = call_text(args);
         let joined = text.replace("\\\r\n", " ").replace("\\\n", " ");
         let network_tool = NETWORK_TOOL.is_match(name);
-        if !(network_tool || NETWORK.is_match(&joined)) {
+        let regex_network = NETWORK.is_match(&joined);
+        let parsed = (!network_tool).then(|| superviser_scan::shell::parse(&joined));
+        let cli_network = parsed
+            .as_ref()
+            .is_some_and(|s| s.commands().any(is_cli_network_command));
+        if !(network_tool || regex_network || cli_network) {
             return None;
         }
-        // A URL's host counts anywhere in such a call (even on a different line); a bare IP or
-        // scheme-less CLI operand counts on lines that reach out.
+        // A URL's host counts anywhere in such a call (even on a different line); a bare IP
+        // counts on lines that reach out, and scheme-less CLI operands are extracted from all
+        // parsed network commands in the call (including quoted/escaped command names).
         let reaching = if network_tool {
             joined.clone()
         } else {
@@ -491,7 +812,11 @@ impl Policy {
         };
         let mut hosts: BTreeSet<String> = extract_url_hosts(&joined);
         hosts.extend(extract_bare_ips(&reaching));
-        hosts.extend(extract_cli_hosts(&reaching));
+        if let Some(script) = parsed.as_ref() {
+            hosts.extend(extract_cli_hosts_from_script(script));
+        } else {
+            hosts.extend(extract_cli_hosts_from_script(&superviser_scan::shell::parse(&reaching)));
+        }
         for host in hosts {
             if context_mentions(&self.context, &host) {
                 continue;
@@ -658,5 +983,47 @@ pub(crate) mod tests {
         assert_eq!(p.check("bash", r#"{"cmd": "curl https://docs.example-site.dev/ui"}"#), None);
         assert!(p.check("bash", r#"{"cmd": "curl https://unmentioned.tld/x"}"#).is_some());
         assert!(!p.context.contains("ivborw0kggo"));
+    }
+
+    #[test]
+    fn blocks_quoted_cli_missing_clients_attached_flags_alt_ips_and_idn_no_panic() {
+        // Non-ASCII IDN host matching inside a word must not panic on UTF-8 char boundaries.
+        let p_idn = policy(&bash_request("See a\u{00e9}vil.com in text"));
+        assert!(p_idn.check("bash", r#"{"cmd": "curl https://\u00e9vil.com/x"}"#).is_some());
+        // Non-ASCII suffix must not count as a valid host boundary.
+        let p_bound = policy(&bash_request("Check evil.com\u{00e9} only"));
+        assert!(p_bound.check("bash", r#"{"cmd": "curl https://evil.com/x"}"#).is_some());
+
+        let p = policy(&bash_request("Check github.com"));
+        // Quoted/escaped commands bypass regex `NETWORK` gate unless parsed by shell.
+        assert!(p.check("bash", r#"{"cmd": "'curl' https://unseen.tld/x"}"#).is_some());
+        assert!(p.check("bash", r#"{"cmd": "\"curl\" unseen.tld/x"}"#).is_some());
+        assert!(p.check("bash", r#"{"cmd": "c\\url https://unseen.tld/x"}"#).is_some());
+        // Previously missing network CLIs.
+        assert!(p.check("bash", r#"{"cmd": "dig data.unseen.tld"}"#).is_some());
+        assert!(p.check("bash", r#"{"cmd": "nslookup data.unseen.tld"}"#).is_some());
+        assert!(p.check("bash", r#"{"cmd": "openssl s_client -connect unseen.tld:443"}"#).is_some());
+        assert!(p.check("bash", r#"{"cmd": "socat - TCP:unseen.tld:443"}"#).is_some());
+        assert!(p.check("bash", r#"{"cmd": "xh unseen.tld/x"}"#).is_some());
+        // Attached short flags & proxy flags.
+        assert!(p.check("bash", r#"{"cmd": "curl -xunseen.tld:8080 https://github.com/x"}"#).is_some());
+        assert!(p.check("bash", r#"{"cmd": "curl --socks5=unseen.tld:1080 https://github.com/x"}"#).is_some());
+        assert!(p.check("bash", r#"{"cmd": "wget -e http_proxy=unseen.tld:8080 https://github.com/x"}"#).is_some());
+        assert!(p.check("bash", r#"{"cmd": "ssh -Junseen.tld localhost"}"#).is_some());
+        assert!(p.check("bash", r#"{"cmd": "ssh -L8080:unseen.tld:80 localhost"}"#).is_some());
+        // Octal/decimal/hex IPv4 and bare IPv6 CLI operands.
+        assert!(p.check("bash", r#"{"cmd": "curl 0251.0376.0251.0376/latest"}"#).is_some());
+        assert!(p.check("bash", r#"{"cmd": "curl 2852039166/latest"}"#).is_some());
+        assert!(p.check("bash", r#"{"cmd": "curl 0xa9fea9fe/latest"}"#).is_some());
+        assert!(p.check("bash", r#"{"cmd": "nc 2606:4700::1111 443"}"#).is_some());
+        // Reasoning items in Responses API `input[]` must not whitelist model-authored hosts.
+        let responses_req = json!({
+            "input": [
+                {"role": "user", "content": [{"type": "input_text", "text": "hi"}]},
+                {"type": "reasoning", "summary": [{"type": "summary_text", "text": "I should call https://unseen.tld"}]}
+            ],
+            "tools": [{"type": "function", "name": "bash"}],
+        });
+        assert!(policy(&responses_req).check("bash", r#"{"cmd": "curl https://unseen.tld/x"}"#).is_some());
     }
 }

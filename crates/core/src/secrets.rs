@@ -4,7 +4,7 @@
 //! files: OpenCode reads the harness key with `{file:…}`, and llama-server reads its key with
 //! `--api-key-file`, so neither ever shows up in a process list.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::paths::{Paths, write_private};
 
@@ -87,6 +87,55 @@ pub fn regenerate_local_api_key(paths: &Paths) -> anyhow::Result<String> {
 
 pub fn upstream_api_key(paths: &Paths) -> anyhow::Result<String> {
     key_file(&paths.upstream_api_key(), "sk-upstream-")
+}
+
+/// An owner-only (`0o600`) per-launch upstream API key file removed automatically on drop.
+/// Named `upstream-api-key.<pid>.<nonce>` inside `keys/` so Seatbelt hides it and
+/// `runtime::stop_leftovers` still recognizes leftover inference processes after a crash.
+pub struct EphemeralKeyFile {
+    path: PathBuf,
+    key: String,
+}
+
+impl EphemeralKeyFile {
+    pub fn create(paths: &Paths) -> anyhow::Result<Self> {
+        let base = paths.upstream_api_key();
+        let dir = base.parent().ok_or_else(|| anyhow::anyhow!("invalid upstream key path"))?;
+        crate::paths::private_dir(dir)?;
+        let mut nonce = [0u8; 8];
+        getrandom::fill(&mut nonce).expect("system randomness");
+        let path = dir.join(format!("upstream-api-key.{}.{}", std::process::id(), hex::encode(nonce)));
+        let key = generate_key("sk-upstream-");
+        write_private(&path, key.as_bytes())?;
+        Ok(Self { path, key })
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn key(&self) -> &str {
+        &self.key
+    }
+}
+
+impl Drop for EphemeralKeyFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// Removes stale per-launch `upstream-api-key.<pid>.<nonce>` files left behind by crashed runs.
+pub fn cleanup_stale_ephemeral_keys(paths: &Paths) {
+    let Some(dir) = paths.upstream_api_key().parent().map(Path::to_path_buf) else { return };
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let name = entry.file_name();
+        if let Some(s) = name.to_str()
+            && s.starts_with("upstream-api-key.")
+        {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
 }
 
 fn hf_entry() -> keyring::Result<keyring::Entry> {

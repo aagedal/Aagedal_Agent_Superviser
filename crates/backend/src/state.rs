@@ -447,6 +447,7 @@ impl App {
         if startup_cleanup {
             // Model servers a killed or crashed earlier run left behind.
             runtime::stop_leftovers(&paths.run(), &paths.upstream_api_key().display().to_string());
+            secrets::cleanup_stale_ephemeral_keys(&paths);
             // And the chat's Linux VMs; `container` can be slow to answer, so not in the way.
             std::thread::spawn(superviser_core::sandbox::container::stop_chat_leftovers);
             // Sweep abandoned `.part` download files older than a week in the background.
@@ -851,7 +852,8 @@ impl App {
         };
         let has_consumer =
             self.latest_model().is_some() || self.engines.any_subscription_running();
-        let wanted = if (global_on || any_project_on) && has_consumer {
+        let judge_desired = (global_on || any_project_on) && has_consumer;
+        let wanted = if judge_desired {
             self.judge_installed()
         } else {
             None
@@ -861,12 +863,24 @@ impl App {
                 self.remember_pid("judge", None);
                 old.stop().await;
             }
-            self.set_guard_judge(None, global_on);
+            // Fail closed when the safety judge is enabled with `judge_fail_closed` even if
+            // the judge model is not yet downloaded/installed.
+            let fallback = if judge_desired && fail_closed {
+                self.unavailable_judge("safety judge model is not installed")
+            } else {
+                None
+            };
+            self.set_guard_judge(fallback, global_on);
             *self.judge_status.lock().unwrap() = JudgeStatus::Idle;
             self.bus.emit(AppEvent::Judge);
             return;
         };
         if server.as_mut().is_none_or(|s| !s.is_running()) {
+            // While the judge is starting, install `unavailable_judge` immediately when fail-closed
+            // is active so WARN tool calls cannot slip past during startup.
+            if fail_closed {
+                self.set_guard_judge(self.unavailable_judge("safety judge is starting"), global_on);
+            }
             *self.judge_status.lock().unwrap() = JudgeStatus::Loading;
             self.bus.emit(AppEvent::Judge);
             match self.start_judge(&model).await {
@@ -885,8 +899,12 @@ impl App {
             }
         }
         let options = JudgeOptions { fail_closed, ..JudgeOptions::default() };
-        let base = server.as_ref().unwrap().base_url();
-        let key = secrets::upstream_api_key(&self.paths).ok();
+        let srv = server.as_ref().unwrap();
+        let base = srv.base_url();
+        let key = srv
+            .api_key()
+            .map(str::to_string)
+            .or_else(|| secrets::upstream_api_key(&self.paths).ok());
         self.set_guard_judge(Some(Judge::new(reqwest::Client::new(), &base, key, options)), global_on);
         *self.judge_status.lock().unwrap() = JudgeStatus::Running;
         self.bus.emit(AppEvent::Judge);
@@ -895,6 +913,7 @@ impl App {
     async fn start_judge(&self, model: &InstalledModel) -> anyhow::Result<LlamaServer> {
         let binary = runtime::find_llama_server_in(&self.paths).context("llama-server was not found")?;
         let log_file = self.paths.logs().join("judge-server.log");
+        let ephemeral_key = secrets::EphemeralKeyFile::create(&self.paths)?;
         let config = ServerConfig {
             binary,
             model_path: model.entry_path().context("judge model has no entry file")?,
@@ -902,7 +921,7 @@ impl App {
             alias: model.alias.clone(),
             context: catalog::JUDGE_CONTEXT,
             port: runtime::free_port()?,
-            api_key_file: self.paths.upstream_api_key(),
+            api_key_file: ephemeral_key.path().to_path_buf(),
             log_file: log_file.clone(),
             prompt_cache: 0,
             decision: true,
@@ -913,7 +932,9 @@ impl App {
             kv: KvType::F16,
             slot_dir: None,
         };
-        let mut server = LlamaServer::start(config).await?;
+        let mut server = LlamaServer::start(config)
+            .await?
+            .with_ephemeral_key_file(ephemeral_key);
         self.remember_pid("judge", server.pid());
         if let Err(e) = server.wait_ready(LOAD_TIMEOUT).await {
             self.remember_pid("judge", None);
@@ -974,10 +995,21 @@ impl App {
             blocked_programs: project.blocked_programs.clone(),
             judge: project.judge.as_override(),
         });
-        let global_judge_on = self.settings.lock().unwrap().judge;
+        let (global_judge_on, fail_closed) = {
+            let s = self.settings.lock().unwrap();
+            (s.judge, s.judge_fail_closed)
+        };
         let judge_enabled = project.judge.as_override().unwrap_or(global_judge_on);
         let judge = if judge_enabled {
-            self.active_judge.lock().unwrap().clone()
+            self.active_judge
+                .lock()
+                .unwrap()
+                .clone()
+                .or_else(|| {
+                    fail_closed.then(|| {
+                        self.unavailable_judge("safety judge is starting or unavailable")
+                    })?
+                })
         } else {
             None
         };
@@ -2275,7 +2307,12 @@ impl App {
                     if !still_active() {
                         bail!("{} was unloaded while it loaded", model.model.name);
                     }
-                    let mut server = MlxServer::start(config.clone()).await?;
+                    let ephemeral_key = secrets::EphemeralKeyFile::create(&self.paths)?;
+                    let mut attempt_cfg = config.clone();
+                    attempt_cfg.api_key_file = ephemeral_key.path().to_path_buf();
+                    let mut server = MlxServer::start(attempt_cfg)
+                        .await?
+                        .with_ephemeral_key_file(ephemeral_key);
                     if let Some(pid) = server.pid() {
                         self.loading_pids.lock().unwrap().insert(load_id, pid);
                         self.remember_pid_port(&file_key, pid, Some(config.port));
@@ -2382,7 +2419,12 @@ impl App {
                     if !still_active() {
                         bail!("{} was unloaded while it loaded", model.model.name);
                     }
-                    let mut server = LlamaServer::start(config.clone()).await?;
+                    let ephemeral_key = secrets::EphemeralKeyFile::create(&self.paths)?;
+                    let mut attempt_cfg = config.clone();
+                    attempt_cfg.api_key_file = ephemeral_key.path().to_path_buf();
+                    let mut server = LlamaServer::start(attempt_cfg)
+                        .await?
+                        .with_ephemeral_key_file(ephemeral_key);
                     if let Some(pid) = server.pid() {
                         self.loading_pids.lock().unwrap().insert(load_id, pid);
                         self.remember_pid_port(&file_key, pid, Some(config.port));
@@ -2626,26 +2668,31 @@ impl App {
 
     /// Unloads `id` (or, with `None`, every model), freeing its memory.
     pub async fn unload_model(&self, id: Option<&str>) {
-        let stopping: Vec<(String, Running)> = {
+        // Hold `self.running` across removing from `self.models` (matching `load_model`'s
+        // `running -> models` lock order) so a concurrent `load_model` finishing `restore()`
+        // can never insert an orphaned server after `unload_model` drains `running`.
+        let (stopping, cancel_load_ids): (Vec<(String, Running)>, Vec<u64>) = {
             let mut running = self.running.lock().await;
             let ids: Vec<String> = running
                 .keys()
                 .filter(|k| id.is_none_or(|id| id == k.as_str()))
                 .cloned()
                 .collect();
-            ids.into_iter().filter_map(|k| running.remove(&k).map(|r| (k, r))).collect()
-        };
-        // Remove from `self.models` BEFORE killing mid-load PIDs so `load_model`'s retry loops
-        // immediately observe `!still_active()` instead of retrying with fallback configs.
-        let cancel_load_ids: Vec<u64> = {
-            let mut models = self.models.lock().unwrap();
-            let ids = models
-                .iter()
-                .filter(|m| id.is_none_or(|id| id == m.id))
-                .map(|m| m.load_id)
+            let stopping = ids
+                .into_iter()
+                .filter_map(|k| running.remove(&k).map(|r| (k, r)))
                 .collect();
-            models.retain(|m| id.is_some_and(|id| id != m.id));
-            ids
+            let cancel_load_ids = {
+                let mut models = self.models.lock().unwrap();
+                let load_ids = models
+                    .iter()
+                    .filter(|m| id.is_none_or(|id| id == m.id))
+                    .map(|m| m.load_id)
+                    .collect();
+                models.retain(|m| id.is_some_and(|id| id != m.id));
+                load_ids
+            };
+            (stopping, cancel_load_ids)
         };
         for load_id in cancel_load_ids {
             if let Some(pid) = self.loading_pids.lock().unwrap().remove(&load_id) {
@@ -2752,7 +2799,8 @@ impl App {
                     UpstreamTarget::with_model_override(
                         r.server.base_url(),
                         r.server.upstream_model_override().map(str::to_string),
-                    ),
+                    )
+                    .with_api_key(r.server.api_key().map(str::to_string)),
                 )
             })
             .collect();
@@ -2791,6 +2839,7 @@ impl App {
                 r.server.base_url(),
                 r.server.upstream_model_override().map(str::to_string),
             )
+            .with_api_key(r.server.api_key().map(str::to_string))
         })
     }
 
@@ -3361,6 +3410,7 @@ impl App {
         self.knowledge.stop_server().await;
         // Catch any server whose lock timed out (e.g. mid-`start_judge`).
         runtime::stop_leftovers(&self.paths.run(), &self.paths.upstream_api_key().display().to_string());
+        secrets::cleanup_stale_ephemeral_keys(&self.paths);
         if let Some(guard) = self.guard.lock().unwrap().as_mut() {
             guard.stop();
         }

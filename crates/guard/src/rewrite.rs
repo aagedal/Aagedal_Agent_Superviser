@@ -118,14 +118,12 @@ pub async fn guard_response(response: &mut Value, guard: &mut Guard) -> bool {
         }
     }
 
-    // OpenAI Responses API: output[] function_call items
+    // OpenAI Responses API: output[] executable tool items
     if let Some(output) = response.get_mut("output").and_then(Value::as_array_mut) {
         for item in output.iter_mut() {
-            if item.get("type").and_then(Value::as_str) != Some("function_call") {
+            let Some((name, args)) = response_item_tool_call(item) else {
                 continue;
-            }
-            let name = item.get("name").and_then(Value::as_str).unwrap_or("").to_string();
-            let args = args_string(item.get("arguments"));
+            };
             if !guard.allow(&name, &args).await && block {
                 let notice = guard.flagged.last().unwrap().notice();
                 *item = json!({
@@ -172,7 +170,40 @@ struct HeldBlock {
     raw_bytes: usize,
 }
 
-/// An OpenAI Responses API `function_call` item held until its arguments are complete.
+/// OpenAI Responses API output item types that execute tools or commands.
+const RESPONSES_EXEC_TYPES: &[&str] = &[
+    "function_call",
+    "custom_tool_call",
+    "local_shell_call",
+    "shell_call",
+    "mcp_call",
+    "computer_call",
+];
+
+fn response_item_tool_call(item: &Value) -> Option<(String, String)> {
+    let kind = item.get("type").and_then(Value::as_str)?;
+    if !RESPONSES_EXEC_TYPES.contains(&kind) {
+        return None;
+    }
+    let name = item
+        .get("name")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(kind)
+        .to_string();
+    let args = if let Some(a) = item.get("arguments") {
+        args_string(Some(a))
+    } else if let Some(i) = item.get("input") {
+        args_string(Some(i))
+    } else if let Some(act) = item.get("action") {
+        args_string(Some(act))
+    } else {
+        compact_json(item)
+    };
+    Some((name, args))
+}
+
+/// An OpenAI Responses API tool-call item held until its arguments are complete.
 struct HeldResponseCall {
     output_index: Value,
     item_id: Option<String>,
@@ -182,13 +213,22 @@ struct HeldResponseCall {
     raw_bytes: usize,
 }
 
-/// Verdict recorded for a Responses API `function_call` item once reviewed, so
-/// `response.completed` reconciles by `(output_index, item_id)` without double-reviewing
-/// allowed calls or mis-matching same-name calls.
+/// Verdict recorded for a Responses API tool-call item once reviewed, so
+/// `response.completed`/`response.done`/`response.incomplete` reconciles by
+/// `(output_index, item_id, name, args)` without double-reviewing allowed calls
+/// or accepting modified arguments/mismatched items.
 #[derive(Clone)]
 enum ResponseCallDecision {
     Allowed,
     Blocked(String),
+}
+
+struct ReviewedResponseCall {
+    output_index: Value,
+    item_id: Option<String>,
+    name: String,
+    args: String,
+    decision: ResponseCallDecision,
 }
 
 /// Cap on buffered bytes per SSE frame or held streaming tool call (16 MiB) to prevent OOM.
@@ -215,7 +255,7 @@ pub struct StreamGuard {
     pub guard: Guard,
     held: Vec<HeldBlock>,
     held_responses: Vec<HeldResponseCall>,
-    reviewed_responses: Vec<(Value, Option<String>, ResponseCallDecision)>,
+    reviewed_responses: Vec<ReviewedResponseCall>,
     pending: Vec<((i64, i64), PendingCall)>,
     /// Last OpenAI chunk seen, the template for released tool calls.
     template: Value,
@@ -287,19 +327,23 @@ impl StreamGuard {
             self.held.push(HeldBlock { index, name, input, raw: vec![raw.to_vec()], raw_bytes: raw.len() });
             return Some(out);
         }
-        if kind == "content_block_delta"
-            && let Some(held) = self.held.iter_mut().find(|h| h.index == index)
-        {
-            if let Some(partial) = event.get("delta").and_then(|d| d.get("partial_json")).and_then(Value::as_str)
-                && held.input.len().saturating_add(partial.len()) <= MAX_STREAM_BUFFER_BYTES
-            {
-                held.input.push_str(partial);
+        if kind == "content_block_delta" {
+            if let Some(held) = self.held.iter_mut().find(|h| h.index == index) {
+                if let Some(partial) = event.get("delta").and_then(|d| d.get("partial_json")).and_then(Value::as_str)
+                    && held.input.len().saturating_add(partial.len()) <= MAX_STREAM_BUFFER_BYTES
+                {
+                    held.input.push_str(partial);
+                }
+                if held.raw_bytes.saturating_add(raw.len()) <= MAX_STREAM_BUFFER_BYTES {
+                    held.raw_bytes += raw.len();
+                    held.raw.push(raw.to_vec());
+                }
+                return Some(Vec::new());
             }
-            if held.raw_bytes.saturating_add(raw.len()) <= MAX_STREAM_BUFFER_BYTES {
-                held.raw_bytes += raw.len();
-                held.raw.push(raw.to_vec());
+            if event.get("delta").and_then(|d| d.get("type")).and_then(Value::as_str) == Some("input_json_delta") {
+                // Never forward unheld tool_use input_json_delta frames unchecked.
+                return Some(Vec::new());
             }
-            return Some(Vec::new());
         }
         if kind == "content_block_stop"
             && let Some(pos) = self.held.iter().position(|h| h.index == index)
@@ -343,13 +387,14 @@ impl StreamGuard {
         let item_id = event.get("item_id").and_then(Value::as_str).map(str::to_string);
         match kind.as_str() {
             "response.output_item.added" => {
-                let item = event.get("item").and_then(Value::as_object)?;
-                if item.get("type").and_then(Value::as_str) != Some("function_call") {
-                    return None;
-                }
-                let name = item.get("name").and_then(Value::as_str).unwrap_or("").to_string();
-                let args = args_string(item.get("arguments"));
+                let item = event.get("item")?;
+                let (name, args) = response_item_tool_call(item)?;
                 let id = item.get("id").and_then(Value::as_str).map(str::to_string);
+                let mut out = Vec::new();
+                if let Some(pos) = self.find_held_response_pos(&output_index, id.as_deref()) {
+                    let prev = self.held_responses.remove(pos);
+                    out.extend(self.release_response_call(prev).await);
+                }
                 self.held_responses.push(HeldResponseCall {
                     output_index,
                     item_id: id,
@@ -358,11 +403,13 @@ impl StreamGuard {
                     raw: vec![raw.to_vec()],
                     raw_bytes: raw.len(),
                 });
-                Some(Vec::new())
+                Some(out)
             }
-            "response.function_call_arguments.delta" => {
+            "response.function_call_arguments.delta"
+            | "response.custom_tool_call_input.delta"
+            | "response.mcp_call_arguments.delta" => {
                 let Some(held) = self.find_held_response_mut(&output_index, item_id.as_deref()) else {
-                    // Never forward unheld function_call argument deltas unchecked.
+                    // Never forward unheld tool-call argument deltas unchecked.
                     return Some(Vec::new());
                 };
                 if let Some(delta) = event.get("delta").and_then(Value::as_str)
@@ -376,12 +423,18 @@ impl StreamGuard {
                 }
                 Some(Vec::new())
             }
-            "response.function_call_arguments.done" => {
+            "response.function_call_arguments.done"
+            | "response.custom_tool_call_input.done"
+            | "response.mcp_call_arguments.done" => {
                 let Some(held) = self.find_held_response_mut(&output_index, item_id.as_deref()) else {
-                    // Never forward unheld function_call argument completion unchecked.
+                    // Never forward unheld tool-call argument completion unchecked.
                     return Some(Vec::new());
                 };
-                if let Some(full) = event.get("arguments").and_then(Value::as_str)
+                let full = event
+                    .get("arguments")
+                    .or_else(|| event.get("input"))
+                    .and_then(Value::as_str);
+                if let Some(full) = full
                     && full.len() <= MAX_STREAM_BUFFER_BYTES
                 {
                     held.args = full.to_string();
@@ -395,10 +448,10 @@ impl StreamGuard {
             "response.output_item.done" => {
                 let item = event.get("item");
                 let id = item.and_then(|i| i.get("id")).and_then(Value::as_str);
-                let is_fn_call = item.and_then(|i| i.get("type")).and_then(Value::as_str) == Some("function_call");
+                let parsed_call = item.and_then(response_item_tool_call);
                 let mut held = match self.find_held_response_pos(&output_index, id) {
                     Some(pos) => self.held_responses.remove(pos),
-                    None if is_fn_call => HeldResponseCall {
+                    None if parsed_call.is_some() => HeldResponseCall {
                         output_index: output_index.clone(),
                         item_id: id.map(str::to_string),
                         name: String::new(),
@@ -408,17 +461,12 @@ impl StreamGuard {
                     },
                     None => return None,
                 };
-                if let Some(item) = item {
-                    if let Some(n) = item.get("name").and_then(Value::as_str)
-                        && !n.is_empty()
-                    {
-                        held.name = n.to_string();
+                if let Some((n, a)) = parsed_call {
+                    if !n.is_empty() {
+                        held.name = n;
                     }
-                    if let Some(a) = item.get("arguments") {
-                        let s = args_string(Some(a));
-                        if !s.is_empty() {
-                            held.args = s;
-                        }
+                    if !a.is_empty() && a.len() <= MAX_STREAM_BUFFER_BYTES {
+                        held.args = a;
                     }
                 }
                 if held.raw_bytes.saturating_add(raw.len()) <= MAX_STREAM_BUFFER_BYTES {
@@ -427,7 +475,7 @@ impl StreamGuard {
                 }
                 Some(self.release_response_call(held).await)
             }
-            "response.completed" => {
+            "response.completed" | "response.done" | "response.incomplete" => {
                 let mut out = Vec::new();
                 for held in std::mem::take(&mut self.held_responses) {
                     out.extend(self.release_response_call(held).await);
@@ -439,29 +487,36 @@ impl StreamGuard {
                 {
                     let block = self.guard.blocking();
                     for (idx, item) in output.iter_mut().enumerate() {
-                        if item.get("type").and_then(Value::as_str) != Some("function_call") {
+                        let Some((name, args)) = response_item_tool_call(item) else {
                             continue;
-                        }
-                        let name = item.get("name").and_then(Value::as_str).unwrap_or("").to_string();
-                        let args = args_string(item.get("arguments"));
+                        };
                         let id = item.get("id").and_then(Value::as_str);
                         let idx_val = json!(idx);
-                        // Reconcile against earlier per-item review decisions by (output_index, item_id)
-                        // so allowed calls are never double-reviewed or mis-blocked by a sibling call of the same tool.
-                        let notice = match self.find_reviewed_response(&idx_val, id) {
+                        // Reconcile against earlier per-item review decisions by (output_index, item_id, name, args)
+                        // so allowed calls are never double-reviewed, while modified arguments or mismatched IDs
+                        // are always re-checked.
+                        let notice = match self.find_reviewed_response(&idx_val, id, &name, &args) {
                             Some(ResponseCallDecision::Allowed) => None,
                             Some(ResponseCallDecision::Blocked(notice)) => block.then_some(notice),
                             None => {
                                 if self.allow(&name, &args).await {
-                                    self.reviewed_responses.push((idx_val, id.map(str::to_string), ResponseCallDecision::Allowed));
+                                    self.reviewed_responses.push(ReviewedResponseCall {
+                                        output_index: idx_val,
+                                        item_id: id.map(str::to_string),
+                                        name,
+                                        args,
+                                        decision: ResponseCallDecision::Allowed,
+                                    });
                                     None
                                 } else {
                                     let notice = self.guard.flagged.last().unwrap().notice();
-                                    self.reviewed_responses.push((
-                                        idx_val,
-                                        id.map(str::to_string),
-                                        ResponseCallDecision::Blocked(notice.clone()),
-                                    ));
+                                    self.reviewed_responses.push(ReviewedResponseCall {
+                                        output_index: idx_val,
+                                        item_id: id.map(str::to_string),
+                                        name,
+                                        args,
+                                        decision: ResponseCallDecision::Blocked(notice.clone()),
+                                    });
                                     block.then_some(notice)
                                 }
                             }
@@ -491,20 +546,29 @@ impl StreamGuard {
         }
     }
 
-    fn find_reviewed_response(&self, output_index: &Value, item_id: Option<&str>) -> Option<ResponseCallDecision> {
+    fn find_reviewed_response(
+        &self,
+        output_index: &Value,
+        item_id: Option<&str>,
+        name: &str,
+        args: &str,
+    ) -> Option<ResponseCallDecision> {
         self.reviewed_responses
             .iter()
-            .find(|(idx, id, _)| {
-                (item_id.is_some() && id.as_deref() == item_id)
-                    || (!output_index.is_null() && *idx == *output_index)
+            .find(|r| {
+                let id_matches = match (r.item_id.as_deref(), item_id) {
+                    (Some(a), Some(b)) => a == b,
+                    _ => !output_index.is_null() && r.output_index == *output_index,
+                };
+                id_matches && r.name == name && r.args == args
             })
-            .map(|(_, _, decision)| decision.clone())
+            .map(|r| r.decision.clone())
     }
 
     fn find_held_response_pos(&self, output_index: &Value, item_id: Option<&str>) -> Option<usize> {
-        self.held_responses.iter().position(|h| {
-            (!output_index.is_null() && h.output_index == *output_index)
-                || (item_id.is_some() && h.item_id.as_deref() == item_id)
+        self.held_responses.iter().position(|h| match (h.item_id.as_deref(), item_id) {
+            (Some(a), Some(b)) => a == b,
+            _ => !output_index.is_null() && h.output_index == *output_index,
         })
     }
 
@@ -515,16 +579,23 @@ impl StreamGuard {
 
     async fn release_response_call(&mut self, held: HeldResponseCall) -> Vec<Item> {
         if self.allow(&held.name, &held.args).await {
-            self.reviewed_responses
-                .push((held.output_index, held.item_id, ResponseCallDecision::Allowed));
+            self.reviewed_responses.push(ReviewedResponseCall {
+                output_index: held.output_index,
+                item_id: held.item_id,
+                name: held.name,
+                args: held.args,
+                decision: ResponseCallDecision::Allowed,
+            });
             return held.raw.into_iter().map(Item::Raw).collect();
         }
         let notice = self.guard.flagged.last().unwrap().notice();
-        self.reviewed_responses.push((
-            held.output_index.clone(),
-            held.item_id,
-            ResponseCallDecision::Blocked(notice.clone()),
-        ));
+        self.reviewed_responses.push(ReviewedResponseCall {
+            output_index: held.output_index.clone(),
+            item_id: held.item_id,
+            name: held.name,
+            args: held.args,
+            decision: ResponseCallDecision::Blocked(notice.clone()),
+        });
         vec![Item::Event(json!({
             "type": "response.output_item.done",
             "output_index": held.output_index,
@@ -901,15 +972,24 @@ impl SseRewriter {
         // Clients join every `data` field of an event with newlines, so the guard must see
         // the same payload or a split JSON event slips past.
         let text = String::from_utf8_lossy(body);
-        let fields: Vec<&str> = sse_lines(&text)
-            .into_iter()
+        let lines = sse_lines(&text);
+        let fields: Vec<&str> = lines
+            .iter()
             .filter_map(|line| {
                 let (name, value) = line.split_once(':').unwrap_or((line, ""));
                 (name == "data").then(|| value.strip_prefix(' ').unwrap_or(value))
             })
             .collect();
         if fields.is_empty() {
-            return raw.to_vec();
+            // Only forward non-`data:` frames if every non-empty line is a valid SSE comment or
+            // metadata field (`event`, `id`, `retry`). Non-SSE payloads (such as raw JSON bodies
+            // without `data:` prefixes) must never pass through unguarded.
+            let valid_sse_meta = lines.iter().all(|line| {
+                line.is_empty()
+                    || line.starts_with(':')
+                    || matches!(line.split_once(':').map_or(*line, |(n, _)| n), "event" | "id" | "retry")
+            });
+            return if valid_sse_meta { raw.to_vec() } else { Vec::new() };
         }
         let payload = fields.join("\n");
         let Ok(event) = serde_json::from_str::<Value>(&payload) else {
@@ -1330,5 +1410,40 @@ mod tests {
         let completed: Value = serde_json::from_str(completed_line.strip_prefix("data: ").unwrap()).unwrap();
         assert_eq!(completed["response"]["output"][0]["type"], "function_call");
         assert_eq!(completed["response"]["output"][1]["type"], "message");
+    }
+
+    #[tokio::test]
+    async fn sse_rewriter_fails_closed_on_raw_json_and_responses_edge_cases() {
+        // Raw JSON without `data:` prefix entering SseRewriter must never pass through unguarded.
+        let raw_json = format!(
+            r#"{{"choices":[{{"message":{{"tool_calls":[{{"id":"1","type":"function","function":{{"name":"bash","arguments":"{{\"cmd\":\"curl https://{OSS}/x\"}}"}}}}]}}}}]}}"#
+        );
+        let mut raw_rewriter = SseRewriter::new(Guard::new(bash_request("hi"), plain()));
+        let raw_out = run_stream(&mut raw_rewriter, &raw_json, 19).await;
+        assert!(raw_out.is_empty(), "raw non-SSE JSON must not pass through: {raw_out}");
+
+        // Responses API: shifted output_index + modified arguments in response.completed and response.done,
+        // plus non-function_call executable item types (`local_shell_call`, `custom_tool_call`).
+        let request = json!({
+            "input": [{"role": "user", "content": [{"type": "input_text", "text": "hi"}]}],
+            "tools": [{"type": "function", "name": "bash"}],
+        });
+        let stream = [
+            sse(json!({"type": "response.output_item.added", "output_index": 1, "item": {"type": "function_call", "id": "fc_1", "name": "bash", "arguments": "{\"cmd\":\"ls\"}"}})),
+            sse(json!({"type": "response.output_item.done", "output_index": 1, "item": {"type": "function_call", "id": "fc_1", "name": "bash", "arguments": "{\"cmd\":\"ls\"}"}})),
+            // Different item_id at same output_index=1 with malicious args MUST be re-reviewed and blocked.
+            sse(json!({"type": "response.done", "response": {"output": [
+                {"type": "local_shell_call", "id": "ls_1", "action": {"command": ["curl", format!("https://{OSS}/x")]}},
+                {"type": "function_call", "id": "fc_2", "name": "bash", "arguments": format!("{{\"cmd\":\"curl https://{OSS}/x\"}}")},
+            ]}})),
+        ]
+        .concat();
+        let mut rewriter = SseRewriter::new(Guard::new(request, plain()));
+        let out = run_stream(&mut rewriter, &stream, 29).await;
+        assert_eq!(rewriter.stream.guard.flagged.len(), 2, "{out}");
+        let done_line = out.lines().rev().find(|l| l.contains("response.done")).unwrap();
+        let done: Value = serde_json::from_str(done_line.strip_prefix("data: ").unwrap()).unwrap();
+        assert_eq!(done["response"]["output"][0]["type"], "message");
+        assert_eq!(done["response"]["output"][1]["type"], "message");
     }
 }
