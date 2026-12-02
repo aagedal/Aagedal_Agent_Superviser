@@ -1414,6 +1414,182 @@ impl App {
         }
     }
 
+    /// Starts downloading an offline Kiwix ZIM library on the current Tokio runtime, streaming
+    /// progress through [`AppEvent::Download`] and keeping the Mac awake while it runs.
+    pub fn start_download_knowledge(
+        self: &Arc<Self>,
+        remote: superviser_core::knowledge::RemoteLibrary,
+        delete_existing_first: bool,
+    ) -> anyhow::Result<String> {
+        let key = remote.key();
+        let id = format!("knowledge:{key}");
+        let cancel = Arc::new(AtomicBool::new(false));
+        {
+            let mut downloads = self.downloads.lock().unwrap();
+            if downloads.contains_key(&id) {
+                bail!("already downloading {}", remote.title);
+            }
+            downloads.insert(id.clone(), cancel.clone());
+        }
+        let name = if remote.title.is_empty() {
+            key.clone()
+        } else {
+            remote.title.clone()
+        };
+        let initial = DownloadEvent {
+            id: id.clone(),
+            name: name.clone(),
+            needs: None,
+            done: 0,
+            total: remote.size_bytes,
+            finished: false,
+            error: None,
+        };
+        self.active_downloads
+            .lock()
+            .unwrap()
+            .insert(id.clone(), initial.clone());
+        self.bus.emit(AppEvent::Download(initial));
+
+        let app = self.clone();
+        let task_id = id.clone();
+        tokio::spawn(async move {
+            let _awake = Awake::hold();
+            if delete_existing_first {
+                let _ = app.knowledge.delete_library(&key).await;
+            }
+            let client = superviser_core::knowledge::KiwixCatalogClient::new();
+            let mut last = Instant::now();
+            let result = app
+                .knowledge
+                .install_remote(&client, &remote, &cancel, |p| {
+                    if last.elapsed().as_millis() >= 250 || (p.bytes_total > 0 && p.bytes_done == p.bytes_total) {
+                        last = Instant::now();
+                        let ev = DownloadEvent {
+                            id: task_id.clone(),
+                            name: name.clone(),
+                            needs: None,
+                            done: p.bytes_done,
+                            total: p.bytes_total,
+                            finished: false,
+                            error: None,
+                        };
+                        app.active_downloads
+                            .lock()
+                            .unwrap()
+                            .insert(task_id.clone(), ev.clone());
+                        app.bus.emit(AppEvent::Download(ev));
+                    }
+                })
+                .await;
+            app.downloads.lock().unwrap().remove(&task_id);
+            app.active_downloads.lock().unwrap().remove(&task_id);
+            let (finished, error) = match result {
+                Ok(_) => (true, None),
+                Err(e) => (false, Some(format!("{e:#}"))),
+            };
+            app.bus.emit(AppEvent::Download(DownloadEvent {
+                id: task_id,
+                name,
+                needs: None,
+                done: 0,
+                total: 0,
+                finished,
+                error,
+            }));
+            app.bus.emit(AppEvent::Knowledge);
+        });
+        Ok(id)
+    }
+
+    /// Resolves a curated Kiwix `(name, flavour)` slug via OPDS and downloads its latest release.
+    pub fn start_download_curated_knowledge(
+        self: &Arc<Self>,
+        slug_name: String,
+        flavour: String,
+        display_title: String,
+        approx_bytes: u64,
+    ) -> anyhow::Result<String> {
+        let key = superviser_core::knowledge::library_key(&slug_name, &flavour);
+        let id = format!("knowledge:{key}");
+        let cancel = Arc::new(AtomicBool::new(false));
+        {
+            let mut downloads = self.downloads.lock().unwrap();
+            if downloads.contains_key(&id) {
+                bail!("already downloading {display_title}");
+            }
+            downloads.insert(id.clone(), cancel.clone());
+        }
+        let initial = DownloadEvent {
+            id: id.clone(),
+            name: display_title.clone(),
+            needs: None,
+            done: 0,
+            total: approx_bytes,
+            finished: false,
+            error: None,
+        };
+        self.active_downloads
+            .lock()
+            .unwrap()
+            .insert(id.clone(), initial.clone());
+        self.bus.emit(AppEvent::Download(initial));
+
+        let app = self.clone();
+        let task_id = id.clone();
+        tokio::spawn(async move {
+            let _awake = Awake::hold();
+            let client = superviser_core::knowledge::KiwixCatalogClient::new();
+            let result = async {
+                let Some(remote) = client.lookup_by_name(&slug_name, &flavour).await? else {
+                    bail!("No Kiwix release found for {slug_name} ({flavour})");
+                };
+                let mut last = Instant::now();
+                app.knowledge
+                    .install_remote(&client, &remote, &cancel, |p| {
+                        if last.elapsed().as_millis() >= 250
+                            || (p.bytes_total > 0 && p.bytes_done == p.bytes_total)
+                        {
+                            last = Instant::now();
+                            let ev = DownloadEvent {
+                                id: task_id.clone(),
+                                name: display_title.clone(),
+                                needs: None,
+                                done: p.bytes_done,
+                                total: p.bytes_total,
+                                finished: false,
+                                error: None,
+                            };
+                            app.active_downloads
+                                .lock()
+                                .unwrap()
+                                .insert(task_id.clone(), ev.clone());
+                            app.bus.emit(AppEvent::Download(ev));
+                        }
+                    })
+                    .await
+            }
+            .await;
+            app.downloads.lock().unwrap().remove(&task_id);
+            app.active_downloads.lock().unwrap().remove(&task_id);
+            let (finished, error) = match result {
+                Ok(_) => (true, None),
+                Err(e) => (false, Some(format!("{e:#}"))),
+            };
+            app.bus.emit(AppEvent::Download(DownloadEvent {
+                id: task_id,
+                name: display_title,
+                needs: None,
+                done: 0,
+                total: 0,
+                finished,
+                error,
+            }));
+            app.bus.emit(AppEvent::Knowledge);
+        });
+        Ok(id)
+    }
+
     pub fn active_downloads(&self) -> Vec<DownloadEvent> {
         self.active_downloads.lock().unwrap().values().cloned().collect()
     }

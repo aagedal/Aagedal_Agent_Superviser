@@ -218,4 +218,88 @@ impl Backend {
         let _guard = self.tokio.enter();
         self.app.start_download_judge().map_err(|e| format!("{e:#}"))
     }
+
+    /// Starts downloading a resolved Kiwix ZIM library on Tokio.
+    pub fn start_download_knowledge(
+        &self,
+        remote: superviser_core::knowledge::RemoteLibrary,
+        delete_existing_first: bool,
+    ) -> std::result::Result<String, String> {
+        let _guard = self.tokio.enter();
+        self.app
+            .start_download_knowledge(remote, delete_existing_first)
+            .map_err(|e| format!("{e:#}"))
+    }
+
+    /// Resolves a curated Kiwix `(name, flavour)` slug and downloads its latest release on Tokio.
+    pub fn start_download_curated_knowledge(
+        &self,
+        slug_name: String,
+        flavour: String,
+        display_title: String,
+        approx_bytes: u64,
+    ) -> std::result::Result<String, String> {
+        let _guard = self.tokio.enter();
+        self.app
+            .start_download_curated_knowledge(slug_name, flavour, display_title, approx_bytes)
+            .map_err(|e| format!("{e:#}"))
+    }
+
+    /// Searches the live Kiwix OPDS catalog on Tokio.
+    pub fn search_kiwix_catalog(
+        self: &Arc<Self>,
+        query: String,
+    ) -> tokio::sync::oneshot::Receiver<
+        std::result::Result<Vec<superviser_core::knowledge::RemoteLibrary>, String>,
+    > {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.tokio.spawn(async move {
+            let client = superviser_core::knowledge::KiwixCatalogClient::new();
+            let res = client
+                .search(Some(&query), Some("eng"), None, 15)
+                .await
+                .map_err(|e| format!("{e:#}"));
+            let _ = tx.send(res);
+        });
+        rx
+    }
+
+    /// Checks installed offline knowledge libraries for newer releases on Tokio.
+    pub fn check_knowledge_updates(
+        self: &Arc<Self>,
+    ) -> tokio::sync::oneshot::Receiver<Vec<superviser_core::knowledge::LibraryUpdateStatus>> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let app = self.app.clone();
+        self.tokio.spawn(async move {
+            let client = superviser_core::knowledge::KiwixCatalogClient::new();
+            let statuses = app.knowledge.check_updates(&client).await;
+            let _ = tx.send(statuses);
+        });
+        rx
+    }
+
+    /// Lazily ensures `kiwix-serve` is running and opens a port-independent offline article in
+    /// the user's default web browser.
+    pub fn open_knowledge_article(
+        self: &Arc<Self>,
+        book: String,
+        path: String,
+        section: Option<String>,
+    ) -> tokio::sync::oneshot::Receiver<std::result::Result<(), String>> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let app = self.app.clone();
+        self.tokio.spawn(async move {
+            let res = match app
+                .knowledge
+                .open_article_url(&book, &path, section.as_deref())
+                .await
+            {
+                Ok(url) => superviser_backend::files::open_local_url(&url)
+                    .map_err(|e| format!("could not open browser for {url}: {e}")),
+                Err(e) => Err(format!("{e:#}")),
+            };
+            let _ = tx.send(res);
+        });
+        rx
+    }
 }

@@ -635,6 +635,30 @@ pub fn open_logs_folder(cx: &App) {
     }
 }
 
+/// Prompts for a macOS file natively via GPUI (e.g. a local `.zim` archive) and invokes `on_pick`.
+pub fn choose_file(
+    prompt_text: &'static str,
+    on_pick: impl FnOnce(PathBuf, &mut App) + 'static,
+    cx: &mut App,
+) {
+    let rx = cx.prompt_for_paths(PathPromptOptions {
+        files: true,
+        directories: false,
+        multiple: false,
+        prompt: Some(prompt_text.into()),
+    });
+    cx.spawn(async move |cx| {
+        let Ok(Ok(Some(paths))) = rx.await else {
+            return;
+        };
+        let Some(file) = paths.into_iter().next() else {
+            return;
+        };
+        cx.update(|cx| on_pick(file, cx));
+    })
+    .detach();
+}
+
 /// Prompts for a macOS folder natively via GPUI and invokes `on_pick` with the chosen path.
 pub fn choose_folder(
     prompt_text: &'static str,

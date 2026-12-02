@@ -13,6 +13,7 @@
 
 use std::collections::{HashMap, HashSet};
 mod connect_tab;
+mod knowledge_tab;
 mod learn_tab;
 mod models_tab;
 mod projects_tab;
@@ -60,18 +61,19 @@ use crate::backend::{Backend, MutexExt};
 use crate::setup::format_eta;
 use crate::theme::{gib, palette, whole_gib};
 use crate::windows::{
-    choose_folder, choose_project_folder, close_settings_overlay, open_chat,
+    choose_file, choose_folder, choose_project_folder, close_settings_overlay, open_chat,
     open_chat_subscription, open_logs_folder, open_server_connect, open_setup,
 };
 use crate::{
     Dismiss, FocusSearch, NextTab, PrevTab, SelectTab1, SelectTab2, SelectTab3, SelectTab4,
-    ToggleShortcutsHelp,
+    SelectTab5, ToggleShortcutsHelp,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingsTab {
     Models,
     Projects,
+    Knowledge,
     Safety,
     Connect,
     Learn,
@@ -80,8 +82,20 @@ pub enum SettingsTab {
 impl SettingsTab {
     pub fn for_mode(mode: AppMode) -> &'static [Self] {
         match mode {
-            AppMode::Chat => &[Self::Models, Self::Projects, Self::Safety, Self::Learn],
-            AppMode::Server => &[Self::Models, Self::Connect, Self::Safety, Self::Learn],
+            AppMode::Chat => &[
+                Self::Models,
+                Self::Projects,
+                Self::Knowledge,
+                Self::Safety,
+                Self::Learn,
+            ],
+            AppMode::Server => &[
+                Self::Models,
+                Self::Connect,
+                Self::Knowledge,
+                Self::Safety,
+                Self::Learn,
+            ],
         }
     }
 
@@ -89,6 +103,7 @@ impl SettingsTab {
         match self {
             Self::Models => "Models",
             Self::Projects => "Projects",
+            Self::Knowledge => "Knowledge",
             Self::Safety => "Safety",
             Self::Connect => "Connect",
             Self::Learn => "Learn",
@@ -255,6 +270,15 @@ pub struct SettingsWindow {
     learn_concept_id: &'static str,
     learn_category: Option<crate::learn::ConceptCategory>,
     learn_cmd_input: Entity<InputState>,
+    knowledge_search_input: Entity<InputState>,
+    knowledge_searching: bool,
+    knowledge_search_results: Vec<superviser_core::knowledge::RemoteLibrary>,
+    knowledge_search_error: Option<String>,
+    knowledge_checking_updates: bool,
+    knowledge_auto_checked: bool,
+    confirm_delete_knowledge: Option<String>,
+    pending_knowledge_swap: Option<knowledge_tab::PendingDeleteFirstUpdate>,
+    kiwix_info: Option<superviser_core::knowledge::KiwixRuntimeInfo>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -287,6 +311,9 @@ impl SettingsWindow {
             InputState::new(window, cx)
                 .placeholder("Type or paste any shell command (e.g. git diff --staged --stat)…")
                 .default_value("git diff --staged --stat")
+        });
+        let knowledge_search_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("e.g. wikipedia, mdn, python, archlinux…")
         });
 
         let sub = cx.subscribe_in(
@@ -322,6 +349,15 @@ impl SettingsWindow {
             |_this, _, event: &InputEvent, _window, cx| {
                 if matches!(event, InputEvent::Change) {
                     cx.notify();
+                }
+            },
+        );
+        let knowledge_sub = cx.subscribe_in(
+            &knowledge_search_input,
+            window,
+            |this, _, event: &InputEvent, _window, cx| {
+                if let InputEvent::PressEnter { .. } = event {
+                    this.run_knowledge_search(cx);
                 }
             },
         );
@@ -459,12 +495,27 @@ impl SettingsWindow {
             learn_concept_id: "harness",
             learn_category: None,
             learn_cmd_input,
-            _subscriptions: vec![sub, hf_sub, safety_sub, learn_cmd_sub],
+            knowledge_search_input,
+            knowledge_searching: false,
+            knowledge_search_results: Vec::new(),
+            knowledge_search_error: None,
+            knowledge_checking_updates: false,
+            knowledge_auto_checked: false,
+            confirm_delete_knowledge: None,
+            pending_knowledge_swap: None,
+            kiwix_info: None,
+            _subscriptions: vec![sub, hf_sub, safety_sub, learn_cmd_sub, knowledge_sub],
         };
         this.refresh_connect_info(cx);
         this.refresh_local_storage_info(cx);
         this.refresh_subscription_providers(cx);
         this.ensure_live_stats_ticker(cx);
+        if this.backend.app.knowledge.settings().auto_check_updates
+            && !this.backend.app.knowledge.libraries().is_empty()
+        {
+            this.knowledge_auto_checked = true;
+            this.run_knowledge_update_check(true, cx);
+        }
         this
     }
 
@@ -478,6 +529,7 @@ impl SettingsWindow {
                     app.llama_runtime_info(),
                     app.runtime_update_state(),
                     app.conversations.summary(),
+                    superviser_core::knowledge::resolve_kiwix_serve(),
                 )
             })
             .await;
@@ -486,12 +538,13 @@ impl SettingsWindow {
             }
         });
         cx.spawn(async move |this, cx| {
-            if let Ok((mlx_status, llama_info, update_state, conv_summary)) = rx.await {
+            if let Ok((mlx_status, llama_info, update_state, conv_summary, kiwix_info)) = rx.await {
                 let _ = this.update(cx, |this, cx| {
                     this.mlx_status = mlx_status;
                     this.llama_info = llama_info;
                     this.update_state = update_state;
                     this.conv_summary = conv_summary;
+                    this.kiwix_info = kiwix_info;
                     cx.notify();
                 });
             }
@@ -776,10 +829,20 @@ impl SettingsWindow {
         let mode = self.backend.app.mode();
         let next = tab.coerce_for_mode(mode);
         let switched_to_connect = next == SettingsTab::Connect && self.active_tab != SettingsTab::Connect;
+        let switched_to_knowledge =
+            next == SettingsTab::Knowledge && self.active_tab != SettingsTab::Knowledge;
         self.active_tab = next;
         if switched_to_connect {
             self.refresh_connect_info(cx);
             self.ensure_live_stats_ticker(cx);
+        }
+        if switched_to_knowledge
+            && !self.knowledge_auto_checked
+            && self.backend.app.knowledge.settings().auto_check_updates
+            && !self.backend.app.knowledge.libraries().is_empty()
+        {
+            self.knowledge_auto_checked = true;
+            self.run_knowledge_update_check(true, cx);
         }
         cx.notify();
     }
@@ -1954,8 +2017,14 @@ impl Render for SettingsWindow {
             .on_click(cx.listener(|this, ix, _, cx| {
                 this.select_tab_index(*ix, cx);
             }));
+        let stale_knowledge = self.backend.app.knowledge.stale_update_count();
         for tab in tabs {
-            tab_bar = tab_bar.child(Tab::new().label(tab.label()));
+            let label = if *tab == SettingsTab::Knowledge && stale_knowledge > 0 {
+                format!("{} ({stale_knowledge})", tab.label())
+            } else {
+                tab.label().to_string()
+            };
+            tab_bar = tab_bar.child(Tab::new().label(label));
         }
 
         v_flex()
@@ -1976,6 +2045,9 @@ impl Render for SettingsWindow {
             }))
             .on_action(cx.listener(|this, _: &SelectTab4, _, cx| {
                 this.select_tab_index(3, cx);
+            }))
+            .on_action(cx.listener(|this, _: &SelectTab5, _, cx| {
+                this.select_tab_index(4, cx);
             }))
             .on_action(cx.listener(|this, _: &PrevTab, _, cx| {
                 this.cycle_tab(-1, cx);
@@ -2045,10 +2117,10 @@ impl Render for SettingsWindow {
             .when(self.show_shortcuts_help, |col| {
                 let shortcuts_text = match mode {
                     AppMode::Chat => {
-                        "Shortcuts: ⌘1–4 switch tabs · ⌃Tab / ⌘⇧[ ] cycle tabs · ⌘F search models · ⌘S / ⌘↵ save project · Esc dismiss · Tab / ⇧Tab move focus"
+                        "Shortcuts: ⌘1–5 switch tabs · ⌃Tab / ⌘⇧[ ] cycle tabs · ⌘F search models · ⌘S / ⌘↵ save project · Esc dismiss · Tab / ⇧Tab move focus"
                     }
                     AppMode::Server => {
-                        "Shortcuts: ⌘1–4 switch tabs · ⌃Tab / ⌘⇧[ ] cycle tabs · ⌘F search models · Esc dismiss · Tab / ⇧Tab move focus"
+                        "Shortcuts: ⌘1–5 switch tabs · ⌃Tab / ⌘⇧[ ] cycle tabs · ⌘F search models · Esc dismiss · Tab / ⇧Tab move focus"
                     }
                 };
                 col.child(
@@ -2092,6 +2164,9 @@ impl Render for SettingsWindow {
                                 SettingsTab::Models => self.render_models_tab(cx).into_any_element(),
                                 SettingsTab::Projects => {
                                     self.render_projects_tab(cx).into_any_element()
+                                }
+                                SettingsTab::Knowledge => {
+                                    self.render_knowledge_tab(cx).into_any_element()
                                 }
                                 SettingsTab::Safety => self.render_safety_tab(cx).into_any_element(),
                                 SettingsTab::Connect => {
@@ -2180,6 +2255,7 @@ mod tests {
             &[
                 SettingsTab::Models,
                 SettingsTab::Projects,
+                SettingsTab::Knowledge,
                 SettingsTab::Safety,
                 SettingsTab::Learn,
             ]
@@ -2189,6 +2265,7 @@ mod tests {
             &[
                 SettingsTab::Models,
                 SettingsTab::Connect,
+                SettingsTab::Knowledge,
                 SettingsTab::Safety,
                 SettingsTab::Learn,
             ]

@@ -1,0 +1,1041 @@
+//! Settings → Knowledge tab: offline Kiwix ZIM library catalog, live OPDS search, local `.zim`
+//! import, version switching/cleanup, and staleness/update preferences.
+
+use superviser_core::knowledge::{
+    CURATED_LIBRARIES, CuratedCategory, DiskSwapPlan, LibraryUpdateStatus, RemoteLibrary,
+    STALE_THRESHOLD_PRESETS_DAYS, now_unix_secs, release_tag_from_iso,
+};
+
+use super::*;
+
+pub(super) struct PendingDeleteFirstUpdate {
+    pub(super) remote: RemoteLibrary,
+    pub(super) old_bytes: u64,
+    pub(super) free_bytes: u64,
+    pub(super) needed_bytes: u64,
+}
+
+impl SettingsWindow {
+    pub(super) fn run_knowledge_search(&mut self, cx: &mut Context<Self>) {
+        let query = self.knowledge_search_input.read(cx).value().trim().to_string();
+        if query.is_empty() {
+            self.knowledge_search_results.clear();
+            self.knowledge_search_error = None;
+            cx.notify();
+            return;
+        }
+        self.knowledge_searching = true;
+        self.knowledge_search_error = None;
+        let rx = self.backend.search_kiwix_catalog(query);
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            if let Ok(result) = rx.await {
+                let _ = this.update(cx, |this, cx| {
+                    this.knowledge_searching = false;
+                    match result {
+                        Ok(entries) => {
+                            this.knowledge_search_results = entries;
+                            this.knowledge_search_error = None;
+                        }
+                        Err(err) => {
+                            this.knowledge_search_results.clear();
+                            this.knowledge_search_error = Some(err);
+                        }
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub(super) fn run_knowledge_update_check(&mut self, silent: bool, cx: &mut Context<Self>) {
+        if self.knowledge_checking_updates {
+            return;
+        }
+        if self.backend.app.knowledge.libraries().is_empty() {
+            if !silent {
+                self.set_notice(
+                    "Install an offline library first to check for updates.",
+                    false,
+                    cx,
+                );
+            }
+            return;
+        }
+        self.knowledge_checking_updates = true;
+        let rx = self.backend.check_knowledge_updates();
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            if let Ok(statuses) = rx.await {
+                let _ = this.update(cx, |this, cx| {
+                    this.knowledge_checking_updates = false;
+                    if !silent {
+                        let available = statuses
+                            .iter()
+                            .filter(|s| matches!(s, LibraryUpdateStatus::UpdateAvailable { .. }))
+                            .count();
+                        let aging = statuses
+                            .iter()
+                            .filter(|s| matches!(s, LibraryUpdateStatus::AgingOffline { .. }))
+                            .count();
+                        let msg = if available > 0 {
+                            format!(
+                                "{available} offline {} {} a newer release available.",
+                                if available == 1 { "library" } else { "libraries" },
+                                if available == 1 { "has" } else { "have" }
+                            )
+                        } else if aging > 0 {
+                            format!(
+                                "Offline: {aging} {} past your age threshold.",
+                                if aging == 1 { "library is" } else { "libraries are" }
+                            )
+                        } else {
+                            "All installed offline libraries are up to date.".into()
+                        };
+                        this.set_notice(msg, false, cx);
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub(super) fn trigger_knowledge_update(
+        &mut self,
+        key: String,
+        remote: RemoteLibrary,
+        cx: &mut Context<Self>,
+    ) {
+        let free_bytes = superviser_core::knowledge::available_disk_space(&self.backend.app.paths);
+        if let Some(free) = free_bytes
+            && remote.size_bytes > 0
+        {
+            match self
+                .backend
+                .app
+                .knowledge
+                .plan_update_disk_space(&key, remote.size_bytes, free)
+            {
+                DiskSwapPlan::FitsAlongside { .. } => {}
+                DiskSwapPlan::NeedsDeleteFirst {
+                    old_bytes,
+                    free_bytes,
+                    needed_bytes,
+                } => {
+                    self.pending_knowledge_swap = Some(PendingDeleteFirstUpdate {
+                        remote,
+                        old_bytes,
+                        free_bytes,
+                        needed_bytes,
+                    });
+                    cx.notify();
+                    return;
+                }
+                DiskSwapPlan::InsufficientSpace {
+                    free_bytes,
+                    needed_bytes,
+                } => {
+                    self.set_notice(
+                        format!(
+                            "Not enough free disk space for {} (needs {}, {} available).",
+                            remote.title,
+                            format_bytes(needed_bytes),
+                            format_bytes(free_bytes)
+                        ),
+                        true,
+                        cx,
+                    );
+                    return;
+                }
+            }
+        }
+        if let Err(err) = self.backend.start_download_knowledge(remote, false) {
+            self.set_notice(err, true, cx);
+        } else {
+            cx.notify();
+        }
+    }
+
+    pub(super) fn render_knowledge_tab(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let is_dark = cx.theme().mode == ThemeMode::Dark;
+        let p = palette(is_dark);
+        let libraries = self.backend.app.knowledge.libraries();
+        let settings = self.backend.app.knowledge.settings();
+        let updates = self.backend.app.knowledge.cached_updates();
+        let now_secs = now_unix_secs();
+
+        let update_by_key: HashMap<String, LibraryUpdateStatus> = updates
+            .into_iter()
+            .map(|u| {
+                let k = match &u {
+                    LibraryUpdateStatus::UpToDate { key, .. } => key.clone(),
+                    LibraryUpdateStatus::UpdateAvailable { key, .. } => key.clone(),
+                    LibraryUpdateStatus::AgingOffline { key, .. } => key.clone(),
+                };
+                (k, u)
+            })
+            .collect();
+
+        let installed_keys: HashSet<String> = libraries.iter().map(|l| l.key.clone()).collect();
+
+        let (kiwix_label, kiwix_color) = match &self.kiwix_info {
+            Some(info) => {
+                let ver = info
+                    .version
+                    .as_deref()
+                    .map(|v| format!(" {v}"))
+                    .unwrap_or_default();
+                (format!("kiwix-serve{ver} ({})", info.source), p.good)
+            }
+            None => (
+                "kiwix-serve not found (bundle or set SUPERVISER_KIWIX_SERVE)".into(),
+                p.bad,
+            ),
+        };
+
+        let wiki_picks: Vec<_> = CURATED_LIBRARIES
+            .iter()
+            .filter(|c| c.category == CuratedCategory::GeneralKnowledge)
+            .collect();
+        let dev_picks: Vec<_> = CURATED_LIBRARIES
+            .iter()
+            .filter(|c| c.category == CuratedCategory::DeveloperDocs)
+            .collect();
+
+        v_flex()
+            .gap_4()
+            // Header
+            .child(
+                v_flex()
+                    .gap_1()
+                    .child(
+                        h_flex()
+                            .justify_between()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_lg()
+                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                    .child("Offline Knowledge"),
+                            )
+                            .child(
+                                h_flex()
+                                    .gap_2()
+                                    .items_center()
+                                    .child(
+                                        Button::new("knowledge-import-zim")
+                                            .small()
+                                            .label("Import .zim…")
+                                            .tooltip("Link an existing Kiwix .zim archive from disk")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                let entity = cx.entity().downgrade();
+                                                let backend = this.backend.clone();
+                                                choose_file(
+                                                    "Choose a Kiwix .zim archive",
+                                                    move |path, cx| {
+                                                        let (tx, rx) = tokio::sync::oneshot::channel();
+                                                        let app = backend.app.clone();
+                                                        backend.tokio.spawn(async move {
+                                                            let res = app
+                                                                .knowledge
+                                                                .import_local_zim(&path, false, None)
+                                                                .await
+                                                                .map_err(|e| format!("{e:#}"));
+                                                            let _ = tx.send(res);
+                                                        });
+                                                        cx.spawn(async move |cx| {
+                                                            if let Ok(res) = rx.await {
+                                                                let _ = entity.update(cx, |this, cx| {
+                                                                    match res {
+                                                                        Ok(out) => this.set_notice(
+                                                                            format!(
+                                                                                "Added offline library {} ({}).",
+                                                                                out.key,
+                                                                                out.snapshot.filename
+                                                                            ),
+                                                                            false,
+                                                                            cx,
+                                                                        ),
+                                                                        Err(err) => this.set_notice(err, true, cx),
+                                                                    }
+                                                                    cx.notify();
+                                                                });
+                                                            }
+                                                        })
+                                                        .detach();
+                                                    },
+                                                    cx,
+                                                );
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("knowledge-check-updates")
+                                            .small()
+                                            .disabled(
+                                                self.knowledge_checking_updates
+                                                    || libraries.is_empty(),
+                                            )
+                                            .label(if self.knowledge_checking_updates {
+                                                "Checking…"
+                                            } else {
+                                                "Check updates"
+                                            })
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.run_knowledge_update_check(false, cx);
+                                            })),
+                                    ),
+                            ),
+                    )
+                    .child(div().text_sm().text_color(p.muted).child(
+                        "Give small local models offline encyclopedic and developer reference lookup via bundled Kiwix ZIM archives. Uses disk only — zero extra GPU memory and works fully air-gapped.",
+                    ))
+                    .child(div().text_xs().text_color(kiwix_color).child(kiwix_label)),
+            )
+            // Tight-disk update confirmation banner
+            .when_some(self.pending_knowledge_swap.as_ref(), |col, swap| {
+                let remote_for_confirm = swap.remote.clone();
+                col.child(
+                    v_flex()
+                        .p_3()
+                        .gap_2()
+                        .rounded(px(10.0))
+                        .bg(p.panel)
+                        .border_1()
+                        .border_color(p.warn)
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                .text_color(p.warn)
+                                .child(format!(
+                                    "Not enough free space to keep both copies of {}",
+                                    swap.remote.title
+                                )),
+                        )
+                        .child(div().text_xs().text_color(p.muted).child(format!(
+                            "The new copy needs {} ({} free). Removing your existing {} copy first frees enough room to download the update.",
+                            format_bytes(swap.needed_bytes),
+                            format_bytes(swap.free_bytes),
+                            format_bytes(swap.old_bytes),
+                        )))
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .child(
+                                    Button::new("knowledge-swap-confirm")
+                                        .primary()
+                                        .small()
+                                        .label("Remove old copy & update")
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.pending_knowledge_swap = None;
+                                            if let Err(err) = this
+                                                .backend
+                                                .start_download_knowledge(remote_for_confirm.clone(), true)
+                                            {
+                                                this.set_notice(err, true, cx);
+                                            }
+                                            cx.notify();
+                                        })),
+                                )
+                                .child(
+                                    Button::new("knowledge-swap-cancel")
+                                        .ghost()
+                                        .small()
+                                        .label("Cancel")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.pending_knowledge_swap = None;
+                                            cx.notify();
+                                        })),
+                                ),
+                        ),
+                )
+            })
+            // Installed libraries
+            .when(!libraries.is_empty(), |col| {
+                col.child(
+                    v_flex()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                .child(format!("Installed ({})", libraries.len())),
+                        )
+                        .children(libraries.iter().enumerate().map(|(idx, lib)| {
+                            let active = lib.active_snapshot();
+                            let active_date = active
+                                .and_then(|s| s.released_at.as_deref())
+                                .map(release_tag_from_iso)
+                                .filter(|d| d != "unknown");
+                            let active_age_days = active.and_then(|s| s.age_days(now_secs));
+                            let active_size = active.map_or(0, |s| s.size_bytes);
+                            let archived = lib.archived_snapshots();
+                            let archived_bytes = lib.archived_bytes();
+                            let dl_key = format!("knowledge:{}", lib.key);
+                            let is_downloading = self.downloads.contains_key(&dl_key);
+                            let confirming_delete =
+                                self.confirm_delete_knowledge.as_deref() == Some(lib.key.as_str());
+
+                            let update_status = update_by_key.get(&lib.key);
+                            let update_banner: Option<(String, gpui_kit::Hsla, Option<RemoteLibrary>)> =
+                                match update_status {
+                                    Some(LibraryUpdateStatus::UpdateAvailable {
+                                        past_threshold,
+                                        latest,
+                                        ..
+                                    }) => {
+                                        let label = format!(
+                                            "{} ({} · {})",
+                                            if *past_threshold {
+                                                "Update suggested"
+                                            } else {
+                                                "Newer release"
+                                            },
+                                            latest.release_tag(),
+                                            format_bytes(latest.size_bytes)
+                                        );
+                                        let color = if *past_threshold { p.warn } else { p.accent };
+                                        Some((label, color, Some((**latest).clone())))
+                                    }
+                                    Some(LibraryUpdateStatus::AgingOffline { age_days, .. }) => Some((
+                                        format!("Offline copy is {} old", format_age_days(*age_days)),
+                                        p.warn,
+                                        None,
+                                    )),
+                                    _ => None,
+                                };
+
+                            let mut meta_parts = Vec::new();
+                            if active_size > 0 {
+                                meta_parts.push(format_bytes(active_size));
+                            }
+                            if let Some(d) = active_date {
+                                meta_parts.push(format!("Released {d}"));
+                            }
+                            if let Some(days) = active_age_days {
+                                meta_parts.push(format!("{} old", format_age_days(days)));
+                            }
+                            if let Some(s) = active
+                                && !s.managed
+                            {
+                                meta_parts.push("Linked file".into());
+                            }
+
+                            let key_toggle = lib.key.clone();
+                            let key_del = lib.key.clone();
+                            let key_del_confirm = lib.key.clone();
+                            let key_clean = lib.key.clone();
+
+                            v_flex()
+                                .p_3()
+                                .gap_2()
+                                .rounded(px(10.0))
+                                .bg(p.panel)
+                                .border_1()
+                                .border_color(p.line)
+                                .child(
+                                    h_flex()
+                                        .justify_between()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(
+                                            h_flex()
+                                                .gap_2()
+                                                .items_center()
+                                                .child(
+                                                    Checkbox::new(("klib-en", idx))
+                                                        .checked(lib.enabled)
+                                                        .on_click(cx.listener(
+                                                            move |this, checked, _, cx| {
+                                                                let app = this.backend.app.clone();
+                                                                let k = key_toggle.clone();
+                                                                let on = *checked;
+                                                                this.backend.tokio.spawn(async move {
+                                                                    let _ = app
+                                                                        .knowledge
+                                                                        .set_enabled(&k, on)
+                                                                        .await;
+                                                                });
+                                                                cx.notify();
+                                                            },
+                                                        )),
+                                                )
+                                                .child(
+                                                    v_flex()
+                                                        .child(
+                                                            div()
+                                                                .text_sm()
+                                                                .font_weight(
+                                                                    gpui_kit::FontWeight::MEDIUM,
+                                                                )
+                                                                .child(lib.title.clone()),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .text_xs()
+                                                                .text_color(p.muted)
+                                                                .child(meta_parts.join(" · ")),
+                                                        ),
+                                                ),
+                                        )
+                                        .child(
+                                            h_flex()
+                                                .gap_1p5()
+                                                .items_center()
+                                                .when_some(
+                                                    update_banner
+                                                        .as_ref()
+                                                        .and_then(|(_, _, r)| r.clone()),
+                                                    |row, remote| {
+                                                        let k_upd = lib.key.clone();
+                                                        row.child(
+                                                            Button::new(("klib-upd", idx))
+                                                                .primary()
+                                                                .xsmall()
+                                                                .disabled(is_downloading)
+                                                                .label(if is_downloading {
+                                                                    "Updating…"
+                                                                } else {
+                                                                    "Update"
+                                                                })
+                                                                .on_click(cx.listener(
+                                                                    move |this, _, _, cx| {
+                                                                        this.trigger_knowledge_update(
+                                                                            k_upd.clone(),
+                                                                            remote.clone(),
+                                                                            cx,
+                                                                        );
+                                                                    },
+                                                                )),
+                                                        )
+                                                    },
+                                                )
+                                                .when(!confirming_delete, |row| {
+                                                    row.child(
+                                                        Button::new(("klib-del", idx))
+                                                            .ghost()
+                                                            .xsmall()
+                                                            .label("Remove")
+                                                            .on_click(cx.listener(
+                                                                move |this, _, _, cx| {
+                                                                    this.confirm_delete_knowledge =
+                                                                        Some(key_del.clone());
+                                                                    cx.notify();
+                                                                },
+                                                            )),
+                                                    )
+                                                })
+                                                .when(confirming_delete, |row| {
+                                                    row.child(
+                                                        Button::new(("klib-del-yes", idx))
+                                                            .danger()
+                                                            .xsmall()
+                                                            .label("Confirm remove")
+                                                            .on_click(cx.listener(
+                                                                move |this, _, _, cx| {
+                                                                    this.confirm_delete_knowledge =
+                                                                        None;
+                                                                    let app =
+                                                                        this.backend.app.clone();
+                                                                    let k =
+                                                                        key_del_confirm.clone();
+                                                                    this.backend.tokio.spawn(
+                                                                        async move {
+                                                                            let _ = app
+                                                                                .knowledge
+                                                                                .delete_library(&k)
+                                                                                .await;
+                                                                        },
+                                                                    );
+                                                                    cx.notify();
+                                                                },
+                                                            )),
+                                                    )
+                                                    .child(
+                                                        Button::new(("klib-del-no", idx))
+                                                            .ghost()
+                                                            .xsmall()
+                                                            .label("Cancel")
+                                                            .on_click(cx.listener(
+                                                                |this, _, _, cx| {
+                                                                    this.confirm_delete_knowledge =
+                                                                        None;
+                                                                    cx.notify();
+                                                                },
+                                                            )),
+                                                    )
+                                                }),
+                                        ),
+                                )
+                                .when_some(update_banner, |card, (msg, color, _)| {
+                                    card.child(div().text_xs().text_color(color).child(msg))
+                                })
+                                // Archived older snapshots (when keep_old_versions was used)
+                                .when(!archived.is_empty(), |card| {
+                                    card.child(
+                                        v_flex()
+                                            .mt_1()
+                                            .pt_2()
+                                            .gap_1()
+                                            .border_t_1()
+                                            .border_color(p.line)
+                                            .child(
+                                                h_flex()
+                                                    .justify_between()
+                                                    .items_center()
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .text_color(p.muted)
+                                                            .child(format!(
+                                                                "Older versions kept on disk ({} · {})",
+                                                                archived.len(),
+                                                                format_bytes(archived_bytes)
+                                                            )),
+                                                    )
+                                                    .child(
+                                                        Button::new(("klib-clean-old", idx))
+                                                            .ghost()
+                                                            .xsmall()
+                                                            .label("Clean up old versions")
+                                                            .on_click(cx.listener(
+                                                                move |this, _, _, cx| {
+                                                                    let app =
+                                                                        this.backend.app.clone();
+                                                                    let k = key_clean.clone();
+                                                                    this.backend.tokio.spawn(
+                                                                        async move {
+                                                                            let _ = app
+                                                                                .knowledge
+                                                                                .delete_old_versions(&k)
+                                                                                .await;
+                                                                        },
+                                                                    );
+                                                                    cx.notify();
+                                                                },
+                                                            )),
+                                                    ),
+                                            )
+                                            .children(archived.into_iter().enumerate().map(
+                                                |(s_idx, snap)| {
+                                                    let snap_id_use = snap.id.clone();
+                                                    let snap_id_del = snap.id.clone();
+                                                    let key_use = lib.key.clone();
+                                                    let key_sdel = lib.key.clone();
+                                                    let bid = idx * 64 + s_idx;
+                                                    h_flex()
+                                                        .justify_between()
+                                                        .items_center()
+                                                        .text_xs()
+                                                        .text_color(p.muted)
+                                                        .child(format!(
+                                                            "{} · {}",
+                                                            snap.id,
+                                                            format_bytes(snap.size_bytes)
+                                                        ))
+                                                        .child(
+                                                            h_flex()
+                                                                .gap_1()
+                                                                .child(
+                                                                    Button::new(("ksnap-use", bid))
+                                                                        .ghost()
+                                                                        .xsmall()
+                                                                        .label("Use")
+                                                                        .on_click(cx.listener(
+                                                                            move |this, _, _, cx| {
+                                                                                let app = this
+                                                                                    .backend
+                                                                                    .app
+                                                                                    .clone();
+                                                                                let k =
+                                                                                    key_use.clone();
+                                                                                let sid =
+                                                                                    snap_id_use
+                                                                                        .clone();
+                                                                                this.backend
+                                                                                    .tokio
+                                                                                    .spawn(async move {
+                                                                                        let _ = app
+                                                                                            .knowledge
+                                                                                            .activate_snapshot(
+                                                                                                &k, &sid,
+                                                                                            )
+                                                                                            .await;
+                                                                                    });
+                                                                                cx.notify();
+                                                                            },
+                                                                        )),
+                                                                )
+                                                                .child(
+                                                                    Button::new(("ksnap-del", bid))
+                                                                        .ghost()
+                                                                        .xsmall()
+                                                                        .label("Delete")
+                                                                        .on_click(cx.listener(
+                                                                            move |this, _, _, cx| {
+                                                                                let app = this
+                                                                                    .backend
+                                                                                    .app
+                                                                                    .clone();
+                                                                                let k = key_sdel
+                                                                                    .clone();
+                                                                                let sid =
+                                                                                    snap_id_del
+                                                                                        .clone();
+                                                                                this.backend
+                                                                                    .tokio
+                                                                                    .spawn(async move {
+                                                                                        let _ = app
+                                                                                            .knowledge
+                                                                                            .delete_snapshot(
+                                                                                                &k, &sid,
+                                                                                            )
+                                                                                            .await;
+                                                                                    });
+                                                                                cx.notify();
+                                                                            },
+                                                                        )),
+                                                                ),
+                                                        )
+                                                },
+                                            )),
+                                    )
+                                })
+                        })),
+                )
+            })
+            // Update & retention settings card
+            .child(
+                v_flex()
+                    .p_3()
+                    .gap_2p5()
+                    .rounded(px(10.0))
+                    .bg(p.panel)
+                    .border_1()
+                    .border_color(p.line)
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                            .child("Update & storage settings"),
+                    )
+                    .child(
+                        v_flex()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(p.muted)
+                                    .child("Suggest updates when a library is older than:"),
+                            )
+                            .child(h_flex().gap_1p5().flex_wrap().children(
+                                STALE_THRESHOLD_PRESETS_DAYS.iter().enumerate().map(
+                                    |(i, &preset)| {
+                                        let active = settings.stale_after_days == preset;
+                                        let mut btn = Button::new(("kstale", i))
+                                            .xsmall()
+                                            .label(stale_preset_label(preset));
+                                        if active {
+                                            btn = btn.primary();
+                                        }
+                                        btn.on_click(cx.listener(move |this, _, _, cx| {
+                                            let mut next = this.backend.app.knowledge.settings();
+                                            next.stale_after_days = preset;
+                                            if let Err(e) =
+                                                this.backend.app.knowledge.update_settings(next)
+                                            {
+                                                this.set_notice(format!("{e:#}"), true, cx);
+                                            }
+                                            cx.notify();
+                                        }))
+                                    },
+                                ),
+                            )),
+                    )
+                    .child(
+                        Checkbox::new("knowledge-keep-old")
+                            .checked(settings.keep_old_versions)
+                            .label("Keep older versions on disk when updating")
+                            .on_click(cx.listener(|this, checked, _, cx| {
+                                let mut next = this.backend.app.knowledge.settings();
+                                next.keep_old_versions = *checked;
+                                if let Err(e) = this.backend.app.knowledge.update_settings(next) {
+                                    this.set_notice(format!("{e:#}"), true, cx);
+                                }
+                                cx.notify();
+                            })),
+                    )
+                    .child(div().text_xs().text_color(p.muted).child(
+                        "Off by default so updating large archives like full English Wikipedia doesn't silently double disk usage. Only the active snapshot is searched.",
+                    ))
+                    .child(
+                        Checkbox::new("knowledge-auto-check")
+                            .checked(settings.auto_check_updates)
+                            .label("Automatically check Kiwix for newer releases when online")
+                            .on_click(cx.listener(|this, checked, _, cx| {
+                                let mut next = this.backend.app.knowledge.settings();
+                                next.auto_check_updates = *checked;
+                                if let Err(e) = this.backend.app.knowledge.update_settings(next) {
+                                    this.set_notice(format!("{e:#}"), true, cx);
+                                }
+                                cx.notify();
+                            })),
+                    ),
+            )
+            // Curated starter libraries
+            .child(self.render_curated_section(
+                "General Knowledge (Wikipedia)",
+                &wiki_picks,
+                &installed_keys,
+                0,
+                cx,
+            ))
+            .child(self.render_curated_section(
+                "Developer Docs",
+                &dev_picks,
+                &installed_keys,
+                100,
+                cx,
+            ))
+            // Live Kiwix OPDS search
+            .child(
+                v_flex()
+                    .p_3()
+                    .gap_2()
+                    .rounded(px(10.0))
+                    .bg(p.panel)
+                    .border_1()
+                    .border_color(p.line)
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                            .child("Search all Kiwix libraries"),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .child(div().flex_1().child(Input::new(&self.knowledge_search_input)))
+                            .child(
+                                Button::new("knowledge-opds-search")
+                                    .primary()
+                                    .small()
+                                    .disabled(self.knowledge_searching)
+                                    .label(if self.knowledge_searching {
+                                        "Searching…"
+                                    } else {
+                                        "Search"
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.run_knowledge_search(cx);
+                                    })),
+                            ),
+                    )
+                    .when_some(self.knowledge_search_error.as_ref(), |card, err| {
+                        card.child(div().text_xs().text_color(p.bad).child(err.clone()))
+                    })
+                    .when(!self.knowledge_search_results.is_empty(), |card| {
+                        card.child(v_flex().gap_1p5().children(
+                            self.knowledge_search_results
+                                .iter()
+                                .enumerate()
+                                .map(|(idx, entry)| {
+                                    let key = entry.key();
+                                    let already = installed_keys.contains(&key);
+                                    let dl_id = format!("knowledge:{key}");
+                                    let downloading = self.downloads.contains_key(&dl_id);
+                                    let remote = entry.clone();
+                                    h_flex()
+                                        .p_2()
+                                        .justify_between()
+                                        .items_center()
+                                        .gap_2()
+                                        .rounded(px(8.0))
+                                        .bg(p.bg)
+                                        .border_1()
+                                        .border_color(p.line)
+                                        .child(
+                                            v_flex()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .child(
+                                                    div()
+                                                        .text_sm()
+                                                        .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                                        .child(entry.title.clone()),
+                                                )
+                                                .child(div().text_xs().text_color(p.muted).child(
+                                                    format!(
+                                                        "{} · {} · {}",
+                                                        format_bytes(entry.size_bytes),
+                                                        entry.release_tag(),
+                                                        entry.summary
+                                                    ),
+                                                )),
+                                        )
+                                        .child(
+                                            Button::new(("kopds-dl", idx))
+                                                .small()
+                                                .disabled(
+                                                    downloading || entry.acquisition_url.is_none(),
+                                                )
+                                                .label(if downloading {
+                                                    "Downloading…"
+                                                } else if already {
+                                                    "Update"
+                                                } else {
+                                                    "Download"
+                                                })
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    if let Err(err) = this
+                                                        .backend
+                                                        .start_download_knowledge(remote.clone(), false)
+                                                    {
+                                                        this.set_notice(err, true, cx);
+                                                    } else {
+                                                        cx.notify();
+                                                    }
+                                                })),
+                                        )
+                                }),
+                        ))
+                    }),
+            )
+    }
+
+    fn render_curated_section(
+        &self,
+        heading: &'static str,
+        picks: &[&superviser_core::knowledge::CuratedLibrary],
+        installed_keys: &HashSet<String>,
+        id_offset: usize,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let is_dark = cx.theme().mode == ThemeMode::Dark;
+        let p = palette(is_dark);
+
+        v_flex()
+            .gap_2()
+            .child(
+                div()
+                    .text_sm()
+                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                    .child(heading),
+            )
+            .children(picks.iter().enumerate().map(|(i, pick)| {
+                let key = pick.key();
+                let installed = installed_keys.contains(&key);
+                let dl_id = format!("knowledge:{key}");
+                let downloading = self.downloads.contains_key(&dl_id);
+                let slug = pick.name.to_string();
+                let flavour = pick.flavour.to_string();
+                let title = pick.title.to_string();
+                let approx_bytes = pick.approx_size_mb.saturating_mul(1_000_000);
+
+                h_flex()
+                    .p_3()
+                    .justify_between()
+                    .items_center()
+                    .gap_3()
+                    .rounded(px(10.0))
+                    .bg(p.panel)
+                    .border_1()
+                    .border_color(p.line)
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_0p5()
+                            .child(
+                                h_flex()
+                                    .gap_2()
+                                    .items_center()
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                            .child(pick.title),
+                                    )
+                                    .when(pick.recommended, |r| r.child(Tag::secondary().small().child("Recommended")))
+                                    .when(installed, |r| r.child(Tag::success().small().child("Installed"))),
+                            )
+                            .child(div().text_xs().text_color(p.muted).child(pick.tagline))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(p.muted)
+                                    .child(format!("Approx. {}", format_bytes(approx_bytes))),
+                            ),
+                    )
+                    .child(
+                        Button::new(("kcur-dl", id_offset + i))
+                            .small()
+                            .disabled(downloading)
+                            .label(if downloading {
+                                "Downloading…"
+                            } else if installed {
+                                "Re-download"
+                            } else {
+                                "Download"
+                            })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if let Err(err) = this.backend.start_download_curated_knowledge(
+                                    slug.clone(),
+                                    flavour.clone(),
+                                    title.clone(),
+                                    approx_bytes,
+                                ) {
+                                    this.set_notice(err, true, cx);
+                                } else {
+                                    cx.notify();
+                                }
+                            })),
+                    )
+            }))
+    }
+}
+
+fn stale_preset_label(days: Option<u32>) -> &'static str {
+    match days {
+        Some(30) => "1 month",
+        Some(90) => "3 months",
+        Some(180) => "6 months",
+        Some(365) => "1 year",
+        Some(_) => "Custom",
+        None => "Never",
+    }
+}
+
+fn format_age_days(days: u32) -> String {
+    if days < 1 {
+        "today".into()
+    } else if days == 1 {
+        "1 day".into()
+    } else if days < 45 {
+        format!("{days} days")
+    } else if days < 365 {
+        let months = (days + 15) / 30;
+        format!("{months} {}", if months == 1 { "month" } else { "months" })
+    } else {
+        let years = days / 365;
+        format!("{years} {}", if years == 1 { "year" } else { "years" })
+    }
+}
+
+fn format_bytes(bytes: u64) -> String {
+    const GB: f64 = 1_000_000_000.0;
+    const MB: f64 = 1_000_000.0;
+    if bytes as f64 >= GB {
+        format!("{:.1} GB", bytes as f64 / GB)
+    } else if bytes as f64 >= MB {
+        format!("{:.0} MB", bytes as f64 / MB)
+    } else if bytes >= 1_000 {
+        format!("{} KB", bytes / 1_000)
+    } else {
+        format!("{bytes} B")
+    }
+}
