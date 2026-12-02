@@ -116,6 +116,16 @@ impl Paths {
         self.data.join("runtime-updates.json")
     }
 
+    /// Offline Kiwix ZIM knowledge libraries (`<data>/knowledge/<key>/<release>/<file>.zim`).
+    pub fn knowledge(&self) -> PathBuf {
+        self.data.join("knowledge")
+    }
+
+    /// Persisted offline knowledge library catalog, active snapshots, and update settings.
+    pub fn knowledge_state(&self) -> PathBuf {
+        self.knowledge().join("state.json")
+    }
+
     pub fn settings(&self) -> PathBuf {
         self.data.join("settings.json")
     }

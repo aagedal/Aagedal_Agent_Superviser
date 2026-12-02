@@ -4,20 +4,22 @@ set -euo pipefail
 # Packages `agent-superviser-gpui` into a native macOS `.app` bundle
 # (`target/[<target>/]{debug,release}/Agent Superviser.app`) with `AppIcon.icns`,
 # `Info.plist`, bundled `Contents/Resources/llama.cpp/` (`llama-server` + dylibs),
+# bundled `Contents/Resources/kiwix/` (`kiwix-serve` for offline ZIM knowledge libraries),
 # and (on Apple Silicon) bundled `Contents/Resources/mlx/` (standalone Python + `mlx-lm` + `uv`).
 #
 # Usage:
-#   ./scripts/bundle-gpui-macos.sh                                    # build + bundle debug app
-#   ./scripts/bundle-gpui-macos.sh --release                          # build + bundle release app
+#   ./scripts/bundle-gpui-macos.sh                                             # build + bundle debug app
+#   ./scripts/bundle-gpui-macos.sh --release                                   # build + bundle release app
 #   ./scripts/bundle-gpui-macos.sh --release --target aarch64-apple-darwin
-#   ./scripts/bundle-gpui-macos.sh --no-build --no-llama --no-mlx     # re-bundle existing binary offline
-#   ./scripts/bundle-gpui-macos.sh --release --dmg dist/App.dmg       # also create a macOS DMG
+#   ./scripts/bundle-gpui-macos.sh --no-build --no-llama --no-kiwix --no-mlx   # re-bundle existing binary offline
+#   ./scripts/bundle-gpui-macos.sh --release --dmg dist/App.dmg                # also create a macOS DMG
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 PROFILE="debug"
 TARGET=""
 DO_BUILD=1
 BUNDLE_LLAMA=1
+BUNDLE_KIWIX=1
 BUNDLE_MLX=1
 DMG_PATH=""
 
@@ -33,6 +35,10 @@ while [ "$#" -gt 0 ]; do
       ;;
     --no-llama)
       BUNDLE_LLAMA=0
+      shift
+      ;;
+    --no-kiwix)
+      BUNDLE_KIWIX=0
       shift
       ;;
     --no-mlx)
@@ -119,6 +125,16 @@ if [ "$BUNDLE_LLAMA" -eq 1 ]; then
   fi
   cp -R "$ROOT/app-gpui/binaries/llama.cpp" "$RESOURCES/llama.cpp"
   chmod +x "$RESOURCES/llama.cpp/llama-server"
+fi
+
+if [ "$BUNDLE_KIWIX" -eq 1 ]; then
+  if [ -n "$TARGET" ]; then
+    "$ROOT/scripts/fetch-kiwix-tools.sh" --target "$TARGET"
+  else
+    "$ROOT/scripts/fetch-kiwix-tools.sh"
+  fi
+  cp -R "$ROOT/app-gpui/binaries/kiwix" "$RESOURCES/kiwix"
+  chmod +x "$RESOURCES/kiwix/kiwix-serve"
 fi
 
 RESOLVED_TARGET="$TARGET"

@@ -1,5 +1,5 @@
 {
-  "_comment": "Programs bundled with the app, pinned by SHA-256. scripts/fetch-llama-cpp.sh downloads the ones for the build target into binaries/ when missing, and scripts/bundle-gpui-macos.sh copies the folder with its dylibs into Contents/Resources/llama.cpp/. llama.cpp is MIT; see NOTICE.md.",
+  "_comment": "Programs bundled with the app, pinned by SHA-256. scripts/fetch-llama-cpp.sh and scripts/fetch-kiwix-tools.sh download the ones for the build target into binaries/ when missing, and scripts/bundle-gpui-macos.sh copies them into Contents/Resources/. See NOTICE.md for licenses.",
   "llama-server": {
     "version": "b12870",
     "folder": "llama.cpp",
@@ -12,6 +12,20 @@
       "url": "https://github.com/ggml-org/llama.cpp/releases/download/b12870/llama-b12870-bin-macos-x64.tar.gz",
       "sha256": "ab8b07000f395e02469dea9b842629492e839b943dd105bfe07ef49c03b2781e",
       "member": "llama-b12870/llama-server"
+    }
+  },
+  "kiwix-serve": {
+    "version": "3.8.2",
+    "folder": "kiwix",
+    "aarch64-apple-darwin": {
+      "url": "https://download.kiwix.org/release/kiwix-tools/kiwix-tools_macos-arm64-3.8.2.tar.gz",
+      "sha256": "5c64d43176627e558a117146b02ea36b7da2b0cd3a332cbff075cde05d9585f9",
+      "member": "kiwix-tools_macos-arm64-3.8.2/kiwix-serve"
+    },
+    "x86_64-apple-darwin": {
+      "url": "https://download.kiwix.org/release/kiwix-tools/kiwix-tools_macos-x86_64-3.8.2.tar.gz",
+      "sha256": "ae341280e97ad5902e7a4282a24340eac7d7061c267661c0ef2a88a34547f247",
+      "member": "kiwix-tools_macos-x86_64-3.8.2/kiwix-serve"
     }
   }
 }

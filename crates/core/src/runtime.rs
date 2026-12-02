@@ -959,7 +959,10 @@ pub fn stop_leftovers(dir: &Path, marker: &str) {
                         || command.contains("mlx-venv")
                         || expected_port.is_some_and(|p| has_exact_port_flag(&command, p));
                     let is_mlx = is_mlx_bin && command.contains("127.0.0.1") && mlx_owned;
-                    is_llama || is_mlx
+                    let is_kiwix = command.contains("kiwix-serve")
+                        && command.contains("127.0.0.1")
+                        && expected_port.is_some_and(|p| has_exact_port_flag(&command, p));
+                    is_llama || is_mlx || is_kiwix
                 })
         };
         if let Some(pid) = pid

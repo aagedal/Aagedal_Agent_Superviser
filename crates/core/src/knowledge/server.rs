@@ -1,0 +1,450 @@
+//! Supervised `kiwix-serve` sidecar process and typed HTTP client for searching and reading
+//! offline ZIM libraries.
+
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, bail};
+use serde::{Deserialize, Serialize};
+use url::Url;
+
+use super::html::{self, DEFAULT_MAX_CHARS, ExtractedArticle};
+use super::opds::{self, RemoteLibrary, SearchResponse};
+use crate::runtime;
+
+/// Environment variable overriding where `kiwix-serve` is resolved.
+pub const KIWIX_BINARY_ENV: &str = "SUPERVISER_KIWIX_SERVE";
+
+/// Bundled resource subfolder inside `Contents/Resources/` (and dev `app-gpui/binaries/`).
+pub const KIWIX_BUNDLED_FOLDER: &str = "kiwix";
+
+/// Metadata about the resolved `kiwix-serve` executable.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KiwixRuntimeInfo {
+    pub path: PathBuf,
+    pub version: Option<String>,
+    pub source: String,
+}
+
+fn kiwix_binary_name() -> &'static str {
+    if cfg!(windows) {
+        "kiwix-serve.exe"
+    } else {
+        "kiwix-serve"
+    }
+}
+
+fn read_version_file(dir: &Path) -> Option<String> {
+    std::fs::read_to_string(dir.join("VERSION"))
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+/// Locates the bundled `kiwix-serve` inside the `.app` bundle (or beside the executable in dev).
+pub fn bundled_kiwix_serve() -> Option<(PathBuf, Option<String>)> {
+    let name = kiwix_binary_name();
+    let path = crate::paths::bundled_in(KIWIX_BUNDLED_FOLDER, name)
+        .or_else(|| crate::paths::bundled(name))?;
+    let version = path.parent().and_then(read_version_file);
+    Some((path, version))
+}
+
+/// Resolves the active `kiwix-serve` executable, preferring:
+/// 1. [`KIWIX_BINARY_ENV`] (`SUPERVISER_KIWIX_SERVE`)
+/// 2. The bundled binary in `Contents/Resources/kiwix/kiwix-serve`
+/// 3. `PATH` (including login shell `PATH`)
+pub fn resolve_kiwix_serve() -> Option<KiwixRuntimeInfo> {
+    if let Some(path) = std::env::var_os(KIWIX_BINARY_ENV).filter(|v| !v.is_empty()) {
+        return Some(KiwixRuntimeInfo {
+            path: PathBuf::from(path),
+            version: None,
+            source: KIWIX_BINARY_ENV.into(),
+        });
+    }
+    if let Some((path, version)) = bundled_kiwix_serve() {
+        return Some(KiwixRuntimeInfo {
+            path,
+            version,
+            source: "bundled".into(),
+        });
+    }
+    crate::paths::find_program("kiwix-serve").map(|path| KiwixRuntimeInfo {
+        path,
+        version: None,
+        source: "system PATH".into(),
+    })
+}
+
+/// Returns the resolved path to `kiwix-serve`, if available.
+pub fn find_kiwix_serve() -> Option<PathBuf> {
+    resolve_kiwix_serve().map(|info| info.path)
+}
+
+/// Configuration for launching a supervised [`KiwixServer`].
+#[derive(Debug, Clone)]
+pub struct KiwixServerConfig {
+    pub binary: PathBuf,
+    pub zim_files: Vec<PathBuf>,
+    pub port: u16,
+    pub log_file: PathBuf,
+    /// Optional `<data>/run/kiwix.pid` file written on spawn and removed on stop/drop.
+    pub pid_file: Option<PathBuf>,
+    /// Number of worker threads (`--threads`). Defaults to 4.
+    pub threads: u32,
+}
+
+/// Builds the CLI arguments passed to `kiwix-serve`.
+pub fn args(config: &KiwixServerConfig) -> Vec<String> {
+    let mut out = vec![
+        "--address".into(),
+        "127.0.0.1".into(),
+        "--port".into(),
+        config.port.to_string(),
+        "--threads".into(),
+        config.threads.max(1).to_string(),
+        "--attachToProcess".into(),
+        std::process::id().to_string(),
+        "--skipInvalid".into(),
+        "--nodatealiases".into(),
+        "--blockexternal".into(),
+    ];
+    for zim in &config.zim_files {
+        out.push(zim.display().to_string());
+    }
+    out
+}
+
+/// A running local `kiwix-serve` process bound strictly to `127.0.0.1:<port>`.
+pub struct KiwixServer {
+    child: tokio::process::Child,
+    pgid: Option<u32>,
+    port: u16,
+    zim_files: Vec<PathBuf>,
+    log_file: PathBuf,
+    pid_file: Option<PathBuf>,
+    stopped: bool,
+}
+
+impl KiwixServer {
+    /// Spawns `kiwix-serve` serving `config.zim_files` on `127.0.0.1:<port>`.
+    pub fn spawn(config: KiwixServerConfig) -> anyhow::Result<Self> {
+        if config.zim_files.is_empty() {
+            bail!("cannot start kiwix-serve without at least one .zim file");
+        }
+        if let Some(parent) = config.log_file.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let log = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&config.log_file)
+            .with_context(|| format!("opening {}", config.log_file.display()))?;
+        let log_err = log.try_clone()?;
+
+        let argv = args(&config);
+        let mut cmd = tokio::process::Command::new(&config.binary);
+        cmd.args(&argv)
+            .stdin(Stdio::null())
+            .stdout(Stdio::from(log))
+            .stderr(Stdio::from(log_err))
+            .kill_on_drop(true);
+        #[cfg(unix)]
+        cmd.process_group(0);
+
+        let child = cmd
+            .spawn()
+            .with_context(|| format!("starting kiwix-serve ({})", config.binary.display()))?;
+        let pgid = child.id();
+
+        if let Some(pid_path) = &config.pid_file
+            && let Some(pid) = pgid
+        {
+            if let Some(parent) = pid_path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let _ = std::fs::write(pid_path, format!("{pid}\n{}\n", config.port));
+        }
+
+        Ok(Self {
+            child,
+            pgid,
+            port: config.port,
+            zim_files: config.zim_files,
+            log_file: config.log_file,
+            pid_file: config.pid_file,
+            stopped: false,
+        })
+    }
+
+    pub fn port(&self) -> u16 {
+        self.port
+    }
+
+    pub fn base_url(&self) -> String {
+        format!("http://127.0.0.1:{}", self.port)
+    }
+
+    pub fn zim_files(&self) -> &[PathBuf] {
+        &self.zim_files
+    }
+
+    pub fn client(&self) -> KiwixClient {
+        KiwixClient::new(self.base_url())
+    }
+
+    pub fn is_running(&mut self) -> bool {
+        matches!(self.child.try_wait(), Ok(None))
+    }
+
+    /// Polls `/catalog/v2/entries` until `kiwix-serve` answers cleanly, returning the loaded books.
+    pub async fn wait_ready(&mut self, timeout: Duration) -> anyhow::Result<Vec<RemoteLibrary>> {
+        let client = self.client();
+        let start = Instant::now();
+        loop {
+            if let Some(status) = self.child.try_wait()? {
+                let tail = runtime::read_log_tail(&self.log_file, 4096).unwrap_or_default();
+                bail!("kiwix-serve exited early ({status}): {}", tail.trim());
+            }
+            if let Ok(books) = client.books().await {
+                return Ok(books);
+            }
+            if start.elapsed() > timeout {
+                let tail = runtime::read_log_tail(&self.log_file, 4096).unwrap_or_default();
+                bail!(
+                    "kiwix-serve did not become ready within {}s: {}",
+                    timeout.as_secs(),
+                    tail.trim()
+                );
+            }
+            tokio::time::sleep(Duration::from_millis(120)).await;
+        }
+    }
+
+    pub async fn stop(&mut self) {
+        runtime::stop_child_group(&mut self.child, self.pgid).await;
+        if let Some(pid_path) = &self.pid_file {
+            let _ = std::fs::remove_file(pid_path);
+        }
+        self.stopped = true;
+    }
+}
+
+impl Drop for KiwixServer {
+    fn drop(&mut self) {
+        if !self.stopped {
+            runtime::kill_process_group_sync(self.pgid);
+        }
+        if let Some(pid_path) = &self.pid_file {
+            let _ = std::fs::remove_file(pid_path);
+        }
+    }
+}
+
+/// Clean article payload returned by [`KiwixClient::read_article`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArticleContent {
+    pub book: String,
+    pub path: String,
+    pub title: String,
+    pub headings: Vec<String>,
+    pub matched_section: Option<String>,
+    pub content: String,
+    pub truncated: bool,
+    pub total_chars: usize,
+    /// Clickable localhost URL served by `kiwix-serve`.
+    pub local_url: String,
+}
+
+/// Typed client for talking to a local `kiwix-serve` instance.
+#[derive(Clone)]
+pub struct KiwixClient {
+    client: reqwest::Client,
+    base_url: String,
+}
+
+impl KiwixClient {
+    pub fn new(base_url: impl Into<String>) -> Self {
+        let client = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(3))
+            .timeout(Duration::from_secs(20))
+            .build()
+            .expect("HTTP client");
+        Self {
+            client,
+            base_url: base_url.into().trim_end_matches('/').to_string(),
+        }
+    }
+
+    pub fn base_url(&self) -> &str {
+        &self.base_url
+    }
+
+    /// Lists all books currently served by `kiwix-serve` via `/catalog/v2/entries`.
+    pub async fn books(&self) -> anyhow::Result<Vec<RemoteLibrary>> {
+        let url = format!("{}/catalog/v2/entries", self.base_url);
+        let xml = self
+            .client
+            .get(&url)
+            .send()
+            .await?
+            .error_for_status()
+            .context("querying local kiwix-serve catalog")?
+            .text()
+            .await?;
+        opds::parse_opds_feed(&xml)
+    }
+
+    /// Runs a full-text search across all loaded ZIMs (or a single `book` when provided).
+    pub async fn search(
+        &self,
+        query: &str,
+        book: Option<&str>,
+        limit: usize,
+    ) -> anyhow::Result<SearchResponse> {
+        let query = query.trim();
+        if query.is_empty() {
+            return Ok(SearchResponse {
+                total_results: 0,
+                hits: Vec::new(),
+            });
+        }
+        let mut url = Url::parse(&format!("{}/search", self.base_url))
+            .context("building kiwix-serve search URL")?;
+        {
+            let mut pairs = url.query_pairs_mut();
+            pairs.append_pair("pattern", query);
+            pairs.append_pair("format", "xml");
+            pairs.append_pair("pageLength", &limit.clamp(1, 25).to_string());
+            if let Some(book_id) = book.map(str::trim).filter(|s| !s.is_empty()) {
+                validate_segment(book_id, "book")?;
+                pairs.append_pair("content", book_id);
+            }
+        }
+        let xml = self
+            .client
+            .get(url)
+            .send()
+            .await?
+            .error_for_status()
+            .context("searching local kiwix-serve")?
+            .text()
+            .await?;
+        opds::parse_search_rss(&xml, &self.base_url)
+    }
+
+    /// Fetches an article from `kiwix-serve` via `/raw/<book>/content/<path>` and converts it
+    /// into clean, token-frugal Markdown.
+    pub async fn read_article(
+        &self,
+        book: &str,
+        path: &str,
+        section: Option<&str>,
+        max_chars: Option<usize>,
+    ) -> anyhow::Result<ArticleContent> {
+        let book = book.trim();
+        validate_segment(book, "book")?;
+        let clean_path = sanitize_article_path(path)?;
+
+        let mut raw_url = Url::parse(&self.base_url).context("parsing kiwix-serve base URL")?;
+        {
+            let mut segs = raw_url
+                .path_segments_mut()
+                .map_err(|_| anyhow::anyhow!("invalid kiwix-serve base URL"))?;
+            segs.push("raw");
+            segs.push(book);
+            segs.push("content");
+            for seg in clean_path.split('/') {
+                segs.push(seg);
+            }
+        }
+
+        let response = self
+            .client
+            .get(raw_url)
+            .send()
+            .await?
+            .error_for_status()
+            .with_context(|| format!("fetching article {book}/{clean_path}"))?;
+        let body = response.text().await?;
+
+        let cap = max_chars.unwrap_or(DEFAULT_MAX_CHARS);
+        let extracted: ExtractedArticle = html::html_to_markdown(&body, section, cap);
+        let local_url = format!("{}/content/{book}/{clean_path}", self.base_url);
+
+        Ok(ArticleContent {
+            book: book.to_string(),
+            path: clean_path,
+            title: extracted.title,
+            headings: extracted.headings,
+            matched_section: extracted.matched_section,
+            content: extracted.content,
+            truncated: extracted.truncated,
+            total_chars: extracted.total_chars,
+            local_url,
+        })
+    }
+}
+
+fn validate_segment(seg: &str, label: &str) -> anyhow::Result<()> {
+    if seg.is_empty()
+        || seg == "."
+        || seg == ".."
+        || seg.contains('/')
+        || seg.contains('\\')
+        || seg.contains('?')
+        || seg.contains('#')
+    {
+        bail!("invalid {label} identifier: {seg:?}");
+    }
+    Ok(())
+}
+
+fn sanitize_article_path(path: &str) -> anyhow::Result<String> {
+    let trimmed = path.trim().trim_start_matches('/');
+    if trimmed.is_empty() || trimmed.contains('?') || trimmed.contains('#') || trimmed.contains('\\') {
+        bail!("invalid article path: {path:?}");
+    }
+    let parts: Vec<&str> = trimmed.split('/').collect();
+    if parts.iter().any(|p| p.is_empty() || *p == "." || *p == "..") {
+        bail!("invalid article path traversal: {path:?}");
+    }
+    Ok(parts.join("/"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn builds_loopback_and_self_attaching_args() {
+        let cfg = KiwixServerConfig {
+            binary: PathBuf::from("/usr/local/bin/kiwix-serve"),
+            zim_files: vec![PathBuf::from("/data/wiki.zim"), PathBuf::from("/data/mdn.zim")],
+            port: 19234,
+            log_file: PathBuf::from("/tmp/kiwix.log"),
+            pid_file: None,
+            threads: 4,
+        };
+        let argv = args(&cfg);
+        assert!(argv.windows(2).any(|w| w == ["--address", "127.0.0.1"]));
+        assert!(argv.windows(2).any(|w| w == ["--port", "19234"]));
+        assert!(argv.iter().any(|a| a == "--attachToProcess"));
+        assert!(argv.iter().any(|a| a == "--skipInvalid"));
+        assert!(argv.iter().any(|a| a == "--nodatealiases"));
+        assert!(argv.iter().any(|a| a == "--blockexternal"));
+        assert_eq!(&argv[argv.len() - 2..], ["/data/wiki.zim", "/data/mdn.zim"]);
+    }
+
+    #[test]
+    fn rejects_path_traversal_in_article_paths() {
+        assert_eq!(sanitize_article_path("/A/Rust").unwrap(), "A/Rust");
+        assert_eq!(sanitize_article_path("index").unwrap(), "index");
+        assert!(sanitize_article_path("../etc/passwd").is_err());
+        assert!(sanitize_article_path("A/../B").is_err());
+        assert!(sanitize_article_path("A/B?foo=1").is_err());
+        assert!(sanitize_article_path("").is_err());
+    }
+}
