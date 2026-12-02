@@ -186,6 +186,7 @@ fi
 
 APP="$ROOT/target/$TARGET/release/Agent Superviser.app"
 LLAMA_DIR="$APP/Contents/Resources/llama.cpp"
+KIWIX_DIR="$APP/Contents/Resources/kiwix"
 MLX_DIR="$APP/Contents/Resources/mlx"
 
 shopt -s nullglob
@@ -194,6 +195,14 @@ for file in "$LLAMA_DIR"/*.dylib; do
   codesign --force --options runtime --timestamp --sign "$IDENTITY" "$file"
 done
 codesign --force --options runtime --timestamp --sign "$IDENTITY" "$LLAMA_DIR/llama-server"
+
+if [ -d "$KIWIX_DIR" ]; then
+  echo "Signing kiwix-serve binary..."
+  for file in "$KIWIX_DIR"/*.dylib; do
+    codesign --force --options runtime --timestamp --sign "$IDENTITY" "$file"
+  done
+  codesign --force --options runtime --timestamp --sign "$IDENTITY" "$KIWIX_DIR/kiwix-serve"
+fi
 
 if [ -d "$MLX_DIR" ]; then
   echo "Signing bundled MLX runtime libraries and executables..."

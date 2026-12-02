@@ -7487,11 +7487,14 @@ dependencies = [
  "futures-util",
  "getrandom 0.3.4",
  "hex",
+ "html5ever",
  "jsonc-parser",
  "keyring",
+ "markup5ever_rcdom",
  "objc2-foundation 0.3.2",
  "regex",
  "reqwest",
+ "roxmltree 0.21.2",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -7501,6 +7504,7 @@ dependencies = [
  "time",
  "tokio",
  "tracing",
+ "url",
  "which",
 ]
 
