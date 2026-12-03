@@ -111,7 +111,7 @@ dependencies = [
 
 [[package]]
 name = "agent-superviser-gpui"
-version = "0.1.0-alpha.2"
+version = "0.2.0-alpha1"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -1659,8 +1659,8 @@ checksum = "66b7e2430c6dff6a955451e2cfc438f09cea1965a9d6f87f7e3b90decc014099"
 
 [[package]]
 name = "entropy"
-version = "0.5.0"
-source = "git+https://github.com/aagedal/entropy?tag=v0.5.0#cc1939609ad711e7ef39bca8f198f13984929fd5"
+version = "0.6.0"
+source = "git+https://github.com/aagedal/entropy?tag=v0.6.0#cdc9a5c78a70df58fc8d5528898ad56f3578e2fa"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -7463,7 +7463,7 @@ checksum = "13c2bddecc57b384dee18652358fb23172facb8a2c51ccc10d74c157bdea3292"
 
 [[package]]
 name = "superviser-backend"
-version = "0.1.0-alpha.2"
+version = "0.2.0-alpha1"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -7480,7 +7480,7 @@ dependencies = [
 
 [[package]]
 name = "superviser-core"
-version = "0.1.0-alpha.2"
+version = "0.2.0-alpha1"
 dependencies = [
  "anyhow",
  "directories",
@@ -7510,7 +7510,7 @@ dependencies = [
 
 [[package]]
 name = "superviser-guard"
-version = "0.1.0-alpha.2"
+version = "0.2.0-alpha1"
 dependencies = [
  "async-stream",
  "axum",
@@ -7527,7 +7527,7 @@ dependencies = [
 
 [[package]]
 name = "superviser-scan"
-version = "0.1.0-alpha.2"
+version = "0.2.0-alpha1"
 dependencies = [
  "fancy-regex",
  "ruff_python_ast",

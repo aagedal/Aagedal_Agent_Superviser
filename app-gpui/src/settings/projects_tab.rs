@@ -909,7 +909,7 @@ impl SettingsWindow {
                                     div()
                                         .text_xs()
                                         .text_color(p.muted)
-                                        .child("OpenCode MCP servers (uncheck to disable for this project)"),
+                                        .child("MCP servers (uncheck to disable for this project)"),
                                 )
                                 .children(mcp_servers.iter().enumerate().map(|(i, srv)| {
                                     let enabled = !proj.mcp_off.iter().any(|m| m == srv);

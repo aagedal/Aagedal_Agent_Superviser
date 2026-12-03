@@ -12,7 +12,15 @@ impl ChatWindow {
 
     pub(super) fn refresh_skills(&mut self) {
         let root = self.current_project_root();
-        self.skills = skills::discover(root.as_deref(), &self.backend.app.paths.data);
+        let project_trusted = matches!(
+            self.workspace_trust,
+            superviser_backend::agent::ProjectWorkspaceTrustStatus::Trusted { .. }
+        );
+        self.skills = skills::discover_with_trust(
+            root.as_deref(),
+            &self.backend.app.paths.data,
+            project_trusted,
+        );
         if let Some(active) = &self.active_skill
             && let Some(updated) = self.skills.iter().find(|s| s.name == active.name).cloned()
         {
@@ -502,6 +510,178 @@ impl ChatWindow {
                             )
                             .into_any_element()
                     }
+                    SlashMenuItem::Learn => h_flex()
+                        .id(("slash-item", i))
+                        .cursor_pointer()
+                        .px_2()
+                        .py(px(5.0))
+                        .gap_2()
+                        .items_center()
+                        .rounded(px(6.0))
+                        .border_1()
+                        .border_color(if is_selected { p.accent } else { p.panel })
+                        .when(is_selected, move |d| d.bg(p.chip))
+                        .hover(move |d| d.bg(p.chip))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.activate_slash_item(SlashMenuItem::Learn, window, cx);
+                        }))
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                .text_color(p.accent)
+                                .child("/learn"),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(p.muted)
+                                .child("Distill durable project lessons from this chat into .entropy/MEMORY.md"),
+                        )
+                        .into_any_element(),
+                    SlashMenuItem::Undo => h_flex()
+                        .id(("slash-item", i))
+                        .cursor_pointer()
+                        .px_2()
+                        .py(px(5.0))
+                        .gap_2()
+                        .items_center()
+                        .rounded(px(6.0))
+                        .border_1()
+                        .border_color(if is_selected { p.accent } else { p.panel })
+                        .when(is_selected, move |d| d.bg(p.chip))
+                        .hover(move |d| d.bg(p.chip))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.activate_slash_item(SlashMenuItem::Undo, window, cx);
+                        }))
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                .text_color(p.text)
+                                .child("/undo"),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(p.muted)
+                                .child("Restore workspace files to the previous turn checkpoint"),
+                        )
+                        .into_any_element(),
+                    SlashMenuItem::Redo => h_flex()
+                        .id(("slash-item", i))
+                        .cursor_pointer()
+                        .px_2()
+                        .py(px(5.0))
+                        .gap_2()
+                        .items_center()
+                        .rounded(px(6.0))
+                        .border_1()
+                        .border_color(if is_selected { p.accent } else { p.panel })
+                        .when(is_selected, move |d| d.bg(p.chip))
+                        .hover(move |d| d.bg(p.chip))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.activate_slash_item(SlashMenuItem::Redo, window, cx);
+                        }))
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                .text_color(if self.can_redo { p.accent } else { p.text })
+                                .child("/redo"),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(p.muted)
+                                .child("Re-apply the most recently undone workspace checkpoint"),
+                        )
+                        .into_any_element(),
+                    SlashMenuItem::Trust => {
+                        let desc = match &self.workspace_trust {
+                            superviser_backend::agent::ProjectWorkspaceTrustStatus::Trusted { .. } => {
+                                "Workspace .entropy/config.toml is trusted (`/trust revoke` to revoke)"
+                            }
+                            superviser_backend::agent::ProjectWorkspaceTrustStatus::Untrusted { .. } => {
+                                "Inspect or trust project .entropy/config.toml (`/trust allow` | `/trust status`)"
+                            }
+                            superviser_backend::agent::ProjectWorkspaceTrustStatus::SafeOnly => {
+                                "Project .entropy/config.toml has safe settings only (`/trust status`)"
+                            }
+                            superviser_backend::agent::ProjectWorkspaceTrustStatus::NoProjectConfig => {
+                                "Inspect workspace trust status for .entropy/config.toml"
+                            }
+                        };
+                        let tint = if matches!(
+                            self.workspace_trust,
+                            superviser_backend::agent::ProjectWorkspaceTrustStatus::Untrusted { .. }
+                        ) {
+                            p.warn
+                        } else {
+                            p.text
+                        };
+                        h_flex()
+                            .id(("slash-item", i))
+                            .cursor_pointer()
+                            .px_2()
+                            .py(px(5.0))
+                            .gap_2()
+                            .items_center()
+                            .rounded(px(6.0))
+                            .border_1()
+                            .border_color(if is_selected { p.accent } else { p.panel })
+                            .when(is_selected, move |d| d.bg(p.chip))
+                            .hover(move |d| d.bg(p.chip))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.activate_slash_item(SlashMenuItem::Trust, window, cx);
+                            }))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                    .text_color(tint)
+                                    .child("/trust"),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_xs()
+                                    .text_color(p.muted)
+                                    .truncate()
+                                    .child(desc),
+                            )
+                            .into_any_element()
+                    }
+                    SlashMenuItem::Mcp => h_flex()
+                        .id(("slash-item", i))
+                        .cursor_pointer()
+                        .px_2()
+                        .py(px(5.0))
+                        .gap_2()
+                        .items_center()
+                        .rounded(px(6.0))
+                        .border_1()
+                        .border_color(if is_selected { p.accent } else { p.panel })
+                        .when(is_selected, move |d| d.bg(p.chip))
+                        .hover(move |d| d.bg(p.chip))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.activate_slash_item(SlashMenuItem::Mcp, window, cx);
+                        }))
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                .text_color(p.text)
+                                .child("/mcp"),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(p.muted)
+                                .child("Inspect MCP servers, run OAuth login (`/mcp auth <server>`), or `/mcp reconnect`"),
+                        )
+                        .into_any_element(),
                     SlashMenuItem::Compact => h_flex()
                         .id(("slash-item", i))
                         .cursor_pointer()
@@ -1153,6 +1333,23 @@ impl ChatWindow {
                         h_flex()
                             .gap_1()
                             .items_center()
+                            .when(self.active_session.is_some(), |row| {
+                                row.child(
+                                    Button::new("memory-learn-btn")
+                                        .ghost()
+                                        .xsmall()
+                                        .disabled(self.learning_memory || self.busy)
+                                        .label(if self.learning_memory {
+                                            "Learning…"
+                                        } else {
+                                            "Learn from chat"
+                                        })
+                                        .tooltip("Distill durable project lessons from this chat into .entropy/MEMORY.md (/learn)")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.learn_memory_from_chat(None, true, cx);
+                                        })),
+                                )
+                            })
                             .when(has_notes && !self.confirm_clear_memory, |row| {
                                 row.child(
                                     Button::new("memory-clear-ask")
@@ -1240,6 +1437,557 @@ impl ChatWindow {
                     .text_xs()
                     .child(line)
             }))
+    }
+
+    // --- /learn [focus] Project Memory Distillation ---
+
+    pub(super) fn learn_memory_from_chat(
+        &mut self,
+        focus: Option<String>,
+        from_panel: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.learning_memory {
+            return;
+        }
+        if self.engine != ChatEngine::Builtin {
+            self.blocks.push(ChatBlock::StatusNote {
+                text: "`/learn` is available in built-in Entropy chats.".into(),
+                is_error: false,
+            });
+            cx.notify();
+            return;
+        }
+        if self.busy || self.compacting {
+            let msg = "Wait for the current turn to finish before running `/learn`.".to_string();
+            if from_panel {
+                self.memory_notice = Some((msg, true));
+            } else {
+                self.blocks.push(ChatBlock::StatusNote { text: msg, is_error: false });
+            }
+            cx.notify();
+            return;
+        }
+        let (Some(pid), Some(sid)) = (self.selected_project.clone(), self.active_session.clone()) else {
+            let msg = "Open an active chat first to distill lessons with `/learn`.".to_string();
+            if from_panel {
+                self.memory_notice = Some((msg, true));
+            } else {
+                self.blocks.push(ChatBlock::StatusNote { text: msg, is_error: false });
+            }
+            cx.notify();
+            return;
+        };
+        let Some(model_id) = self
+            .selected_model
+            .clone()
+            .or_else(|| self.loaded_explain_model().map(|(id, _)| id))
+        else {
+            let msg = "Load a model first to distill project lessons with `/learn`.".to_string();
+            if from_panel {
+                self.memory_notice = Some((msg, true));
+            } else {
+                self.blocks.push(ChatBlock::StatusNote { text: msg, is_error: true });
+            }
+            cx.notify();
+            return;
+        };
+
+        self.learning_memory = true;
+        if from_panel {
+            self.memory_notice = Some(("Distilling durable lessons from this chat…".into(), false));
+        } else {
+            self.blocks.push(ChatBlock::StatusNote {
+                text: "Distilling durable project lessons into `.entropy/MEMORY.md`…".into(),
+                is_error: false,
+            });
+        }
+        cx.notify();
+
+        let origin_gen = self.chat_gen;
+        let app = self.backend.app.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.backend.tokio.spawn(async move {
+            let res = superviser_backend::agent::learn_project_memory(
+                &app,
+                &pid,
+                &sid,
+                &model_id,
+                focus.as_deref(),
+            )
+            .await
+            .map_err(|e| format!("{e:#}"));
+            let _ = tx.send(res);
+        });
+
+        cx.spawn(async move |this, cx| {
+            let result = rx.await;
+            let _ = this.update(cx, |this, cx| {
+                this.learning_memory = false;
+                this.refresh_project_memory();
+                let same_chat = this.chat_gen == origin_gen;
+                match result {
+                    Ok(Ok(outcome)) => {
+                        let summary = if outcome.added.is_empty() {
+                            let mut note = "No new durable lessons added to `.entropy/MEMORY.md`".to_string();
+                            if outcome.skipped_duplicates > 0 {
+                                note.push_str(&format!(
+                                    " ({} already saved)",
+                                    outcome.skipped_duplicates
+                                ));
+                            }
+                            if outcome.skipped_over_cap > 0 {
+                                note.push_str(&format!(
+                                    " ({} skipped at 3,000-char cap)",
+                                    outcome.skipped_over_cap
+                                ));
+                            }
+                            note.push('.');
+                            note
+                        } else {
+                            let mut lines = vec![format!(
+                                "Saved {} lesson{} to `.entropy/MEMORY.md`:",
+                                outcome.added.len(),
+                                if outcome.added.len() == 1 { "" } else { "s" }
+                            )];
+                            for b in &outcome.added {
+                                lines.push(format!("• {b}"));
+                            }
+                            if outcome.skipped_duplicates > 0 || outcome.skipped_over_cap > 0 {
+                                lines.push(format!(
+                                    "(skipped {} duplicate{}, {} over cap)",
+                                    outcome.skipped_duplicates,
+                                    if outcome.skipped_duplicates == 1 { "" } else { "s" },
+                                    outcome.skipped_over_cap,
+                                ));
+                            }
+                            lines.join("\n")
+                        };
+                        if from_panel {
+                            this.memory_notice = Some((summary.clone(), false));
+                        }
+                        if same_chat && !from_panel {
+                            this.blocks.push(ChatBlock::StatusNote {
+                                text: summary,
+                                is_error: false,
+                            });
+                            this.scroll_if_following();
+                        }
+                    }
+                    Ok(Err(err)) => {
+                        if from_panel {
+                            this.memory_notice = Some((err.clone(), true));
+                        } else if same_chat {
+                            this.blocks.push(ChatBlock::StatusNote {
+                                text: format!("`/learn` failed: {err}"),
+                                is_error: true,
+                            });
+                            this.scroll_if_following();
+                        }
+                    }
+                    Err(_) => {
+                        let msg = "`/learn` task failed unexpectedly.".to_string();
+                        if from_panel {
+                            this.memory_notice = Some((msg, true));
+                        } else if same_chat {
+                            this.blocks.push(ChatBlock::StatusNote {
+                                text: msg,
+                                is_error: true,
+                            });
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    // --- Workspace Trust for Project `.entropy/config.toml` ---
+
+    pub(super) fn refresh_workspace_trust(&mut self) {
+        self.workspace_trust = self
+            .current_project_root()
+            .map(|root| superviser_backend::agent::workspace_trust_status(&root))
+            .unwrap_or(superviser_backend::agent::ProjectWorkspaceTrustStatus::NoProjectConfig);
+    }
+
+    pub(super) fn trust_current_workspace(&mut self, cx: &mut Context<Self>) {
+        let Some(root) = self.current_project_root() else {
+            return;
+        };
+        match superviser_backend::agent::trust_project_workspace(&root) {
+            Ok(status) => {
+                self.workspace_trust = status;
+                self.workspace_trust_dismissed_project = None;
+                if let Some(pid) = self.selected_project.as_deref() {
+                    self.backend.app.chats.invalidate_mcp_project(pid);
+                }
+                self.refresh_skills();
+                self.refresh_post_edit_check();
+                self.blocks.push(ChatBlock::StatusNote {
+                    text: "Trusted this project's `.entropy/config.toml` (SHA-256 pinned in `~/.config/entropy/trusted-workspaces.json`). Superviser's sandbox, guard, and project settings remain enforced.".into(),
+                    is_error: false,
+                });
+            }
+            Err(e) => {
+                self.blocks.push(ChatBlock::StatusNote {
+                    text: format!("Could not trust workspace config: {e:#}"),
+                    is_error: true,
+                });
+            }
+        }
+        self.scroll_if_following();
+        cx.notify();
+    }
+
+    pub(super) fn handle_trust_command(&mut self, arg: &str, cx: &mut Context<Self>) {
+        let Some(root) = self.current_project_root() else {
+            self.blocks.push(ChatBlock::StatusNote {
+                text: "Select a project first to manage workspace trust.".into(),
+                is_error: true,
+            });
+            cx.notify();
+            return;
+        };
+        let sub = arg.trim().to_ascii_lowercase();
+        match sub.as_str() {
+            "allow" | "yes" | "trust" => {
+                self.trust_current_workspace(cx);
+            }
+            "revoke" | "deny" | "off" => {
+                match superviser_backend::agent::revoke_project_workspace_trust(&root) {
+                    Ok(removed) => {
+                        self.refresh_workspace_trust();
+                        self.workspace_trust_dismissed_project = None;
+                        if let Some(pid) = self.selected_project.as_deref() {
+                            self.backend.app.chats.invalidate_mcp_project(pid);
+                        }
+                        self.refresh_skills();
+                        self.refresh_post_edit_check();
+                        self.blocks.push(ChatBlock::StatusNote {
+                            text: if removed {
+                                "Revoked trust for this project's `.entropy/config.toml`.".into()
+                            } else {
+                                "This project was not in `~/.config/entropy/trusted-workspaces.json`.".into()
+                            },
+                            is_error: false,
+                        });
+                    }
+                    Err(e) => {
+                        self.blocks.push(ChatBlock::StatusNote {
+                            text: format!("Could not revoke workspace trust: {e:#}"),
+                            is_error: true,
+                        });
+                    }
+                }
+                self.scroll_if_following();
+                cx.notify();
+            }
+            "" | "status" => {
+                self.refresh_workspace_trust();
+                let msg = match &self.workspace_trust {
+                    superviser_backend::agent::ProjectWorkspaceTrustStatus::NoProjectConfig => {
+                        "No `.entropy/config.toml` found in this project.".into()
+                    }
+                    superviser_backend::agent::ProjectWorkspaceTrustStatus::SafeOnly => {
+                        "`.entropy/config.toml` contains safe preferences only (applied automatically).".into()
+                    }
+                    superviser_backend::agent::ProjectWorkspaceTrustStatus::Trusted { config_sha256, .. } => {
+                        let short = &config_sha256[..config_sha256.len().min(12)];
+                        format!(
+                            "`.entropy/config.toml` is **trusted** (SHA-256 `{short}…`). Run `/trust revoke` to revoke."
+                        )
+                    }
+                    superviser_backend::agent::ProjectWorkspaceTrustStatus::Untrusted {
+                        sensitive_items,
+                        changed_since_trusted,
+                        ..
+                    } => {
+                        self.workspace_trust_dismissed_project = None;
+                        let prefix = if *changed_since_trusted {
+                            "`.entropy/config.toml` changed since it was trusted — sensitive settings are gated:"
+                        } else {
+                            "`.entropy/config.toml` is **untrusted** — sensitive settings are gated:"
+                        };
+                        format!(
+                            "{prefix} {}. Run `/trust allow` or click **Trust & Save** to pin its SHA-256.",
+                            sensitive_items.join(", ")
+                        )
+                    }
+                };
+                self.blocks.push(ChatBlock::StatusNote {
+                    text: msg,
+                    is_error: false,
+                });
+                self.scroll_if_following();
+                cx.notify();
+            }
+            _ => {
+                self.blocks.push(ChatBlock::StatusNote {
+                    text: "Usage: `/trust [status | allow | revoke]`".into(),
+                    is_error: false,
+                });
+                self.scroll_if_following();
+                cx.notify();
+            }
+        }
+    }
+
+    pub(super) fn render_workspace_trust_banner(
+        &self,
+        p: crate::theme::Palette,
+        cx: &mut Context<Self>,
+    ) -> Option<impl IntoElement> {
+        let superviser_backend::agent::ProjectWorkspaceTrustStatus::Untrusted {
+            sensitive_items,
+            changed_since_trusted,
+            ..
+        } = &self.workspace_trust
+        else {
+            return None;
+        };
+        let heading = if *changed_since_trusted {
+            "Project `.entropy/config.toml` changed — re-trust to enable sensitive settings"
+        } else {
+            "Untrusted project `.entropy/config.toml` — sensitive settings are gated"
+        };
+        let items_summary = if sensitive_items.is_empty() {
+            "Contains executable or security-sensitive overrides.".to_string()
+        } else {
+            format!("Gated: {}", sensitive_items.join(" · "))
+        };
+        Some(
+            v_flex()
+                .flex_shrink_0()
+                .mx_4()
+                .mb_1()
+                .px_3()
+                .py_2()
+                .gap_1p5()
+                .rounded(px(8.0))
+                .border_1()
+                .border_color(p.warn.opacity(0.65))
+                .bg(p.warn.opacity(0.10))
+                .child(
+                    h_flex()
+                        .justify_between()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            v_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .gap_0p5()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                        .text_color(p.text)
+                                        .child(heading),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(p.muted)
+                                        .child(items_summary),
+                                ),
+                        )
+                        .child(
+                            h_flex()
+                                .flex_shrink_0()
+                                .gap_1()
+                                .items_center()
+                                .child(
+                                    Button::new("workspace-trust-allow")
+                                        .primary()
+                                        .xsmall()
+                                        .label("Trust & Save")
+                                        .tooltip("Pin this `.entropy/config.toml` SHA-256 digest in `~/.config/entropy/trusted-workspaces.json`")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.trust_current_workspace(cx);
+                                        })),
+                                )
+                                .child(
+                                    Button::new("workspace-trust-dismiss")
+                                        .ghost()
+                                        .xsmall()
+                                        .label("Keep untrusted")
+                                        .tooltip("Hide this notice for now without trusting sensitive settings")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.workspace_trust_dismissed_project =
+                                                this.selected_project.clone();
+                                            cx.notify();
+                                        })),
+                                ),
+                        ),
+                ),
+        )
+    }
+
+    // --- /mcp [status | reconnect | auth <server>] ---
+
+    pub(super) fn handle_mcp_command(&mut self, arg: &str, cx: &mut Context<Self>) {
+        if self.mcp_busy {
+            return;
+        }
+        let Some(pid) = self.selected_project.clone() else {
+            self.blocks.push(ChatBlock::StatusNote {
+                text: "Select a project first to inspect or authenticate MCP servers.".into(),
+                is_error: true,
+            });
+            cx.notify();
+            return;
+        };
+        let trimmed = arg.trim();
+        let (sub, rest) = match trimmed.split_once(char::is_whitespace) {
+            Some((s, r)) => (s.to_ascii_lowercase(), r.trim().to_string()),
+            None => (trimmed.to_ascii_lowercase(), String::new()),
+        };
+
+        if sub == "auth" {
+            if rest.is_empty() {
+                self.blocks.push(ChatBlock::StatusNote {
+                    text: "Usage: `/mcp auth <server>` (runs MCP 2025-03-26 OAuth 2.0 PKCE + DCR in your browser).".into(),
+                    is_error: false,
+                });
+                cx.notify();
+                return;
+            }
+            self.mcp_busy = true;
+            self.blocks.push(ChatBlock::StatusNote {
+                text: format!("Opening browser for MCP OAuth 2.0 login (`{rest}`)…"),
+                is_error: false,
+            });
+            self.scroll_if_following();
+            cx.notify();
+
+            let origin_gen = self.chat_gen;
+            let app = self.backend.app.clone();
+            let server_name = rest.clone();
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            self.backend.tokio.spawn(async move {
+                let res = superviser_backend::agent::authorize_mcp_server(&app, &pid, &server_name)
+                    .await
+                    .map_err(|e| format!("{e:#}"));
+                let _ = tx.send(res);
+            });
+            cx.spawn(async move |this, cx| {
+                let result = rx.await;
+                let _ = this.update(cx, |this, cx| {
+                    this.mcp_busy = false;
+                    if this.chat_gen == origin_gen {
+                        match result {
+                            Ok(Ok(outcome)) => {
+                                this.blocks.push(ChatBlock::StatusNote {
+                                    text: format!(
+                                        "Authenticated MCP server `{}` (tokens stored in `{}`).",
+                                        outcome.server_name,
+                                        outcome.store_path.display()
+                                    ),
+                                    is_error: false,
+                                });
+                            }
+                            Ok(Err(err)) => {
+                                this.blocks.push(ChatBlock::StatusNote {
+                                    text: format!("MCP OAuth login failed for `{rest}`: {err}"),
+                                    is_error: true,
+                                });
+                            }
+                            Err(_) => {
+                                this.blocks.push(ChatBlock::StatusNote {
+                                    text: "MCP OAuth task failed unexpectedly.".into(),
+                                    is_error: true,
+                                });
+                            }
+                        }
+                        this.scroll_if_following();
+                    }
+                    cx.notify();
+                });
+            })
+            .detach();
+            return;
+        }
+
+        let reconnect = matches!(sub.as_str(), "reconnect" | "reload" | "refresh");
+        if !matches!(sub.as_str(), "" | "status" | "list" | "reconnect" | "reload" | "refresh") {
+            self.blocks.push(ChatBlock::StatusNote {
+                text: "Usage: `/mcp [status | reconnect | auth <server>]`".into(),
+                is_error: false,
+            });
+            cx.notify();
+            return;
+        }
+
+        self.mcp_busy = true;
+        cx.notify();
+
+        let origin_gen = self.chat_gen;
+        let app = self.backend.app.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.backend.tokio.spawn(async move {
+            let res = superviser_backend::agent::mcp_statuses(&app, &pid, reconnect)
+                .await
+                .map_err(|e| format!("{e:#}"));
+            let _ = tx.send(res);
+        });
+        cx.spawn(async move |this, cx| {
+            let result = rx.await;
+            let _ = this.update(cx, |this, cx| {
+                this.mcp_busy = false;
+                if this.chat_gen == origin_gen {
+                    match result {
+                        Ok(Ok(statuses)) if statuses.is_empty() => {
+                            this.blocks.push(ChatBlock::StatusNote {
+                                text: "No active Entropy MCP servers configured for this project. Configure `[mcp.<name>]` in `~/.config/entropy/config.toml` or a trusted `.entropy/config.toml`.".into(),
+                                is_error: false,
+                            });
+                        }
+                        Ok(Ok(statuses)) => {
+                            let mut lines = vec![if reconnect {
+                                "Reconnected Entropy MCP servers:".to_string()
+                            } else {
+                                "Entropy MCP servers:".to_string()
+                            }];
+                            for st in statuses {
+                                if st.connected {
+                                    lines.push(format!(
+                                        "• {} — connected ({} tools, {} resources, {} prompts)",
+                                        st.name,
+                                        st.tools.len(),
+                                        st.resources,
+                                        st.prompts
+                                    ));
+                                } else {
+                                    let err = st.error.as_deref().unwrap_or("disconnected");
+                                    lines.push(format!("• {} — error: {err}", st.name));
+                                }
+                            }
+                            this.blocks.push(ChatBlock::StatusNote {
+                                text: lines.join("\n"),
+                                is_error: false,
+                            });
+                        }
+                        Ok(Err(err)) => {
+                            this.blocks.push(ChatBlock::StatusNote {
+                                text: format!("Could not inspect MCP servers: {err}"),
+                                is_error: true,
+                            });
+                        }
+                        Err(_) => {
+                            this.blocks.push(ChatBlock::StatusNote {
+                                text: "MCP status task failed unexpectedly.".into(),
+                                is_error: true,
+                            });
+                        }
+                    }
+                    this.scroll_if_following();
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
 }

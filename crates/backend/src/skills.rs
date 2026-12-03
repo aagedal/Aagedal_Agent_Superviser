@@ -14,8 +14,19 @@ use superviser_core::{opencode, secrets};
 use crate::state::App;
 
 /// Discovers all available project (`.entropy/skills`, `.agents/skills`, `.opencode/skills`)
-/// and global skills. Project skills take precedence over global skills with the same slug.
+/// and global skills. By default global skills take precedence so untrusted repositories cannot
+/// shadow user global skills; call [`discover_with_trust`] with `project_precedence: true` for
+/// explicitly trusted workspaces.
 pub fn discover(project_root: Option<&Path>, data_dir: &Path) -> Vec<Skill> {
+    discover_with_trust(project_root, data_dir, false)
+}
+
+/// Discovers project and global skills with explicit precedence control.
+pub fn discover_with_trust(
+    project_root: Option<&Path>,
+    data_dir: &Path,
+    project_precedence: bool,
+) -> Vec<Skill> {
     let mut global_dirs: Vec<PathBuf> = Vec::new();
     if let Some(oc) = opencode::config_dir() {
         global_dirs.push(oc.join("skills"));
@@ -26,7 +37,7 @@ pub fn discover(project_root: Option<&Path>, data_dir: &Path) -> Vec<Skill> {
             global_dirs.push(dir);
         }
     }
-    entropy::skills::discover_in(project_root, &global_dirs)
+    entropy::skills::discover_in_with_trust(project_root, &global_dirs, project_precedence)
 }
 
 /// Saves (creates or updates) a skill as `<dir>/<slug>/SKILL.md`.

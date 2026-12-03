@@ -176,6 +176,11 @@ pub struct ChatWindow {
     _memory_input_sub: Subscription,
     memory_notice: Option<(String, bool)>,
     confirm_clear_memory: bool,
+    learning_memory: bool,
+    // SHA-256-pinned workspace trust for project `.entropy/config.toml` & MCP status
+    workspace_trust: superviser_backend::agent::ProjectWorkspaceTrustStatus,
+    workspace_trust_dismissed_project: Option<String>,
+    mcp_busy: bool,
     git_status: Option<GitStatus>,
     git_gen: u64,
     git_panel: Option<GitPanel>,
@@ -192,6 +197,7 @@ pub struct ChatWindow {
     // Worktree sub-agent patch previews, apply state, and notices
     patch_previews: HashMap<String, Result<DiffReport, String>>,
     patch_busy: HashSet<String>,
+    patch_three_way_ready: HashSet<String>,
     patch_notice: HashMap<String, (String, bool)>,
     expanded_patch_preview: HashSet<String>,
     // @file workspace autocomplete
@@ -202,8 +208,9 @@ pub struct ChatWindow {
     // Follow-up queue (distinct from mid-turn steering)
     queued_followups: Vec<QueuedFollowup>,
     queue_paused: bool,
-    // Turn checkpoints & Rewind menu
+    // Turn checkpoints, Rewind menu, and inverse /undo /redo state
     checkpoints: HashSet<usize>,
+    can_redo: bool,
     rewind_menu_msg: Option<usize>,
     // Deterministic offline knowledge citations recorded per assistant turn
     citations_by_msg: HashMap<usize, superviser_backend::TurnCitations>,
@@ -551,6 +558,10 @@ impl ChatWindow {
             _memory_input_sub: memory_input_sub,
             memory_notice: None,
             confirm_clear_memory: false,
+            learning_memory: false,
+            workspace_trust: superviser_backend::agent::ProjectWorkspaceTrustStatus::NoProjectConfig,
+            workspace_trust_dismissed_project: None,
+            mcp_busy: false,
             git_status: None,
             git_gen: 0,
             git_panel: None,
@@ -566,6 +577,7 @@ impl ChatWindow {
             subagent_followup_error: None,
             patch_previews: HashMap::new(),
             patch_busy: HashSet::new(),
+            patch_three_way_ready: HashSet::new(),
             patch_notice: HashMap::new(),
             expanded_patch_preview: HashSet::new(),
             workspace_files: Vec::new(),
@@ -575,6 +587,7 @@ impl ChatWindow {
             queued_followups: Vec::new(),
             queue_paused: false,
             checkpoints: HashSet::new(),
+            can_redo: false,
             rewind_menu_msg: None,
             citations_by_msg: HashMap::new(),
             expanded_citation: None,
@@ -601,6 +614,7 @@ impl ChatWindow {
             _composer_sub: composer_sub,
         };
 
+        this.refresh_workspace_trust();
         this.refresh_skills();
         this.refresh_post_edit_check();
         this.refresh_project_memory();
@@ -2555,6 +2569,13 @@ impl Render for ChatWindow {
                     .when(self.show_memory_panel, |col| {
                         col.child(self.render_memory_panel(p, cx))
                     })
+                    .when_some(
+                        (self.engine == ChatEngine::Builtin
+                            && self.workspace_trust_dismissed_project != self.selected_project)
+                            .then(|| self.render_workspace_trust_banner(p, cx))
+                            .flatten(),
+                        |col, banner| col.child(banner),
+                    )
                     .when_some(self.skill_editor.as_ref(), |col, editor| {
                         col.child(self.render_skill_editor(editor, p, cx))
                     })

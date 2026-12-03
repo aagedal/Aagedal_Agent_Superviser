@@ -308,6 +308,7 @@ pub(super) enum DiffKind {
     Same,
     Del,
     Add,
+    Hunk,
 }
 
 #[derive(Clone)]
@@ -460,6 +461,11 @@ pub(super) enum SlashMenuItem {
     Plan,
     Check,
     Memory,
+    Learn,
+    Undo,
+    Redo,
+    Trust,
+    Mcp,
     Compact,
     Fork,
     NewSkill,

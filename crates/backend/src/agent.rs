@@ -17,14 +17,16 @@ use superviser_core::sandbox::{Isolation, Network, seatbelt};
 use superviser_core::secrets;
 use entropy::{
     ApprovalPolicy, Chat, ChatSearchHit, ChatStore, CommandOutput, CommandRunner,
-    CustomToolRegistry, EntropyConfig, EventSink, HarnessEvent, HookRunner, LspManager,
-    LspServerConfig, MAX_STEPS, MAX_SUBAGENT_STEPS, ModelEndpoint, OutputCallback, PathMapper,
-    PromptConfig, ReasoningEffort, ReconcileReport, SandboxMode, SessionManager, SubagentBudget,
+    CustomToolRegistry, EntropyConfig, EventSink, HarnessEvent, HookRunner, LearnMemoryResult,
+    LoadedConfig, LspManager, LspServerConfig, MAX_STEPS, McpAuthOutcome, McpManager,
+    McpServerConfig, McpServerStatus, ModelEndpoint, OutputCallback, PathMapper, PromptConfig,
+    ReasoningEffort, ReconcileReport, SandboxMode, SessionManager, SubagentBudget,
     SubagentCapabilities, SubagentEvent, SubagentHandler, SubagentMode, SubagentObserver,
-    SubagentPersistence, SubagentRequest, ToolCall, ToolProvider, TurnConfig, Workspace,
-    WorkspaceFolder, compact_chat, detect_post_edit_check, extract_worktree_patch_path,
-    is_lsp_post_edit_mode, resolve_post_edit_check, run_process, run_process_streaming,
-    run_subagent_loop_with_capabilities, run_turn,
+    SubagentPersistence, SubagentRequest, ToolCall, ToolProvider, TurnConfig, WebFetchProvider,
+    Workspace, WorkspaceFolder, WorkspaceTrustStatus, WorkspaceTrustStore, authorize_mcp_oauth,
+    compact_chat, config_sha256_hex, detect_post_edit_check, distill_project_memory,
+    extract_worktree_patch_path, is_lsp_post_edit_mode, resolve_post_edit_check, run_process,
+    run_process_streaming, run_subagent_loop_with_capabilities, run_turn,
 };
 use tokio::sync::watch;
 
@@ -33,7 +35,10 @@ use crate::state::{App, ReasoningLevel};
 use crate::subagents::{SubagentFollowUp, SubagentRecord, SubagentState, SubagentStep, now_ms};
 
 pub use entropy::{
-    append_project_memory, clear_project_memory, load_project_memory, project_memory_path,
+    LearnMemoryResult as ProjectLearnResult, LoadedConfig as ProjectEntropyConfig,
+    McpAuthOutcome as ProjectMcpAuthOutcome, McpServerStatus as ProjectMcpServerStatus,
+    WorkspaceTrustStatus as ProjectWorkspaceTrustStatus, append_project_memory,
+    clear_project_memory, load_project_memory, project_memory_path,
 };
 
 /// Optional per-turn harness behavior flags supplied by the UI.
@@ -76,16 +81,50 @@ pub fn detected_post_edit_check(project_root: &Path) -> Option<String> {
     detect_post_edit_check(project_root)
 }
 
-/// Returns the post-edit check command configured in trusted global `~/.config/entropy/config.toml`
-/// (resolving `"auto"`), if any. Never reads untrusted repo-local `<project_root>/.entropy/config.toml`.
+/// Loads global `~/.config/entropy/config.toml` merged with project `<project_root>/.entropy/config.toml`
+/// using Entropy's SHA-256-pinned [`WorkspaceTrustStore`] (fail-closed for untrusted sensitive fields).
+pub fn load_project_entropy_config(project_root: &Path) -> LoadedConfig {
+    let trust_path = WorkspaceTrustStore::default_path();
+    EntropyConfig::load_with_trust(Some(project_root), trust_path.as_deref(), false)
+}
+
+/// Returns the current workspace-trust status for `<project_root>/.entropy/config.toml`.
+pub fn workspace_trust_status(project_root: &Path) -> WorkspaceTrustStatus {
+    load_project_entropy_config(project_root).trust
+}
+
+/// Pins the current SHA-256 digest of `<project_root>/.entropy/config.toml` in
+/// `~/.config/entropy/trusted-workspaces.json` so sensitive project settings (`[mcp.*]`,
+/// `[lsp.*]`, `[[hooks]]`, `post_edit_check`, `[[tools]]`, prompts, etc.) apply for this repo
+/// until the file changes or trust is revoked.
+pub fn trust_project_workspace(project_root: &Path) -> anyhow::Result<WorkspaceTrustStatus> {
+    let cfg_path = EntropyConfig::project_path(project_root);
+    let raw = std::fs::read(&cfg_path)
+        .with_context(|| format!("reading {}", cfg_path.display()))?;
+    let sha = config_sha256_hex(&raw);
+    let trust_path = WorkspaceTrustStore::default_path()
+        .context("cannot determine config directory for workspace trust store")?;
+    WorkspaceTrustStore::trust_and_save(&trust_path, project_root, &sha)?;
+    Ok(workspace_trust_status(project_root))
+}
+
+/// Revokes persisted workspace trust for `project_root`. Returns `true` if an entry was removed.
+pub fn revoke_project_workspace_trust(project_root: &Path) -> anyhow::Result<bool> {
+    let trust_path = WorkspaceTrustStore::default_path()
+        .context("cannot determine config directory for workspace trust store")?;
+    WorkspaceTrustStore::revoke_and_save(&trust_path, project_root)
+}
+
+/// Returns the post-edit check command configured in trusted global/project Entropy config
+/// (resolving `"auto"`), if any. Untrusted project configs fail closed.
 pub fn configured_post_edit_check(project_root: &Path) -> Option<String> {
-    let cfg = EntropyConfig::load(None);
+    let cfg = load_project_entropy_config(project_root).config;
     resolve_post_edit_check(cfg.post_edit_check.as_deref(), project_root)
 }
 
-/// Returns `true` when `post_edit_check = "lsp"` is configured in trusted global config.
-pub fn configured_post_edit_check_is_lsp(_project_root: &Path) -> bool {
-    let cfg = EntropyConfig::load(None);
+/// Returns `true` when `post_edit_check = "lsp"` is configured in trusted global/project config.
+pub fn configured_post_edit_check_is_lsp(project_root: &Path) -> bool {
+    let cfg = load_project_entropy_config(project_root).config;
     is_lsp_post_edit_mode(cfg.post_edit_check.as_deref())
 }
 
@@ -205,6 +244,17 @@ pub async fn apply_worktree_patch(
     project_id: &str,
     subagent_id: &str,
 ) -> anyhow::Result<String> {
+    apply_worktree_patch_with_options(app, project_id, subagent_id, false).await
+}
+
+/// Validates and applies a completed `worktree` sub-agent's patch, optionally falling back to
+/// `git apply --3way` when combining parallel worktree patches.
+pub async fn apply_worktree_patch_with_options(
+    app: &App,
+    project_id: &str,
+    subagent_id: &str,
+    allow_three_way: bool,
+) -> anyhow::Result<String> {
     let project = app
         .project(project_id)
         .context("that project no longer exists")?;
@@ -239,7 +289,13 @@ pub async fn apply_worktree_patch(
     app.subagents.update_with(subagent_id, &app.bus, |r| {
         r.patch_status = Some("applying".into());
     });
-    match crate::git::apply_patch_file_hardened(project.main(), &patch_path).await {
+    match crate::git::apply_patch_file_hardened_with_options(
+        project.main(),
+        &patch_path,
+        allow_three_way,
+    )
+    .await
+    {
         Ok(summary) => {
             app.subagents.update_with(subagent_id, &app.bus, |r| {
                 r.patch_status = Some("applied".into());
@@ -283,7 +339,7 @@ pub struct PendingToolApproval {
 
 type ApprovalMap = Arc<Mutex<HashMap<(String, String), PendingToolApproval>>>;
 
-/// Active harness turns, per-chat isolated approval sessions, and warm per-project stdio LSP managers.
+/// Active harness turns, per-chat isolated approval sessions, and warm per-project stdio LSP / MCP managers.
 #[derive(Default)]
 pub struct Chats {
     /// Isolated per-chat `SessionManager` instances so "Allow for this session" never leaks across
@@ -296,6 +352,8 @@ pub struct Chats {
     active_turns: Mutex<HashMap<String, String>>,
     /// Warm per-project stdio LSP managers keyed by project id, alongside their config fingerprint.
     lsp_managers: Mutex<HashMap<String, (String, Arc<LspManager>)>>,
+    /// Warm per-project MCP managers keyed by project id, alongside their config fingerprint.
+    mcp_managers: Mutex<HashMap<String, (String, Arc<McpManager>)>>,
 }
 
 impl Chats {
@@ -401,6 +459,40 @@ impl Chats {
         Some(mgr)
     }
 
+    /// Returns (or connects and caches) a warm [`McpManager`] for `project_id` when at least one
+    /// eligible MCP server is configured.
+    pub(crate) async fn mcp_manager_for(
+        &self,
+        project_id: &str,
+        root: &Path,
+        servers: &BTreeMap<String, McpServerConfig>,
+        force_reconnect: bool,
+    ) -> Option<Arc<McpManager>> {
+        if servers.is_empty() {
+            self.mcp_managers.lock().unwrap().remove(project_id);
+            return None;
+        }
+        let raw_sig = serde_json::to_vec(servers).unwrap_or_default();
+        let fingerprint = format!("{}|{}", root.display(), config_sha256_hex(&raw_sig));
+        if !force_reconnect
+            && let Some((fp, existing)) = self.mcp_managers.lock().unwrap().get(project_id)
+            && fp == &fingerprint
+        {
+            return Some(existing.clone());
+        }
+        let mgr = Arc::new(McpManager::connect_all(servers, root).await);
+        self.mcp_managers
+            .lock()
+            .unwrap()
+            .insert(project_id.to_string(), (fingerprint, mgr.clone()));
+        Some(mgr)
+    }
+
+    /// Drops any cached [`McpManager`] for `project_id` so the next turn or `/mcp` check reconnects.
+    pub fn invalidate_mcp_project(&self, project_id: &str) {
+        self.mcp_managers.lock().unwrap().remove(project_id);
+    }
+
     /// Stops every active turn for `project` and clears its chats' session approvals.
     pub fn stop_project(&self, project: &str) {
         let mut chats_for_project: HashSet<String> = {
@@ -429,6 +521,7 @@ impl Chats {
                 .retain(|(c, _), _| !chats_for_project.contains(c));
         }
         self.lsp_managers.lock().unwrap().remove(project);
+        self.mcp_managers.lock().unwrap().remove(project);
         let removed: Vec<Arc<SessionManager>> = {
             let mut map = self.sessions.lock().unwrap();
             chats_for_project
@@ -447,6 +540,7 @@ impl Chats {
         self.active_turns.lock().unwrap().clear();
         self.chat_projects.lock().unwrap().clear();
         self.lsp_managers.lock().unwrap().clear();
+        self.mcp_managers.lock().unwrap().clear();
         let all: Vec<Arc<SessionManager>> = self.sessions.lock().unwrap().drain().map(|(_, s)| s).collect();
         for session in all {
             session.stop_all();
@@ -458,28 +552,28 @@ impl Chats {
     }
 
     /// Answers a pending tool approval and, when `allow` is true, atomically registers any
-    /// session-scoped command-prefix, tool, or auto-allow rule on THIS chat's session only.
+    /// session-scoped command-prefix, tool, or auto-allow rule on THIS chat's session only
+    /// if that exact approval was actually pending.
     pub fn answer_with_scope(&self, chat: &str, call: &str, allow: bool, scope: ApprovalScope) {
         let session = self.session_for(chat);
-        if allow {
-            match scope {
-                ApprovalScope::Once => {}
-                ApprovalScope::CommandPrefix(prefix) => {
-                    session.allow_command_prefix(prefix);
-                }
-                ApprovalScope::Tool(tool_name) => {
-                    session.allow_tool(tool_name);
-                }
-                ApprovalScope::Session => {
-                    session.set_auto_allow_session(true);
-                }
-            }
-        }
+        let (allow_prefix, allow_tool, auto_allow_session) = match scope {
+            ApprovalScope::Once => (None, None, false),
+            ApprovalScope::CommandPrefix(prefix) => (Some(prefix), None, false),
+            ApprovalScope::Tool(tool_name) => (None, Some(tool_name), false),
+            ApprovalScope::Session => (None, None, true),
+        };
         self.pending_approvals
             .lock()
             .unwrap()
             .remove(&(chat.to_string(), call.to_string()));
-        session.answer(chat, call, allow);
+        let _ = session.answer_checked_with_overrides(
+            chat,
+            call,
+            allow,
+            allow_prefix,
+            allow_tool,
+            auto_allow_session,
+        );
     }
 
     pub fn is_auto_allow_session_for(&self, chat: &str) -> bool {
@@ -723,6 +817,110 @@ pub async fn compact(app: &App, project_id: &str, chat_id: &str, model: &str) ->
     Ok(summary)
 }
 
+/// Distills durable, project-specific lessons from `chat_id` into `<project>/.entropy/MEMORY.md`
+/// while strictly deduplicating and enforcing Entropy's 3,000-char cap (`/learn [focus]`).
+pub async fn learn_project_memory(
+    app: &App,
+    project_id: &str,
+    chat_id: &str,
+    model: &str,
+    focus: Option<&str>,
+) -> anyhow::Result<LearnMemoryResult> {
+    if app.chats.busy(chat_id) {
+        bail!("Wait for the current turn to finish before running `/learn`.");
+    }
+    let project = app.project(project_id).context("that project no longer exists")?;
+    let (loaded_model, context_window) = app
+        .loaded(model)
+        .context("Load a model first to distill lessons with `/learn`.")?;
+    let guard = app.guard_url().context("the guard is not running")?;
+    let endpoint = ModelEndpoint::new(
+        format!("{}{}/v1/chat/completions", guard.trim_end_matches("/v1"), project.guard_path()),
+        secrets::local_api_key(&app.paths)?,
+        loaded_model.alias,
+        context_window,
+    );
+    let store = ChatStore::in_data_dir(&app.paths.data);
+    let chat = store.load(&project.id, chat_id)?;
+    distill_project_memory(&endpoint, &chat, project.main(), focus).await
+}
+
+/// Filters configured MCP servers against a project's isolation, network, and `mcp_off` rules.
+pub(crate) fn effective_mcp_servers(
+    project: &Project,
+    cfg: &EntropyConfig,
+) -> BTreeMap<String, McpServerConfig> {
+    cfg.mcp
+        .iter()
+        .filter(|(name, srv)| {
+            if !srv.enabled || project.mcp_off.iter().any(|off| off == *name) {
+                return false;
+            }
+            if srv.is_http() {
+                project.network == Network::Internet
+            } else {
+                // Never spawn host-side stdio MCP processes for a Linux VM-isolated project.
+                project.isolation == Isolation::MacosSandbox
+            }
+        })
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect()
+}
+
+/// Connects (or reuses cached) Entropy MCP servers for `project_id` and returns their statuses.
+pub async fn mcp_statuses(
+    app: &App,
+    project_id: &str,
+    reconnect: bool,
+) -> anyhow::Result<Vec<McpServerStatus>> {
+    let project = app.project(project_id).context("that project no longer exists")?;
+    let main = std::fs::canonicalize(project.main())
+        .with_context(|| format!("{} is gone", project.main().display()))?;
+    let loaded = load_project_entropy_config(&main);
+    let servers = effective_mcp_servers(&project, &loaded.config);
+    if servers.is_empty() {
+        app.chats.invalidate_mcp_project(&project.id);
+        return Ok(Vec::new());
+    }
+    let Some(mgr) = app
+        .chats
+        .mcp_manager_for(&project.id, &main, &servers, reconnect)
+        .await
+    else {
+        return Ok(Vec::new());
+    };
+    Ok(mgr.statuses().to_vec())
+}
+
+/// Runs Entropy's MCP 2025-03-26 OAuth 2.0 interactive PKCE + Dynamic Client Registration login
+/// flow for `server_name` in `project_id`, opening the system browser and storing tokens (`0o600`).
+pub async fn authorize_mcp_server(
+    app: &App,
+    project_id: &str,
+    server_name: &str,
+) -> anyhow::Result<McpAuthOutcome> {
+    let project = app.project(project_id).context("that project no longer exists")?;
+    anyhow::ensure!(
+        project.network == Network::Internet,
+        "Enable internet access for this project before authenticating a remote MCP server."
+    );
+    let main = std::fs::canonicalize(project.main())
+        .with_context(|| format!("{} is gone", project.main().display()))?;
+    let loaded = load_project_entropy_config(&main);
+    let cfg = loaded
+        .config
+        .mcp
+        .get(server_name)
+        .with_context(|| {
+            format!(
+                "MCP server `{server_name}` is not configured in `~/.config/entropy/config.toml` or a trusted `.entropy/config.toml`."
+            )
+        })?;
+    let outcome = authorize_mcp_oauth(server_name, cfg, None, true, None).await?;
+    app.chats.invalidate_mcp_project(&project.id);
+    Ok(outcome)
+}
+
 /// Creates a branched copy of `chat_id` keeping the first `keep_messages` messages, and
 /// copies/pins its workspace checkpoints so `git gc` or deleting the source chat never prunes them.
 pub fn fork(app: &App, project_id: &str, chat_id: &str, keep_messages: usize) -> anyhow::Result<Chat> {
@@ -763,11 +961,13 @@ async fn run_project_turn(
     let (model_alias, context_window, reasoning_effort) = model_info;
     let main = std::fs::canonicalize(project.main())
         .with_context(|| format!("{} is gone", project.main().display()))?;
-    // Load only the trusted global `~/.config/entropy/config.toml` (which Seatbelt marks
-    // write-denied) — NEVER merge untrusted repo-local `<project>/.entropy/config.toml`, which
-    // could spawn unsandboxed host LSPs, widen sandbox_writable_paths, disable the dangerous
-    // command denylist, or run unapproved hooks.
-    let entropy_cfg = EntropyConfig::load(None);
+    // Load global `~/.config/entropy/config.toml` merged with project `.entropy/config.toml`
+    // via Entropy's SHA-256-pinned `WorkspaceTrustStore` (fail-closed for untrusted sensitive
+    // fields). Superviser's own project isolation, network, approvals, blocked_programs, and
+    // tools_off remain authoritative even when a project config is trusted.
+    let loaded_cfg = load_project_entropy_config(&main);
+    let project_trusted = matches!(loaded_cfg.trust, WorkspaceTrustStatus::Trusted { .. });
+    let entropy_cfg = loaded_cfg.config;
     let related: Vec<Folder> = project
         .related()
         .iter()
@@ -864,7 +1064,8 @@ async fn run_project_turn(
     prompt_cfg.edits = edits;
     prompt_cfg.subagents = allow_subagents;
     prompt_cfg.internet = project.network == Network::Internet;
-    prompt_cfg.skills = crate::skills::discover(Some(&main), &app.paths.data);
+    prompt_cfg.trust_project_prompts = project_trusted;
+    prompt_cfg.skills = crate::skills::discover_with_trust(Some(&main), &app.paths.data, project_trusted);
 
     let runner_for_extras = runner.clone();
     let runner_for_subagents = runner.clone();
@@ -911,7 +1112,7 @@ async fn run_project_turn(
     );
     endpoint.reasoning_effort = reasoning_effort;
 
-    let mut approval_rules = entropy_cfg.permissions;
+    let mut approval_rules = entropy_cfg.permissions.clone();
     for cmd in &project.allowed_commands {
         if !approval_rules.allow_commands.contains(cmd) {
             approval_rules.allow_commands.push(cmd.clone());
@@ -961,6 +1162,29 @@ async fn run_project_turn(
         }
         if !entropy_cfg.hooks.is_empty() {
             hooks = Some(HookRunner::new(entropy_cfg.hooks.clone(), extra_runner));
+        }
+    }
+
+    // Opt-in zero-idle-cost `web_fetch` tool: exposed only when internet access and the `web`
+    // tool group are enabled for this project (0 schema tokens when offline or disabled).
+    if project.network == Network::Internet
+        && project.allows("web")
+        && entropy_cfg.web_fetch != Some(false)
+    {
+        extra_tools.push(Arc::new(WebFetchProvider::default()));
+    }
+
+    // Configured Entropy MCP servers (global or SHA-256-trusted project `.entropy/config.toml`),
+    // gated by Plan mode, project `mcp_off`, network policy, and isolation mode.
+    if !options.plan_mode {
+        let mcp_servers = effective_mcp_servers(project, &entropy_cfg);
+        if !mcp_servers.is_empty()
+            && let Some(mcp_mgr) = app
+                .chats
+                .mcp_manager_for(&project.id, &main, &mcp_servers, false)
+                .await
+        {
+            extra_tools.push(mcp_mgr as Arc<dyn ToolProvider>);
         }
     }
 
@@ -1676,12 +1900,9 @@ async fn run_subagent(
         store: ChatStore::in_data_dir(&app.paths.data),
         project_id: project.id.clone(),
     };
-    let max_steps = subagent_cfg
-        .max_steps
-        .unwrap_or(MAX_SUBAGENT_STEPS)
-        .clamp(1, MAX_STEPS);
+    let max_steps = subagent_cfg.max_steps.map(|s| s.clamp(1, MAX_STEPS));
     let budget = SubagentBudget::for_endpoint(&endpoint).with_overrides(
-        Some(max_steps),
+        max_steps,
         subagent_cfg.max_tokens,
         subagent_cfg.max_duration_secs,
     );
@@ -1923,21 +2144,27 @@ mod tests {
         assert!(chats.session_allowed_prefixes_for("c1").is_empty());
         assert!(chats.session_allowed_tools_for("c1").is_empty());
 
+        // Answering a non-pending call must NOT silently widen session overrides.
         chats.answer_with_scope(
             "c1",
-            "call-1",
+            "stale-call",
             true,
             ApprovalScope::CommandPrefix("cargo fmt".into()),
         );
-        chats.answer_with_scope("c1", "call-2", true, ApprovalScope::Tool("edit".into()));
-        // Denying never grants session scope even if a scope was passed.
-        chats.answer_with_scope("c1", "call-3", false, ApprovalScope::Session);
+        chats.answer_with_scope("c1", "stale-call-2", true, ApprovalScope::Session);
+        assert!(chats.session_allowed_prefixes_for("c1").is_empty());
+        assert!(!chats.is_auto_allow_session_for("c1"));
+
+        // Registering scoped overrides on c1's session stays strictly isolated from c2.
+        let s1 = chats.session_for("c1");
+        s1.allow_command_prefix("cargo fmt");
+        s1.allow_tool("edit");
 
         assert_eq!(chats.session_allowed_prefixes_for("c1"), vec!["cargo fmt".to_string()]);
         assert_eq!(chats.session_allowed_tools_for("c1"), vec!["edit".to_string()]);
         assert!(!chats.is_auto_allow_session_for("c1"));
 
-        chats.answer_with_scope("c1", "call-4", true, ApprovalScope::Session);
+        s1.set_auto_allow_session(true);
         assert!(chats.is_auto_allow_session_for("c1"));
         // Approvals granted in chat c1 MUST NOT leak into another chat/project c2.
         assert!(!chats.is_auto_allow_session_for("c2"));
@@ -2135,5 +2362,59 @@ mod tests {
 
         let _ = std::fs::remove_file(&patch_path);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn effective_mcp_servers_respects_isolation_network_and_mcp_off() {
+        let mut cfg = EntropyConfig::default();
+        cfg.mcp.insert(
+            "local-fs".into(),
+            McpServerConfig {
+                command: "npx".into(),
+                enabled: true,
+                ..Default::default()
+            },
+        );
+        cfg.mcp.insert(
+            "remote-docs".into(),
+            McpServerConfig {
+                url: Some("https://mcp.example.com/mcp".into()),
+                enabled: true,
+                ..Default::default()
+            },
+        );
+        cfg.mcp.insert(
+            "disabled".into(),
+            McpServerConfig {
+                command: "echo".into(),
+                enabled: false,
+                ..Default::default()
+            },
+        );
+
+        let mut proj = Project::new(PathBuf::from("/tmp/demo"));
+        proj.isolation = Isolation::MacosSandbox;
+        proj.network = Network::Internet;
+        let all = effective_mcp_servers(&proj, &cfg);
+        assert!(all.contains_key("local-fs"));
+        assert!(all.contains_key("remote-docs"));
+        assert!(!all.contains_key("disabled"));
+
+        // LocalOnly blocks remote HTTP MCP servers while keeping stdio ones.
+        proj.network = Network::LocalOnly;
+        let offline = effective_mcp_servers(&proj, &cfg);
+        assert!(offline.contains_key("local-fs"));
+        assert!(!offline.contains_key("remote-docs"));
+
+        // LinuxVm blocks host-side stdio MCP servers while allowing remote HTTP when Internet is on.
+        proj.isolation = Isolation::LinuxVm;
+        proj.network = Network::Internet;
+        let vm = effective_mcp_servers(&proj, &cfg);
+        assert!(!vm.contains_key("local-fs"));
+        assert!(vm.contains_key("remote-docs"));
+
+        // Project `mcp_off` disables named servers.
+        proj.mcp_off.push("remote-docs".into());
+        assert!(effective_mcp_servers(&proj, &cfg).is_empty());
     }
 }

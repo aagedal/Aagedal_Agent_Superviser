@@ -238,12 +238,32 @@ impl ChatWindow {
             {
                 items.push(SlashMenuItem::Memory);
             }
+            if self.selected_project.is_some()
+                && self.active_session.is_some()
+                && (q.is_empty() || "learn".contains(&q) || "distill".contains(&q))
+            {
+                items.push(SlashMenuItem::Learn);
+            }
             if self.active_session.is_some() {
+                if q.is_empty() || "undo".contains(&q) {
+                    items.push(SlashMenuItem::Undo);
+                }
+                if (self.can_redo || !q.is_empty()) && (q.is_empty() || "redo".contains(&q)) {
+                    items.push(SlashMenuItem::Redo);
+                }
                 if q.is_empty() || "compact".contains(&q) || "summarize".contains(&q) {
                     items.push(SlashMenuItem::Compact);
                 }
                 if q.is_empty() || "fork".contains(&q) || "branch".contains(&q) {
                     items.push(SlashMenuItem::Fork);
+                }
+            }
+            if self.selected_project.is_some() {
+                if q.is_empty() || "trust".contains(&q) {
+                    items.push(SlashMenuItem::Trust);
+                }
+                if q.is_empty() || "mcp".contains(&q) || "oauth".contains(&q) {
+                    items.push(SlashMenuItem::Mcp);
                 }
             }
         }
@@ -285,6 +305,26 @@ impl ChatWindow {
             }
             SlashMenuItem::Memory => {
                 self.toggle_memory_panel(window, cx);
+            }
+            SlashMenuItem::Learn => {
+                self.learn_memory_from_chat(None, false, cx);
+                self.focus_composer(window, cx);
+            }
+            SlashMenuItem::Undo => {
+                self.undo_latest_checkpoint(cx);
+                self.focus_composer(window, cx);
+            }
+            SlashMenuItem::Redo => {
+                self.redo_checkpoint(cx);
+                self.focus_composer(window, cx);
+            }
+            SlashMenuItem::Trust => {
+                self.handle_trust_command("status", cx);
+                self.focus_composer(window, cx);
+            }
+            SlashMenuItem::Mcp => {
+                self.handle_mcp_command("status", cx);
+                self.focus_composer(window, cx);
             }
             SlashMenuItem::Compact => {
                 self.compact_current_chat(window, cx);
