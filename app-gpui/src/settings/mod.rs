@@ -1405,10 +1405,17 @@ impl SettingsWindow {
         self.backend.tokio.spawn(async move {
             let res = tokio::task::spawn_blocking(move || {
                 let choices = sandbox::choices(&main_dir);
-                let mcp_servers: Vec<String> = opencode::mcp_servers()
+                let mut mcp_servers: Vec<String> = opencode::mcp_servers()
                     .into_iter()
                     .map(|s| s.name)
                     .collect();
+                let entropy_cfg =
+                    superviser_backend::agent::load_project_entropy_config(&main_dir).config;
+                for name in entropy_cfg.mcp.keys() {
+                    if !mcp_servers.iter().any(|existing| existing == name) {
+                        mcp_servers.push(name.clone());
+                    }
+                }
                 (choices, mcp_servers)
             })
             .await;

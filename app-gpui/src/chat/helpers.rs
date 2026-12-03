@@ -148,6 +148,172 @@ pub(super) fn compute_diff(old_text: &str, new_text: &str) -> Vec<DiffLine> {
     out
 }
 
+/// Converts a unified diff string (from `entropy::unified_diff` / `apply_edit` / `apply_multi_edit`)
+/// into structured [`DiffLine`] rows for inline pre-approval and tool-call rendering.
+pub(super) fn parse_unified_diff_lines(diff: &str) -> Vec<DiffLine> {
+    let mut out = Vec::new();
+    for line in diff.lines() {
+        if line.starts_with("--- ") || line.starts_with("+++ ") {
+            continue;
+        }
+        if line.starts_with("@@") {
+            out.push(DiffLine {
+                kind: DiffKind::Hunk,
+                text: line.to_string(),
+            });
+        } else if let Some(rest) = line.strip_prefix('+') {
+            out.push(DiffLine {
+                kind: DiffKind::Add,
+                text: rest.to_string(),
+            });
+        } else if let Some(rest) = line.strip_prefix('-') {
+            out.push(DiffLine {
+                kind: DiffKind::Del,
+                text: rest.to_string(),
+            });
+        } else if let Some(rest) = line.strip_prefix(' ') {
+            out.push(DiffLine {
+                kind: DiffKind::Same,
+                text: rest.to_string(),
+            });
+        } else {
+            out.push(DiffLine {
+                kind: DiffKind::Same,
+                text: line.to_string(),
+            });
+        }
+    }
+    out
+}
+
+/// Safely reads an existing regular file inside `workspace_root` (up to 512 KiB) for diff previews,
+/// refusing paths or symlinks that escape the workspace root.
+fn read_contained_preview_file(workspace_root: &std::path::Path, rel_or_abs: &str) -> Option<String> {
+    use std::io::Read as _;
+    const MAX_PREVIEW_FILE_BYTES: u64 = 512 * 1024;
+    let ws_canon = std::fs::canonicalize(workspace_root).ok()?;
+    let candidate = std::path::Path::new(rel_or_abs);
+    let full = if candidate.is_absolute() {
+        candidate.to_path_buf()
+    } else {
+        workspace_root.join(candidate)
+    };
+    let target_canon = std::fs::canonicalize(&full).ok()?;
+    if !target_canon.starts_with(&ws_canon) {
+        return None;
+    }
+    let meta = std::fs::metadata(&target_canon).ok()?;
+    if !meta.is_file() || meta.len() > MAX_PREVIEW_FILE_BYTES {
+        return None;
+    }
+    let file = std::fs::File::open(&target_canon).ok()?;
+    let mut buf = Vec::with_capacity(meta.len().min(MAX_PREVIEW_FILE_BYTES) as usize);
+    file.take(MAX_PREVIEW_FILE_BYTES).read_to_end(&mut buf).ok()?;
+    String::from_utf8(buf).ok()
+}
+
+/// Computes a colored unified-diff preview for `edit` (single or multi-hunk `edits`) and `write`
+/// calls so users can inspect exact changes before clicking Allow under `Approvals::Everything`.
+pub(super) fn compute_tool_diff_preview(
+    workspace_root: Option<&std::path::Path>,
+    tool_name: &str,
+    raw_input: &Value,
+) -> Vec<DiffLine> {
+    let rel_path = raw_input["path"]
+        .as_str()
+        .or_else(|| raw_input["filePath"].as_str())
+        .map(str::trim)
+        .unwrap_or("");
+    let existing = workspace_root
+        .filter(|_| !rel_path.is_empty())
+        .and_then(|root| read_contained_preview_file(root, rel_path));
+
+    let is_write = tool_name == "write"
+        || (raw_input.get("content").and_then(Value::as_str).is_some()
+            && raw_input.get("old_string").is_none()
+            && raw_input.get("oldString").is_none()
+            && raw_input.get("edits").is_none());
+
+    if is_write {
+        let Some(new_content) = raw_input["content"].as_str() else {
+            return Vec::new();
+        };
+        let old = existing.as_deref().unwrap_or("");
+        let display_path = if rel_path.is_empty() { "file" } else { rel_path };
+        let unified = entropy::unified_diff(display_path, old, new_content, 2, 120);
+        return parse_unified_diff_lines(&unified);
+    }
+
+    if let Some(edits_arr) = raw_input.get("edits").and_then(Value::as_array) {
+        let specs: Vec<entropy::EditSpec> = edits_arr
+            .iter()
+            .filter_map(|item| {
+                let old_string = item["old_string"]
+                    .as_str()
+                    .or_else(|| item["oldString"].as_str())?
+                    .to_string();
+                let new_string = item["new_string"]
+                    .as_str()
+                    .or_else(|| item["newString"].as_str())?
+                    .to_string();
+                let replace_all = item["replace_all"]
+                    .as_bool()
+                    .or_else(|| item["replaceAll"].as_bool())
+                    .unwrap_or(false);
+                Some(entropy::EditSpec {
+                    old_string,
+                    new_string,
+                    replace_all,
+                })
+            })
+            .collect();
+        if specs.is_empty() {
+            return Vec::new();
+        }
+        let display_path = if rel_path.is_empty() { "file" } else { rel_path };
+        if let Some(ref old_file) = existing
+            && let Ok(outcome) = entropy::apply_multi_edit(display_path, old_file, &specs)
+        {
+            return parse_unified_diff_lines(&outcome.diff);
+        }
+        let mut fallback = Vec::new();
+        for (idx, spec) in specs.iter().enumerate() {
+            if specs.len() > 1 {
+                fallback.push(DiffLine {
+                    kind: DiffKind::Hunk,
+                    text: format!("@@ edit {} of {} @@", idx + 1, specs.len()),
+                });
+            }
+            fallback.extend(compute_diff(&spec.old_string, &spec.new_string));
+        }
+        return fallback;
+    }
+
+    let old_s = raw_input["old_string"]
+        .as_str()
+        .or_else(|| raw_input["oldString"].as_str());
+    let new_s = raw_input["new_string"]
+        .as_str()
+        .or_else(|| raw_input["newString"].as_str());
+    if let (Some(old), Some(new)) = (old_s, new_s) {
+        let replace_all = raw_input["replace_all"]
+            .as_bool()
+            .or_else(|| raw_input["replaceAll"].as_bool())
+            .unwrap_or(false);
+        let display_path = if rel_path.is_empty() { "file" } else { rel_path };
+        if let Some(ref old_file) = existing
+            && let Ok(outcome) = entropy::apply_edit(display_path, old_file, old, new, replace_all)
+        {
+            return parse_unified_diff_lines(&outcome.diff);
+        }
+        return compute_diff(old, new);
+    }
+    if old_s.is_some() || new_s.is_some() {
+        return compute_diff(old_s.unwrap_or(""), new_s.unwrap_or(""));
+    }
+    Vec::new()
+}
+
 pub(super) fn builtin_pending_approval(
     call_id: String,
     name: &str,
@@ -169,10 +335,11 @@ pub(super) fn builtin_pending_approval(
             });
         }
     } else if !name.is_empty() {
+        let tool_key = entropy::session_tool_approval_key(name, arguments);
         options.push(PermissionOption {
-            option_id: format!("allow_tool:{name}"),
+            option_id: format!("allow_tool:{tool_key}"),
             kind: "allow_always".into(),
-            label: format!("Allow `{name}` (session)"),
+            label: format!("Allow `{tool_key}` (session)"),
         });
     }
 
@@ -1070,6 +1237,53 @@ mod work_group_tests {
         let edit = builtin_pending_approval("c3".into(), "edit", r#"{"path":"a.rs"}"#);
         let ids: Vec<&str> = edit.options.iter().map(|o| o.option_id.as_str()).collect();
         assert_eq!(ids, vec!["allow", "allow_tool:edit", "allow_session", "deny"]);
+
+        let sub = builtin_pending_approval(
+            "c4".into(),
+            "subagent",
+            r#"{"mode":"worktree","prompt":"fix tests"}"#,
+        );
+        let ids: Vec<&str> = sub.options.iter().map(|o| o.option_id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec!["allow", "allow_tool:subagent:worktree", "allow_session", "deny"]
+        );
+    }
+
+    #[test]
+    fn computes_pre_approval_diff_previews_for_edit_multiedit_and_write() {
+        let dir = std::env::temp_dir().join(format!(
+            "superviser-diff-preview-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("lib.rs"), "fn a() {\n    let x = 1;\n}\n\nfn b() {\n    let y = 2;\n}\n").unwrap();
+
+        // Multi-hunk edit previews real file context and both hunks.
+        let multi = serde_json::json!({
+            "path": "lib.rs",
+            "edits": [
+                { "old_string": "let x = 1;", "new_string": "let x = 10;" },
+                { "old_string": "let y = 2;", "new_string": "let y = 20;" }
+            ]
+        });
+        let lines = compute_tool_diff_preview(Some(&dir), "edit", &multi);
+        assert!(lines.iter().any(|l| l.kind == DiffKind::Hunk));
+        assert!(lines.iter().any(|l| l.kind == DiffKind::Del && l.text.contains("let x = 1;")));
+        assert!(lines.iter().any(|l| l.kind == DiffKind::Add && l.text.contains("let x = 10;")));
+        assert!(lines.iter().any(|l| l.kind == DiffKind::Add && l.text.contains("let y = 20;")));
+
+        // Write tool previews new/overwritten file changes.
+        let write_in = serde_json::json!({
+            "path": "new.txt",
+            "content": "hello\nworld\n"
+        });
+        let wlines = compute_tool_diff_preview(Some(&dir), "write", &write_in);
+        assert!(wlines.iter().any(|l| l.kind == DiffKind::Add && l.text == "hello"));
+        assert!(wlines.iter().any(|l| l.kind == DiffKind::Add && l.text == "world"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

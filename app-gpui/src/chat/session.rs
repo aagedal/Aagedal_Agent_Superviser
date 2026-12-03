@@ -19,6 +19,7 @@ impl ChatWindow {
         self.git_status = None;
         self.show_diff_drawer = false;
         self.diff_report = None;
+        self.refresh_workspace_trust();
         self.refresh_skills();
         self.refresh_post_edit_check();
         self.refresh_project_memory();
@@ -439,6 +440,7 @@ impl ChatWindow {
         self.subagent_followup_error = None;
         self.patch_previews.clear();
         self.patch_busy.clear();
+        self.patch_three_way_ready.clear();
         self.patch_notice.clear();
         self.expanded_patch_preview.clear();
         self.rewind_menu_msg = None;
@@ -458,6 +460,10 @@ impl ChatWindow {
                 .map(|c| c.msg_index)
                 .collect(),
             _ => HashSet::new(),
+        };
+        self.can_redo = match (&self.selected_project, &session_id) {
+            (Some(pid), Some(sid)) => self.backend.app.checkpoints.can_redo(pid, sid),
+            _ => false,
         };
         self.citations_by_msg = match (&self.selected_project, &session_id) {
             (Some(pid), Some(sid)) => self
@@ -958,6 +964,11 @@ impl ChatWindow {
                 LocalSlashCommand::Plan => self.toggle_plan_mode(cx),
                 LocalSlashCommand::Check(mode) => self.handle_check_command(mode, cx),
                 LocalSlashCommand::Memory { arg } => self.handle_memory_command(&arg, window, cx),
+                LocalSlashCommand::Learn { focus } => self.learn_memory_from_chat(focus, false, cx),
+                LocalSlashCommand::Undo => self.undo_latest_checkpoint(cx),
+                LocalSlashCommand::Redo => self.redo_checkpoint(cx),
+                LocalSlashCommand::Trust { arg } => self.handle_trust_command(&arg, cx),
+                LocalSlashCommand::Mcp { arg } => self.handle_mcp_command(&arg, cx),
                 LocalSlashCommand::Compact => self.compact_current_chat(window, cx),
                 LocalSlashCommand::Fork => self.fork_at(usize::MAX, window, cx),
                 LocalSlashCommand::NewSkill { name_hint, goal_hint } => {
@@ -1008,7 +1019,7 @@ impl ChatWindow {
             let Some(skill) = matched else {
                 self.blocks.push(ChatBlock::StatusNote {
                     text: format!(
-                        "Unknown command `/{cmd_raw}`. Try `/plan`, `/check`, `/memory`, `/compact`, `/fork`, `/skills`, or `/new-skill`."
+                        "Unknown command `/{cmd_raw}`. Try `/plan`, `/check`, `/memory`, `/learn`, `/undo`, `/redo`, `/trust`, `/mcp`, `/compact`, `/fork`, `/skills`, or `/new-skill`."
                     ),
                     is_error: false,
                 });
@@ -2049,6 +2060,11 @@ pub(super) enum LocalSlashCommand {
     Plan,
     Check(Option<String>),
     Memory { arg: String },
+    Learn { focus: Option<String> },
+    Undo,
+    Redo,
+    Trust { arg: String },
+    Mcp { arg: String },
     Compact,
     Fork,
     NewSkill { name_hint: String, goal_hint: String },
@@ -2068,6 +2084,17 @@ pub(super) fn parse_local_slash_command(text: &str) -> Option<LocalSlashCommand>
             (!rest.is_empty()).then(|| rest.to_string()),
         )),
         "memory" | "remember" => Some(LocalSlashCommand::Memory {
+            arg: rest.to_string(),
+        }),
+        "learn" => Some(LocalSlashCommand::Learn {
+            focus: (!rest.is_empty()).then(|| rest.to_string()),
+        }),
+        "undo" => Some(LocalSlashCommand::Undo),
+        "redo" => Some(LocalSlashCommand::Redo),
+        "trust" => Some(LocalSlashCommand::Trust {
+            arg: rest.to_string(),
+        }),
+        "mcp" => Some(LocalSlashCommand::Mcp {
             arg: rest.to_string(),
         }),
         "compact" | "summarize" => Some(LocalSlashCommand::Compact),
@@ -2110,6 +2137,30 @@ mod tests {
             parse_local_slash_command("/memory always run cargo fmt"),
             Some(LocalSlashCommand::Memory {
                 arg: "always run cargo fmt".into(),
+            })
+        );
+        assert_eq!(
+            parse_local_slash_command("/learn"),
+            Some(LocalSlashCommand::Learn { focus: None })
+        );
+        assert_eq!(
+            parse_local_slash_command("/learn build quirks"),
+            Some(LocalSlashCommand::Learn {
+                focus: Some("build quirks".into()),
+            })
+        );
+        assert_eq!(parse_local_slash_command("/undo"), Some(LocalSlashCommand::Undo));
+        assert_eq!(parse_local_slash_command("/redo"), Some(LocalSlashCommand::Redo));
+        assert_eq!(
+            parse_local_slash_command("/trust revoke"),
+            Some(LocalSlashCommand::Trust {
+                arg: "revoke".into(),
+            })
+        );
+        assert_eq!(
+            parse_local_slash_command("/mcp auth github"),
+            Some(LocalSlashCommand::Mcp {
+                arg: "auth github".into(),
             })
         );
         assert_eq!(parse_local_slash_command("/compact"), Some(LocalSlashCommand::Compact));

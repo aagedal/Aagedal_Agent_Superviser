@@ -27,9 +27,33 @@ pub struct TurnCheckpoint {
     pub created_ms: u64,
 }
 
+/// A workspace snapshot captured for inverse `/undo` / `/redo` navigation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UndoRedoSnapshot {
+    /// Git tree object SHA capturing tracked + untracked (non-ignored) files.
+    pub tree_sha: String,
+    pub created_ms: u64,
+    /// Monotonic sequence number used for the pinned Git ref.
+    pub seq: u64,
+    /// `undo_cursor` active before this transition so `/redo` restores exact position.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prev_cursor: Option<usize>,
+    /// Optional user message index associated with the restored checkpoint.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub msg_index: Option<usize>,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct ChatCheckpoints {
     checkpoints: Vec<TurnCheckpoint>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    redo_stack: Vec<UndoRedoSnapshot>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    undo_stack: Vec<UndoRedoSnapshot>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    undo_cursor: Option<usize>,
+    #[serde(default)]
+    next_seq: u64,
 }
 
 /// Persists per-chat turn checkpoints under `<data_dir>/checkpoints/<project>/<chat>.json`,
@@ -63,6 +87,22 @@ impl CheckpointStore {
         )
     }
 
+    fn redo_ref_name(project_id: &str, chat_id: &str, seq: u64) -> String {
+        format!(
+            "refs/superviser/redo/{}/{}/{seq}",
+            sanitize_segment(project_id),
+            sanitize_segment(chat_id)
+        )
+    }
+
+    fn undo_ref_name(project_id: &str, chat_id: &str, seq: u64) -> String {
+        format!(
+            "refs/superviser/undo/{}/{}/{seq}",
+            sanitize_segment(project_id),
+            sanitize_segment(chat_id)
+        )
+    }
+
     fn load_unlocked(&self, project_id: &str, chat_id: &str) -> ChatCheckpoints {
         std::fs::read_to_string(self.path(project_id, chat_id))
             .ok()
@@ -80,6 +120,25 @@ impl CheckpointStore {
     pub fn list(&self, project_id: &str, chat_id: &str) -> Vec<TurnCheckpoint> {
         let _guard = self.lock.lock().unwrap();
         self.load_unlocked(project_id, chat_id).checkpoints
+    }
+
+    /// Returns `true` when `/redo` has at least one inverse snapshot to re-apply.
+    pub fn can_redo(&self, project_id: &str, chat_id: &str) -> bool {
+        let _guard = self.lock.lock().unwrap();
+        !self.load_unlocked(project_id, chat_id).redo_stack.is_empty()
+    }
+
+    /// Returns `true` when `/undo` can step back to an earlier workspace snapshot.
+    pub fn can_undo(&self, project_id: &str, chat_id: &str) -> bool {
+        let _guard = self.lock.lock().unwrap();
+        let data = self.load_unlocked(project_id, chat_id);
+        if !data.undo_stack.is_empty() {
+            return true;
+        }
+        match data.undo_cursor {
+            None => !data.checkpoints.is_empty(),
+            Some(c) => c > 0,
+        }
     }
 
     /// Captures the current workspace state as a Git tree object before user message `msg_index`.
@@ -100,12 +159,25 @@ impl CheckpointStore {
             tree_sha,
             created_ms: now_ms(),
         };
-        let _guard = self.lock.lock().unwrap();
-        let mut data = self.load_unlocked(project_id, chat_id);
-        data.checkpoints.retain(|c| c.msg_index != msg_index);
-        data.checkpoints.push(cp.clone());
-        data.checkpoints.sort_by_key(|c| c.msg_index);
-        self.save_unlocked(project_id, chat_id, &data)?;
+        let (stale_redo, stale_undo): (Vec<u64>, Vec<u64>) = {
+            let _guard = self.lock.lock().unwrap();
+            let mut data = self.load_unlocked(project_id, chat_id);
+            data.checkpoints.retain(|c| c.msg_index != msg_index);
+            data.checkpoints.push(cp.clone());
+            data.checkpoints.sort_by_key(|c| c.msg_index);
+            // A new forward turn invalidates any pending redo/undo navigation history.
+            let stale_redo = data.redo_stack.drain(..).map(|s| s.seq).collect();
+            let stale_undo = data.undo_stack.drain(..).map(|s| s.seq).collect();
+            data.undo_cursor = None;
+            self.save_unlocked(project_id, chat_id, &data)?;
+            (stale_redo, stale_undo)
+        };
+        for seq in stale_redo {
+            delete_git_ref(project_root, &Self::redo_ref_name(project_id, chat_id, seq));
+        }
+        for seq in stale_undo {
+            delete_git_ref(project_root, &Self::undo_ref_name(project_id, chat_id, seq));
+        }
         Ok(Some(cp))
     }
 
@@ -145,6 +217,7 @@ impl CheckpointStore {
                     to_chat,
                     &ChatCheckpoints {
                         checkpoints: kept.clone(),
+                        ..Default::default()
                     },
                 );
             }
@@ -157,9 +230,9 @@ impl CheckpointStore {
         }
     }
 
-    /// Restores the working tree of `project_root` to the checkpoint recorded for `msg_index`.
-    /// Removes untracked non-ignored files (and empty dirs) created after the checkpoint, restores
-    /// modified/deleted files from the checkpoint tree, and prunes later checkpoints.
+    /// Restores the working tree of `project_root` to the checkpoint recorded for `msg_index`,
+    /// first capturing an inverse snapshot on the redo stack so `/redo` can re-apply the prior
+    /// workspace state cleanly.
     pub fn restore(
         &self,
         project_root: &Path,
@@ -175,10 +248,27 @@ impl CheckpointStore {
                 .find(|c| c.msg_index == msg_index)
                 .with_context(|| format!("no workspace checkpoint saved for turn {msg_index}"))?
         };
+        let pre_restore_tree = snapshot_git_tree(project_root)?;
         restore_git_tree(project_root, &cp.tree_sha)?;
-        let dropped: Vec<usize> = {
+        let (dropped, dropped_undo, pinned_redo): (Vec<usize>, Vec<u64>, Option<(u64, String)>) = {
             let _guard = self.lock.lock().unwrap();
             let mut data = self.load_unlocked(project_id, chat_id);
+            let prev_cursor = data.undo_cursor;
+            let pinned_redo = if let Some(tree_sha) = pre_restore_tree {
+                data.next_seq = data.next_seq.saturating_add(1);
+                let seq = data.next_seq;
+                data.redo_stack.push(UndoRedoSnapshot {
+                    tree_sha: tree_sha.clone(),
+                    created_ms: now_ms(),
+                    seq,
+                    prev_cursor,
+                    msg_index: Some(msg_index),
+                });
+                Some((seq, tree_sha))
+            } else {
+                None
+            };
+            let dropped_undo = data.undo_stack.drain(..).map(|s| s.seq).collect();
             let mut removed = Vec::new();
             data.checkpoints.retain(|c| {
                 let keep = c.msg_index <= msg_index;
@@ -187,28 +277,170 @@ impl CheckpointStore {
                 }
                 keep
             });
+            data.undo_cursor = data.checkpoints.iter().position(|c| c.msg_index == msg_index);
             let _ = self.save_unlocked(project_id, chat_id, &data);
-            removed
+            (removed, dropped_undo, pinned_redo)
         };
+        if let Some((seq, tree_sha)) = pinned_redo {
+            pin_git_ref(project_root, &Self::redo_ref_name(project_id, chat_id, seq), &tree_sha);
+        }
         for idx in dropped {
             delete_git_ref(project_root, &Self::ref_name(project_id, chat_id, idx));
+        }
+        for seq in dropped_undo {
+            delete_git_ref(project_root, &Self::undo_ref_name(project_id, chat_id, seq));
         }
         Ok(cp)
     }
 
+    /// Steps the working tree back one checkpoint (`/undo`), capturing an exact inverse snapshot on
+    /// the redo stack so `/redo` can re-apply the undone changes without losing files.
+    pub fn undo_latest(
+        &self,
+        project_root: &Path,
+        project_id: &str,
+        chat_id: &str,
+    ) -> anyhow::Result<Option<usize>> {
+        enum UndoTarget {
+            FromUndoStack(UndoRedoSnapshot),
+            FromCheckpoint {
+                idx: usize,
+                cp: TurnCheckpoint,
+            },
+        }
+
+        let target = {
+            let _guard = self.lock.lock().unwrap();
+            let data = self.load_unlocked(project_id, chat_id);
+            if let Some(snap) = data.undo_stack.last().cloned() {
+                UndoTarget::FromUndoStack(snap)
+            } else if data.checkpoints.is_empty() {
+                bail!("No workspace checkpoints saved for this chat yet.");
+            } else {
+                let idx = match data.undo_cursor {
+                    None => data.checkpoints.len() - 1,
+                    Some(0) => bail!("Already at the earliest workspace checkpoint for this chat."),
+                    Some(c) => c.min(data.checkpoints.len()) - 1,
+                };
+                UndoTarget::FromCheckpoint {
+                    idx,
+                    cp: data.checkpoints[idx].clone(),
+                }
+            }
+        };
+
+        let pre_undo_tree = snapshot_git_tree(project_root)?
+            .context("project folder is not a Git repository")?;
+        let target_tree = match &target {
+            UndoTarget::FromUndoStack(snap) => &snap.tree_sha,
+            UndoTarget::FromCheckpoint { cp, .. } => &cp.tree_sha,
+        };
+        restore_git_tree(project_root, target_tree)?;
+
+        let (redo_seq, popped_undo_seq, restored_msg_idx) = {
+            let _guard = self.lock.lock().unwrap();
+            let mut data = self.load_unlocked(project_id, chat_id);
+            let prev_cursor = data.undo_cursor;
+            data.next_seq = data.next_seq.saturating_add(1);
+            let redo_seq = data.next_seq;
+            let (popped_undo_seq, restored_msg_idx) = match target {
+                UndoTarget::FromUndoStack(snap) => {
+                    let popped = data.undo_stack.pop().map(|s| s.seq);
+                    data.undo_cursor = snap.prev_cursor;
+                    (popped, snap.msg_index)
+                }
+                UndoTarget::FromCheckpoint { idx, cp } => {
+                    data.undo_cursor = Some(idx);
+                    (None, Some(cp.msg_index))
+                }
+            };
+            data.redo_stack.push(UndoRedoSnapshot {
+                tree_sha: pre_undo_tree.clone(),
+                created_ms: now_ms(),
+                seq: redo_seq,
+                prev_cursor,
+                msg_index: restored_msg_idx,
+            });
+            self.save_unlocked(project_id, chat_id, &data)?;
+            (redo_seq, popped_undo_seq, restored_msg_idx)
+        };
+
+        pin_git_ref(project_root, &Self::redo_ref_name(project_id, chat_id, redo_seq), &pre_undo_tree);
+        if let Some(seq) = popped_undo_seq {
+            delete_git_ref(project_root, &Self::undo_ref_name(project_id, chat_id, seq));
+        }
+        Ok(restored_msg_idx)
+    }
+
+    /// Re-applies the most recent `/undo` or workspace rewind (`/redo`), pushing the current
+    /// working tree back onto the undo stack so `/undo` can step back again.
+    pub fn redo(
+        &self,
+        project_root: &Path,
+        project_id: &str,
+        chat_id: &str,
+    ) -> anyhow::Result<UndoRedoSnapshot> {
+        let entry = {
+            let _guard = self.lock.lock().unwrap();
+            let data = self.load_unlocked(project_id, chat_id);
+            data.redo_stack
+                .last()
+                .cloned()
+                .context("Nothing to redo for this chat.")?
+        };
+        let pre_redo_tree = snapshot_git_tree(project_root)?
+            .context("project folder is not a Git repository")?;
+        restore_git_tree(project_root, &entry.tree_sha)?;
+
+        let (undo_seq, popped_redo_seq) = {
+            let _guard = self.lock.lock().unwrap();
+            let mut data = self.load_unlocked(project_id, chat_id);
+            let prev_cursor = data.undo_cursor;
+            let popped = data.redo_stack.pop().map(|s| s.seq);
+            data.next_seq = data.next_seq.saturating_add(1);
+            let undo_seq = data.next_seq;
+            data.undo_stack.push(UndoRedoSnapshot {
+                tree_sha: pre_redo_tree.clone(),
+                created_ms: now_ms(),
+                seq: undo_seq,
+                prev_cursor,
+                msg_index: entry.msg_index,
+            });
+            data.undo_cursor = entry.prev_cursor;
+            self.save_unlocked(project_id, chat_id, &data)?;
+            (undo_seq, popped)
+        };
+
+        pin_git_ref(project_root, &Self::undo_ref_name(project_id, chat_id, undo_seq), &pre_redo_tree);
+        if let Some(seq) = popped_redo_seq {
+            delete_git_ref(project_root, &Self::redo_ref_name(project_id, chat_id, seq));
+        }
+        Ok(entry)
+    }
+
     /// Deletes persisted checkpoints and any pinned Git refs for a deleted chat.
     pub fn delete_chat(&self, project_root: Option<&Path>, project_id: &str, chat_id: &str) {
-        let indices: Vec<usize> = {
+        let (indices, redo_seqs, undo_seqs): (Vec<usize>, Vec<u64>, Vec<u64>) = {
             let _guard = self.lock.lock().unwrap();
             let data = self.load_unlocked(project_id, chat_id);
             let _ = std::fs::remove_file(self.path(project_id, chat_id));
-            data.checkpoints.into_iter().map(|c| c.msg_index).collect()
+            (
+                data.checkpoints.into_iter().map(|c| c.msg_index).collect(),
+                data.redo_stack.into_iter().map(|s| s.seq).collect(),
+                data.undo_stack.into_iter().map(|s| s.seq).collect(),
+            )
         };
         if let Some(root) = project_root
             && is_git_repo(root)
         {
             for idx in indices {
                 delete_git_ref(root, &Self::ref_name(project_id, chat_id, idx));
+            }
+            for seq in redo_seqs {
+                delete_git_ref(root, &Self::redo_ref_name(project_id, chat_id, seq));
+            }
+            for seq in undo_seqs {
+                delete_git_ref(root, &Self::undo_ref_name(project_id, chat_id, seq));
             }
         }
     }
@@ -223,14 +455,21 @@ impl CheckpointStore {
         if let Some(root) = project_root
             && is_git_repo(root)
         {
-            let prefix = format!("refs/superviser/checkpoints/{}/", sanitize_segment(project_id));
-            if let Ok(out) = git_cmd(root)
-                .args(["for-each-ref", "--format=%(refname)", &prefix])
-                .output()
-                && out.status.success()
-            {
-                for refname in String::from_utf8_lossy(&out.stdout).lines().map(str::trim).filter(|s| !s.is_empty()) {
-                    delete_git_ref(root, refname);
+            let seg = sanitize_segment(project_id);
+            for kind in ["checkpoints", "redo", "undo"] {
+                let prefix = format!("refs/superviser/{kind}/{seg}/");
+                if let Ok(out) = git_cmd(root)
+                    .args(["for-each-ref", "--format=%(refname)", &prefix])
+                    .output()
+                    && out.status.success()
+                {
+                    for refname in String::from_utf8_lossy(&out.stdout)
+                        .lines()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        delete_git_ref(root, refname);
+                    }
                 }
             }
         }
@@ -548,17 +787,82 @@ mod tests {
         assert!(diff.contains("-v1") && diff.contains("+v2"), "diff: {diff}");
         assert!(diff.contains("nested/sub/new.txt"), "diff: {diff}");
 
-        // Restore back to checkpoint 0: removes nested file + empty dirs and prunes later checkpoints.
+        // Restore back to checkpoint 0: removes nested file + empty dirs, prunes later checkpoints,
+        // and pushes an inverse snapshot onto the redo stack.
         store.restore(&dir, "proj", "chat1", 0).unwrap();
         assert_eq!(std::fs::read_to_string(dir.join("a.txt")).unwrap(), "v1\n");
         assert!(!dir.join("nested/sub/new.txt").exists(), "untracked file should be removed on restore");
         assert!(!dir.join("nested").exists(), "empty nested dir created after checkpoint should be removed");
         assert_eq!(store.list("proj", "chat1").len(), 1);
+        assert!(store.can_redo("proj", "chat1"));
+
+        // Redo re-applies the pre-restore state cleanly (including untracked nested file).
+        store.redo(&dir, "proj", "chat1").unwrap();
+        assert_eq!(std::fs::read_to_string(dir.join("a.txt")).unwrap(), "v2\n");
+        assert_eq!(std::fs::read_to_string(dir.join("nested/sub/new.txt")).unwrap(), "hello\n");
+        assert!(!store.can_redo("proj", "chat1"));
+        assert!(store.can_undo("proj", "chat1"));
+
+        // Undo steps back to v1 again.
+        store.undo_latest(&dir, "proj", "chat1").unwrap();
+        assert_eq!(std::fs::read_to_string(dir.join("a.txt")).unwrap(), "v1\n");
+        assert!(!dir.join("nested/sub/new.txt").exists());
+        assert!(store.can_redo("proj", "chat1"));
 
         // Deleting chat removes persisted checkpoints and pinned Git refs.
         store.delete_chat(Some(&dir), "proj", "chat1");
         assert!(store.list("proj", "chat1").is_empty());
 
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&store_dir);
+    }
+
+    #[test]
+    fn multi_step_undo_and_redo_round_trip() {
+        let dir = std::env::temp_dir().join(format!("superviser-cp-undoredo-{}", std::process::id()));
+        let store_dir = std::env::temp_dir().join(format!("superviser-cp-undoredo-store-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&store_dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let run = |args: &[&str]| {
+            let st = Command::new("git").current_dir(&dir).args(args).status().unwrap();
+            assert!(st.success(), "git {args:?} failed");
+        };
+        run(&["init"]);
+        run(&["config", "user.email", "test@example.com"]);
+        run(&["config", "user.name", "Test"]);
+        std::fs::write(dir.join("f.txt"), "v0\n").unwrap();
+        run(&["add", "f.txt"]);
+        run(&["commit", "-m", "init"]);
+
+        let store = CheckpointStore::in_dir(store_dir.clone());
+        store.capture(&dir, "p", "c", 0).unwrap();
+        std::fs::write(dir.join("f.txt"), "v1\n").unwrap();
+        store.capture(&dir, "p", "c", 2).unwrap();
+        std::fs::write(dir.join("f.txt"), "v2\n").unwrap();
+
+        // Undo twice: v2 -> v1 -> v0.
+        assert_eq!(store.undo_latest(&dir, "p", "c").unwrap(), Some(2));
+        assert_eq!(std::fs::read_to_string(dir.join("f.txt")).unwrap(), "v1\n");
+        assert_eq!(store.undo_latest(&dir, "p", "c").unwrap(), Some(0));
+        assert_eq!(std::fs::read_to_string(dir.join("f.txt")).unwrap(), "v0\n");
+        assert!(store.undo_latest(&dir, "p", "c").is_err());
+
+        // Redo twice: v0 -> v1 -> v2.
+        store.redo(&dir, "p", "c").unwrap();
+        assert_eq!(std::fs::read_to_string(dir.join("f.txt")).unwrap(), "v1\n");
+        store.redo(&dir, "p", "c").unwrap();
+        assert_eq!(std::fs::read_to_string(dir.join("f.txt")).unwrap(), "v2\n");
+        assert!(store.redo(&dir, "p", "c").is_err());
+
+        // New forward capture clears redo/undo history.
+        store.undo_latest(&dir, "p", "c").unwrap();
+        assert!(store.can_redo("p", "c"));
+        store.capture(&dir, "p", "c", 4).unwrap();
+        assert!(!store.can_redo("p", "c"));
+
+        store.delete_project(Some(&dir), "p");
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&store_dir);
     }
@@ -586,6 +890,7 @@ mod tests {
                         TurnCheckpoint { msg_index: 2, tree_sha: "t2".into(), created_ms: 2 },
                         TurnCheckpoint { msg_index: 4, tree_sha: "t4".into(), created_ms: 3 },
                     ],
+                    ..Default::default()
                 },
             )
             .unwrap();

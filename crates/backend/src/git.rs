@@ -471,62 +471,88 @@ async fn run_output(
         .with_context(|| format!("waiting for `{program}`"))
 }
 
-/// Validates (`git apply --check`) and applies `patch_path` to `root` with full host git hardening
-/// (filters, hooks, fsmonitor, attributes, and unsafe `.git/config` directives neutralized).
-pub(crate) async fn apply_patch_file_hardened(root: &Path, patch_path: &Path) -> anyhow::Result<String> {
+/// Validates and applies `patch_path` to `root` with full host git hardening (filters, hooks,
+/// fsmonitor, attributes, and unsafe `.git/config` directives neutralized), optionally falling
+/// back to `git apply --3way` when combining parallel worktree patches that touch nearby lines.
+pub(crate) async fn apply_patch_file_hardened_with_options(
+    root: &Path,
+    patch_path: &Path,
+    allow_three_way: bool,
+) -> anyhow::Result<String> {
     check_repo_git_config_safe(root)?;
     let patch_str = patch_path
         .to_str()
         .context("worktree patch path is not valid UTF-8")?;
-    let mut check_cmd = host_command("git", root);
-    for (k, v) in hardened_git_config_env(root, true) {
-        check_cmd.env(k, v);
-    }
-    let check = check_cmd
-        .args(["apply", "--check", "--", patch_str])
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .kill_on_drop(true)
+    let hardened_env = hardened_git_config_env(root, true);
+
+    let run_hardened_git = |args: &[&str]| {
+        let mut cmd = host_command("git", root);
+        for (k, v) in &hardened_env {
+            cmd.env(k, v);
+        }
+        cmd.args(args)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true);
+        cmd
+    };
+
+    let check = run_hardened_git(&["apply", "--check", "--", patch_str])
         .output()
         .await
         .context("running git apply --check")?;
-    if !check.status.success() {
-        let err = String::from_utf8_lossy(&check.stderr).trim().to_string();
-        bail!("Patch does not apply cleanly: {err}");
-    }
-    let mut stat_cmd = host_command("git", root);
-    for (k, v) in hardened_git_config_env(root, true) {
-        stat_cmd.env(k, v);
-    }
-    let stat = stat_cmd
-        .args(["apply", "--stat", "--", patch_str])
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .kill_on_drop(true)
+
+    let stat = run_hardened_git(&["apply", "--stat", "--", patch_str])
         .output()
         .await
         .context("running git apply --stat")?;
     let summary = String::from_utf8_lossy(&stat.stdout).trim().to_string();
-    let mut apply_cmd = host_command("git", root);
-    for (k, v) in hardened_git_config_env(root, true) {
-        apply_cmd.env(k, v);
+
+    if check.status.success() {
+        let apply = run_hardened_git(&["apply", "--", patch_str])
+            .output()
+            .await
+            .context("running git apply")?;
+        if !apply.status.success() {
+            let err = String::from_utf8_lossy(&apply.stderr).trim().to_string();
+            bail!("git apply failed: {err}");
+        }
+        return Ok(if summary.is_empty() {
+            "Applied worktree patch.".into()
+        } else {
+            summary
+        });
     }
-    let apply = apply_cmd
-        .args(["apply", "--", patch_str])
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .kill_on_drop(true)
-        .output()
-        .await
-        .context("running git apply")?;
-    if !apply.status.success() {
-        let err = String::from_utf8_lossy(&apply.stderr).trim().to_string();
-        bail!("git apply failed: {err}");
+
+    if allow_three_way {
+        let three_way = run_hardened_git(&["apply", "--3way", "--", patch_str])
+            .output()
+            .await
+            .context("running git apply --3way")?;
+        if three_way.status.success() {
+            return Ok(if summary.is_empty() {
+                "Applied worktree patch via 3-way merge.".into()
+            } else {
+                format!("Applied via 3-way merge:\n{summary}")
+            });
+        }
+        let err = String::from_utf8_lossy(&three_way.stderr).trim().to_string();
+        let out = String::from_utf8_lossy(&three_way.stdout).trim().to_string();
+        let detail = if !err.is_empty() { err } else { out };
+        bail!(
+            "3-way patch apply failed{}: {}",
+            if detail.contains("with conflicts") {
+                " (conflict markers were written to affected files)"
+            } else {
+                ""
+            },
+            if detail.is_empty() { "unknown error" } else { &detail }
+        );
     }
-    Ok(summary)
+
+    let err = String::from_utf8_lossy(&check.stderr).trim().to_string();
+    bail!("Patch does not apply cleanly: {err}");
 }
 
 fn find_program(name: &str) -> bool {
@@ -1318,6 +1344,54 @@ new file mode 100644
             std::fs::write(dir.join(".git/config"), bad).unwrap();
             assert!(check_repo_git_config_safe(&dir).is_err(), "expected rejection for:\n{bad}");
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn hardened_patch_apply_supports_three_way_fallback() {
+        let dir = std::env::temp_dir().join(format!("superviser-git-3way-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let git = |args: &[&str]| {
+            let st = std::process::Command::new("git")
+                .current_dir(&dir)
+                .args(args)
+                .status()
+                .unwrap();
+            assert!(st.success(), "git {args:?} failed");
+        };
+        git(&["init"]);
+        git(&["config", "user.name", "Test"]);
+        git(&["config", "user.email", "test@example.com"]);
+        std::fs::write(dir.join("code.txt"), "one\ntwo\nthree\nfour\nfive\nsix\n").unwrap();
+        git(&["add", "code.txt"]);
+        git(&["commit", "-m", "base"]);
+
+        // Capture a patch modifying line 5 against the base commit.
+        std::fs::write(dir.join("code.txt"), "one\ntwo\nthree\nfour\nFIVE\nsix\n").unwrap();
+        let diff_out = std::process::Command::new("git")
+            .current_dir(&dir)
+            .args(["diff", "--no-color"])
+            .output()
+            .unwrap();
+        let patch_path = dir.join("worktree.patch");
+        std::fs::write(&patch_path, &diff_out.stdout).unwrap();
+
+        // Commit a competing edit to line 2 first (shifting nearby context around line 5).
+        std::fs::write(dir.join("code.txt"), "one\nTWO\nthree\nfour\nfive\nsix\n").unwrap();
+        git(&["add", "code.txt"]);
+        git(&["commit", "-m", "other edit"]);
+
+        // Strict apply fails cleanly when nearby context changed; 3-way succeeds and merges both!
+        assert!(apply_patch_file_hardened_with_options(&dir, &patch_path, false).await.is_err());
+        let msg = apply_patch_file_hardened_with_options(&dir, &patch_path, true).await.unwrap();
+        assert!(msg.contains("3-way") || msg.contains("code.txt"), "{msg}");
+        assert_eq!(
+            std::fs::read_to_string(dir.join("code.txt")).unwrap(),
+            "one\nTWO\nthree\nfour\nFIVE\nsix\n"
+        );
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

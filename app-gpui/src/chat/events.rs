@@ -280,6 +280,7 @@ impl ChatWindow {
                         .into_iter()
                         .map(|c| c.msg_index)
                         .collect();
+                    self.can_redo = self.backend.app.checkpoints.can_redo(pid, sid);
                 }
                 self.apply_builtin_message(&message, None, false, Some(msg_idx));
                 self.scroll_if_following();
@@ -850,8 +851,10 @@ impl ChatWindow {
                     let raw_input: Value =
                         serde_json::from_str(args_str).unwrap_or_else(|_| Value::Object(Default::default()));
                     let kind = match name {
-                        "read" => "read",
-                        "glob" | "grep" => "search",
+                        "read" | "knowledge_read" => "read",
+                        "glob" | "grep" | "lsp" | "knowledge_search" | "mcp_discover"
+                        | "mcp_resource" | "mcp_prompt" => "search",
+                        "web_fetch" => "fetch",
                         "write" | "edit" => "edit",
                         "bash" => "execute",
                         _ => "other",
@@ -1059,19 +1062,17 @@ impl ChatWindow {
                     _ => {}
                 }
             }
-            if new_diff.is_empty() && call_kind == "edit" {
+            if !new_diff.is_empty() {
+                *diff = new_diff;
+            } else if diff.is_empty() && call_kind == "edit" {
                 let raw_in = &raw["rawInput"];
-                let old_s = raw_in["oldString"]
+                let tool_name = raw["name"]
                     .as_str()
-                    .or_else(|| raw_in["old_string"].as_str());
-                let new_s = raw_in["newString"]
-                    .as_str()
-                    .or_else(|| raw_in["new_string"].as_str());
-                if old_s.is_some() || new_s.is_some() {
-                    new_diff = compute_diff(old_s.unwrap_or(""), new_s.unwrap_or(""));
-                }
+                    .or_else(|| raw["title"].as_str())
+                    .unwrap_or("edit");
+                let host_root = proj.as_ref().map(|p| p.main());
+                *diff = compute_tool_diff_preview(host_root, tool_name, raw_in);
             }
-            *diff = new_diff;
             *output = (!texts.is_empty()).then(|| texts.join("\n"));
         }
     }

@@ -1440,6 +1440,12 @@ impl ChatWindow {
                                                     DiffKind::Same => (" ", p.bg, p.muted),
                                                     DiffKind::Del => ("-", p.bad.opacity(0.14), p.text),
                                                     DiffKind::Add => ("+", p.good.opacity(0.14), p.text),
+                                                    DiffKind::Hunk => ("", p.chip, p.accent),
+                                                };
+                                                let rendered = if prefix.is_empty() {
+                                                    line.text.clone()
+                                                } else {
+                                                    format!("{prefix} {}", line.text)
                                                 };
                                                 div()
                                                     .flex_shrink_0()
@@ -1448,7 +1454,7 @@ impl ChatWindow {
                                                     .bg(bg)
                                                     .text_color(fg)
                                                     .text_xs()
-                                                    .child(format!("{prefix} {}", line.text))
+                                                    .child(rendered)
                                             }))
                                             .when(omitted > 0, |col| {
                                                 col.child(

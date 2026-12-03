@@ -67,7 +67,12 @@ impl ChatWindow {
         }
     }
 
-    pub(super) fn apply_subagent_patch(&mut self, subagent_id: String, cx: &mut Context<Self>) {
+    pub(super) fn apply_subagent_patch(
+        &mut self,
+        subagent_id: String,
+        allow_three_way: bool,
+        cx: &mut Context<Self>,
+    ) {
         if self.patch_busy.contains(&subagent_id) {
             return;
         }
@@ -83,9 +88,14 @@ impl ChatWindow {
         let sid_task = subagent_id.clone();
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.backend.tokio.spawn(async move {
-            let res = superviser_backend::agent::apply_worktree_patch(&app, &pid, &sid_task)
-                .await
-                .map_err(|e| format!("{e:#}"));
+            let res = superviser_backend::agent::apply_worktree_patch_with_options(
+                &app,
+                &pid,
+                &sid_task,
+                allow_three_way,
+            )
+            .await
+            .map_err(|e| format!("{e:#}"));
             let _ = tx.send(res);
         });
         cx.spawn(async move |this, cx| {
@@ -95,6 +105,7 @@ impl ChatWindow {
                 let same_chat = this.chat_gen == origin_gen;
                 match res {
                     Ok(Ok(summary)) => {
+                        this.patch_three_way_ready.remove(&subagent_id);
                         if same_chat {
                             this.patch_notice
                                 .insert(subagent_id.clone(), (summary.clone(), false));
@@ -109,6 +120,9 @@ impl ChatWindow {
                         }
                     }
                     Ok(Err(err)) => {
+                        if !allow_three_way {
+                            this.patch_three_way_ready.insert(subagent_id.clone());
+                        }
                         if same_chat {
                             this.patch_notice.insert(subagent_id, (err, true));
                         }
@@ -134,6 +148,7 @@ impl ChatWindow {
             Ok(()) => {
                 self.patch_previews.remove(&subagent_id);
                 self.expanded_patch_preview.remove(&subagent_id);
+                self.patch_three_way_ready.remove(&subagent_id);
                 self.patch_notice
                     .insert(subagent_id, ("Worktree patch discarded.".into(), false));
             }
@@ -878,10 +893,12 @@ impl ChatWindow {
                             })
                             .when_some(rec.patch_path.clone(), |col, _| {
                                 let sid_apply = rec.id.clone();
+                                let sid_apply_3way = rec.id.clone();
                                 let sid_discard = rec.id.clone();
                                 let sid_toggle = rec.id.clone();
                                 let status = rec.patch_status.as_deref();
                                 let is_busy = self.patch_busy.contains(&rec.id);
+                                let can_three_way = self.patch_three_way_ready.contains(&rec.id);
                                 let preview_open = self.expanded_patch_preview.contains(&rec.id);
                                 let preview = self.patch_previews.get(&rec.id).cloned();
                                 let notice = self.patch_notice.get(&rec.id).cloned();
@@ -1011,11 +1028,30 @@ impl ChatWindow {
                                                                     move |this, _, _, cx| {
                                                                         this.apply_subagent_patch(
                                                                             sid_apply.clone(),
+                                                                            false,
                                                                             cx,
                                                                         );
                                                                     },
                                                                 )),
                                                         )
+                                                        .when(can_three_way, |row| {
+                                                            row.child(
+                                                                Button::new("subagent-patch-apply-3way")
+                                                                    .xsmall()
+                                                                    .disabled(is_busy)
+                                                                    .label("Try 3-way")
+                                                                    .tooltip("Retry with `git apply --3way` to merge parallel worktree changes")
+                                                                    .on_click(cx.listener(
+                                                                        move |this, _, _, cx| {
+                                                                            this.apply_subagent_patch(
+                                                                                sid_apply_3way.clone(),
+                                                                                true,
+                                                                                cx,
+                                                                            );
+                                                                        },
+                                                                    )),
+                                                            )
+                                                        })
                                                         .child(
                                                             Button::new("subagent-patch-discard")
                                                                 .xsmall()

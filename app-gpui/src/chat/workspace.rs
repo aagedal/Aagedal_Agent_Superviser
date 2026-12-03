@@ -312,6 +312,117 @@ impl ChatWindow {
 
     // --- Turn Checkpoints & Rewind (Code + Chat / Code Only / Chat Only) ---
 
+    pub(super) fn refresh_undo_redo_state(&mut self) {
+        self.can_redo = match (self.selected_project.as_deref(), self.active_session.as_deref()) {
+            (Some(pid), Some(sid)) => self.backend.app.checkpoints.can_redo(pid, sid),
+            _ => false,
+        };
+    }
+
+    pub(super) fn undo_latest_checkpoint(&mut self, cx: &mut Context<Self>) {
+        if self.busy || self.compacting {
+            self.blocks.push(ChatBlock::StatusNote {
+                text: "Wait for the current turn to finish before running `/undo`.".into(),
+                is_error: false,
+            });
+            cx.notify();
+            return;
+        }
+        if self.plan_mode {
+            self.blocks.push(ChatBlock::StatusNote {
+                text: "Switch out of Plan mode (`/plan`) before restoring workspace files with `/undo`.".into(),
+                is_error: false,
+            });
+            cx.notify();
+            return;
+        }
+        let (Some(pid), Some(sid), Some(root)) = (
+            self.selected_project.clone(),
+            self.active_session.clone(),
+            self.project_root(),
+        ) else {
+            self.blocks.push(ChatBlock::StatusNote {
+                text: "Open an active chat in a Git project to use `/undo`.".into(),
+                is_error: false,
+            });
+            cx.notify();
+            return;
+        };
+        match self.backend.app.checkpoints.undo_latest(&root, &pid, &sid) {
+            Ok(_) => {
+                self.refresh_undo_redo_state();
+                self.refresh_git(true, cx);
+                if self.show_diff_drawer {
+                    self.refresh_diff_drawer(cx);
+                }
+                self.blocks.push(ChatBlock::StatusNote {
+                    text: "Undid workspace changes to the previous checkpoint (run `/redo` to re-apply).".into(),
+                    is_error: false,
+                });
+            }
+            Err(e) => {
+                self.blocks.push(ChatBlock::StatusNote {
+                    text: format!("{e:#}"),
+                    is_error: true,
+                });
+            }
+        }
+        self.scroll_if_following();
+        cx.notify();
+    }
+
+    pub(super) fn redo_checkpoint(&mut self, cx: &mut Context<Self>) {
+        if self.busy || self.compacting {
+            self.blocks.push(ChatBlock::StatusNote {
+                text: "Wait for the current turn to finish before running `/redo`.".into(),
+                is_error: false,
+            });
+            cx.notify();
+            return;
+        }
+        if self.plan_mode {
+            self.blocks.push(ChatBlock::StatusNote {
+                text: "Switch out of Plan mode (`/plan`) before re-applying workspace files with `/redo`.".into(),
+                is_error: false,
+            });
+            cx.notify();
+            return;
+        }
+        let (Some(pid), Some(sid), Some(root)) = (
+            self.selected_project.clone(),
+            self.active_session.clone(),
+            self.project_root(),
+        ) else {
+            self.blocks.push(ChatBlock::StatusNote {
+                text: "Open an active chat in a Git project to use `/redo`.".into(),
+                is_error: false,
+            });
+            cx.notify();
+            return;
+        };
+        match self.backend.app.checkpoints.redo(&root, &pid, &sid) {
+            Ok(_) => {
+                self.refresh_undo_redo_state();
+                self.refresh_git(true, cx);
+                if self.show_diff_drawer {
+                    self.refresh_diff_drawer(cx);
+                }
+                self.blocks.push(ChatBlock::StatusNote {
+                    text: "Re-applied undone workspace changes (`/redo`).".into(),
+                    is_error: false,
+                });
+            }
+            Err(e) => {
+                self.blocks.push(ChatBlock::StatusNote {
+                    text: format!("{e:#}"),
+                    is_error: true,
+                });
+            }
+        }
+        self.scroll_if_following();
+        cx.notify();
+    }
+
     pub(super) fn rewind_to_checkpoint(
         &mut self,
         msg_index: usize,
@@ -345,6 +456,7 @@ impl ChatWindow {
                 cx.notify();
                 return;
             }
+            self.refresh_undo_redo_state();
             self.refresh_git(true, cx);
             if self.show_diff_drawer {
                 self.refresh_diff_drawer(cx);
@@ -365,7 +477,7 @@ impl ChatWindow {
             }
         } else if restore_code {
             self.blocks.push(ChatBlock::StatusNote {
-                text: "Restored workspace files to this turn's checkpoint (chat history kept).".into(),
+                text: "Restored workspace files to this turn's checkpoint (chat history kept; run `/redo` to revert).".into(),
                 is_error: false,
             });
             self.scroll_if_following();
