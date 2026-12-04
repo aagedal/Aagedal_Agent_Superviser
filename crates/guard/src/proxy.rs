@@ -732,6 +732,9 @@ async fn forward_inner(state: &Arc<AppState>, request: Request) -> Response {
                                 tracker.add_bytes_out(out.len() as u64);
                                 yield Ok::<Bytes, std::io::Error>(Bytes::from(out));
                             }
+                            if rewriter.aborted() {
+                                break;
+                            }
                         }
                         Err(e) => {
                             tracker.absorb_usage(rewriter.usage());
@@ -1621,5 +1624,64 @@ mod tests {
                 .contains("text-only mlx-lm"),
             "unexpected error body: {body}"
         );
+    }
+
+    #[tokio::test]
+    async fn proxy_aborts_runaway_sse_repetition_loop_and_stops_upstream() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let sent = Arc::new(AtomicUsize::new(0));
+        let sent_upstream = sent.clone();
+        let phrase = "Wait, let me re-verify that exact configuration path again. ";
+        let app = axum::Router::new().fallback(move || {
+            let sent = sent_upstream.clone();
+            async move {
+                let stream = async_stream::stream! {
+                    for i in 0..200usize {
+                        sent.fetch_add(1, Ordering::Relaxed);
+                        let line = format!(
+                            "data: {{\"id\":\"chatcmpl-loop\",\"choices\":[{{\"index\":0,\"delta\":{{\"content\":{}}}}}]}}\n\n",
+                            serde_json::to_string(phrase).unwrap()
+                        );
+                        yield Ok::<Bytes, std::io::Error>(Bytes::from(line));
+                        if i > 0 {
+                            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+                        }
+                    }
+                };
+                Response::builder()
+                    .header("content-type", "text/event-stream")
+                    .body(Body::from_stream(stream))
+                    .unwrap()
+            }
+        });
+        let up_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let up_addr = up_listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(up_listener, app).await.unwrap() });
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let server = GuardServer::start(listener, Config::default(), ProxyOptions::default())
+            .await
+            .unwrap();
+        server.set_upstream(Some(format!("http://{up_addr}/v1")));
+
+        let client = reqwest::Client::new();
+        let resp = client
+            .post(format!("http://{}/v1/chat/completions", server.addr))
+            .json(&json!({"stream": true, "messages": [{"role": "user", "content": "hi"}]}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        let body = resp.text().await.unwrap();
+        assert!(
+            body.contains("[guard] stopped runaway repetition loop in response"),
+            "expected repetition abort notice in SSE body: {body}"
+        );
+        assert!(body.contains(r#""finish_reason":"length""#), "{body}");
+        assert!(body.ends_with("data: [DONE]\n\n"), "{body}");
+        // Upstream should have been cancelled well before emitting all 200 chunks.
+        let total_sent = sent.load(Ordering::Relaxed);
+        assert!(total_sent < 50, "expected proxy to cancel upstream stream early, sent={total_sent}");
     }
 }
