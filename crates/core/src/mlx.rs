@@ -99,6 +99,8 @@ pub struct MlxConfig {
     pub bits: Option<u32>,
     pub quant_label: String,
     pub kv: Option<KvCache>,
+    /// True when `config.json` includes a `vision_config` block (e.g. Qwen4, Gemma 4, Qwen3-VL).
+    pub has_vision: bool,
 }
 
 impl MlxConfig {
@@ -133,8 +135,9 @@ impl MlxConfig {
 
         let (bits, quant_label) = detect_quant(obj, text, name_hint);
         let kv = estimate_kv_cache(text, obj, &arch);
+        let has_vision = obj.get("vision_config").is_some_and(Value::is_object);
 
-        Ok(Self { arch, context_length, bits, quant_label, kv })
+        Ok(Self { arch, context_length, bits, quant_label, kv, has_vision })
     }
 
     pub fn is_non_chat(&self) -> bool {
@@ -1881,6 +1884,7 @@ mod tests {
         let qwen4_moe = json!({
             "model_type": "qwen4_moe",
             "quantization": { "group_size": 64, "bits": 4, "mode": "affine" },
+            "vision_config": { "model_type": "qwen4_moe_vision", "depth": 27 },
             "text_config": {
                 "model_type": "qwen4_moe_text",
                 "num_hidden_layers": 40,
@@ -1899,6 +1903,8 @@ mod tests {
         assert_eq!(parsed_moe.context_length, Some(1_048_576));
         assert_eq!(parsed_moe.bits, Some(4));
         assert_eq!(parsed_moe.quant_label, "MLX-4bit");
+        assert!(parsed_moe.has_vision);
+        assert!(!parsed_hint.has_vision);
         // 10 QSA layers × (2*256*4 + 1*128*4) = 10 × 2560 = 25,600 B/token (matches GGUF).
         assert_eq!(parsed_moe.kv, Some(KvCache { per_token: 25_600, fixed: 0 }));
     }

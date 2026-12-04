@@ -557,6 +557,11 @@ impl SettingsWindow {
                     let is_loaded = loaded_entry.is_some_and(|l| !matches!(l.state, LoadState::Failed { .. }));
                     let fits = self.backend.app.fit(&m.model).is_some();
                     let removable = m.source == Source::App;
+                    let can_manage_addons = removable && !m.model.format.is_mlx() && !m.model.repo.is_empty();
+                    let companions = self.backend.app.installed_companions(m);
+                    let addons_expanded = self.expanded_addons_model.as_deref() == Some(m.id.as_str());
+                    let addons_loading = self.loading_addons.contains(&m.id);
+                    let addons_result = self.fetched_addons.get(&m.id).cloned();
                     let confirming_del = self.confirm_delete_model.as_deref() == Some(m.id.as_str());
 
                     let state_badge = match loaded_entry.map(|l| &l.state) {
@@ -630,6 +635,17 @@ impl SettingsWindow {
                                                             .small()
                                                             .child(format!("from {}", m.source.label())),
                                                     )
+                                                })
+                                                .when(companions.mmproj.is_some(), |tags| {
+                                                    tags.child(Tag::success().small().child("Vision"))
+                                                })
+                                                .when_some(companions.engram.as_ref(), |tags, engram| {
+                                                    let lbl = engram
+                                                        .label
+                                                        .as_deref()
+                                                        .map(|l| format!("{l} Engram"))
+                                                        .unwrap_or_else(|| "Upgraded Engram".into());
+                                                    tags.child(Tag::success().small().child(lbl))
                                                 }),
                                         )
                                         .when_some(state_badge, |col, (text, color)| {
@@ -662,6 +678,19 @@ impl SettingsWindow {
                                                         cx,
                                                     );
                                                 }))
+                                        })
+                                        .when(can_manage_addons, |row| {
+                                            let mid_a = mid.clone();
+                                            row.child(
+                                                Button::new(("local-addons", i))
+                                                    .ghost()
+                                                    .small()
+                                                    .label(if addons_expanded { "Hide add-ons" } else { "Add-ons" })
+                                                    .tooltip("Download or remove optional vision projector (mmproj) and high-precision Engram (--ple) tables")
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.toggle_model_addons(mid_a.clone(), cx);
+                                                    })),
+                                            )
                                         })
                                         .when(removable && !confirming_del, |row| {
                                             let mid_d = mid.clone();
@@ -704,6 +733,169 @@ impl SettingsWindow {
                                         }),
                                 ),
                         )
+                        .when(addons_expanded, |card| {
+                            let mid_box = mid.clone();
+                            let mname_box = mname.clone();
+                            let installed_mmproj = companions.mmproj.clone();
+                            let installed_engram = companions.engram.clone();
+                            let downloads_map = self.downloads.clone();
+                            card.child(
+                                v_flex()
+                                    .p_2()
+                                    .gap_2()
+                                    .rounded(px(6.0))
+                                    .bg(p.bg)
+                                    .border_1()
+                                    .border_color(p.line)
+                                    .when(addons_loading, |tray| {
+                                        tray.child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(p.muted)
+                                                .child("Checking Hugging Face for optional vision & Engram add-ons…"),
+                                        )
+                                    })
+                                    .when_some(addons_result, |tray, res| match res {
+                                        Err(err) => tray.child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(p.bad)
+                                                .child(format!("Could not fetch add-ons: {err}")),
+                                        ),
+                                        Ok(addons) => {
+                                            let has_any = !addons.mmprojs.is_empty()
+                                                || !addons.engrams.is_empty()
+                                                || installed_mmproj.is_some()
+                                                || installed_engram.is_some();
+                                            tray.when(!has_any, |t| {
+                                                t.child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(p.muted)
+                                                        .child("No optional vision projectors or Engram tables found in this repository."),
+                                                )
+                                            })
+                                            .when(installed_mmproj.is_some() || !addons.mmprojs.is_empty(), |t| {
+                                                let mid_rm = mid_box.clone();
+                                                t.child(
+                                                    h_flex()
+                                                        .flex_wrap()
+                                                        .gap_2()
+                                                        .items_center()
+                                                        .child(
+                                                            div()
+                                                                .text_xs()
+                                                                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                                                .child("Vision (--mmproj):"),
+                                                        )
+                                                        .when_some(installed_mmproj.as_ref(), |row, path| {
+                                                            let fname = path
+                                                                .file_name()
+                                                                .and_then(|n| n.to_str())
+                                                                .unwrap_or("mmproj.gguf")
+                                                                .to_string();
+                                                            row.child(div().text_xs().text_color(p.good).child(fname))
+                                                                .child(
+                                                                    Button::new(("rm-mmproj", i))
+                                                                        .ghost()
+                                                                        .small()
+                                                                        .label("Remove")
+                                                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                                                            this.remove_companion_addon(mid_rm.clone(), false, cx);
+                                                                        })),
+                                                                )
+                                                        })
+                                                        .when(installed_mmproj.is_none(), |row| {
+                                                            row.children(addons.mmprojs.iter().take(2).enumerate().map(|(j, file)| {
+                                                                let task_id = format!("{mid_box}#{}", file.path);
+                                                                let busy = downloads_map.contains_key(&task_id);
+                                                                let fname = file.path.rsplit('/').next().unwrap_or(&file.path);
+                                                                let label = if busy {
+                                                                    format!("Downloading {fname}…")
+                                                                } else {
+                                                                    format!("{fname} ({})", gib(file.size))
+                                                                };
+                                                                let mid_dl = mid_box.clone();
+                                                                let disp = format!("{mname_box} {fname}");
+                                                                let f_clone = file.clone();
+                                                                Button::new(gpui_kit::SharedString::from(format!("dl-mmproj-{i}-{j}")))
+                                                                    .small()
+                                                                    .disabled(busy)
+                                                                    .label(label)
+                                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                                        this.start_download_companion(mid_dl.clone(), disp.clone(), f_clone.clone(), cx);
+                                                                    }))
+                                                            }))
+                                                        }),
+                                                )
+                                            })
+                                            .when(installed_engram.is_some() || !addons.engrams.is_empty(), |t| {
+                                                let mid_rm = mid_box.clone();
+                                                t.child(
+                                                    h_flex()
+                                                        .flex_wrap()
+                                                        .gap_2()
+                                                        .items_center()
+                                                        .child(
+                                                            div()
+                                                                .text_xs()
+                                                                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                                                .child("Engram precision (--ple):"),
+                                                        )
+                                                        .when_some(installed_engram.as_ref(), |row, engram| {
+                                                            let desc = format!(
+                                                                "{} ({})",
+                                                                engram.label.as_deref().unwrap_or("PLE"),
+                                                                gib(engram.size)
+                                                            );
+                                                            row.child(div().text_xs().text_color(p.good).child(desc))
+                                                                .child(
+                                                                    Button::new(("rm-engram", i))
+                                                                        .ghost()
+                                                                        .small()
+                                                                        .label("Remove")
+                                                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                                                            this.remove_companion_addon(mid_rm.clone(), true, cx);
+                                                                        })),
+                                                                )
+                                                        })
+                                                        .when(installed_engram.is_none(), |row| {
+                                                            row.children(addons.engrams.iter().enumerate().map(|(j, file)| {
+                                                                let task_id = format!("{mid_box}#{}", file.path);
+                                                                let busy = downloads_map.contains_key(&task_id);
+                                                                let qlabel = superviser_core::quant::label(&file.path)
+                                                                    .unwrap_or_else(|| file.path.rsplit('/').next().unwrap_or(&file.path).to_string());
+                                                                let label = if busy {
+                                                                    format!("Downloading {qlabel}…")
+                                                                } else {
+                                                                    format!("{qlabel} ({})", gib(file.size))
+                                                                };
+                                                                let mid_dl = mid_box.clone();
+                                                                let disp = format!("{mname_box} {qlabel} Engram");
+                                                                let f_clone = file.clone();
+                                                                Button::new(gpui_kit::SharedString::from(format!("dl-engram-{i}-{j}")))
+                                                                    .small()
+                                                                    .disabled(busy)
+                                                                    .label(label)
+                                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                                        this.start_download_companion(mid_dl.clone(), disp.clone(), f_clone.clone(), cx);
+                                                                    }))
+                                                            }))
+                                                        }),
+                                                )
+                                            })
+                                            .when(is_loaded && has_any, |t| {
+                                                t.child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(p.muted)
+                                                        .child("Unload and reload the model after changing add-ons so llama-server picks them up."),
+                                                )
+                                            })
+                                        }
+                                    }),
+                            )
+                        })
                         .when(confirming_del, |card| {
                             let mid_d = mid.clone();
                             card.child(

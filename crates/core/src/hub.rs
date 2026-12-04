@@ -227,6 +227,27 @@ impl Hub {
         Ok(collect_engram_tables(entries))
     }
 
+    /// Multimodal vision projector files (`mmproj*.gguf`) published alongside a GGUF repo,
+    /// ordered highest precision first (`BF16` → `F16` → `Q8_0` → other).
+    pub async fn mmproj_files(&self, repo: &str, revision: &str) -> anyhow::Result<Vec<RemoteFile>> {
+        Self::validate_repo(repo)?;
+        let url = format!("{}/api/models/{repo}/tree/{revision}?recursive=true", self.endpoint);
+        let entries: Vec<TreeEntry> = self.get(&url).send().await?.error_for_status()?.json().await?;
+        Ok(collect_mmproj_files(entries))
+    }
+
+    /// Both optional companion add-on lists (`(mmproj_files, engram_tables)`) in a single HF tree request.
+    pub async fn companion_addons(
+        &self,
+        repo: &str,
+        revision: &str,
+    ) -> anyhow::Result<(Vec<RemoteFile>, Vec<RemoteFile>)> {
+        Self::validate_repo(repo)?;
+        let url = format!("{}/api/models/{repo}/tree/{revision}?recursive=true", self.endpoint);
+        let entries: Vec<TreeEntry> = self.get(&url).send().await?.error_for_status()?.json().await?;
+        Ok((collect_mmproj_files(entries.clone()), collect_engram_tables(entries)))
+    }
+
     /// All weight, config, and tokenizer files for an MLX safetensors repository at `revision`.
     /// Returns an empty list if the repo does not contain both `config.json` and `.safetensors` weights.
     pub async fn mlx_repo_files(&self, repo: &str, revision: &str) -> anyhow::Result<Vec<RemoteFile>> {
@@ -439,6 +460,39 @@ pub fn part_path(dest: &Path) -> std::path::PathBuf {
     std::path::PathBuf::from(name)
 }
 
+fn collect_mmproj_files(entries: Vec<TreeEntry>) -> Vec<RemoteFile> {
+    let mut files: Vec<(u8, RemoteFile)> = entries
+        .into_iter()
+        .filter(|e| {
+            if e.kind != "file" {
+                return false;
+            }
+            let lower = e.path.replace('\\', "/").to_ascii_lowercase();
+            let file = lower.rsplit('/').next().unwrap_or(&lower);
+            file.starts_with("mmproj") && file.ends_with(".gguf")
+        })
+        .map(|entry| {
+            let lower = entry.path.to_ascii_lowercase();
+            let rank = if lower.contains("bf16") {
+                0u8
+            } else if lower.contains("f16") {
+                1
+            } else if lower.contains("q8") {
+                2
+            } else {
+                3
+            };
+            let (size, sha256) = match entry.lfs {
+                Some(lfs) => (lfs.size, Some(lfs.oid)),
+                None => (entry.size, None),
+            };
+            (rank, RemoteFile { path: entry.path, size, sha256 })
+        })
+        .collect();
+    files.sort_by_key(|(rank, f)| (*rank, f.size, f.path.clone()));
+    files.into_iter().map(|(_, f)| f).collect()
+}
+
 fn collect_engram_tables(entries: Vec<TreeEntry>) -> Vec<RemoteFile> {
     let mut files: Vec<RemoteFile> = entries
         .into_iter()
@@ -575,9 +629,13 @@ mod tests {
         assert_eq!(groups[0].size, 34_500);
         assert_eq!(groups[0].files.len(), 2);
 
-        let engrams = collect_engram_tables(tree);
+        let engrams = collect_engram_tables(tree.clone());
         assert_eq!(engrams.len(), 1);
         assert_eq!(engrams[0].path, "engram/Qwen4-35B-A3B-engram-Q8_0.gguf_file");
+
+        let mmprojs = collect_mmproj_files(tree);
+        assert_eq!(mmprojs.len(), 1);
+        assert_eq!(mmprojs[0].path, "mmproj-BF16.gguf");
     }
 
     #[test]

@@ -25,8 +25,9 @@ pub use knowledge::{
     CitationStore, KnowledgeCitation, KnowledgeManager, KnowledgeToolProvider, TurnCitations,
 };
 pub use state::{
-    App, AppMode, DEFAULT_GUARD_PORT, GuardProbeResult, GuardTotals, JUDGE_DOWNLOAD, JUDGE_NAME,
-    JudgeStatus, LoadState, LoadedModel, ReasoningLevel, Room, ServerStatus, Settings,
+    App, AppMode, CompanionAddons, DEFAULT_GUARD_PORT, GuardProbeResult, GuardTotals,
+    InstalledCompanions, JUDGE_DOWNLOAD, JUDGE_NAME, JudgeStatus, LoadState, LoadedModel,
+    ReasoningLevel, Room, ServerStatus, Settings,
 };
 pub use subagents::{SubagentFollowUp, SubagentRecord, SubagentState, SubagentStep};
 pub use entropy::{Chat, ChatSearchHit, ChatStore, ChatSummary, Compaction, ReconcileReport, TurnMetrics};
