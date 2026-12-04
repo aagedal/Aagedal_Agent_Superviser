@@ -73,7 +73,7 @@ const HIDDEN_IN_HOME: &[&str] = &[
 /// from under Seatbelt deny rules.
 pub const COMMON_CONFIG_DIRS_IN_HOME: &[&str] = &[
     ".npm",
-    ".bun",
+    ".bun/install/cache",
     ".pnpm-store",
     "Library/pnpm",
     ".yarn",
@@ -83,13 +83,14 @@ pub const COMMON_CONFIG_DIRS_IN_HOME: &[&str] = &[
     ".gradle/caches",
     ".m2/repository",
     ".local/share/uv",
-    ".deno",
 ];
 
-/// Harness config directories under `~/.config` that must remain read-only even when `~/.config` is writable.
+/// Harness config and executable directories under `$HOME` that must remain read-only.
 const WRITE_DENIED_IN_HOME: &[&str] = &[
     ".config/opencode",
     ".config/entropy",
+    ".bun/bin",
+    ".deno/bin",
 ];
 
 /// Programs that start processes outside the sandbox, or read the keychain.
@@ -175,10 +176,12 @@ impl Policy {
         };
         let real_project = real(project);
         let mut write_denied: Vec<PathBuf> = WRITE_DENIED_IN_HOME.iter().map(|p| real(&home.join(p))).collect();
-        // Protect repo-local `.git/config`, `.git/hooks`, `.git/modules`, and `.git/info/attributes`
-        // from writes, and deny literal writes/renames on `.git` itself so sandboxed agents cannot
-        // rename `.git` and plant a `gitdir:` file pointing to an attacker-controlled config/hooks dir.
+        // Protect repo-local `.git/config`, `.git/config.worktree`, `.git/hooks`, `.git/modules`,
+        // and `.git/info/attributes` from writes, and deny literal writes/renames on `.git` itself
+        // so sandboxed agents cannot rename `.git` and plant a `gitdir:` file pointing to an
+        // attacker-controlled config/hooks dir.
         write_denied.push(real_project.join(".git/config"));
+        write_denied.push(real_project.join(".git/config.worktree"));
         write_denied.push(real_project.join(".git/hooks"));
         write_denied.push(real_project.join(".git/modules"));
         write_denied.push(real_project.join(".git/info/attributes"));
@@ -204,6 +207,7 @@ impl Policy {
         for f in folders {
             let resolved = real(&f);
             self.write_denied.push(resolved.join(".git/config"));
+            self.write_denied.push(resolved.join(".git/config.worktree"));
             self.write_denied.push(resolved.join(".git/hooks"));
             self.write_denied.push(resolved.join(".git/modules"));
             self.write_denied.push(resolved.join(".git/info/attributes"));
@@ -474,8 +478,8 @@ fn program_paths(name: &str) -> Vec<PathBuf> {
 }
 
 /// Builds a clean-environment `sandbox-exec` invocation with optional extra literal env vars and
-/// key-file-backed env vars (read dynamically from `key_file` so the key is never written into the
-/// launch script).
+/// key-file-backed env vars (read dynamically inside the sandbox from `GUARD_KEY_FILE` so the
+/// secret is never written into the launch script or exposed in `/usr/bin/env`'s argv).
 fn harness_command(
     profile: &Path,
     program: &Path,
@@ -490,19 +494,29 @@ fn harness_command(
     for (k, v) in extra_env {
         kept.push_str(&format!(" {k}={}", shell_quote(v)));
     }
-    let mut prefix = String::new();
-    if let Some((path, vars)) = key_file {
-        prefix.push_str(&format!(
-            "GUARD_KEY=\"$(/bin/cat {})\"\n",
-            shell_quote(&path.display().to_string())
-        ));
-        for var in vars {
-            kept.push_str(&format!(" {var}=\"$GUARD_KEY\""));
-        }
-    }
     let arg_str: String = args.iter().map(|a| format!(" {}", shell_quote(a))).collect();
+    if let Some((path, vars)) = key_file.filter(|(_, vars)| !vars.is_empty()) {
+        kept.push_str(&format!(" GUARD_KEY_FILE={}", shell_quote(&real(path).display().to_string())));
+        let exports: String = vars
+            .iter()
+            .map(|var| format!(" {var}=\"$GUARD_KEY\""))
+            .collect();
+        let inner = format!(
+            "GUARD_KEY=\"$(/bin/cat \"$GUARD_KEY_FILE\")\" || exit 1\n\
+             unset GUARD_KEY_FILE\n\
+             export{exports}\n\
+             unset GUARD_KEY\n\
+             exec {}{arg_str}",
+            shell_quote(&program.display().to_string()),
+        );
+        return format!(
+            "exec /usr/bin/env -i{kept} /usr/bin/sandbox-exec -f {} /bin/zsh -f -c {}",
+            shell_quote(&profile.display().to_string()),
+            shell_quote(&inner),
+        );
+    }
     format!(
-        "{prefix}exec /usr/bin/env -i{kept} /usr/bin/sandbox-exec -f {} {}{arg_str}",
+        "exec /usr/bin/env -i{kept} /usr/bin/sandbox-exec -f {} {}{arg_str}",
         shell_quote(&profile.display().to_string()),
         shell_quote(&program.display().to_string())
     )
@@ -946,7 +960,13 @@ mod tests {
         assert!(!common_profile.contains("(subpath \"/Users/a/.cache\")"));
         assert!(common_profile.contains("\"/Users/a/.config/opencode\""));
         assert!(common_profile.contains("\"/Users/a/.config/entropy\""));
+        assert!(common_profile.contains("\"/Users/a/.bun/install/cache\""));
+        assert!(!common_profile.contains("(subpath \"/Users/a/.bun\")"));
+        assert!(!common_profile.contains("(subpath \"/Users/a/.deno\")"));
+        assert!(common_profile.contains("\"/Users/a/.bun/bin\""));
+        assert!(common_profile.contains("\"/Users/a/.deno/bin\""));
         assert!(common_profile.contains("\"/Users/a/code/app/.git/config\""));
+        assert!(common_profile.contains("\"/Users/a/code/app/.git/config.worktree\""));
         assert!(common_profile.contains("\"/Users/a/code/app/.git/hooks\""));
         assert!(common_profile.contains("\"/Users/a/code/app/.git/modules\""));
         assert!(common_profile.contains("(literal \"/Users/a/code/app/.git\")"));
@@ -956,5 +976,47 @@ mod tests {
         assert!(common_profile.contains("\"com.apple.secd\""));
         assert!(common_profile.contains("\"/Users/a/.local/share/opencode\""));
         assert!(deny_write_pos > allow_pos && hidden_pos > deny_write_pos);
+    }
+
+    #[test]
+    fn harness_command_reads_guard_key_inside_sandbox_not_env_argv() {
+        let cmd = harness_command(
+            Path::new("/state/sandbox/p.sb"),
+            Path::new("/usr/local/bin/claude"),
+            &["--model".into(), "qwen3-27b".into()],
+            &[("ANTHROPIC_BASE_URL", "http://127.0.0.1:8787/projects/p".into())],
+            Some((
+                Path::new("/state/keys/local-api-key"),
+                &["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"],
+            )),
+        );
+        let (before_sandbox, after_sandbox) = cmd
+            .split_once("/usr/bin/sandbox-exec")
+            .expect("command invokes sandbox-exec");
+        assert!(
+            !before_sandbox.contains("GUARD_KEY="),
+            "key value must not be read before env/sandbox-exec: {cmd}"
+        );
+        assert!(
+            !before_sandbox.contains("ANTHROPIC_API_KEY="),
+            "key must not be passed in /usr/bin/env argv: {cmd}"
+        );
+        assert!(
+            !before_sandbox.contains("ANTHROPIC_AUTH_TOKEN="),
+            "auth token must not be passed in /usr/bin/env argv: {cmd}"
+        );
+        assert!(
+            before_sandbox.contains("GUARD_KEY_FILE='/state/keys/local-api-key'"),
+            "expected GUARD_KEY_FILE in env argv: {cmd}"
+        );
+        assert!(
+            after_sandbox.contains("/bin/zsh -f -c "),
+            "expected inner zsh wrapper inside sandbox: {cmd}"
+        );
+        assert!(after_sandbox.contains("GUARD_KEY=\"$(/bin/cat \"$GUARD_KEY_FILE\")\" || exit 1"));
+        assert!(after_sandbox.contains("unset GUARD_KEY_FILE"));
+        assert!(after_sandbox.contains("export ANTHROPIC_API_KEY=\"$GUARD_KEY\" ANTHROPIC_AUTH_TOKEN=\"$GUARD_KEY\""));
+        assert!(after_sandbox.contains("unset GUARD_KEY"));
+        assert!(after_sandbox.contains("exec '\\''/usr/local/bin/claude'\\'' '\\''--model'\\'' '\\''qwen3-27b'\\''"));
     }
 }

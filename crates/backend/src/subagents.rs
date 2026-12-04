@@ -314,6 +314,50 @@ impl SubagentTracker {
         Some(updated)
     }
 
+    /// Atomically validates a `worktree` sub-agent's patch state and transitions `patch_status`
+    /// to `Some("applying")` under a single lock acquisition, preventing TOCTOU double-apply races.
+    /// Returns `(updated_record, previous_patch_status)` on success.
+    pub fn try_begin_patch_apply(
+        &self,
+        project_id: &str,
+        id: &str,
+        bus: &EventBus,
+    ) -> anyhow::Result<(SubagentRecord, Option<String>)> {
+        let (updated, prev_status) = {
+            let mut st = self.state.lock().unwrap();
+            let rec = st
+                .records
+                .get_mut(id)
+                .ok_or_else(|| anyhow::anyhow!("that sub-agent is no longer available"))?;
+            anyhow::ensure!(
+                rec.project == project_id,
+                "sub-agent does not belong to the selected project"
+            );
+            anyhow::ensure!(
+                rec.mode.as_deref() == Some("worktree"),
+                "only worktree sub-agents can apply patches"
+            );
+            anyhow::ensure!(
+                rec.patch_path
+                    .as_deref()
+                    .is_some_and(|s| !s.trim().is_empty()),
+                "this sub-agent has no saved worktree patch"
+            );
+            match rec.patch_status.as_deref() {
+                Some("applied") => anyhow::bail!("This worktree patch was already applied."),
+                Some("applying") => anyhow::bail!("This worktree patch is already being applied."),
+                Some("discarded") => anyhow::bail!("This worktree patch was already discarded."),
+                _ => {}
+            }
+            let prev = rec.patch_status.clone();
+            rec.patch_status = Some("applying".into());
+            (rec.clone(), prev)
+        };
+        self.persist_session(&updated.project, &updated.parent_session);
+        bus.emit(AppEvent::Subagent(Box::new(updated.clone())));
+        Ok((updated, prev_status))
+    }
+
     /// Updates in memory and emits on the bus without hitting disk (used for high-frequency
     /// streaming `live_text` deltas).
     pub fn update_transient(
@@ -988,5 +1032,60 @@ mod tests {
         }
         assert_eq!(tracker.for_session("p1", "chat1").len(), 200);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn try_begin_patch_apply_is_atomic_under_concurrent_callers() {
+        use std::sync::{Arc, Barrier};
+        let tracker = Arc::new(SubagentTracker::default());
+        let bus = Arc::new(EventBus::new());
+        tracker.upsert(
+            SubagentRecord {
+                id: "wt_1".into(),
+                project: "p1".into(),
+                parent_session: "chat1".into(),
+                child_session: None,
+                role: "Implementer".into(),
+                title: "Fix bug".into(),
+                prompt: "fix".into(),
+                model: None,
+                state: SubagentState::Completed,
+                started_ms: 1,
+                finished_ms: Some(2),
+                steps: Vec::new(),
+                live_text: None,
+                result: None,
+                error: None,
+                tokens: None,
+                mode: Some("worktree".into()),
+                patch_path: Some("/tmp/entropy-out-test.txt".into()),
+                patch_status: None,
+                follow_ups: Vec::new(),
+                cancellable: false,
+            },
+            &bus,
+        );
+
+        let barrier = Arc::new(Barrier::new(8));
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let t = Arc::clone(&tracker);
+            let b = Arc::clone(&bus);
+            let bar = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                bar.wait();
+                t.try_begin_patch_apply("p1", "wt_1", &b).is_ok()
+            }));
+        }
+        let winners: usize = handles
+            .into_iter()
+            .map(|h| h.join().unwrap())
+            .filter(|&won| won)
+            .count();
+        assert_eq!(winners, 1, "exactly one concurrent caller may enter applying state");
+        assert_eq!(
+            tracker.get("wt_1").unwrap().patch_status.as_deref(),
+            Some("applying")
+        );
     }
 }

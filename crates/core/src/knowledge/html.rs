@@ -10,6 +10,10 @@ use serde::{Deserialize, Serialize};
 /// models well within context limits.
 pub const DEFAULT_MAX_CHARS: usize = 6_000;
 
+/// Maximum DOM recursion depth while traversing parsed HTML to guard against stack overflow on
+/// pathologically deep documents.
+const MAX_DOM_DEPTH: usize = 128;
+
 /// Extracted Markdown representation of a ZIM article.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExtractedArticle {
@@ -43,7 +47,7 @@ pub fn html_to_markdown(
 ) -> ExtractedArticle {
     let dom = parse_document(RcDom::default(), Default::default()).one(html);
     let mut ctx = RenderCtx::default();
-    ctx.walk(&dom.document);
+    ctx.walk(&dom.document, 0);
 
     let full_markdown = normalize_markdown(&ctx.out);
     let title = if !ctx.page_title.trim().is_empty() {
@@ -88,11 +92,14 @@ struct RenderCtx {
 }
 
 impl RenderCtx {
-    fn walk(&mut self, handle: &Handle) {
+    fn walk(&mut self, handle: &Handle, depth: usize) {
+        if depth >= MAX_DOM_DEPTH {
+            return;
+        }
         match &handle.data {
             NodeData::Document => {
                 for child in handle.children.borrow().iter() {
-                    self.walk(child);
+                    self.walk(child, depth + 1);
                 }
             }
             NodeData::Text { contents } => {
@@ -107,7 +114,7 @@ impl RenderCtx {
                 let tag = name.local.as_ref();
                 if tag == "title" {
                     if self.page_title.is_empty() {
-                        self.page_title = collect_plain_text(handle);
+                        self.page_title = collect_plain_text_depth(handle, depth + 1);
                     }
                     return;
                 }
@@ -117,7 +124,7 @@ impl RenderCtx {
                 match tag {
                     "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
                         let level = tag.as_bytes()[1].saturating_sub(b'0').clamp(1, 6);
-                        let heading = collapse_ws(&collect_plain_text_skipping_boilerplate(handle));
+                        let heading = collapse_ws(&collect_plain_text_skipping_boilerplate_depth(handle, depth + 1));
                         if heading.is_empty() {
                             return;
                         }
@@ -138,7 +145,7 @@ impl RenderCtx {
                             self.ensure_blank_line();
                         }
                         if tag == "blockquote" {
-                            let inner = self.render_children_to_string(handle);
+                            let inner = self.render_children_to_string(handle, depth + 1);
                             for line in inner.trim().lines() {
                                 self.out.push_str("> ");
                                 self.out.push_str(line.trim());
@@ -146,7 +153,7 @@ impl RenderCtx {
                             }
                             self.out.push('\n');
                         } else {
-                            self.walk_children(handle);
+                            self.walk_children(handle, depth + 1);
                             if is_block {
                                 self.ensure_blank_line();
                             } else {
@@ -156,7 +163,7 @@ impl RenderCtx {
                     }
                     "dt" => {
                         self.ensure_newline();
-                        let text = collapse_ws(&collect_plain_text_skipping_boilerplate(handle));
+                        let text = collapse_ws(&collect_plain_text_skipping_boilerplate_depth(handle, depth + 1));
                         if !text.is_empty() {
                             self.out.push_str("**");
                             self.out.push_str(&text);
@@ -166,7 +173,7 @@ impl RenderCtx {
                     "dd" => {
                         self.ensure_newline();
                         self.out.push_str(": ");
-                        self.walk_children(handle);
+                        self.walk_children(handle, depth + 1);
                         self.ensure_newline();
                     }
                     "ul" | "ol" => {
@@ -187,7 +194,7 @@ impl RenderCtx {
                                 } else {
                                     self.out.push_str("- ");
                                 }
-                                self.walk_children(child);
+                                self.walk_children(child, depth + 1);
                                 self.ensure_newline();
                             }
                         }
@@ -199,16 +206,16 @@ impl RenderCtx {
                         self.out.push_str("```\n");
                         let prev = self.in_pre;
                         self.in_pre = true;
-                        let code = collect_raw_text(handle);
+                        let code = collect_raw_text_depth(handle, depth + 1);
                         self.out.push_str(code.trim_matches('\n'));
                         self.in_pre = prev;
                         self.out.push_str("\n```\n\n");
                     }
                     "code" | "kbd" | "samp" => {
                         if self.in_pre {
-                            self.walk_children(handle);
+                            self.walk_children(handle, depth + 1);
                         } else {
-                            let text = collapse_ws(&collect_plain_text(handle));
+                            let text = collapse_ws(&collect_plain_text_depth(handle, depth + 1));
                             if !text.is_empty() {
                                 self.out.push('`');
                                 self.out.push_str(&text);
@@ -217,7 +224,7 @@ impl RenderCtx {
                         }
                     }
                     "strong" | "b" => {
-                        let inner = collapse_ws(&collect_plain_text_skipping_boilerplate(handle));
+                        let inner = collapse_ws(&collect_plain_text_skipping_boilerplate_depth(handle, depth + 1));
                         if !inner.is_empty() {
                             self.out.push_str("**");
                             self.out.push_str(&inner);
@@ -225,7 +232,7 @@ impl RenderCtx {
                         }
                     }
                     "em" | "i" => {
-                        let inner = collapse_ws(&collect_plain_text_skipping_boilerplate(handle));
+                        let inner = collapse_ws(&collect_plain_text_skipping_boilerplate_depth(handle, depth + 1));
                         if !inner.is_empty() {
                             self.out.push('*');
                             self.out.push_str(&inner);
@@ -238,7 +245,7 @@ impl RenderCtx {
                         self.out.push_str("---\n\n");
                     }
                     "table" => {
-                        self.render_table(handle);
+                        self.render_table(handle, depth + 1);
                     }
                     // Strip footnote/citation superscripts like `[1]` in Wikipedia articles.
                     "sup" => {
@@ -248,35 +255,38 @@ impl RenderCtx {
                                 && a.value.split_whitespace().any(|c| c == "reference")
                         });
                         if !is_ref {
-                            self.walk_children(handle);
+                            self.walk_children(handle, depth + 1);
                         }
                     }
-                    _ => self.walk_children(handle),
+                    _ => self.walk_children(handle, depth + 1),
                 }
             }
             _ => {}
         }
     }
 
-    fn walk_children(&mut self, handle: &Handle) {
+    fn walk_children(&mut self, handle: &Handle, depth: usize) {
+        if depth >= MAX_DOM_DEPTH {
+            return;
+        }
         for child in handle.children.borrow().iter() {
-            self.walk(child);
+            self.walk(child, depth);
         }
     }
 
-    fn render_children_to_string(&mut self, handle: &Handle) -> String {
+    fn render_children_to_string(&mut self, handle: &Handle, depth: usize) -> String {
         let mut sub = RenderCtx {
             in_pre: self.in_pre,
             list_depth: self.list_depth,
             ..Default::default()
         };
-        sub.walk_children(handle);
+        sub.walk_children(handle, depth);
         normalize_markdown(&sub.out)
     }
 
-    fn render_table(&mut self, handle: &Handle) {
+    fn render_table(&mut self, handle: &Handle, depth: usize) {
         let mut rows: Vec<Vec<String>> = Vec::new();
-        collect_table_rows(handle, &mut rows);
+        collect_table_rows(handle, &mut rows, depth);
         rows.retain(|r| r.iter().any(|c| !c.is_empty()));
         if rows.is_empty() {
             return;
@@ -429,7 +439,10 @@ fn should_skip_attrs(attrs: &[html5ever::Attribute]) -> bool {
     false
 }
 
-fn collect_table_rows(handle: &Handle, rows: &mut Vec<Vec<String>>) {
+fn collect_table_rows(handle: &Handle, rows: &mut Vec<Vec<String>>, depth: usize) {
+    if depth >= MAX_DOM_DEPTH {
+        return;
+    }
     if let NodeData::Element { name, attrs, .. } = &handle.data {
         let tag = name.local.as_ref();
         if should_skip_tag(tag) || should_skip_attrs(&attrs.borrow()) {
@@ -442,7 +455,10 @@ fn collect_table_rows(handle: &Handle, rows: &mut Vec<Vec<String>>) {
                     && matches!(name.local.as_ref(), "td" | "th")
                     && !should_skip_attrs(&attrs.borrow())
                 {
-                    cells.push(collapse_ws(&collect_plain_text_skipping_boilerplate(child)));
+                    cells.push(collapse_ws(&collect_plain_text_skipping_boilerplate_depth(
+                        child,
+                        depth + 1,
+                    )));
                 }
             }
             if !cells.is_empty() {
@@ -455,26 +471,29 @@ fn collect_table_rows(handle: &Handle, rows: &mut Vec<Vec<String>>) {
             return;
         }
         for child in handle.children.borrow().iter() {
-            collect_table_rows(child, rows);
+            collect_table_rows(child, rows, depth + 1);
         }
     }
 }
 
-fn collect_plain_text(handle: &Handle) -> String {
+fn collect_plain_text_depth(handle: &Handle, depth: usize) -> String {
     let mut buf = String::new();
-    collect_text_inner(handle, &mut buf, false);
+    collect_text_inner(handle, &mut buf, false, depth);
     buf
 }
 
-fn collect_plain_text_skipping_boilerplate(handle: &Handle) -> String {
+fn collect_plain_text_skipping_boilerplate_depth(handle: &Handle, depth: usize) -> String {
     let mut buf = String::new();
-    collect_text_inner(handle, &mut buf, true);
+    collect_text_inner(handle, &mut buf, true, depth);
     buf
 }
 
-fn collect_raw_text(handle: &Handle) -> String {
+fn collect_raw_text_depth(handle: &Handle, depth: usize) -> String {
     let mut buf = String::new();
-    fn rec(handle: &Handle, buf: &mut String) {
+    fn rec(handle: &Handle, buf: &mut String, depth: usize) {
+        if depth >= MAX_DOM_DEPTH {
+            return;
+        }
         match &handle.data {
             NodeData::Text { contents } => buf.push_str(&contents.borrow()),
             NodeData::Element { name, .. } => {
@@ -482,17 +501,20 @@ fn collect_raw_text(handle: &Handle) -> String {
                     return;
                 }
                 for c in handle.children.borrow().iter() {
-                    rec(c, buf);
+                    rec(c, buf, depth + 1);
                 }
             }
             _ => {}
         }
     }
-    rec(handle, &mut buf);
+    rec(handle, &mut buf, depth);
     buf
 }
 
-fn collect_text_inner(handle: &Handle, buf: &mut String, skip_boilerplate: bool) {
+fn collect_text_inner(handle: &Handle, buf: &mut String, skip_boilerplate: bool, depth: usize) {
+    if depth >= MAX_DOM_DEPTH {
+        return;
+    }
     match &handle.data {
         NodeData::Text { contents } => {
             buf.push_str(&contents.borrow());
@@ -517,7 +539,7 @@ fn collect_text_inner(handle: &Handle, buf: &mut String, skip_boilerplate: bool)
                 }
             }
             for c in handle.children.borrow().iter() {
-                collect_text_inner(c, buf, skip_boilerplate);
+                collect_text_inner(c, buf, skip_boilerplate, depth + 1);
             }
         }
         _ => {}
@@ -735,5 +757,31 @@ mod tests {
         assert!(article.truncated);
         assert!(article.content.chars().count() <= 400);
         assert!(article.total_chars > 400);
+    }
+
+    #[test]
+    fn deeply_nested_html_respects_recursion_limit_without_stack_overflow() {
+        let depth = 500;
+        let deep_divs = format!(
+            "<html><body><h1>Deep</h1>{}leaf{}</body></html>",
+            "<div>".repeat(depth),
+            "</div>".repeat(depth)
+        );
+        let article = html_to_markdown(&deep_divs, None, DEFAULT_MAX_CHARS);
+        assert!(article.content.contains("# Deep"));
+
+        let deep_quotes = format!(
+            "<html><body>{}quoted{}</body></html>",
+            "<blockquote>".repeat(depth),
+            "</blockquote>".repeat(depth)
+        );
+        let _ = html_to_markdown(&deep_quotes, None, DEFAULT_MAX_CHARS);
+
+        let deep_pre = format!(
+            "<html><body><pre>{}code{}</pre></body></html>",
+            "<span>".repeat(depth),
+            "</span>".repeat(depth)
+        );
+        let _ = html_to_markdown(&deep_pre, None, DEFAULT_MAX_CHARS);
     }
 }

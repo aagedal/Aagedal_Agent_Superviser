@@ -337,6 +337,22 @@ pub enum LibraryUpdateStatus {
     },
 }
 
+/// A downloaded and verified remote ZIM archive ready to be committed into [`KnowledgeStore`].
+///
+/// Split from [`KnowledgeStore::commit_downloaded_remote`] so callers can perform multi-GB
+/// downloads without holding a store lock or stale in-memory snapshot across the download.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DownloadedRemote {
+    pub remote: RemoteLibrary,
+    pub key: String,
+    pub release_tag: String,
+    pub filename: String,
+    pub path: PathBuf,
+    pub size_bytes: u64,
+    pub sha256: Option<String>,
+    pub downloaded_at_secs: u64,
+}
+
 /// Result of installing or updating a snapshot via [`KnowledgeStore`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InstallOutcome {
@@ -389,11 +405,7 @@ impl KnowledgeStore {
 
     /// Destination path for a managed snapshot: `<data>/knowledge/<key>/<release_tag>/<filename>`.
     pub fn snapshot_dest_path(&self, key: &str, release_tag: &str, filename: &str) -> PathBuf {
-        self.paths
-            .knowledge()
-            .join(sanitize_key(key))
-            .join(sanitize_key(release_tag))
-            .join(filename)
+        snapshot_dest_path_for(&self.paths, key, release_tag, filename)
     }
 
     /// Returns existing `.zim` file paths for every enabled library's single active snapshot,
@@ -448,16 +460,16 @@ impl KnowledgeStore {
         }
     }
 
-    /// Downloads a [`RemoteLibrary`] from Kiwix (resolving its `.meta4` Metalink for mirrors and
-    /// SHA-256 verification), registers it as the active snapshot, and cleans up superseded
-    /// versions when `settings.keep_old_versions` is `false`.
-    pub async fn install_from_remote(
-        &mut self,
+    /// Downloads and verifies a [`RemoteLibrary`] to disk without mutating [`KnowledgeStore`] state.
+    /// Pair with [`KnowledgeStore::commit_downloaded_remote`] to register the snapshot once the
+    /// download finishes.
+    pub async fn download_remote(
+        paths: &Paths,
         client: &KiwixCatalogClient,
         remote: &RemoteLibrary,
         cancel: &Arc<AtomicBool>,
         on_progress: impl FnMut(DownloadProgress),
-    ) -> anyhow::Result<InstallOutcome> {
+    ) -> anyhow::Result<DownloadedRemote> {
         let acquisition_url = remote
             .acquisition_url
             .as_deref()
@@ -468,7 +480,7 @@ impl KnowledgeStore {
         let filename = validate_zim_filename(&metalink.filename)?;
         let key = remote.key();
         let release_tag = remote.release_tag();
-        let dest = self.snapshot_dest_path(&key, &release_tag, &filename);
+        let dest = snapshot_dest_path_for(paths, &key, &release_tag, &filename);
 
         let actual_size = download_zim(
             client.http(),
@@ -480,14 +492,43 @@ impl KnowledgeStore {
         )
         .await?;
 
+        Ok(DownloadedRemote {
+            remote: remote.clone(),
+            key,
+            release_tag,
+            filename,
+            path: dest,
+            size_bytes: actual_size,
+            sha256: metalink.sha256,
+            downloaded_at_secs: now_unix_secs(),
+        })
+    }
+
+    /// Commits a previously downloaded [`DownloadedRemote`] into this store as the active
+    /// snapshot, cleaning up superseded versions when `settings.keep_old_versions` is `false`,
+    /// and persists `knowledge/state.json`.
+    pub fn commit_downloaded_remote(
+        &mut self,
+        downloaded: DownloadedRemote,
+    ) -> anyhow::Result<InstallOutcome> {
+        let DownloadedRemote {
+            remote,
+            key,
+            release_tag,
+            filename,
+            path,
+            size_bytes,
+            sha256,
+            downloaded_at_secs,
+        } = downloaded;
         let snapshot = SnapshotRecord {
             id: self.unique_snapshot_id(&key, &release_tag),
             filename,
-            path: dest,
+            path,
             released_at: Some(remote.release_date().to_string()),
-            downloaded_at_secs: now_unix_secs(),
-            size_bytes: actual_size,
-            sha256: metalink.sha256,
+            downloaded_at_secs,
+            size_bytes,
+            sha256,
             active: true,
             managed: true,
         };
@@ -495,16 +536,16 @@ impl KnowledgeStore {
         let outcome = self.register_snapshot(
             InstalledLibrary {
                 key: key.clone(),
-                name: remote.name.clone(),
-                flavour: remote.flavour.clone(),
+                name: remote.name,
+                flavour: remote.flavour,
                 title: if remote.title.is_empty() {
-                    key.clone()
+                    key
                 } else {
-                    remote.title.clone()
+                    remote.title
                 },
-                summary: remote.summary.clone(),
-                language: remote.language.clone(),
-                category: remote.category.clone(),
+                summary: remote.summary,
+                language: remote.language,
+                category: remote.category,
                 enabled: true,
                 snapshots: Vec::new(),
             },
@@ -512,6 +553,20 @@ impl KnowledgeStore {
         )?;
         self.save()?;
         Ok(outcome)
+    }
+
+    /// Downloads a [`RemoteLibrary`] from Kiwix (resolving its `.meta4` Metalink for mirrors and
+    /// SHA-256 verification), registers it as the active snapshot, and cleans up superseded
+    /// versions when `settings.keep_old_versions` is `false`.
+    pub async fn install_from_remote(
+        &mut self,
+        client: &KiwixCatalogClient,
+        remote: &RemoteLibrary,
+        cancel: &Arc<AtomicBool>,
+        on_progress: impl FnMut(DownloadProgress),
+    ) -> anyhow::Result<InstallOutcome> {
+        let downloaded = Self::download_remote(&self.paths, client, remote, cancel, on_progress).await?;
+        self.commit_downloaded_remote(downloaded)
     }
 
     /// Registers an already-downloaded or imported snapshot as active, and prunes superseded
@@ -596,7 +651,7 @@ impl KnowledgeStore {
             .and_then(|s| s.to_str())
             .context("invalid ZIM file path")?;
         let filename = validate_zim_filename(raw_name)?;
-        let stem = filename.trim_end_matches(".zim");
+        let stem = &filename[..filename.len() - 4];
         let (inferred_name, inferred_date) = infer_name_and_date_from_filename(stem);
         let key = sanitize_key(&inferred_name);
         let release_tag = inferred_date
@@ -858,6 +913,14 @@ impl KnowledgeStore {
         }
         format!("{base}-{}", now_unix_secs())
     }
+}
+
+fn snapshot_dest_path_for(paths: &Paths, key: &str, release_tag: &str, filename: &str) -> PathBuf {
+    paths
+        .knowledge()
+        .join(sanitize_key(key))
+        .join(sanitize_key(release_tag))
+        .join(filename)
 }
 
 fn is_remote_newer(installed: &SnapshotRecord, remote: &RemoteLibrary) -> bool {
@@ -1214,6 +1277,62 @@ mod tests {
         assert_eq!(reclaimed, 0);
         // External file must remain untouched.
         assert!(ext.is_file());
+
+        // Uppercase `.ZIM` extension is stripped case-insensitively when inferring name and date.
+        let upper = paths.data.join("devdocs_en_rust_2026-10.ZIM");
+        std::fs::write(&upper, b"zim-upper").unwrap();
+        let upper_outcome = store.import_local_zim(&upper, false, None).unwrap();
+        assert_eq!(upper_outcome.key, "devdocs_en_rust");
+        assert_eq!(
+            upper_outcome.snapshot.released_at.as_deref(),
+            Some("2026-10-01T00:00:00Z")
+        );
+
+        let _ = std::fs::remove_dir_all(&paths.data);
+    }
+
+    #[test]
+    fn commit_downloaded_remote_registers_and_saves_snapshot() {
+        let paths = temp_paths("commit-remote");
+        let mut store = KnowledgeStore::load(&paths);
+        let dest = store.snapshot_dest_path("devdocs_en_rust", "2026-11-01", "rust.zim");
+        std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
+        std::fs::write(&dest, b"zim-content").unwrap();
+
+        let remote = RemoteLibrary {
+            id: "urn:uuid:1".into(),
+            name: "devdocs_en_rust".into(),
+            flavour: String::new(),
+            title: "Rust Docs".into(),
+            summary: "Rust docs".into(),
+            language: "eng".into(),
+            category: "devdocs".into(),
+            updated: "2026-11-01T00:00:00Z".into(),
+            issued: None,
+            article_count: Some(100),
+            media_count: Some(0),
+            size_bytes: 11,
+            acquisition_url: Some("https://download.kiwix.org/rust.zim.meta4".into()),
+            content_href: None,
+            has_fulltext_index: true,
+        };
+        let downloaded = DownloadedRemote {
+            remote,
+            key: "devdocs_en_rust".into(),
+            release_tag: "2026-11-01".into(),
+            filename: "rust.zim".into(),
+            path: dest.clone(),
+            size_bytes: 11,
+            sha256: Some("a".repeat(64)),
+            downloaded_at_secs: 12345,
+        };
+        let outcome = store.commit_downloaded_remote(downloaded).unwrap();
+        assert_eq!(outcome.key, "devdocs_en_rust");
+        assert_eq!(store.active_zim_paths(), vec![dest]);
+
+        let reloaded = KnowledgeStore::load(&paths);
+        assert_eq!(reloaded.libraries().len(), 1);
+        assert_eq!(reloaded.libraries()[0].title, "Rust Docs");
 
         let _ = std::fs::remove_dir_all(&paths.data);
     }

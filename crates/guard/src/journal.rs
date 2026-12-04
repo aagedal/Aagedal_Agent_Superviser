@@ -12,6 +12,8 @@ use serde_json::{Map, Value};
 const DEFAULT_MAX_BYTES: u64 = 10 * 1024 * 1024;
 /// Tail window read on startup to recover the last entry id without loading a large journal.
 const TAIL_SCAN_BYTES: u64 = 64 * 1024;
+/// Maximum tail window read when the last line exceeds `TAIL_SCAN_BYTES`.
+const MAX_TAIL_SCAN_BYTES: u64 = 1024 * 1024;
 
 pub struct Journal {
     path: PathBuf,
@@ -28,22 +30,34 @@ pub fn read(path: &Path) -> Vec<Value> {
         .collect()
 }
 
-/// Scans only the tail of `path` (falling back to rotated `.1` if empty) to find the max `id`.
+/// Scans the tail of `path`, expanding the window up to `MAX_TAIL_SCAN_BYTES` if an oversized
+/// final line spans beyond `TAIL_SCAN_BYTES`, to find the max `id`.
 fn last_id_in_file(path: &Path) -> Option<u64> {
     let mut file = std::fs::File::open(path).ok()?;
     let len = file.metadata().ok()?.len();
     if len == 0 {
         return None;
     }
-    let start = len.saturating_sub(TAIL_SCAN_BYTES);
-    file.seek(SeekFrom::Start(start)).ok()?;
-    let mut buf = Vec::with_capacity((len - start) as usize);
-    file.read_to_end(&mut buf).ok()?;
-    let text = String::from_utf8_lossy(&buf);
-    text.lines()
-        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-        .filter_map(|entry| entry.get("id").and_then(Value::as_u64))
-        .max()
+    let mut window = TAIL_SCAN_BYTES;
+    loop {
+        let start = len.saturating_sub(window);
+        file.seek(SeekFrom::Start(start)).ok()?;
+        let mut buf = Vec::with_capacity((len - start) as usize);
+        file.read_to_end(&mut buf).ok()?;
+        let text = String::from_utf8_lossy(&buf);
+        if let Some(max_id) = text
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .filter_map(|entry| entry.get("id").and_then(Value::as_u64))
+            .max()
+        {
+            return Some(max_id);
+        }
+        if start == 0 || window >= MAX_TAIL_SCAN_BYTES {
+            return None;
+        }
+        window = window.saturating_mul(2).min(MAX_TAIL_SCAN_BYTES);
+    }
 }
 
 fn rotated_path(path: &Path) -> PathBuf {
@@ -154,6 +168,21 @@ mod tests {
         // Fresh Journal instance recovers ID continuity across rotation.
         let journal2 = Journal::with_max_bytes(&path, 80);
         assert_eq!(journal2.append(entry).unwrap(), 3);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn recovers_id_across_oversized_last_line_beyond_initial_tail_window() {
+        let dir = std::env::temp_dir().join(format!("guard-journal-bigline-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("calls.jsonl");
+        std::fs::create_dir_all(&dir).unwrap();
+        let big_payload = "x".repeat(150 * 1024);
+        std::fs::write(&path, format!("{{\"id\":42,\"arguments\":\"{big_payload}\"}}\n")).unwrap();
+        let journal = Journal::new(&path);
+        let mut entry = Map::new();
+        entry.insert("verdict".into(), "blocked".into());
+        assert_eq!(journal.append(entry).unwrap(), 43);
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

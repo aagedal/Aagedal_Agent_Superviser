@@ -153,10 +153,12 @@ pub struct ChatWindow {
     pending_approvals_by_session: HashMap<String, Vec<(String, PendingApproval)>>,
     done_sessions: HashSet<String>,
     creating_session: bool,
+    sending_pre_turn: bool,
     buffered_events: Vec<AppEvent>,
     chat_gen: u64,
     list_gen: u64,
     send_gen: u64,
+    last_dispatch_gen: u64,
     next_block_id: usize,
     model_explanations: HashMap<String, ModelExplainState>,
     skills: Vec<Skill>,
@@ -536,10 +538,12 @@ impl ChatWindow {
             pending_approvals_by_session: HashMap::new(),
             done_sessions: HashSet::new(),
             creating_session: false,
+            sending_pre_turn: false,
             buffered_events: Vec::new(),
             chat_gen: 0,
             list_gen: 0,
             send_gen: 0,
+            last_dispatch_gen: 0,
             next_block_id: 1,
             model_explanations: HashMap::new(),
             skills: Vec::new(),
@@ -2811,6 +2815,7 @@ impl Render for ChatWindow {
                             && self.engine == ChatEngine::Builtin
                             && self.active_session.is_some()
                             && !self.creating_session
+                            && !self.sending_pre_turn
                             && !self.compacting;
                         let has_draft = !composer_val.trim().is_empty()
                             || !self.pending_images.is_empty()

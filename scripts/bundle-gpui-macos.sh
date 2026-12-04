@@ -68,7 +68,7 @@ if [ "$DO_BUILD" -eq 1 ]; then
   if [ -n "$TARGET" ]; then
     BUILD_ARGS+=(--target "$TARGET")
   fi
-  cargo build "${BUILD_ARGS[@]}"
+  (cd "$ROOT" && cargo build "${BUILD_ARGS[@]}")
 fi
 
 if [ -n "$TARGET" ]; then

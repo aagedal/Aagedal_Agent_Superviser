@@ -8,7 +8,7 @@
 //!   built-in destructive command checks, and the optional `d3-mini` decision judge.
 
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
@@ -135,11 +135,34 @@ fn is_method_not_supported_error(err: &str) -> bool {
 type EngineKey = (AcpBackend, String);
 type StartGate = Arc<tokio::sync::Mutex<()>>;
 
+/// Synchronized engine table + invalidation generations so `stop` / `stop_backend` / `stop_all`
+/// and `get_for` commit checks execute atomically under a single mutex without race windows.
+#[derive(Default)]
+struct EnginesState {
+    running: HashMap<EngineKey, Arc<Engine>>,
+    /// Per-(backend, project) generation bumped by `stop(project)`.
+    key_gens: HashMap<EngineKey, u64>,
+    /// Per-backend generation bumped by `stop_backend(backend)`.
+    backend_gens: HashMap<AcpBackend, u64>,
+    /// Global generation bumped by `stop_all()`.
+    global_gen: u64,
+}
+
+impl EnginesState {
+    fn generation(&self, key: &EngineKey) -> (u64, u64, u64) {
+        (
+            self.global_gen,
+            self.backend_gens.get(&key.0).copied().unwrap_or(0),
+            self.key_gens.get(key).copied().unwrap_or(0),
+        )
+    }
+}
+
 /// The running ACP engines, keyed by `(backend, project_id)`.
 #[derive(Default)]
 pub struct Engines {
     /// Sync mutex (never held across `.await`) so `running()` and `stop_all()` never block on VM builds.
-    running: Mutex<HashMap<EngineKey, Arc<Engine>>>,
+    state: Mutex<EnginesState>,
     /// Per-(backend, project) startup gate so starting/building one project never blocks others.
     starting: Mutex<HashMap<EngineKey, StartGate>>,
 }
@@ -194,18 +217,20 @@ impl Engines {
 
     /// True if at least one alive engine is currently running for `backend`.
     pub fn any_running_for(&self, backend: AcpBackend) -> bool {
-        self.running
+        self.state
             .lock()
             .unwrap()
+            .running
             .iter()
             .any(|((b, _), e)| *b == backend && e.alive.load(Ordering::SeqCst))
     }
 
     /// True if at least one alive external subscription ACP engine is currently running.
     pub fn any_subscription_running(&self) -> bool {
-        self.running
+        self.state
             .lock()
             .unwrap()
+            .running
             .iter()
             .any(|((b, _), e)| b.is_subscription() && e.alive.load(Ordering::SeqCst))
     }
@@ -216,7 +241,8 @@ impl Engines {
         backend: AcpBackend,
         project: Option<&str>,
     ) -> (Vec<AcpModelOption>, Option<String>) {
-        let running = self.running.lock().unwrap();
+        let state = self.state.lock().unwrap();
+        let running = &state.running;
         if let Some(pid) = project
             && let Some(eng) = running.get(&(backend, pid.to_string()))
             && eng.alive.load(Ordering::SeqCst)
@@ -252,7 +278,7 @@ impl Engines {
     ) -> anyhow::Result<Arc<Engine>> {
         let launch = Launch::new(app, project, backend)?;
         let key = (backend, project.id.clone());
-        if let Some(engine) = self.running.lock().unwrap().get(&key).cloned()
+        if let Some(engine) = self.state.lock().unwrap().running.get(&key).cloned()
             && engine.alive.load(Ordering::SeqCst)
             && (engine.fingerprint == launch.fingerprint || !engine.busy.lock().unwrap().is_empty())
         {
@@ -261,13 +287,19 @@ impl Engines {
         let gate = self.gate(backend, &project.id);
         let _guard = gate.lock().await;
         // Re-check after acquiring this project's startup gate.
-        if let Some(engine) = self.running.lock().unwrap().get(&key).cloned()
-            && engine.alive.load(Ordering::SeqCst)
-            && (engine.fingerprint == launch.fingerprint || !engine.busy.lock().unwrap().is_empty())
-        {
-            return Ok(engine);
-        }
-        let old = self.running.lock().unwrap().remove(&key);
+        let (old, start_gen) = {
+            let mut state = self.state.lock().unwrap();
+            if let Some(engine) = state.running.get(&key).cloned()
+                && engine.alive.load(Ordering::SeqCst)
+                && (engine.fingerprint == launch.fingerprint
+                    || !engine.busy.lock().unwrap().is_empty())
+            {
+                return Ok(engine);
+            }
+            let old = state.running.remove(&key);
+            let generation = state.generation(&key);
+            (old, generation)
+        };
         if let Some(old) = old
             && let Some(vm_stop) = old.stop()
         {
@@ -275,7 +307,25 @@ impl Engines {
             let _ = tokio::task::spawn_blocking(move || vm_stop.join()).await;
         }
         let engine = Engine::start(app, project, backend, launch).await?;
-        self.running.lock().unwrap().insert(key, engine.clone());
+        let invalidated = {
+            let mut state = self.state.lock().unwrap();
+            if state.generation(&key) != start_gen || app.project(&project.id).is_none() {
+                true
+            } else {
+                state.running.insert(key, engine.clone());
+                false
+            }
+        };
+        if invalidated {
+            if let Some(vm_stop) = engine.stop() {
+                let _ = tokio::task::spawn_blocking(move || vm_stop.join()).await;
+            }
+            bail!(
+                "{} engine startup for `{}` was cancelled before completion",
+                backend.label(),
+                project.name
+            );
+        }
         if backend.is_subscription() {
             // Start the local d3-mini judge if enabled globally or for any project.
             let app_judge = app.clone();
@@ -293,9 +343,10 @@ impl Engines {
 
     /// The engine for `(backend, project)` if one runs.
     pub async fn running_for(&self, backend: AcpBackend, project: &str) -> Option<Arc<Engine>> {
-        self.running
+        self.state
             .lock()
             .unwrap()
+            .running
             .get(&(backend, project.to_string()))
             .filter(|e| e.alive.load(Ordering::SeqCst))
             .cloned()
@@ -304,9 +355,10 @@ impl Engines {
     /// Every session currently busy across all running engines, mapped to when the turn started.
     pub fn all_busy(&self) -> HashMap<String, Instant> {
         let engines: Vec<Arc<Engine>> = self
-            .running
+            .state
             .lock()
             .unwrap()
+            .running
             .values()
             .filter(|e| e.alive.load(Ordering::SeqCst))
             .cloned()
@@ -323,9 +375,10 @@ impl Engines {
     /// Every session currently busy for one ACP backend, mapped to when the turn started.
     pub fn all_busy_for(&self, backend: AcpBackend) -> HashMap<String, Instant> {
         let engines: Vec<Arc<Engine>> = self
-            .running
+            .state
             .lock()
             .unwrap()
+            .running
             .iter()
             .filter(|((b, _), e)| *b == backend && e.alive.load(Ordering::SeqCst))
             .map(|(_, e)| e.clone())
@@ -360,7 +413,8 @@ impl Engines {
     ) -> Vec<(String, Result<Value, String>)> {
         if backend.is_subscription() {
             let mut shared: Option<Arc<Engine>> = {
-                let running = self.running.lock().unwrap();
+                let state = self.state.lock().unwrap();
+                let running = &state.running;
                 active_project
                     .and_then(|id| running.get(&(backend, id.to_string())))
                     .filter(|e| e.alive.load(Ordering::SeqCst))
@@ -446,7 +500,8 @@ impl Engines {
 
         // OpenCode: pick one macOS-sandbox engine to share `session/list` queries against OpenCode's DB.
         let mut shared_macos: Option<Arc<Engine>> = {
-            let running = self.running.lock().unwrap();
+            let state = self.state.lock().unwrap();
+            let running = &state.running;
             projects
                 .iter()
                 .filter(|p| p.isolation == Isolation::MacosSandbox)
@@ -521,38 +576,66 @@ impl Engines {
 
     /// Stops all ACP engines for `project` (e.g. when the project is deleted).
     pub fn stop(&self, project: &str) {
-        for &backend in AcpBackend::ALL {
-            let key = (backend, project.to_string());
-            if let Some(engine) = self.running.lock().unwrap().remove(&key) {
-                let _ = engine.stop();
+        let mut to_stop = Vec::new();
+        {
+            let mut state = self.state.lock().unwrap();
+            for &backend in AcpBackend::ALL {
+                let key = (backend, project.to_string());
+                let generation = state.key_gens.entry(key.clone()).or_insert(0);
+                *generation = generation.wrapping_add(1);
+                if let Some(engine) = state.running.remove(&key) {
+                    to_stop.push(engine);
+                }
             }
-            self.starting.lock().unwrap().remove(&key);
+        }
+        // Only prune idle startup gates that no in-flight `get_for` holds, so concurrent
+        // startups for the same key still serialize on the same gate.
+        {
+            let mut starting = self.starting.lock().unwrap();
+            for &backend in AcpBackend::ALL {
+                let key = (backend, project.to_string());
+                if starting.get(&key).is_some_and(|g| Arc::strong_count(g) == 1) {
+                    starting.remove(&key);
+                }
+            }
+        }
+        for engine in to_stop {
+            let _ = engine.stop();
         }
     }
 
     /// Stops every engine for `backend` (e.g. after re-authenticating Antigravity).
     pub fn stop_backend(&self, backend: AcpBackend) {
-        let keys: Vec<(AcpBackend, String)> = self
-            .running
-            .lock()
-            .unwrap()
-            .keys()
-            .filter(|(b, _)| *b == backend)
-            .cloned()
-            .collect();
-        let mut running = self.running.lock().unwrap();
-        let mut starting = self.starting.lock().unwrap();
-        for key in keys {
-            if let Some(engine) = running.remove(&key) {
-                let _ = engine.stop();
-            }
-            starting.remove(&key);
+        let to_stop: Vec<Arc<Engine>> = {
+            let mut state = self.state.lock().unwrap();
+            let generation = state.backend_gens.entry(backend).or_insert(0);
+            *generation = generation.wrapping_add(1);
+            let keys: Vec<EngineKey> = state
+                .running
+                .keys()
+                .filter(|(b, _)| *b == backend)
+                .cloned()
+                .collect();
+            keys.into_iter()
+                .filter_map(|key| state.running.remove(&key))
+                .collect()
+        };
+        {
+            let mut starting = self.starting.lock().unwrap();
+            starting.retain(|(b, _), g| *b != backend || Arc::strong_count(g) > 1);
+        }
+        for engine in to_stop {
+            let _ = engine.stop();
         }
     }
 
     /// Stops every engine (when the app quits), waiting for their VMs to stop.
     pub fn stop_all(&self) {
-        let engines: Vec<Arc<Engine>> = self.running.lock().unwrap().drain().map(|(_, e)| e).collect();
+        let engines: Vec<Arc<Engine>> = {
+            let mut state = self.state.lock().unwrap();
+            state.global_gen = state.global_gen.wrapping_add(1);
+            state.running.drain().map(|(_, e)| e).collect()
+        };
         let stopping: Vec<_> = engines.into_iter().filter_map(|engine| engine.stop()).collect();
         for vm in stopping {
             let _ = vm.join();
@@ -1226,15 +1309,12 @@ impl Engine {
             Approvals::Everything => ApprovalPolicy::Everything,
             Approvals::Never => ApprovalPolicy::Never,
         };
-        let provider_needs_approval = !matches!(normalized.canonical_name.as_str(), "read" | "grep");
-        let decision = approval_rules.evaluate(
+        let decision = evaluate_external_permission(
+            &project,
             &normalized.canonical_name,
             &normalized.args_json,
+            approval_rules,
             policy,
-            Some(provider_needs_approval),
-            &[],
-            &[],
-            false,
         );
         match decision {
             ApprovalDecision::Deny { reason } => {
@@ -1763,6 +1843,373 @@ pub(crate) fn normalize_acp_tool_call(tool_call: &Value) -> NormalizedToolCall {
 
     let args_json = serde_json::to_string(&args).unwrap_or_else(|_| "{}".into());
     NormalizedToolCall { canonical_name, args_json }
+}
+
+const PATH_ARG_KEYS: &[&str] = &[
+    "path",
+    "file_path",
+    "filepath",
+    "file",
+    "dir",
+    "directory",
+    "target",
+    "paths",
+    "files",
+    "glob_path",
+    "globpath",
+    "cwd",
+    "workdir",
+    "working_dir",
+    "working_directory",
+    "root",
+    "source",
+    "src",
+    "destination",
+    "dest",
+    "dst",
+    "search_path",
+    "search_dir",
+    "folder",
+    "location",
+    "filename",
+    "file_name",
+    "target_file",
+    "target_path",
+    "absolute_path",
+    "absolutepath",
+    "directorypath",
+    "directory_path",
+];
+
+fn is_url_like(s: &str) -> bool {
+    let lower = s.to_ascii_lowercase();
+    lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || lower.starts_with("ssh://")
+        || lower.starts_with("git://")
+        || lower.starts_with("ftp://")
+}
+
+fn collect_json_path_args(val: &Value, out: &mut Vec<String>) {
+    match val {
+        Value::Object(map) => {
+            for (k, v) in map {
+                let kl = k.to_ascii_lowercase();
+                if PATH_ARG_KEYS.contains(&kl.as_str()) {
+                    if let Some(s) = v.as_str().map(str::trim).filter(|s| !s.is_empty() && !is_url_like(s)) {
+                        out.push(s.to_string());
+                    } else if let Some(arr) = v.as_array() {
+                        for item in arr {
+                            if let Some(s) = item
+                                .as_str()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty() && !is_url_like(s))
+                            {
+                                out.push(s.to_string());
+                            }
+                        }
+                    }
+                }
+                if v.is_object() || v.is_array() {
+                    collect_json_path_args(v, out);
+                }
+            }
+        }
+        Value::Array(arr) => {
+            for item in arr {
+                if item.is_object() || item.is_array() {
+                    collect_json_path_args(item, out);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn home_dir() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .filter(|h| !h.is_empty())
+        .map(PathBuf::from)
+}
+
+fn lexical_normalize(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(p) => out.push(p.as_os_str()),
+            Component::RootDir => out.push(Component::RootDir.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            Component::Normal(seg) => out.push(seg),
+        }
+    }
+    out
+}
+
+fn normalize_allowed_root(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| lexical_normalize(path))
+}
+
+/// Resolves `raw` relative to `base_dir` (expanding `~` / `$HOME` / `file://` and canonicalizing
+/// every existing prefix / symlink step-by-step while handling non-existent leaf paths).
+/// Returns `None` if the path cannot be safely resolved (e.g. `~otheruser`, unknown env var,
+/// or a dangling symlink).
+fn resolve_path_for_containment(raw: &str, base_dir: &Path) -> Option<PathBuf> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Some(base_dir.to_path_buf());
+    }
+    let decoded = if let Some(rest) = trimmed.strip_prefix("file://") {
+        percent_decode(rest)
+    } else {
+        trimmed.to_string()
+    };
+
+    let expanded: PathBuf = if decoded == "$HOME" || decoded == "${HOME}" {
+        home_dir()?
+    } else if let Some(rest) = decoded
+        .strip_prefix("$HOME/")
+        .or_else(|| decoded.strip_prefix("${HOME}/"))
+    {
+        home_dir()?.join(rest)
+    } else if decoded.contains("$HOME") || decoded.contains("${HOME}") {
+        return None;
+    } else if decoded == "~" {
+        home_dir()?
+    } else if let Some(rest) = decoded.strip_prefix("~/") {
+        home_dir()?.join(rest)
+    } else if decoded.starts_with('~') {
+        // `~otheruser/...` cannot be contained in the project.
+        return None;
+    } else {
+        PathBuf::from(&decoded)
+    };
+
+    let mut cur = if expanded.is_absolute() {
+        PathBuf::new()
+    } else {
+        base_dir.to_path_buf()
+    };
+    for comp in expanded.components() {
+        match comp {
+            Component::Prefix(p) => cur.push(p.as_os_str()),
+            Component::RootDir => cur.push(Component::RootDir.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if std::fs::symlink_metadata(&cur).is_ok() {
+                    cur = std::fs::canonicalize(&cur).ok()?;
+                }
+                if !cur.pop() {
+                    return None;
+                }
+            }
+            Component::Normal(seg) => {
+                cur.push(seg);
+                if let Ok(meta) = std::fs::symlink_metadata(&cur) {
+                    if meta.file_type().is_symlink() {
+                        // Fail closed on dangling symlinks.
+                        cur = std::fs::canonicalize(&cur).ok()?;
+                    } else if let Ok(real) = std::fs::canonicalize(&cur) {
+                        cur = real;
+                    }
+                }
+            }
+        }
+    }
+    if let Ok(meta) = std::fs::symlink_metadata(&cur) {
+        if meta.file_type().is_symlink() {
+            cur = std::fs::canonicalize(&cur).ok()?;
+        } else if let Ok(real) = std::fs::canonicalize(&cur) {
+            cur = real;
+        }
+    }
+    Some(cur)
+}
+
+fn path_stays_within_roots(raw: &str, base_dir: &Path, allowed_roots: &[PathBuf]) -> bool {
+    let Some(resolved) = resolve_path_for_containment(raw, base_dir) else {
+        return false;
+    };
+    allowed_roots.iter().any(|root| resolved.starts_with(root))
+}
+
+fn extract_shell_tokens(cmd: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut cur = String::new();
+    let mut chars = cmd.chars().peekable();
+    let mut quote: Option<char> = None;
+
+    while let Some(c) = chars.next() {
+        if let Some(q) = quote {
+            if c == '\\' && q == '"' {
+                if let Some(next) = chars.next() {
+                    cur.push(next);
+                }
+            } else if c == q {
+                quote = None;
+            } else {
+                cur.push(c);
+            }
+            continue;
+        }
+        match c {
+            '\'' | '"' => {
+                quote = Some(c);
+            }
+            '\\' => {
+                if let Some(next) = chars.next() {
+                    cur.push(next);
+                }
+            }
+            c if c.is_whitespace()
+                || matches!(c, ';' | '|' | '&' | '(' | ')' | '`' | '<' | '>') =>
+            {
+                if !cur.is_empty() {
+                    tokens.push(std::mem::take(&mut cur));
+                }
+            }
+            _ => cur.push(c),
+        }
+    }
+    if !cur.is_empty() {
+        tokens.push(cur);
+    }
+    tokens
+}
+
+fn has_parent_dir_segment(tok: &str) -> bool {
+    tok == ".."
+        || tok.starts_with("../")
+        || tok.ends_with("/..")
+        || tok.contains("/../")
+}
+
+fn shell_token_escapes_project(tok: &str, base_dir: &Path, allowed_roots: &[PathBuf]) -> bool {
+    let trimmed = tok.trim();
+    if trimmed.is_empty() || trimmed == "/dev/null" || is_url_like(trimmed) {
+        return false;
+    }
+    if trimmed.contains("$HOME") || trimmed.contains("${HOME}") {
+        return !path_stays_within_roots(trimmed, base_dir, allowed_roots);
+    }
+    if trimmed.starts_with('~') {
+        return !path_stays_within_roots(trimmed, base_dir, allowed_roots);
+    }
+    if trimmed.starts_with('/') {
+        return !path_stays_within_roots(trimmed, base_dir, allowed_roots);
+    }
+    if has_parent_dir_segment(trimmed) {
+        return !path_stays_within_roots(trimmed, base_dir, allowed_roots);
+    }
+    if !trimmed.starts_with('-') && trimmed.contains('/') && !trimmed.contains("://") {
+        return !path_stays_within_roots(trimmed, base_dir, allowed_roots);
+    }
+    if !trimmed.starts_with('-')
+        && std::fs::symlink_metadata(base_dir.join(trimmed))
+            .is_ok_and(|m| m.file_type().is_symlink())
+    {
+        return !path_stays_within_roots(trimmed, base_dir, allowed_roots);
+    }
+    false
+}
+
+fn shell_command_escapes_project(cmd: &str, base_dir: &Path, allowed_roots: &[PathBuf]) -> bool {
+    for tok in extract_shell_tokens(cmd) {
+        if shell_token_escapes_project(&tok, base_dir, allowed_roots) {
+            return true;
+        }
+        if let Some((_, rhs)) = tok.split_once('=')
+            && shell_token_escapes_project(rhs, base_dir, allowed_roots)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Returns `true` when an unsandboxed external ACP tool call references (or may resolve to) any
+/// path outside `project.folders`.
+fn external_tool_call_escapes_project(project: &Project, tool_name: &str, args_json: &str) -> bool {
+    let allowed_roots: Vec<PathBuf> = project
+        .folders
+        .iter()
+        .map(|f| normalize_allowed_root(&f.path))
+        .collect();
+    if allowed_roots.is_empty() {
+        return true;
+    }
+    let primary_root = allowed_roots[0].clone();
+
+    let Ok(parsed) = serde_json::from_str::<Value>(args_json) else {
+        // Malformed tool arguments: fail closed and require user approval.
+        return true;
+    };
+
+    // Use `cwd`/`workdir` as base directory for relative paths only if it stays within the project.
+    let base_dir = parsed
+        .as_object()
+        .and_then(|obj| {
+            ["cwd", "workdir", "working_dir", "working_directory"]
+                .iter()
+                .find_map(|k| obj.get(*k).and_then(Value::as_str))
+        })
+        .and_then(|raw_cwd| resolve_path_for_containment(raw_cwd, &primary_root))
+        .filter(|resolved| allowed_roots.iter().any(|r| resolved.starts_with(r)))
+        .unwrap_or(primary_root);
+
+    let mut referenced_paths = Vec::new();
+    collect_json_path_args(&parsed, &mut referenced_paths);
+    for raw in &referenced_paths {
+        if !path_stays_within_roots(raw, &base_dir, &allowed_roots) {
+            return true;
+        }
+    }
+
+    if matches!(tool_name, "bash" | "shell")
+        && let Some(cmd) = parsed
+            .as_object()
+            .and_then(|obj| obj.get("command").and_then(Value::as_str))
+        && shell_command_escapes_project(cmd, &base_dir, &allowed_roots)
+    {
+        return true;
+    }
+
+    false
+}
+
+/// Evaluates an external unsandboxed ACP tool permission request against Entropy's approval rules
+/// and project-folder containment.
+fn evaluate_external_permission(
+    project: &Project,
+    tool_name: &str,
+    args_json: &str,
+    mut approval_rules: entropy::ApprovalRules,
+    policy: ApprovalPolicy,
+) -> ApprovalDecision {
+    let escapes_project = external_tool_call_escapes_project(project, tool_name, args_json);
+    if escapes_project {
+        approval_rules.default_allow_safe = false;
+    }
+    let is_read_only = matches!(tool_name, "read" | "grep");
+    // Only bypass approval for read-only tools when all referenced paths stay within project folders.
+    let provider_needs_approval = !(is_read_only && !escapes_project);
+    let decision = approval_rules.evaluate(
+        tool_name,
+        args_json,
+        policy,
+        Some(provider_needs_approval),
+        &[],
+        &[],
+        false,
+    );
+    // External subscription harnesses run directly on the host without Seatbelt/VM isolation:
+    // never auto-allow a tool call that reaches outside `project.folders`.
+    if escapes_project && matches!(decision, ApprovalDecision::Allow) {
+        return ApprovalDecision::Ask;
+    }
+    decision
 }
 
 /// Extracts selectable models and the current model ID from an ACP `session/new`, `session/load`,
@@ -2465,5 +2912,141 @@ mod tests {
         // `delete` / `move` kinds map to mutating `edit`.
         assert_eq!(normalize_acp_tool_call(&json!({"kind": "delete", "rawInput": {"path": "a"}})).canonical_name, "edit");
         assert_eq!(normalize_acp_tool_call(&json!({"kind": "move", "rawInput": {"path": "a"}})).canonical_name, "edit");
+    }
+
+    #[test]
+    fn unsandboxed_external_permissions_prompt_on_out_of_project_paths_and_allow_in_project_reads() {
+        let root = std::env::temp_dir().join(format!("superviser-acp-contain-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let proj_dir = root.join("proj");
+        let sibling_dir = root.join("other");
+        std::fs::create_dir_all(proj_dir.join("src")).unwrap();
+        std::fs::create_dir_all(&sibling_dir).unwrap();
+        std::fs::write(proj_dir.join("src/lib.rs"), "pub fn hi() {}\n").unwrap();
+        std::fs::write(sibling_dir.join("secret.txt"), "top-secret\n").unwrap();
+
+        let project = Project::new(proj_dir.clone());
+        let rules = entropy::ApprovalRules::default();
+
+        // Normal in-project `read` and `grep` auto-allow cleanly under Commands policy.
+        let in_read = evaluate_external_permission(
+            &project,
+            "read",
+            r#"{"file_path":"src/lib.rs"}"#,
+            rules.clone(),
+            ApprovalPolicy::Commands,
+        );
+        assert_eq!(in_read, ApprovalDecision::Allow);
+
+        let in_grep = evaluate_external_permission(
+            &project,
+            "grep",
+            r#"{"path":"src","pattern":"hi"}"#,
+            rules.clone(),
+            ApprovalPolicy::Commands,
+        );
+        assert_eq!(in_grep, ApprovalDecision::Allow);
+
+        // Out-of-project `read` / `grep` targets MUST require user approval (`Ask`) across policies.
+        for (tool, args) in [
+            ("read", r#"{"file_path":"~/.ssh/id_rsa"}"#),
+            ("read", r#"{"path":"/etc/passwd"}"#),
+            ("read", r#"{"path":"../other/secret.txt"}"#),
+            ("grep", r#"{"path":"~/.aws","pattern":"key"}"#),
+            ("grep", r#"{"directory":"../other","pattern":"secret"}"#),
+            ("grep", r#"{"paths":["src/lib.rs","/etc/passwd"]}"#),
+        ] {
+            for policy in [ApprovalPolicy::Commands, ApprovalPolicy::Everything, ApprovalPolicy::Never] {
+                let decision = evaluate_external_permission(&project, tool, args, rules.clone(), policy);
+                assert_eq!(
+                    decision,
+                    ApprovalDecision::Ask,
+                    "expected Ask for {tool} {args} under {policy:?}, got {decision:?}"
+                );
+            }
+        }
+
+        // Out-of-project `bash` commands (including safe-listed ones like `rg`, `cat`, `ls`, `head`)
+        // MUST require user approval (`Ask`) and NEVER auto-allow.
+        for cmd in [
+            "cat ~/.ssh/id_rsa",
+            "rg . ~/.aws",
+            "ls /etc",
+            "head ../other/secret.txt",
+            "cat $HOME/.aws/credentials",
+            "cat ${HOME}/.ssh/id_rsa",
+            "grep root /etc/passwd",
+        ] {
+            let args = json!({ "command": cmd }).to_string();
+            for policy in [ApprovalPolicy::Commands, ApprovalPolicy::Everything, ApprovalPolicy::Never] {
+                let decision = evaluate_external_permission(&project, "bash", &args, rules.clone(), policy);
+                assert_eq!(
+                    decision,
+                    ApprovalDecision::Ask,
+                    "expected Ask for bash `{cmd}` under {policy:?}, got {decision:?}"
+                );
+            }
+        }
+
+        // Symlink inside project pointing outside must also fail containment and require approval.
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&sibling_dir, proj_dir.join("escape_link")).unwrap();
+            let sym_read = evaluate_external_permission(
+                &project,
+                "read",
+                r#"{"file_path":"escape_link/secret.txt"}"#,
+                rules.clone(),
+                ApprovalPolicy::Commands,
+            );
+            assert_eq!(sym_read, ApprovalDecision::Ask);
+
+            let sym_bash = evaluate_external_permission(
+                &project,
+                "bash",
+                r#"{"command":"cat escape_link/secret.txt"}"#,
+                rules.clone(),
+                ApprovalPolicy::Never,
+            );
+            assert_eq!(sym_bash, ApprovalDecision::Ask);
+        }
+
+        // Benign in-project bash with `HEAD~1` or `2>/dev/null` does NOT falsely escape.
+        assert!(!external_tool_call_escapes_project(
+            &project,
+            "bash",
+            r#"{"command":"git diff HEAD~1 2>/dev/null"}"#,
+        ));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn engines_stop_and_stop_backend_bump_generations_and_keep_active_gates() {
+        let engines = Engines::default();
+        let key = (AcpBackend::Antigravity, "proj-race".to_string());
+        let gate_before = engines.gate(AcpBackend::Antigravity, "proj-race");
+        let gen0 = engines.state.lock().unwrap().generation(&key);
+
+        // Stopping while a caller holds `gate_before` bumps the generation and preserves the shared gate.
+        engines.stop("proj-race");
+        let gen1 = engines.state.lock().unwrap().generation(&key);
+        assert_ne!(gen0, gen1);
+        let gate_after_stop = engines.gate(AcpBackend::Antigravity, "proj-race");
+        assert!(Arc::ptr_eq(&gate_before, &gate_after_stop));
+
+        // `stop_backend` also bumps the generation and preserves active gates.
+        engines.stop_backend(AcpBackend::Antigravity);
+        let gen2 = engines.state.lock().unwrap().generation(&key);
+        assert_ne!(gen1, gen2);
+        let gate_after_backend_stop = engines.gate(AcpBackend::Antigravity, "proj-race");
+        assert!(Arc::ptr_eq(&gate_before, &gate_after_backend_stop));
+
+        // Once all callers release the gate, `stop` prunes the idle entry.
+        drop(gate_before);
+        drop(gate_after_stop);
+        drop(gate_after_backend_stop);
+        engines.stop("proj-race");
+        assert!(!engines.starting.lock().unwrap().contains_key(&key));
     }
 }

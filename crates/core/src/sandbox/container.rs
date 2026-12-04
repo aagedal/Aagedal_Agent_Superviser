@@ -336,18 +336,16 @@ impl Vm {
             .map(String::from)
             .into();
         // The VM doesn't mount the host's global opencode.json, so never pass host MCP entries into it.
-        let mut opencode_cfg = request.opencode.clone();
-        if let Some(obj) = opencode_cfg.as_object_mut() {
-            obj.remove("mcp");
-        }
+        // Also restrict `enabled_providers` to `superviser` so sandboxed OpenCode cannot bypass the guard.
+        let opencode_cfg = vm_opencode_config(request.opencode);
         options.extend(["--env".into(), format!("OPENCODE_CONFIG_CONTENT={opencode_cfg}")]);
         options.extend(["--volume".into(), format!("{}:{WORKSPACE}", request.project.display())]);
-        append_git_readonly_overlays(&mut options, request.project, WORKSPACE);
+        append_git_readonly_overlays(&mut options, request.project, WORKSPACE, &dir)?;
         for (folder, target) in vm_folders(request.related) {
             let readonly = if folder.writable { "" } else { ",readonly" };
             options.extend(["--mount".into(), format!("type=bind,source={},target={target}{readonly}", folder.path.display())]);
             if folder.writable {
-                append_git_readonly_overlays(&mut options, &folder.path, &target);
+                append_git_readonly_overlays(&mut options, &folder.path, &target, &dir)?;
             }
         }
         options.extend(["--mount".into(), format!("type=bind,source={},target={HOME}/.config/opencode,readonly", config.display())]);
@@ -439,8 +437,9 @@ impl ShellVm {
         ]
         .map(String::from)
         .into();
+        let ro_dir = paths.data.join("sandbox").join("harness-vm");
         options.extend(["--volume".into(), format!("{}:{WORKSPACE}", project.display())]);
-        append_git_readonly_overlays(&mut options, project, WORKSPACE);
+        append_git_readonly_overlays(&mut options, project, WORKSPACE, &ro_dir)?;
         for (folder, target) in vm_folders(related) {
             let readonly = if folder.writable { "" } else { ",readonly" };
             options.extend([
@@ -448,7 +447,7 @@ impl ShellVm {
                 format!("type=bind,source={},target={target}{readonly}", folder.path.display()),
             ]);
             if folder.writable {
-                append_git_readonly_overlays(&mut options, &folder.path, &target);
+                append_git_readonly_overlays(&mut options, &folder.path, &target, &ro_dir)?;
             }
         }
         options.extend(["--workdir".into(), WORKSPACE.into()]);
@@ -562,32 +561,157 @@ fn network_name(container: &Path, network: Network) -> anyhow::Result<String> {
     Ok(LOCAL_NETWORK.into())
 }
 
-/// Appends read-only bind-mount overlays for `.git/config`, `.git/hooks`, `.git/modules`, and
-/// `.git/info/attributes` (or a `.git` worktree file) so an agent inside the Linux VM cannot
-/// plant git hooks, filters, or `core.fsmonitor`/`core.sshCommand` that would execute on the host.
-fn append_git_readonly_overlays(options: &mut Vec<String>, host_root: &Path, vm_root: &str) {
-    let git_entry = host_root.join(".git");
-    let Ok(meta) = std::fs::symlink_metadata(&git_entry) else {
-        return;
+fn vm_opencode_config(raw: &serde_json::Value) -> serde_json::Value {
+    let mut cfg = if raw.is_object() {
+        raw.clone()
+    } else {
+        serde_json::json!({})
     };
+    if let Some(obj) = cfg.as_object_mut() {
+        obj.remove("mcp");
+    }
+    cfg["enabled_providers"] = serde_json::json!([opencode::PROVIDER_ID]);
+    cfg
+}
+
+fn ensure_ro_placeholder(vm_dir: &Path, is_dir: bool) -> anyhow::Result<PathBuf> {
+    let root = vm_dir.join("ro-empty");
+    crate::paths::private_dir(&root)?;
+    if is_dir {
+        let dir = root.join("dir");
+        crate::paths::private_dir(&dir)?;
+        Ok(dir)
+    } else {
+        let file = root.join("file");
+        if std::fs::symlink_metadata(&file).is_err() {
+            write_private(&file, b"")?;
+        }
+        Ok(file)
+    }
+}
+
+/// Appends read-only bind-mount overlays for `.git/config`, `.git/config.worktree`, `.git/hooks`,
+/// `.git/modules`, and `.git/info/attributes` (or a `.git` worktree file) so an agent inside the
+/// Linux VM cannot plant git hooks, filters, or `core.fsmonitor`/`core.sshCommand` that would
+/// execute on the host.
+///
+/// Never follows symlinks. Missing protected entries under `.git/` are overlaid with host-side
+/// empty read-only placeholders under `vm_dir/ro-empty/` so the agent cannot create them inside
+/// the VM either.
+fn append_git_readonly_overlays(
+    options: &mut Vec<String>,
+    host_root: &Path,
+    vm_root: &str,
+    vm_dir: &Path,
+) -> anyhow::Result<()> {
+    let git_entry = host_root.join(".git");
+    let meta = match std::fs::symlink_metadata(&git_entry) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e).with_context(|| format!("inspecting {}", git_entry.display())),
+    };
+    if meta.file_type().is_symlink() {
+        anyhow::bail!(
+            "refusing to mount {}: .git is a symlink",
+            host_root.display()
+        );
+    }
     if meta.is_file() {
         options.extend([
             "--mount".into(),
             format!("type=bind,source={},target={vm_root}/.git,readonly", git_entry.display()),
         ]);
-        return;
+        return Ok(());
     }
-    if meta.is_dir() {
-        for rel in [".git/config", ".git/hooks", ".git/modules", ".git/info/attributes"] {
-            let candidate = host_root.join(rel);
-            if candidate.exists() {
-                options.extend([
-                    "--mount".into(),
-                    format!("type=bind,source={},target={vm_root}/{rel},readonly", candidate.display()),
-                ]);
+    if !meta.is_dir() {
+        anyhow::bail!(
+            "refusing to mount {}: .git is neither a regular file nor a directory",
+            host_root.display()
+        );
+    }
+
+    for (rel, is_dir) in [
+        (".git/config", false),
+        (".git/config.worktree", false),
+        (".git/hooks", true),
+        (".git/modules", true),
+    ] {
+        let candidate = host_root.join(rel);
+        let source = match std::fs::symlink_metadata(&candidate) {
+            Ok(m) if m.file_type().is_symlink() => {
+                anyhow::bail!(
+                    "refusing to mount {}: {rel} is a symlink",
+                    host_root.display()
+                );
             }
-        }
+            Ok(_) => candidate,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                ensure_ro_placeholder(vm_dir, is_dir)?
+            }
+            Err(e) => return Err(e).with_context(|| format!("inspecting {}", candidate.display())),
+        };
+        options.extend([
+            "--mount".into(),
+            format!("type=bind,source={},target={vm_root}/{rel},readonly", source.display()),
+        ]);
     }
+
+    // Protect `.git/info/attributes`. If `.git/info` itself does not exist, bind-mount an empty
+    // read-only directory at `.git/info` so the agent cannot create `.git/info/attributes`.
+    let info_dir = host_root.join(".git/info");
+    match std::fs::symlink_metadata(&info_dir) {
+        Ok(m) if m.file_type().is_symlink() => {
+            anyhow::bail!(
+                "refusing to mount {}: .git/info is a symlink",
+                host_root.display()
+            );
+        }
+        Ok(m) if m.is_dir() => {
+            let attrs = host_root.join(".git/info/attributes");
+            let source = match std::fs::symlink_metadata(&attrs) {
+                Ok(am) if am.file_type().is_symlink() => {
+                    anyhow::bail!(
+                        "refusing to mount {}: .git/info/attributes is a symlink",
+                        host_root.display()
+                    );
+                }
+                Ok(_) => attrs,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    ensure_ro_placeholder(vm_dir, false)?
+                }
+                Err(e) => return Err(e).with_context(|| format!("inspecting {}", attrs.display())),
+            };
+            options.extend([
+                "--mount".into(),
+                format!(
+                    "type=bind,source={},target={vm_root}/.git/info/attributes,readonly",
+                    source.display()
+                ),
+            ]);
+        }
+        Ok(_) => {
+            options.extend([
+                "--mount".into(),
+                format!(
+                    "type=bind,source={},target={vm_root}/.git/info,readonly",
+                    info_dir.display()
+                ),
+            ]);
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let empty_dir = ensure_ro_placeholder(vm_dir, true)?;
+            options.extend([
+                "--mount".into(),
+                format!(
+                    "type=bind,source={},target={vm_root}/.git/info,readonly",
+                    empty_dir.display()
+                ),
+            ]);
+        }
+        Err(e) => return Err(e).with_context(|| format!("inspecting {}", info_dir.display())),
+    }
+
+    Ok(())
 }
 
 /// The host's OpenCode version (`v2.3.0` → `2.3.0`), so the VM runs the same one.
@@ -651,24 +775,72 @@ mod tests {
     #[test]
     fn git_readonly_overlays_protect_config_hooks_modules_and_worktree_files() {
         let root = std::env::temp_dir().join(format!("superviser-git-overlay-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let vm_dir = root.join("vm-state");
         let repo = root.join("repo");
         std::fs::create_dir_all(repo.join(".git/hooks")).unwrap();
         std::fs::create_dir_all(repo.join(".git/modules/sub")).unwrap();
+        std::fs::create_dir_all(repo.join(".git/info")).unwrap();
         std::fs::write(repo.join(".git/config"), "[core]\n").unwrap();
         let mut opts = Vec::new();
-        append_git_readonly_overlays(&mut opts, &repo, "/workspace");
+        append_git_readonly_overlays(&mut opts, &repo, "/workspace", &vm_dir).unwrap();
         let joined = opts.join(" ");
         assert!(joined.contains("target=/workspace/.git/config,readonly"), "{joined}");
+        assert!(joined.contains("target=/workspace/.git/config.worktree,readonly"), "{joined}");
         assert!(joined.contains("target=/workspace/.git/hooks,readonly"), "{joined}");
         assert!(joined.contains("target=/workspace/.git/modules,readonly"), "{joined}");
+        assert!(joined.contains("target=/workspace/.git/info/attributes,readonly"), "{joined}");
+        // Missing `.git/config.worktree` and `.git/info/attributes` use host-side ro-empty placeholder file.
+        assert!(vm_dir.join("ro-empty/file").is_file());
+
+        // Repo with minimal `.git` (no hooks/modules/info/config.worktree yet) gets placeholders for all.
+        let minimal = root.join("minimal");
+        std::fs::create_dir_all(minimal.join(".git")).unwrap();
+        let mut min_opts = Vec::new();
+        append_git_readonly_overlays(&mut min_opts, &minimal, "/workspace", &vm_dir).unwrap();
+        let min_joined = min_opts.join(" ");
+        assert!(min_joined.contains("target=/workspace/.git/config,readonly"), "{min_joined}");
+        assert!(min_joined.contains("target=/workspace/.git/config.worktree,readonly"), "{min_joined}");
+        assert!(min_joined.contains("target=/workspace/.git/hooks,readonly"), "{min_joined}");
+        assert!(min_joined.contains("target=/workspace/.git/modules,readonly"), "{min_joined}");
+        assert!(min_joined.contains("target=/workspace/.git/info,readonly"), "{min_joined}");
+        assert!(vm_dir.join("ro-empty/dir").is_dir());
 
         let wt = root.join("worktree");
         std::fs::create_dir_all(&wt).unwrap();
         std::fs::write(wt.join(".git"), "gitdir: /some/where\n").unwrap();
         let mut wt_opts = Vec::new();
-        append_git_readonly_overlays(&mut wt_opts, &wt, "/workspace");
+        append_git_readonly_overlays(&mut wt_opts, &wt, "/workspace", &vm_dir).unwrap();
         assert!(wt_opts.join(" ").contains("target=/workspace/.git,readonly"));
+
+        // Symlinked `.git` or `.git/hooks` is refused rather than followed or skipped.
+        #[cfg(unix)]
+        {
+            let sym_repo = root.join("sym-repo");
+            std::fs::create_dir_all(&sym_repo).unwrap();
+            std::os::unix::fs::symlink(repo.join(".git"), sym_repo.join(".git")).unwrap();
+            let mut sym_opts = Vec::new();
+            assert!(append_git_readonly_overlays(&mut sym_opts, &sym_repo, "/workspace", &vm_dir).is_err());
+
+            let sym_hooks = root.join("sym-hooks");
+            std::fs::create_dir_all(sym_hooks.join(".git")).unwrap();
+            std::os::unix::fs::symlink(repo.join(".git/hooks"), sym_hooks.join(".git/hooks")).unwrap();
+            let mut sym_hooks_opts = Vec::new();
+            assert!(append_git_readonly_overlays(&mut sym_hooks_opts, &sym_hooks, "/workspace", &vm_dir).is_err());
+        }
+
         std::fs::remove_dir_all(root).ok();
+    }
+
+    #[test]
+    fn vm_opencode_config_strips_mcp_and_restricts_enabled_providers() {
+        let cfg = vm_opencode_config(&serde_json::json!({
+            "mcp": { "host_tool": { "type": "local" } },
+            "permission": { "webfetch": "deny" }
+        }));
+        assert!(cfg.get("mcp").is_none());
+        assert_eq!(cfg["permission"]["webfetch"], "deny");
+        assert_eq!(cfg["enabled_providers"], serde_json::json!([opencode::PROVIDER_ID]));
     }
 
     #[test]

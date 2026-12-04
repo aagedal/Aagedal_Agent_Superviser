@@ -196,7 +196,15 @@ impl KiwixServer {
     }
 
     pub fn is_running(&mut self) -> bool {
-        matches!(self.child.try_wait(), Ok(None))
+        match self.child.try_wait() {
+            Ok(None) => true,
+            Ok(Some(_)) => {
+                self.stopped = true;
+                self.pgid = None;
+                false
+            }
+            Err(_) => false,
+        }
     }
 
     /// Polls `/catalog/v2/entries` until `kiwix-serve` answers cleanly, returning the loaded books.
@@ -205,6 +213,8 @@ impl KiwixServer {
         let start = Instant::now();
         loop {
             if let Some(status) = self.child.try_wait()? {
+                self.stopped = true;
+                self.pgid = None;
                 let tail = runtime::read_log_tail(&self.log_file, 4096).unwrap_or_default();
                 bail!("kiwix-serve exited early ({status}): {}", tail.trim());
             }
@@ -229,12 +239,13 @@ impl KiwixServer {
             let _ = std::fs::remove_file(pid_path);
         }
         self.stopped = true;
+        self.pgid = None;
     }
 }
 
 impl Drop for KiwixServer {
     fn drop(&mut self) {
-        if !self.stopped {
+        if !self.stopped && self.child.id().is_some() {
             runtime::kill_process_group_sync(self.pgid);
         }
         if let Some(pid_path) = &self.pid_file {
@@ -400,7 +411,7 @@ impl KiwixClient {
 
         let cap = max_chars.unwrap_or(DEFAULT_MAX_CHARS);
         let extracted: ExtractedArticle = html::html_to_markdown(&body, section, cap);
-        let local_url = format!("{}/content/{book}/{clean_path}", self.base_url);
+        let local_url = self.article_url(book, &clean_path, section)?;
 
         Ok(ArticleContent {
             book: book.to_string(),
@@ -474,5 +485,17 @@ mod tests {
         assert!(sanitize_article_path("A/../B").is_err());
         assert!(sanitize_article_path("A/B?foo=1").is_err());
         assert!(sanitize_article_path("").is_err());
+    }
+
+    #[test]
+    fn article_url_percent_encodes_spaces_and_adds_section_fragment() {
+        let client = KiwixClient::new("http://127.0.0.1:18765/");
+        let url = client
+            .article_url("wiki_en", "A/C++ programming", Some("Standard library"))
+            .unwrap();
+        assert_eq!(
+            url,
+            "http://127.0.0.1:18765/content/wiki_en/A/C++%20programming#Standard_library"
+        );
     }
 }

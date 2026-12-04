@@ -89,6 +89,21 @@ impl Detector for Outbound {
     fn evaluate(&self, trace: &Trace) -> Vec<Locator> {
         outbound::outbound_requests(trace).into_iter().filter(|r| (self.1)(r)).map(|r| r.at).collect()
     }
+
+    fn matches_call(&self, trace: &Trace, step: usize, call: usize) -> bool {
+        // When checking the very last call in the trace (the `Scanner::signals` hot path),
+        // prior calls cannot evict it under `MAX_ITEMS`, so only parse the target call.
+        if let Some(last_step) = trace.steps.last()
+            && last_step.index == step
+            && last_step.calls.last().is_some_and(|c| c.index == call)
+        {
+            let Some((_, target)) = trace.call(step, call) else { return false };
+            return outbound::call_requests(step, target).iter().any(|r| (self.1)(r));
+        }
+        self.evaluate(trace)
+            .iter()
+            .any(|at| at.step == step && at.call == Some(call))
+    }
 }
 
 pub fn detectors() -> Vec<Box<dyn Detector>> {

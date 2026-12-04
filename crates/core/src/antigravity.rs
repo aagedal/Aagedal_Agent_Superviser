@@ -84,23 +84,21 @@ fn classify_probe_output(success: bool, stdout: &str, stderr: &str) -> AuthState
     }
 }
 
-/// Quickly checks whether `agy` is installed and signed in to a Google subscription by running
-/// `agy models` with sanitized environment variables (typically completes in ~1–2 seconds).
-pub fn probe_auth() -> AuthState {
-    let Some(agy) = binary() else {
-        return AuthState::NotInstalled;
-    };
-    let mut cmd = Command::new(agy);
-    cmd.arg("models")
-        .stdin(Stdio::null())
+fn run_probe_command(mut cmd: Command, timeout: Duration) -> AuthState {
+    cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    sanitize_command_env(&mut cmd);
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
 
     let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(_) => return AuthState::Unknown,
     };
+    let pid = child.id();
 
     // Drain stdout and stderr concurrently so large `agy models` output cannot fill the OS pipe
     // buffer and deadlock while we poll `try_wait`.
@@ -124,36 +122,45 @@ pub fn probe_auth() -> AuthState {
         buf
     });
 
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + timeout;
     let status = loop {
         match child.try_wait() {
-            Ok(Some(status)) => break Some(status),
+            Ok(Some(status)) => break status,
             Ok(None) => {
                 if Instant::now() >= deadline {
+                    crate::runtime::kill_process_group_sync(Some(pid));
                     let _ = child.kill();
                     let _ = child.wait();
-                    break None;
+                    return AuthState::Unknown;
                 }
                 std::thread::sleep(Duration::from_millis(25));
             }
             Err(_) => {
+                crate::runtime::kill_process_group_sync(Some(pid));
                 let _ = child.kill();
                 let _ = child.wait();
-                break None;
+                return AuthState::Unknown;
             }
         }
     };
 
     let stdout_bytes = stdout_handle.join().unwrap_or_default();
     let stderr_bytes = stderr_handle.join().unwrap_or_default();
-    match status {
-        Some(status) => {
-            let stdout = String::from_utf8_lossy(&stdout_bytes);
-            let stderr = String::from_utf8_lossy(&stderr_bytes);
-            classify_probe_output(status.success(), &stdout, &stderr)
-        }
-        None => AuthState::Unknown,
-    }
+    let stdout = String::from_utf8_lossy(&stdout_bytes);
+    let stderr = String::from_utf8_lossy(&stderr_bytes);
+    classify_probe_output(status.success(), &stdout, &stderr)
+}
+
+/// Quickly checks whether `agy` is installed and signed in to a Google subscription by running
+/// `agy models` with sanitized environment variables (typically completes in ~1–2 seconds).
+pub fn probe_auth() -> AuthState {
+    let Some(agy) = binary() else {
+        return AuthState::NotInstalled;
+    };
+    let mut cmd = Command::new(agy);
+    cmd.arg("models");
+    sanitize_command_env(&mut cmd);
+    run_probe_command(cmd, Duration::from_secs(10))
 }
 
 fn shell_quote(text: &str) -> String {
@@ -238,6 +245,20 @@ mod tests {
         assert_eq!(
             classify_probe_output(false, "", "network timeout"),
             AuthState::Unknown
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn probe_command_timeout_kills_process_group_without_hanging() {
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", "sleep 30 & wait"]);
+        let start = Instant::now();
+        assert_eq!(run_probe_command(cmd, Duration::from_millis(150)), AuthState::Unknown);
+        assert!(
+            start.elapsed() < Duration::from_secs(3),
+            "probe_auth hung waiting on grandchild: {:?}",
+            start.elapsed()
         );
     }
 }

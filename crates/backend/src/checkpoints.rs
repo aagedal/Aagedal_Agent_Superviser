@@ -61,12 +61,20 @@ struct ChatCheckpoints {
 /// so `git gc` never prunes active checkpoints.
 pub struct CheckpointStore {
     root: PathBuf,
+    /// Serializes workspace Git operations (`capture`, `restore`, `undo_latest`, `redo`,
+    /// `diff_since_chat_start`, `delete_*`) so concurrent calls cannot interleave tree checkouts
+    /// or corrupt `undo_stack` / `redo_stack`. Always acquired before `lock`.
+    op_lock: Mutex<()>,
     lock: Mutex<()>,
 }
 
 impl CheckpointStore {
     pub fn in_dir(root: PathBuf) -> Self {
-        Self { root, lock: Mutex::new(()) }
+        Self {
+            root,
+            op_lock: Mutex::new(()),
+            lock: Mutex::new(()),
+        }
     }
 
     fn path(&self, project_id: &str, chat_id: &str) -> PathBuf {
@@ -150,6 +158,7 @@ impl CheckpointStore {
         chat_id: &str,
         msg_index: usize,
     ) -> anyhow::Result<Option<TurnCheckpoint>> {
+        let _op = self.op_lock.lock().unwrap();
         let Some(tree_sha) = snapshot_git_tree(project_root)? else {
             return Ok(None);
         };
@@ -240,6 +249,7 @@ impl CheckpointStore {
         chat_id: &str,
         msg_index: usize,
     ) -> anyhow::Result<TurnCheckpoint> {
+        let _op = self.op_lock.lock().unwrap();
         let cp = {
             let _guard = self.lock.lock().unwrap();
             let data = self.load_unlocked(project_id, chat_id);
@@ -278,7 +288,7 @@ impl CheckpointStore {
                 keep
             });
             data.undo_cursor = data.checkpoints.iter().position(|c| c.msg_index == msg_index);
-            let _ = self.save_unlocked(project_id, chat_id, &data);
+            self.save_unlocked(project_id, chat_id, &data)?;
             (removed, dropped_undo, pinned_redo)
         };
         if let Some((seq, tree_sha)) = pinned_redo {
@@ -301,6 +311,7 @@ impl CheckpointStore {
         project_id: &str,
         chat_id: &str,
     ) -> anyhow::Result<Option<usize>> {
+        let _op = self.op_lock.lock().unwrap();
         enum UndoTarget {
             FromUndoStack(UndoRedoSnapshot),
             FromCheckpoint {
@@ -380,6 +391,7 @@ impl CheckpointStore {
         project_id: &str,
         chat_id: &str,
     ) -> anyhow::Result<UndoRedoSnapshot> {
+        let _op = self.op_lock.lock().unwrap();
         let entry = {
             let _guard = self.lock.lock().unwrap();
             let data = self.load_unlocked(project_id, chat_id);
@@ -420,6 +432,7 @@ impl CheckpointStore {
 
     /// Deletes persisted checkpoints and any pinned Git refs for a deleted chat.
     pub fn delete_chat(&self, project_root: Option<&Path>, project_id: &str, chat_id: &str) {
+        let _op = self.op_lock.lock().unwrap();
         let (indices, redo_seqs, undo_seqs): (Vec<usize>, Vec<u64>, Vec<u64>) = {
             let _guard = self.lock.lock().unwrap();
             let data = self.load_unlocked(project_id, chat_id);
@@ -447,6 +460,7 @@ impl CheckpointStore {
 
     /// Deletes all persisted checkpoints and pinned Git refs for a deleted project.
     pub fn delete_project(&self, project_root: Option<&Path>, project_id: &str) {
+        let _op = self.op_lock.lock().unwrap();
         let dir = self.project_dir(project_id);
         {
             let _guard = self.lock.lock().unwrap();
@@ -483,6 +497,7 @@ impl CheckpointStore {
         project_id: &str,
         chat_id: &str,
     ) -> anyhow::Result<Option<String>> {
+        let _op = self.op_lock.lock().unwrap();
         let base_tree = {
             let _guard = self.lock.lock().unwrap();
             self.load_unlocked(project_id, chat_id)
@@ -496,24 +511,22 @@ impl CheckpointStore {
         if !is_git_repo(project_root) {
             return Ok(None);
         }
-        let tmp_index = unique_temp_index("diff");
-        let _ = std::fs::remove_file(&tmp_index);
+        let tmp_index = TempIndexGuard::new("diff");
         let _ = git_cmd(project_root)
-            .env("GIT_INDEX_FILE", &tmp_index)
+            .env("GIT_INDEX_FILE", tmp_index.path())
             .args(["read-tree", "HEAD"])
             .output();
         let add = git_cmd(project_root)
-            .env("GIT_INDEX_FILE", &tmp_index)
+            .env("GIT_INDEX_FILE", tmp_index.path())
             .args(["add", "-A"])
             .output()
             .context("staging working tree for checkpoint diff")?;
         if !add.status.success() {
-            let _ = std::fs::remove_file(&tmp_index);
             bail!("checkpoint diff add failed: {}", String::from_utf8_lossy(&add.stderr).trim());
         }
         const MAX_DIFF_BYTES: usize = 8 * 1024 * 1024;
         let mut child = git_cmd(project_root)
-            .env("GIT_INDEX_FILE", &tmp_index)
+            .env("GIT_INDEX_FILE", tmp_index.path())
             .args(["diff", "--no-ext-diff", "--no-textconv", "--no-color", "--cached", &base_tree])
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
@@ -540,7 +553,7 @@ impl CheckpointStore {
         }
         let status = child.wait().context("waiting for git diff")?;
         let stderr_buf = stderr_handle.join().unwrap_or_default();
-        let _ = std::fs::remove_file(&tmp_index);
+        drop(tmp_index);
         if !truncated && !status.success() {
             bail!("git diff failed: {}", String::from_utf8_lossy(&stderr_buf).trim());
         }
@@ -580,6 +593,26 @@ fn unique_temp_index(kind: &str) -> PathBuf {
         std::process::id(),
         now_ms()
     ))
+}
+
+struct TempIndexGuard(PathBuf);
+
+impl TempIndexGuard {
+    fn new(kind: &str) -> Self {
+        let path = unique_temp_index(kind);
+        let _ = std::fs::remove_file(&path);
+        Self(path)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempIndexGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
 }
 
 fn git_cmd(root: &Path) -> Command {
@@ -629,32 +662,30 @@ fn snapshot_git_tree(root: &Path) -> anyhow::Result<Option<String>> {
     if !is_git_repo(root) {
         return Ok(None);
     }
-    let tmp_index = unique_temp_index("index");
-    let _ = std::fs::remove_file(&tmp_index);
+    let tmp_index = TempIndexGuard::new("index");
 
     // Seed temporary index from HEAD if it exists (ignores failure on unborn branches).
     let _ = git_cmd(root)
-        .env("GIT_INDEX_FILE", &tmp_index)
+        .env("GIT_INDEX_FILE", tmp_index.path())
         .args(["read-tree", "HEAD"])
         .output();
 
     // Stage all working-tree changes & untracked non-ignored files into the temp index only.
     let add = git_cmd(root)
-        .env("GIT_INDEX_FILE", &tmp_index)
+        .env("GIT_INDEX_FILE", tmp_index.path())
         .args(["add", "-A"])
         .output()
         .context("git add -A into checkpoint index")?;
     if !add.status.success() {
-        let _ = std::fs::remove_file(&tmp_index);
         bail!("checkpoint git add failed: {}", String::from_utf8_lossy(&add.stderr).trim());
     }
 
     let write = git_cmd(root)
-        .env("GIT_INDEX_FILE", &tmp_index)
+        .env("GIT_INDEX_FILE", tmp_index.path())
         .args(["write-tree"])
         .output()
         .context("git write-tree for checkpoint")?;
-    let _ = std::fs::remove_file(&tmp_index);
+    drop(tmp_index);
     if !write.status.success() {
         bail!("checkpoint write-tree failed: {}", String::from_utf8_lossy(&write.stderr).trim());
     }
@@ -722,25 +753,23 @@ fn restore_git_tree(root: &Path, tree_sha: &str) -> anyhow::Result<()> {
     }
 
     // 4. Checkout all files from `tree_sha` via a temporary index so we don't clobber staging.
-    let tmp_index = unique_temp_index("restore");
-    let _ = std::fs::remove_file(&tmp_index);
+    let tmp_index = TempIndexGuard::new("restore");
 
     let read = git_cmd(root)
-        .env("GIT_INDEX_FILE", &tmp_index)
+        .env("GIT_INDEX_FILE", tmp_index.path())
         .args(["read-tree", tree_sha])
         .output()
         .context("reading checkpoint tree")?;
     if !read.status.success() {
-        let _ = std::fs::remove_file(&tmp_index);
         bail!("git read-tree failed: {}", String::from_utf8_lossy(&read.stderr).trim());
     }
 
     let checkout = git_cmd(root)
-        .env("GIT_INDEX_FILE", &tmp_index)
+        .env("GIT_INDEX_FILE", tmp_index.path())
         .args(["checkout-index", "-a", "-f"])
         .output()
         .context("checking out checkpoint tree")?;
-    let _ = std::fs::remove_file(&tmp_index);
+    drop(tmp_index);
     if !checkout.status.success() {
         bail!("git checkout-index failed: {}", String::from_utf8_lossy(&checkout.stderr).trim());
     }
@@ -905,6 +934,61 @@ mod tests {
         assert!(store.list("p", "c2").is_empty());
 
         let _ = std::fs::remove_dir_all(&non_git);
+        let _ = std::fs::remove_dir_all(&store_dir);
+    }
+
+    #[test]
+    fn temp_index_guard_cleans_up_on_drop_and_concurrent_undo_redo_serializes() {
+        // 1. TempIndexGuard deletes its backing file automatically on drop.
+        let path = {
+            let guard = TempIndexGuard::new("guard-test");
+            std::fs::write(guard.path(), b"dummy-index").unwrap();
+            assert!(guard.path().exists());
+            guard.path().to_path_buf()
+        };
+        assert!(!path.exists(), "TempIndexGuard must remove temp index file on drop");
+
+        // 2. Concurrent capture / undo / redo calls serialize cleanly under `op_lock`.
+        use std::sync::Arc;
+        let dir = std::env::temp_dir().join(format!("superviser-cp-conc-{}", std::process::id()));
+        let store_dir = std::env::temp_dir().join(format!("superviser-cp-conc-store-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&store_dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let run = |args: &[&str]| {
+            let st = Command::new("git").current_dir(&dir).args(args).status().unwrap();
+            assert!(st.success(), "git {args:?} failed");
+        };
+        run(&["init"]);
+        run(&["config", "user.email", "test@example.com"]);
+        run(&["config", "user.name", "Test"]);
+        std::fs::write(dir.join("x.txt"), "v0\n").unwrap();
+        run(&["add", "x.txt"]);
+        run(&["commit", "-m", "init"]);
+
+        let store = Arc::new(CheckpointStore::in_dir(store_dir.clone()));
+        store.capture(&dir, "p", "c", 0).unwrap();
+        std::fs::write(dir.join("x.txt"), "v1\n").unwrap();
+        store.capture(&dir, "p", "c", 2).unwrap();
+        std::fs::write(dir.join("x.txt"), "v2\n").unwrap();
+
+        // Two threads racing `undo_latest`: both succeed cleanly (one gets turn 2, one gets turn 0)
+        // and final state is v0 with 2 redo entries (never corrupted/duplicated).
+        let s1 = Arc::clone(&store);
+        let d1 = dir.clone();
+        let h1 = std::thread::spawn(move || s1.undo_latest(&d1, "p", "c"));
+        let s2 = Arc::clone(&store);
+        let d2 = dir.clone();
+        let h2 = std::thread::spawn(move || s2.undo_latest(&d2, "p", "c"));
+        let r1 = h1.join().unwrap().unwrap();
+        let r2 = h2.join().unwrap().unwrap();
+        let mut results = vec![r1, r2];
+        results.sort();
+        assert_eq!(results, vec![Some(0), Some(2)]);
+        assert_eq!(std::fs::read_to_string(dir.join("x.txt")).unwrap(), "v0\n");
+
+        let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&store_dir);
     }
 }

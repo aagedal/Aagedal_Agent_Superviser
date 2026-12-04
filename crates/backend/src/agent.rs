@@ -258,37 +258,23 @@ pub async fn apply_worktree_patch_with_options(
     let project = app
         .project(project_id)
         .context("that project no longer exists")?;
-    let rec = app
+    let (rec, prev_status) = app
         .subagents
-        .get(subagent_id)
-        .context("that sub-agent is no longer available")?;
-    anyhow::ensure!(
-        rec.project == project_id,
-        "sub-agent does not belong to the selected project"
-    );
-    anyhow::ensure!(
-        rec.mode.as_deref() == Some("worktree"),
-        "only worktree sub-agents can apply patches"
-    );
+        .try_begin_patch_apply(project_id, subagent_id, &app.bus)?;
     let patch_raw = rec
         .patch_path
         .as_deref()
         .filter(|s| !s.trim().is_empty())
         .context("this sub-agent has no saved worktree patch")?;
-    let prev_status = rec.patch_status.clone();
-    if prev_status.as_deref() == Some("applied") {
-        bail!("This worktree patch was already applied.");
-    }
-    if prev_status.as_deref() == Some("applying") {
-        bail!("This worktree patch is already being applied.");
-    }
-    if prev_status.as_deref() == Some("discarded") {
-        bail!("This worktree patch was already discarded.");
-    }
-    let patch_path = validate_worktree_patch_path(Path::new(patch_raw))?;
-    app.subagents.update_with(subagent_id, &app.bus, |r| {
-        r.patch_status = Some("applying".into());
-    });
+    let patch_path = match validate_worktree_patch_path(Path::new(patch_raw)) {
+        Ok(p) => p,
+        Err(e) => {
+            app.subagents.update_with(subagent_id, &app.bus, |r| {
+                r.patch_status = prev_status.clone();
+            });
+            return Err(e);
+        }
+    };
     match crate::git::apply_patch_file_hardened_with_options(
         project.main(),
         &patch_path,
@@ -650,6 +636,28 @@ pub fn send(
     send_with_options(app, project, chat, text, images, model, TurnOptions::default())
 }
 
+struct ActiveTurnGuard {
+    app: Arc<App>,
+    session: Arc<SessionManager>,
+    chat_id: String,
+    finished: bool,
+}
+
+impl Drop for ActiveTurnGuard {
+    fn drop(&mut self) {
+        self.app.chats.clear_approvals_for_chat(&self.chat_id);
+        self.app.chats.active_turns.lock().unwrap().remove(&self.chat_id);
+        self.session.end_turn(&self.chat_id);
+        if !self.finished {
+            self.app.bus.emit(AppEvent::Chat(ChatEvent::State {
+                chat: self.chat_id.clone(),
+                busy: false,
+                error: Some("Turn terminated unexpectedly".into()),
+            }));
+        }
+    }
+}
+
 /// Same as [`send`], with explicit per-turn harness options (Plan mode, post-edit check override).
 pub fn send_with_options(
     app: Arc<App>,
@@ -728,35 +736,19 @@ pub fn send_with_options(
         busy: true,
         error: None,
     }));
-    app.bus.emit(AppEvent::Chat(ChatEvent::Message {
-        chat: id.clone(),
-        message,
-    }));
 
     let sync_app = app.clone();
     tokio::spawn(async move {
         sync_app.sync_upstreams().await;
     });
 
-    struct ActiveTurnGuard {
-        app: Arc<App>,
-        session: Arc<SessionManager>,
-        chat_id: String,
-    }
-    impl Drop for ActiveTurnGuard {
-        fn drop(&mut self) {
-            self.app.chats.clear_approvals_for_chat(&self.chat_id);
-            self.app.chats.active_turns.lock().unwrap().remove(&self.chat_id);
-            self.session.end_turn(&self.chat_id);
-        }
-    }
-
     tokio::spawn(async move {
         let _awake = Awake::hold();
-        let turn_guard = ActiveTurnGuard {
+        let mut turn_guard = ActiveTurnGuard {
             app: app.clone(),
             session: session.clone(),
             chat_id: chat.id.clone(),
+            finished: false,
         };
         let cp_store = app.checkpoints.clone();
         let cp_root = project.main().to_path_buf();
@@ -769,6 +761,12 @@ pub fn send_with_options(
         {
             tracing::debug!("checkpoint capture skipped: {e:#}");
         }
+        // Emit `ChatEvent::Message` only after the checkpoint is persisted so UI listeners
+        // refreshing checkpoints on message arrival immediately see the new snapshot.
+        app.bus.emit(AppEvent::Chat(ChatEvent::Message {
+            chat: chat.id.clone(),
+            message,
+        }));
         let result = run_project_turn(
             &app,
             &project,
@@ -781,6 +779,7 @@ pub fn send_with_options(
             follow_up_rx,
         )
         .await;
+        turn_guard.finished = true;
         drop(turn_guard);
         app.bus.emit(AppEvent::Chat(ChatEvent::State {
             chat: chat.id.clone(),
@@ -2416,5 +2415,54 @@ mod tests {
         // Project `mcp_off` disables named servers.
         proj.mcp_off.push("remote-docs".into());
         assert!(effective_mcp_servers(&proj, &cfg).is_empty());
+    }
+
+    #[test]
+    fn active_turn_guard_emits_busy_false_on_unexpected_drop() {
+        let dir = std::env::temp_dir().join(format!("superviser-turn-guard-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let app = Arc::new(App::new_with_paths(superviser_core::paths::Paths::at(&dir), false).unwrap());
+        let mut rx = app.bus.subscribe();
+
+        // 1. Disarmed (normal completion) does NOT emit an unexpected error event.
+        {
+            let session = app.chats.session_for("chat-ok");
+            let mut guard = ActiveTurnGuard {
+                app: Arc::clone(&app),
+                session,
+                chat_id: "chat-ok".into(),
+                finished: false,
+            };
+            guard.finished = true;
+        }
+        assert!(rx.try_recv().is_err());
+
+        // 2. Armed drop (e.g. panic unwind) emits `ChatEvent::State { busy: false, error: Some(...) }`.
+        {
+            let session = app.chats.session_for("chat-panic");
+            app.chats
+                .active_turns
+                .lock()
+                .unwrap()
+                .insert("chat-panic".into(), "p1".into());
+            let _guard = ActiveTurnGuard {
+                app: Arc::clone(&app),
+                session,
+                chat_id: "chat-panic".into(),
+                finished: false,
+            };
+        }
+        assert!(!app.chats.active_turns.lock().unwrap().contains_key("chat-panic"));
+        let ev = rx.try_recv().expect("expected busy=false state event on unexpected drop");
+        match ev {
+            AppEvent::Chat(ChatEvent::State { chat, busy, error }) => {
+                assert_eq!(chat, "chat-panic");
+                assert!(!busy);
+                assert_eq!(error.as_deref(), Some("Turn terminated unexpectedly"));
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

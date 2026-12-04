@@ -48,9 +48,9 @@ fn truthy(value: Option<&Value>) -> bool {
 
 fn args_string(value: Option<&Value>) -> String {
     match value {
+        None | Some(Value::Null) => String::new(),
         Some(Value::String(s)) => s.clone(),
         Some(other) => compact_json(other),
-        None => String::new(),
     }
 }
 
@@ -188,6 +188,7 @@ struct HeldBlock {
     input: String,
     raw: Vec<Vec<u8>>,
     raw_bytes: usize,
+    overflowed: bool,
 }
 
 /// OpenAI Responses API output item types that execute tools or commands.
@@ -200,7 +201,15 @@ const RESPONSES_EXEC_TYPES: &[&str] = &[
     "computer_call",
 ];
 
-fn response_item_tool_call(item: &Value) -> Option<(String, String)> {
+fn response_item_explicit_args(item: &Value) -> Option<String> {
+    item.get("arguments")
+        .filter(|v| !v.is_null())
+        .or_else(|| item.get("input").filter(|v| !v.is_null()))
+        .or_else(|| item.get("action").filter(|v| !v.is_null()))
+        .map(|v| args_string(Some(v)))
+}
+
+fn response_item_tool_call_with_fallback(item: &Value, fallback_whole_item: bool) -> Option<(String, String)> {
     let kind = item.get("type").and_then(Value::as_str)?;
     if !RESPONSES_EXEC_TYPES.contains(&kind) {
         return None;
@@ -211,16 +220,16 @@ fn response_item_tool_call(item: &Value) -> Option<(String, String)> {
         .filter(|s| !s.is_empty())
         .unwrap_or(kind)
         .to_string();
-    let args = if let Some(a) = item.get("arguments") {
-        args_string(Some(a))
-    } else if let Some(i) = item.get("input") {
-        args_string(Some(i))
-    } else if let Some(act) = item.get("action") {
-        args_string(Some(act))
-    } else {
-        compact_json(item)
+    let args = match response_item_explicit_args(item) {
+        Some(explicit) => explicit,
+        None if fallback_whole_item => compact_json(item),
+        None => String::new(),
     };
     Some((name, args))
+}
+
+fn response_item_tool_call(item: &Value) -> Option<(String, String)> {
+    response_item_tool_call_with_fallback(item, true)
 }
 
 /// An OpenAI Responses API tool-call item held until its arguments are complete.
@@ -231,6 +240,7 @@ struct HeldResponseCall {
     args: String,
     raw: Vec<Vec<u8>>,
     raw_bytes: usize,
+    overflowed: bool,
 }
 
 /// Verdict recorded for a Responses API tool-call item once reviewed, so
@@ -248,11 +258,13 @@ struct ReviewedResponseCall {
     item_id: Option<String>,
     name: String,
     args: String,
+    overflowed: bool,
     decision: ResponseCallDecision,
 }
 
 /// Cap on buffered bytes per SSE frame or held streaming tool call (16 MiB) to prevent OOM.
 const MAX_STREAM_BUFFER_BYTES: usize = 16 << 20;
+const OVERFLOW_REASON: &str = "tool call arguments exceeded maximum buffer size";
 
 /// An OpenAI tool call being assembled from deltas.
 #[derive(Default)]
@@ -260,6 +272,7 @@ struct PendingCall {
     id: Value,
     name: String,
     args: String,
+    overflowed: bool,
 }
 
 /// What to send for one event: raw bytes or a JSON event to encode.
@@ -308,6 +321,8 @@ pub struct StreamGuard {
     reasoning_detectors: Vec<(i64, RepetitionDetector)>,
     /// Currently open non-tool Anthropic content block index (for clean abort closing).
     anthropic_active_block: Option<Value>,
+    /// Maximum buffered bytes per held streaming tool call before failing closed.
+    max_buffer_bytes: usize,
 }
 
 impl StreamGuard {
@@ -333,6 +348,7 @@ impl StreamGuard {
             content_detectors: Vec::new(),
             reasoning_detectors: Vec::new(),
             anthropic_active_block: None,
+            max_buffer_bytes: MAX_STREAM_BUFFER_BYTES,
         }
     }
 
@@ -342,6 +358,25 @@ impl StreamGuard {
 
     pub(crate) fn abort_protocol(&self) -> Option<AbortProtocol> {
         self.abort_protocol
+    }
+
+    fn mark_held_overflowed(&mut self) {
+        for h in &mut self.held {
+            h.overflowed = true;
+            h.input.clear();
+            h.raw.clear();
+            h.raw_bytes = 0;
+        }
+        for h in &mut self.held_responses {
+            h.overflowed = true;
+            h.args.clear();
+            h.raw.clear();
+            h.raw_bytes = 0;
+        }
+        for (_, p) in &mut self.pending {
+            p.overflowed = true;
+            p.args.clear();
+        }
     }
 
     fn feed_repetition(&mut self, choice: i64, reasoning: bool, text: &str) -> Option<RepetitionHit> {
@@ -481,7 +516,15 @@ impl StreamGuard {
                     let prev = self.held.remove(pos);
                     out.extend(self.release_block(prev).await);
                 }
-                self.held.push(HeldBlock { index, name, input, raw: vec![raw.to_vec()], raw_bytes: raw.len() });
+                let overflowed = input.len() > self.max_buffer_bytes || raw.len() > self.max_buffer_bytes;
+                self.held.push(HeldBlock {
+                    index,
+                    name,
+                    input: if overflowed { String::new() } else { input },
+                    raw: if overflowed { Vec::new() } else { vec![raw.to_vec()] },
+                    raw_bytes: if overflowed { 0 } else { raw.len() },
+                    overflowed,
+                });
                 return Some(out);
             }
             if !index.is_null() {
@@ -489,15 +532,30 @@ impl StreamGuard {
             }
         }
         if kind == "content_block_delta" {
+            let max_buf = self.max_buffer_bytes;
             if let Some(held) = self.held.iter_mut().find(|h| h.index == index) {
-                if let Some(partial) = event.get("delta").and_then(|d| d.get("partial_json")).and_then(Value::as_str)
-                    && held.input.len().saturating_add(partial.len()) <= MAX_STREAM_BUFFER_BYTES
-                {
-                    held.input.push_str(partial);
-                }
-                if held.raw_bytes.saturating_add(raw.len()) <= MAX_STREAM_BUFFER_BYTES {
-                    held.raw_bytes += raw.len();
-                    held.raw.push(raw.to_vec());
+                if !held.overflowed {
+                    if let Some(partial) = event.get("delta").and_then(|d| d.get("partial_json")).and_then(Value::as_str) {
+                        if held.input.len().saturating_add(partial.len()) > max_buf {
+                            held.overflowed = true;
+                            held.input.clear();
+                            held.raw.clear();
+                            held.raw_bytes = 0;
+                        } else {
+                            held.input.push_str(partial);
+                        }
+                    }
+                    if !held.overflowed {
+                        if held.raw_bytes.saturating_add(raw.len()) > max_buf {
+                            held.overflowed = true;
+                            held.input.clear();
+                            held.raw.clear();
+                            held.raw_bytes = 0;
+                        } else {
+                            held.raw_bytes += raw.len();
+                            held.raw.push(raw.to_vec());
+                        }
+                    }
                 }
                 return Some(Vec::new());
             }
@@ -522,7 +580,17 @@ impl StreamGuard {
         if kind == "content_block_stop" {
             if let Some(pos) = self.held.iter().position(|h| h.index == index) {
                 let mut held = self.held.remove(pos);
-                held.raw.push(raw.to_vec());
+                if !held.overflowed {
+                    if held.raw_bytes.saturating_add(raw.len()) > self.max_buffer_bytes {
+                        held.overflowed = true;
+                        held.input.clear();
+                        held.raw.clear();
+                        held.raw_bytes = 0;
+                    } else {
+                        held.raw_bytes += raw.len();
+                        held.raw.push(raw.to_vec());
+                    }
+                }
                 return Some(self.release_block(held).await);
             }
             if self.anthropic_active_block.as_ref() == Some(&index) {
@@ -565,60 +633,92 @@ impl StreamGuard {
         match kind.as_str() {
             "response.output_item.added" => {
                 let item = event.get("item")?;
-                let (name, args) = response_item_tool_call(item)?;
+                let (name, args) = response_item_tool_call_with_fallback(item, false)?;
                 let id = item.get("id").and_then(Value::as_str).map(str::to_string);
                 let mut out = Vec::new();
                 if let Some(pos) = self.find_held_response_pos(&output_index, id.as_deref()) {
                     let prev = self.held_responses.remove(pos);
                     out.extend(self.release_response_call(prev).await);
                 }
+                let overflowed = args.len() > self.max_buffer_bytes || raw.len() > self.max_buffer_bytes;
                 self.held_responses.push(HeldResponseCall {
                     output_index,
                     item_id: id,
                     name,
-                    args,
-                    raw: vec![raw.to_vec()],
-                    raw_bytes: raw.len(),
+                    args: if overflowed { String::new() } else { args },
+                    raw: if overflowed { Vec::new() } else { vec![raw.to_vec()] },
+                    raw_bytes: if overflowed { 0 } else { raw.len() },
+                    overflowed,
                 });
                 Some(out)
             }
             "response.function_call_arguments.delta"
             | "response.custom_tool_call_input.delta"
             | "response.mcp_call_arguments.delta" => {
+                let max_buf = self.max_buffer_bytes;
                 let Some(held) = self.find_held_response_mut(&output_index, item_id.as_deref()) else {
                     // Never forward unheld tool-call argument deltas unchecked.
                     return Some(Vec::new());
                 };
-                if let Some(delta) = event.get("delta").and_then(Value::as_str)
-                    && held.args.len().saturating_add(delta.len()) <= MAX_STREAM_BUFFER_BYTES
-                {
-                    held.args.push_str(delta);
-                }
-                if held.raw_bytes.saturating_add(raw.len()) <= MAX_STREAM_BUFFER_BYTES {
-                    held.raw_bytes += raw.len();
-                    held.raw.push(raw.to_vec());
+                if !held.overflowed {
+                    if let Some(delta) = event.get("delta").and_then(Value::as_str) {
+                        if held.args.len().saturating_add(delta.len()) > max_buf {
+                            held.overflowed = true;
+                            held.args.clear();
+                            held.raw.clear();
+                            held.raw_bytes = 0;
+                        } else {
+                            held.args.push_str(delta);
+                        }
+                    }
+                    if !held.overflowed {
+                        if held.raw_bytes.saturating_add(raw.len()) > max_buf {
+                            held.overflowed = true;
+                            held.args.clear();
+                            held.raw.clear();
+                            held.raw_bytes = 0;
+                        } else {
+                            held.raw_bytes += raw.len();
+                            held.raw.push(raw.to_vec());
+                        }
+                    }
                 }
                 Some(Vec::new())
             }
             "response.function_call_arguments.done"
             | "response.custom_tool_call_input.done"
             | "response.mcp_call_arguments.done" => {
+                let max_buf = self.max_buffer_bytes;
                 let Some(held) = self.find_held_response_mut(&output_index, item_id.as_deref()) else {
                     // Never forward unheld tool-call argument completion unchecked.
                     return Some(Vec::new());
                 };
-                let full = event
-                    .get("arguments")
-                    .or_else(|| event.get("input"))
-                    .and_then(Value::as_str);
-                if let Some(full) = full
-                    && full.len() <= MAX_STREAM_BUFFER_BYTES
-                {
-                    held.args = full.to_string();
-                }
-                if held.raw_bytes.saturating_add(raw.len()) <= MAX_STREAM_BUFFER_BYTES {
-                    held.raw_bytes += raw.len();
-                    held.raw.push(raw.to_vec());
+                if !held.overflowed {
+                    let full = event
+                        .get("arguments")
+                        .or_else(|| event.get("input"))
+                        .and_then(Value::as_str);
+                    if let Some(full) = full {
+                        if full.len() > max_buf {
+                            held.overflowed = true;
+                            held.args.clear();
+                            held.raw.clear();
+                            held.raw_bytes = 0;
+                        } else {
+                            held.args = full.to_string();
+                        }
+                    }
+                    if !held.overflowed {
+                        if held.raw_bytes.saturating_add(raw.len()) > max_buf {
+                            held.overflowed = true;
+                            held.args.clear();
+                            held.raw.clear();
+                            held.raw_bytes = 0;
+                        } else {
+                            held.raw_bytes += raw.len();
+                            held.raw.push(raw.to_vec());
+                        }
+                    }
                 }
                 Some(Vec::new())
             }
@@ -626,6 +726,7 @@ impl StreamGuard {
                 let item = event.get("item");
                 let id = item.and_then(|i| i.get("id")).and_then(Value::as_str);
                 let parsed_call = item.and_then(response_item_tool_call);
+                let explicit_args = item.and_then(response_item_explicit_args);
                 let mut held = match self.find_held_response_pos(&output_index, id) {
                     Some(pos) => self.held_responses.remove(pos),
                     None if parsed_call.is_some() => HeldResponseCall {
@@ -635,20 +736,42 @@ impl StreamGuard {
                         args: String::new(),
                         raw: Vec::new(),
                         raw_bytes: 0,
+                        overflowed: false,
                     },
                     None => return None,
                 };
-                if let Some((n, a)) = parsed_call {
+                if let Some((n, fallback_a)) = parsed_call {
                     if !n.is_empty() {
                         held.name = n;
                     }
-                    if !a.is_empty() && a.len() <= MAX_STREAM_BUFFER_BYTES {
-                        held.args = a;
+                    if !held.overflowed {
+                        let candidate = match explicit_args {
+                            Some(a) if !a.is_empty() => Some(a),
+                            _ if held.args.is_empty() && !fallback_a.is_empty() => Some(fallback_a),
+                            _ => None,
+                        };
+                        if let Some(a) = candidate {
+                            if a.len() > self.max_buffer_bytes {
+                                held.overflowed = true;
+                                held.args.clear();
+                                held.raw.clear();
+                                held.raw_bytes = 0;
+                            } else {
+                                held.args = a;
+                            }
+                        }
                     }
                 }
-                if held.raw_bytes.saturating_add(raw.len()) <= MAX_STREAM_BUFFER_BYTES {
-                    held.raw_bytes += raw.len();
-                    held.raw.push(raw.to_vec());
+                if !held.overflowed {
+                    if held.raw_bytes.saturating_add(raw.len()) > self.max_buffer_bytes {
+                        held.overflowed = true;
+                        held.args.clear();
+                        held.raw.clear();
+                        held.raw_bytes = 0;
+                    } else {
+                        held.raw_bytes += raw.len();
+                        held.raw.push(raw.to_vec());
+                    }
                 }
                 Some(self.release_response_call(held).await)
             }
@@ -674,7 +797,11 @@ impl StreamGuard {
                         // are always re-checked.
                         let notice = match self.find_reviewed_response(&idx_val, id, &name, &args) {
                             Some(ResponseCallDecision::Allowed) => None,
-                            Some(ResponseCallDecision::Blocked(notice)) => block.then_some(notice),
+                            Some(ResponseCallDecision::Blocked(notice)) => {
+                                // Overflowed calls always fail closed; normal policy blocks respect `block`.
+                                let is_overflow = notice.contains(OVERFLOW_REASON);
+                                (block || is_overflow).then_some(notice)
+                            }
                             None => {
                                 if self.allow(&name, &args).await {
                                     self.reviewed_responses.push(ReviewedResponseCall {
@@ -682,6 +809,7 @@ impl StreamGuard {
                                         item_id: id.map(str::to_string),
                                         name,
                                         args,
+                                        overflowed: false,
                                         decision: ResponseCallDecision::Allowed,
                                     });
                                     None
@@ -692,6 +820,7 @@ impl StreamGuard {
                                         item_id: id.map(str::to_string),
                                         name,
                                         args,
+                                        overflowed: false,
                                         decision: ResponseCallDecision::Blocked(notice.clone()),
                                     });
                                     block.then_some(notice)
@@ -753,7 +882,7 @@ impl StreamGuard {
                     (Some(a), Some(b)) => a == b,
                     _ => !output_index.is_null() && r.output_index == *output_index,
                 };
-                id_matches && r.name == name && r.args == args
+                id_matches && r.name == name && (r.overflowed || r.args == args)
             })
             .map(|r| r.decision.clone())
     }
@@ -771,12 +900,36 @@ impl StreamGuard {
     }
 
     async fn release_response_call(&mut self, held: HeldResponseCall) -> Vec<Item> {
+        if held.overflowed {
+            let blocked = crate::guard::Blocked { name: held.name.clone(), reason: OVERFLOW_REASON.into() };
+            let notice = blocked.notice();
+            self.guard.flagged.push(blocked);
+            self.reviewed_responses.push(ReviewedResponseCall {
+                output_index: held.output_index.clone(),
+                item_id: held.item_id,
+                name: held.name,
+                args: String::new(),
+                overflowed: true,
+                decision: ResponseCallDecision::Blocked(notice.clone()),
+            });
+            return vec![Item::Event(json!({
+                "type": "response.output_item.done",
+                "output_index": held.output_index,
+                "item": {
+                    "type": "message",
+                    "role": "assistant",
+                    "status": "completed",
+                    "content": [{"type": "output_text", "text": notice}],
+                }
+            }))];
+        }
         if self.allow(&held.name, &held.args).await {
             self.reviewed_responses.push(ReviewedResponseCall {
                 output_index: held.output_index,
                 item_id: held.item_id,
                 name: held.name,
                 args: held.args,
+                overflowed: false,
                 decision: ResponseCallDecision::Allowed,
             });
             return held.raw.into_iter().map(Item::Raw).collect();
@@ -787,6 +940,7 @@ impl StreamGuard {
             item_id: held.item_id,
             name: held.name,
             args: held.args,
+            overflowed: false,
             decision: ResponseCallDecision::Blocked(notice.clone()),
         });
         vec![Item::Event(json!({
@@ -802,6 +956,16 @@ impl StreamGuard {
     }
 
     async fn release_block(&mut self, held: HeldBlock) -> Vec<Item> {
+        if held.overflowed {
+            let blocked = crate::guard::Blocked { name: held.name, reason: OVERFLOW_REASON.into() };
+            let notice = blocked.notice();
+            self.guard.flagged.push(blocked);
+            return vec![
+                Item::Event(json!({"type": "content_block_start", "index": held.index, "content_block": {"type": "text", "text": ""}})),
+                Item::Event(json!({"type": "content_block_delta", "index": held.index, "delta": {"type": "text_delta", "text": notice}})),
+                Item::Event(json!({"type": "content_block_stop", "index": held.index})),
+            ];
+        }
         if self.allow(&held.name, &held.input).await {
             return held.raw.into_iter().map(Item::Raw).collect();
         }
@@ -906,7 +1070,7 @@ impl StreamGuard {
         for Healed { name, arguments } in calls {
             // Below any index a real call can have, so the two never mix.
             let key = (choice_index, -1 - self.healed.len() as i64);
-            self.pending.push((key, PendingCall { id: call_id().into(), name, args: arguments }));
+            self.pending.push((key, PendingCall { id: call_id().into(), name, args: arguments, overflowed: false }));
             self.healed.push(choice_index);
         }
         out
@@ -929,17 +1093,23 @@ impl StreamGuard {
                 self.pending.len() - 1
             }
         };
+        let max_buf = self.max_buffer_bytes;
         let pending = &mut self.pending[position].1;
-        if let Some(id) = call.get("id").filter(|id| id.is_string()) {
+        if let Some(id) = call.get("id").filter(|id| id.as_str().is_some_and(|s| !s.is_empty())) {
             pending.id = id.clone();
         }
         if let Some(function) = call.get("function") {
             if let Some(name) = function.get("name").and_then(Value::as_str) {
                 pending.name.push_str(name);
             }
-            if let Some(args_val) = function.get("arguments").filter(|v| !v.is_null()) {
+            if !pending.overflowed
+                && let Some(args_val) = function.get("arguments").filter(|v| !v.is_null())
+            {
                 let piece = args_string(Some(args_val));
-                if pending.args.len().saturating_add(piece.len()) <= MAX_STREAM_BUFFER_BYTES {
+                if pending.args.len().saturating_add(piece.len()) > max_buf {
+                    pending.overflowed = true;
+                    pending.args.clear();
+                } else {
                     pending.args.push_str(&piece);
                 }
             }
@@ -956,6 +1126,16 @@ impl StreamGuard {
         let mut kept = Vec::new();
         let mut notices = Vec::new();
         for (_, mut call) in calls {
+            if call.overflowed {
+                let blocked = crate::guard::Blocked { name: call.name, reason: OVERFLOW_REASON.into() };
+                let notice = blocked.notice();
+                self.guard.flagged.push(blocked);
+                if !self.flagged_choices.contains(&choice_index) {
+                    self.flagged_choices.push(choice_index);
+                }
+                notices.push(notice);
+                continue;
+            }
             if let Some(tools) = &self.tools
                 && let Some(fixed) = tools.repair_arguments_str(&call.name, &call.args)
             {
@@ -1109,6 +1289,8 @@ pub struct SseRewriter {
     scan_from: usize,
     started: bool,
     done_emitted: bool,
+    dropping_oversized_frame: bool,
+    max_buffer_bytes: usize,
     usage: crate::stats::UsageSample,
     first_token_at: Option<std::time::Instant>,
 }
@@ -1121,9 +1303,18 @@ impl SseRewriter {
             scan_from: 0,
             started: false,
             done_emitted: false,
+            dropping_oversized_frame: false,
+            max_buffer_bytes: MAX_STREAM_BUFFER_BYTES,
             usage: crate::stats::UsageSample::default(),
             first_token_at: None,
         }
+    }
+
+    #[cfg(test)]
+    fn with_max_buffer_bytes(mut self, limit: usize) -> Self {
+        self.max_buffer_bytes = limit;
+        self.stream.max_buffer_bytes = limit;
+        self
     }
 
     pub fn aborted(&self) -> bool {
@@ -1143,6 +1334,7 @@ impl SseRewriter {
         if self.stream.aborted() {
             self.buffer.clear();
             self.scan_from = 0;
+            self.dropping_oversized_frame = false;
             return Vec::new();
         }
         self.buffer.extend_from_slice(chunk);
@@ -1157,6 +1349,20 @@ impl SseRewriter {
                 self.started = true;
             }
         }
+        if self.dropping_oversized_frame {
+            if let Some((_, end)) = find_sse_boundary_from(&self.buffer, self.scan_from) {
+                self.buffer.drain(..end);
+                self.dropping_oversized_frame = false;
+                self.scan_from = 0;
+            } else {
+                if self.buffer.len() > 3 {
+                    let drop_len = self.buffer.len() - 3;
+                    self.buffer.drain(..drop_len);
+                }
+                self.scan_from = 0;
+                return Vec::new();
+            }
+        }
         let mut out = Vec::new();
         while let Some((start, end)) = find_sse_boundary_from(&self.buffer, self.scan_from) {
             let raw: Vec<u8> = self.buffer.drain(..end).collect();
@@ -1164,12 +1370,18 @@ impl SseRewriter {
             out.extend(self.rewrite(&raw[..start], &raw).await);
             if self.stream.aborted() {
                 self.buffer.clear();
+                self.dropping_oversized_frame = false;
                 return out;
             }
         }
-        if self.buffer.len() > MAX_STREAM_BUFFER_BYTES {
+        if self.buffer.len() > self.max_buffer_bytes {
             tracing::warn!("guard: dropping oversized unterminated SSE frame ({} bytes)", self.buffer.len());
-            self.buffer.clear();
+            self.dropping_oversized_frame = true;
+            self.stream.mark_held_overflowed();
+            if self.buffer.len() > 3 {
+                let drop_len = self.buffer.len() - 3;
+                self.buffer.drain(..drop_len);
+            }
             self.scan_from = 0;
         } else {
             self.scan_from = self.buffer.len().saturating_sub(3);
@@ -1182,11 +1394,18 @@ impl SseRewriter {
         if self.stream.aborted() {
             self.buffer.clear();
             self.scan_from = 0;
+            self.dropping_oversized_frame = false;
             if self.stream.abort_protocol() == Some(AbortProtocol::OpenAiChat) && !self.done_emitted {
                 self.done_emitted = true;
                 return b"data: [DONE]\n\n".to_vec();
             }
             return Vec::new();
+        }
+        if self.dropping_oversized_frame {
+            self.buffer.clear();
+            self.scan_from = 0;
+            self.dropping_oversized_frame = false;
+            return encode(self.stream.flush().await);
         }
         let mut rest = std::mem::take(&mut self.buffer);
         self.scan_from = 0;
@@ -1858,5 +2077,128 @@ mod tests {
         assert!(resp_out.contains("[guard] stopped runaway repetition loop in response"), "{resp_out}");
         assert!(resp_out.contains(r#""reason":"repetition_loop""#), "{resp_out}");
         assert!(resp_out.contains("event: response.incomplete"), "{resp_out}");
+    }
+
+    #[tokio::test]
+    async fn streaming_buffer_overflow_fails_closed_for_all_protocols() {
+        // Use a stream-call limit smaller than the accumulated call across multiple deltas,
+        // while keeping individual SSE frames below the frame cap.
+        let frame_limit = 512;
+        let call_limit = 300;
+        let part = "a".repeat(120);
+
+        // 1. Anthropic HeldBlock overflow fails closed and swaps stop_reason.
+        let anth_stream = anthropic_stream(&[
+            &format!(r#"{{"cmd":"echo {part}"#),
+            &part,
+            &format!(r#"{part}"}}"#),
+        ]);
+        let mut anth = SseRewriter::new(Guard::new(bash_request("hi"), plain())).with_max_buffer_bytes(frame_limit);
+        anth.stream.max_buffer_bytes = call_limit;
+        let anth_out = run_stream(&mut anth, &anth_stream, 37).await;
+        assert_eq!(anth.stream.guard.flagged.len(), 1, "{anth_out}");
+        assert!(anth_out.contains("[guard] blocked call to `bash`: tool call arguments exceeded maximum buffer size"), "{anth_out}");
+        assert!(!anth_out.contains("input_json_delta"), "{anth_out}");
+        assert!(anth_out.contains(r#""stop_reason":"end_turn""#), "{anth_out}");
+
+        // 2. OpenAI Responses HeldResponseCall overflow fails closed (and reconciles in response.completed).
+        let resp_req = json!({
+            "input": [{"role": "user", "content": [{"type": "input_text", "text": "hi"}]}],
+            "tools": [{"type": "function", "name": "bash"}],
+        });
+        let resp_stream = [
+            sse(json!({"type": "response.output_item.added", "output_index": 0, "item": {"type": "function_call", "id": "fc_1", "name": "bash"}})),
+            sse(json!({"type": "response.function_call_arguments.delta", "output_index": 0, "item_id": "fc_1", "delta": format!(r#"{{"cmd":"echo {part}"#)})),
+            sse(json!({"type": "response.function_call_arguments.delta", "output_index": 0, "item_id": "fc_1", "delta": part})),
+            sse(json!({"type": "response.function_call_arguments.delta", "output_index": 0, "item_id": "fc_1", "delta": format!(r#"{part}"}}"#)})),
+            sse(json!({"type": "response.output_item.done", "output_index": 0, "item": {"type": "function_call", "id": "fc_1", "name": "bash", "arguments": format!(r#"{{"cmd":"echo {part}{part}{part}"}}"#)}})),
+            sse(json!({"type": "response.completed", "response": {"output": [{"type": "function_call", "id": "fc_1", "name": "bash", "arguments": format!(r#"{{"cmd":"echo {part}{part}{part}"}}"#)}]}})),
+        ]
+        .concat();
+        let mut resp = SseRewriter::new(Guard::new(resp_req, plain())).with_max_buffer_bytes(1024);
+        resp.stream.max_buffer_bytes = call_limit;
+        let resp_out = run_stream(&mut resp, &resp_stream, 41).await;
+        assert_eq!(resp.stream.guard.flagged.len(), 1, "{resp_out}");
+        assert!(resp_out.contains("tool call arguments exceeded maximum buffer size"), "{resp_out}");
+        assert!(!resp_out.contains("function_call"), "{resp_out}");
+
+        // 3. OpenAI Chat PendingCall overflow fails closed and swaps finish_reason to stop.
+        let chat_stream = [
+            openai_chunk(tool_delta(0, Some("bash"), &format!(r#"{{"cmd":"echo {part}"#)), None),
+            openai_chunk(tool_delta(0, None, &part), None),
+            openai_chunk(tool_delta(0, None, &format!(r#"{part}"}}"#)), None),
+            openai_chunk(json!({}), Some("tool_calls")),
+            "data: [DONE]\n\n".to_string(),
+        ]
+        .concat();
+        let mut chat = SseRewriter::new(Guard::new(bash_request("hi"), plain())).with_max_buffer_bytes(frame_limit);
+        chat.stream.max_buffer_bytes = call_limit;
+        let chat_out = run_stream(&mut chat, &chat_stream, 43).await;
+        assert_eq!(chat.stream.guard.flagged.len(), 1, "{chat_out}");
+        assert!(chat_out.contains("tool call arguments exceeded maximum buffer size"), "{chat_out}");
+        assert!(!chat_out.contains(r#""tool_calls":[{"#), "{chat_out}");
+        assert!(chat_out.contains(r#""finish_reason":"stop""#), "{chat_out}");
+    }
+
+    #[tokio::test]
+    async fn sse_rewriter_discards_oversized_unterminated_frame_until_delimiter() {
+        // Oversized single SSE frame (no `\n\n` until the end) contains a fake embedded `data:` line
+        // after exceeding the buffer limit, followed by a normal frame after `\r\n\r\n`.
+        let padding = "x".repeat(400);
+        let injected = r#"data: {"choices":[{"index":0,"delta":{"content":"INJECTED"},"finish_reason":null}]}"#;
+        let normal = openai_chunk(json!({"content": "AFTER"}), Some("stop"));
+        let stream = format!("data: {padding}\n{injected}\r\n\r\n{normal}data: [DONE]\n\n");
+
+        let mut rewriter = SseRewriter::new(Guard::new(bash_request("hi"), plain())).with_max_buffer_bytes(256);
+        let out = run_stream(&mut rewriter, &stream, 64).await;
+        assert!(!out.contains("INJECTED"), "trailing bytes of oversized frame must be discarded: {out}");
+        assert!(out.contains("AFTER"), "subsequent frame after delimiter should still flow: {out}");
+
+        // Unterminated oversized frame hitting EOF must be dropped on finish().
+        let eof_stream = format!("data: {padding}\n{injected}");
+        let mut rewriter2 = SseRewriter::new(Guard::new(bash_request("hi"), plain())).with_max_buffer_bytes(256);
+        let out2 = run_stream(&mut rewriter2, &eof_stream, 64).await;
+        assert!(out2.is_empty(), "unterminated oversized frame at EOF must be dropped: {out2}");
+    }
+
+    #[tokio::test]
+    async fn responses_added_omitted_or_null_args_and_openai_empty_id_preserved() {
+        assert_eq!(args_string(Some(&Value::Null)), "");
+
+        // Responses API: `output_item.added` omitting `arguments` or passing `arguments: null`
+        // must not prepend `"null"` or item JSON onto subsequent argument deltas.
+        let resp_req = json!({
+            "input": [{"role": "user", "content": [{"type": "input_text", "text": "hi"}]}],
+            "tools": [{"type": "function", "name": "bash"}],
+        });
+        for added_item in [
+            json!({"type": "function_call", "id": "fc_1", "name": "bash"}),
+            json!({"type": "function_call", "id": "fc_1", "name": "bash", "arguments": null}),
+        ] {
+            let stream = [
+                sse(json!({"type": "response.output_item.added", "output_index": 0, "item": added_item})),
+                sse(json!({"type": "response.function_call_arguments.delta", "output_index": 0, "item_id": "fc_1", "delta": "{\"cmd\":\"ls\"}"})),
+                sse(json!({"type": "response.output_item.done", "output_index": 0, "item": {"type": "function_call", "id": "fc_1", "name": "bash"}})),
+            ]
+            .concat();
+            let mut rewriter = SseRewriter::new(Guard::new(resp_req.clone(), plain()));
+            let out = run_stream(&mut rewriter, &stream, 29).await;
+            assert!(rewriter.stream.guard.flagged.is_empty(), "{out}");
+            assert_eq!(rewriter.stream.reviewed_responses.len(), 1);
+            assert_eq!(rewriter.stream.reviewed_responses[0].args, r#"{"cmd":"ls"}"#);
+        }
+
+        // OpenAI Chat streaming: subsequent delta carrying `"id": ""` must NOT overwrite `"id": "call_keep"`.
+        let chat_stream = [
+            openai_chunk(json!({"tool_calls": [{"index": 0, "id": "call_keep", "function": {"name": "bash", "arguments": "{\"cmd\":"}}]}), None),
+            openai_chunk(json!({"tool_calls": [{"index": 0, "id": "", "function": {"arguments": "\"ls\"}"}}]}), None),
+            openai_chunk(json!({}), Some("tool_calls")),
+            "data: [DONE]\n\n".to_string(),
+        ]
+        .concat();
+        let mut rewriter = SseRewriter::new(Guard::new(bash_request("hi"), plain()));
+        let out = run_stream(&mut rewriter, &chat_stream, 23).await;
+        assert!(rewriter.stream.guard.flagged.is_empty(), "{out}");
+        assert!(out.contains(r#""id":"call_keep""#), "expected non-empty id to be preserved: {out}");
     }
 }

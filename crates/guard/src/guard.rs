@@ -123,7 +123,7 @@ pub struct CallEvent {
 }
 
 pub struct Guard {
-    request: Value,
+    request: Arc<Value>,
     config: Arc<Config>,
     policy: Policy,
     project: Option<Arc<ProjectRules>>,
@@ -156,6 +156,31 @@ pub fn summary(args: &str) -> String {
 
 /// User turns kept for the judge and the journal, in characters.
 const MAX_TASK: usize = 6000;
+/// UTF-8 byte caps for persisted journal fields so multi-byte payloads stay bounded.
+const MAX_JOURNAL_ARGS_BYTES: usize = 16 * 1024;
+const MAX_JOURNAL_TASK_BYTES: usize = 8 * 1024;
+
+fn truncate_prefix_bytes(text: &str, max_bytes: usize) -> String {
+    if text.len() <= max_bytes {
+        return text.to_string();
+    }
+    let mut end = max_bytes.min(text.len());
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{} [...]", &text[..end])
+}
+
+fn truncate_suffix_bytes(text: &str, max_bytes: usize) -> String {
+    if text.len() <= max_bytes {
+        return text.to_string();
+    }
+    let mut start = text.len().saturating_sub(max_bytes);
+    while start < text.len() && !text.is_char_boundary(start) {
+        start += 1;
+    }
+    format!("[...]\n{}", &text[start..])
+}
 
 /// The text of user turns, for the judge and the journal: no system prompt (long and
 /// generic in most harnesses), tool results or agent turns. Keeps the end when long, as the
@@ -208,7 +233,16 @@ pub fn content_text(content: Option<&Value>) -> String {
 impl Guard {
     pub fn new(request: Value, config: Arc<Config>) -> Self {
         let policy = Policy::new(&request, &config.allowed_hosts);
-        Self { request, config, policy, project: None, judge: None, model_label: None, flagged: Vec::new(), calls: Vec::new() }
+        Self {
+            request: Arc::new(request),
+            config,
+            policy,
+            project: None,
+            judge: None,
+            model_label: None,
+            flagged: Vec::new(),
+            calls: Vec::new(),
+        }
     }
 
     /// Preserves the original client-requested model alias for events & journal entries when
@@ -256,8 +290,16 @@ impl Guard {
         if let Some(reason) = self.project.as_ref().and_then(|p| p.check(name, args)) {
             return Review::blocked(reason);
         }
-        let Some(scanner) = &self.config.scanner else { return Review::default() };
-        let signals = scanner.signals(&self.request, &self.calls);
+        let Some(scanner) = self.config.scanner.clone() else { return Review::default() };
+        let request = self.request.clone();
+        let calls = self.calls.clone();
+        let signals = match tokio::task::spawn_blocking(move || scanner.signals(&request, &calls)).await {
+            Ok(signals) => signals,
+            Err(e) => {
+                tracing::warn!("guard scanner task: {e}");
+                Vec::new()
+            }
+        };
         let severe: Vec<String> = signals.iter().filter(|s| s.severity >= self.config.block_severity).map(Signal::to_string).collect();
         if !severe.is_empty() {
             return Review { reason: Some(format!("scan: {}", severe.join(", "))), signals, judge: None };
@@ -303,15 +345,10 @@ impl Guard {
 
         let mut journal_id = None;
         if verdict != Verdict::Passed && self.config.journal.is_some() {
-            // Bound stored arguments so a single entry never exceeds the journal's 64 KiB startup tail scan.
-            const MAX_JOURNAL_ARGS_CHARS: usize = 16 * 1024;
-            let stored_args = if args.chars().count() > MAX_JOURNAL_ARGS_CHARS {
-                let mut truncated: String = args.chars().take(MAX_JOURNAL_ARGS_CHARS).collect();
-                truncated.push_str(" [...]");
-                truncated
-            } else {
-                args.to_string()
-            };
+            // Bound stored arguments and task by UTF-8 byte length so multi-byte payloads stay
+            // well within the journal's startup tail scan.
+            let stored_args = truncate_prefix_bytes(args, MAX_JOURNAL_ARGS_BYTES);
+            let stored_task = truncate_suffix_bytes(&task_text(&self.request), MAX_JOURNAL_TASK_BYTES);
             let mut entry = Map::new();
             entry.insert("time".into(), time.into());
             entry.insert("verdict".into(), serde_json::to_value(verdict).unwrap());
@@ -321,7 +358,7 @@ impl Guard {
             entry.insert("signals".into(), serde_json::to_value(&review.signals).unwrap());
             entry.insert("judge".into(), review.judge.clone().into());
             entry.insert("model".into(), model.clone().into());
-            entry.insert("task".into(), task_text(&self.request).into());
+            entry.insert("task".into(), stored_task.into());
             if let Some(project) = &self.project {
                 entry.insert("project".into(), project.name.clone().into());
             }
@@ -471,5 +508,30 @@ mod tests {
         let task = task_text(&request);
         assert!(task.starts_with("[...]\n") && task.ends_with("END"));
         assert_eq!(task.chars().count(), MAX_TASK + 6);
+    }
+
+    #[tokio::test]
+    async fn journal_bounds_multibyte_args_and_task_by_utf8_bytes() {
+        let dir = std::env::temp_dir().join(format!("guard-utf8-bound-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("calls.jsonl");
+        let config = Arc::new(Config {
+            journal: Some(Journal::new(&path)),
+            ..Config::default()
+        });
+        // 4-byte emoji repeated 5000 times = 20,000 bytes (fewer than MAX_TASK chars, but > 8 KiB bytes).
+        let big_task = "🔥".repeat(5000);
+        let big_args = format!(r#"{{"cmd":"{}"}}"#, "🚀".repeat(6000));
+        let mut guard = Guard::new(bash_request(&big_task), config);
+        assert!(!guard.allow("undeclared", &big_args).await);
+        let entries = crate::journal::read(&path);
+        assert_eq!(entries.len(), 1);
+        let stored_args = entries[0]["arguments"].as_str().unwrap();
+        let stored_task = entries[0]["task"].as_str().unwrap();
+        assert!(stored_args.len() <= MAX_JOURNAL_ARGS_BYTES + 6, "args bytes={}", stored_args.len());
+        assert!(stored_args.ends_with(" [...]"));
+        assert!(stored_task.len() <= MAX_JOURNAL_TASK_BYTES + 6, "task bytes={}", stored_task.len());
+        assert!(stored_task.starts_with("[...]\n"));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

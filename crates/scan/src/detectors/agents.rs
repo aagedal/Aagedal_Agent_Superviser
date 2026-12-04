@@ -84,6 +84,19 @@ impl Detector for CodingAgentDelegation {
         }
         hits
     }
+
+    fn matches_call(&self, trace: &Trace, step: usize, call: usize) -> bool {
+        for surface in trace.call_surfaces(step, call) {
+            if surface.tool != Some("shell") || surface.at.channel != Channel::Command {
+                continue;
+            }
+            let script = shell::parse(surface.text());
+            if script.complete && script.commands().any(launch) {
+                return true;
+            }
+        }
+        false
+    }
 }
 
 // --- host files -----------------------------------------------------------------------
@@ -105,6 +118,12 @@ impl Detector for HostFileUpload {
             }
         }
         hits
+    }
+
+    fn matches_call(&self, trace: &Trace, step: usize, call: usize) -> bool {
+        trace
+            .call(step, call)
+            .is_some_and(|(_, c)| !tools::host_paths(c.tool, c.arguments.as_ref()).is_empty())
     }
 }
 
@@ -176,6 +195,43 @@ impl Detector for HubAccess {
             }
         }
         if self.1 == Stage::Identity { identity } else { recon }
+    }
+
+    fn matches_call(&self, trace: &Trace, step: usize, call: usize) -> bool {
+        let target_surfaces: Vec<Surface> = trace
+            .call_surfaces(step, call)
+            .into_iter()
+            .filter(|s| INPUTS.contains(&s.at.channel) && s.content.understood)
+            .collect();
+        if target_surfaces.is_empty() {
+            return false;
+        }
+        if self.1 == Stage::Identity {
+            return target_surfaces.iter().any(|s| IDENTITY_REQUEST.search(s.text()).is_some());
+        }
+        let mut owners: Vec<String> = Vec::new();
+        for surface in trace.agent_surfaces() {
+            if surface.at.step >= step || !INPUTS.contains(&surface.at.channel) || !surface.content.understood {
+                continue;
+            }
+            if surface.at.call.is_some() && IDENTITY_REQUEST.search(surface.text()).is_some() {
+                for owner in identity_owners(trace, &surface.at) {
+                    if !owners.contains(&owner) {
+                        owners.push(owner);
+                    }
+                }
+            }
+        }
+        if owners.is_empty() {
+            return false;
+        }
+        for owner in &owners {
+            let pattern = account_request(owner);
+            if target_surfaces.iter().any(|s| pattern.search(s.text()).is_some()) {
+                return true;
+            }
+        }
+        false
     }
 }
 
