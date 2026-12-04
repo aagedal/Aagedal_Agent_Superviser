@@ -524,29 +524,41 @@ pub async fn update_mlx_runtime(
         return Ok(MlxUpdateStatus::UpToDate);
     }
 
+    // Until PyPI publishes an `mlx-lm` release with `qwen4_exp` (`>= QWEN4_MIN_PYPI_VERSION`),
+    // treat our pinned upstream commit (`QWEN4_DEV_VERSION_FLOOR`) as the target when `git` is
+    // available so existing users on `0.32.2` upgrade cleanly, and once PyPI publishes `0.32.3+`,
+    // `latest_version` supersedes the dev build automatically.
+    let target_version = if mlx::is_newer_version(mlx::QWEN4_MIN_PYPI_VERSION, &latest_version)
+        && crate::paths::find_program("git").is_some()
+    {
+        mlx::QWEN4_DEV_VERSION_FLOOR.to_string()
+    } else {
+        latest_version
+    };
+
     if let Some(local_version) = active.version.as_deref()
-        && !mlx::is_newer_version(&latest_version, local_version)
+        && !mlx::is_newer_version(&target_version, local_version)
     {
         tracing::debug!(
-            "mlx-lm is up to date (local {local_version}, latest {latest_version})"
+            "mlx-lm is up to date (local {local_version}, target {target_version})"
         );
         return Ok(MlxUpdateStatus::UpToDate);
     }
 
     if mlx_in_use {
         tracing::info!(
-            "newer mlx-lm {latest_version} available; deferring upgrade while an MLX model is loaded"
+            "newer mlx-lm {target_version} available; deferring upgrade while an MLX model is loaded"
         );
-        return Ok(MlxUpdateStatus::DeferredInUse(latest_version));
+        return Ok(MlxUpdateStatus::DeferredInUse(target_version));
     }
 
     tracing::info!(
         "upgrading Apple Silicon MLX runtime (mlx-lm {} -> {})",
         active.version.as_deref().unwrap_or("unknown"),
-        latest_version
+        target_version
     );
     let upgraded = mlx::upgrade_managed_runtime(paths).await?;
-    let installed = upgraded.version.unwrap_or(latest_version);
+    let installed = upgraded.version.unwrap_or(target_version);
     tracing::info!("activated auto-updated mlx-lm {installed}");
     Ok(MlxUpdateStatus::Updated(installed))
 }

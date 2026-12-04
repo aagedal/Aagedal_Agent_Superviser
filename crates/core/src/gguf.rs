@@ -8,6 +8,9 @@ use std::io::Read;
 use std::path::Path;
 
 const MAGIC: &[u8; 4] = b"GGUF";
+/// Minimum PLE/Engram lookup-table size that llama.cpp streams lazily from disk under `--lazy-mode auto`.
+pub const LAZY_PLE_MIN_BYTES: u64 = 4 << 30;
+const PLE_TENSOR_NAME: &str = "per_layer_token_embd.weight";
 
 /// What the header says about attention, by key without the `{arch}.` prefix.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -200,6 +203,51 @@ pub fn parse(data: &[u8]) -> Result<GgufInfo, GgufError> {
     Ok(info)
 }
 
+/// Returns `true` if `data` is the header of a GGUF shard whose sole tensor is
+/// `per_layer_token_embd.weight` (e.g. Unsloth's split Engram shard in Qwen4 GGUFs).
+pub fn is_ple_only_shard(data: &[u8]) -> Result<bool, GgufError> {
+    let mut r = Reader { data, pos: 0 };
+    if r.take(4).map_err(|_| GgufError::NotGguf)? != MAGIC {
+        return Err(GgufError::NotGguf);
+    }
+    let version = r.u32()?;
+    if !(2..=3).contains(&version) {
+        return Err(GgufError::Version(version));
+    }
+    let tensors = r.u64()?;
+    if tensors != 1 {
+        return Ok(false);
+    }
+    let kv_count = r.u64()?;
+    for _ in 0..kv_count {
+        let _key = r.string()?;
+        let kind = r.u32()?;
+        read_value(&mut r, kind, false)?;
+    }
+    let name = r.string()?;
+    Ok(name == PLE_TENSOR_NAME)
+}
+
+/// Checks whether a local GGUF file holds only the `per_layer_token_embd.weight` Engram/PLE table.
+pub fn read_ple_only_shard(path: &Path) -> bool {
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut data = Vec::new();
+    let mut want: u64 = 4096;
+    loop {
+        let have = data.len() as u64;
+        if (&mut file).take(want - have).read_to_end(&mut data).is_err() {
+            return false;
+        }
+        match is_ple_only_shard(&data) {
+            Ok(is_ple) => return is_ple,
+            Err(GgufError::NeedMore) if data.len() as u64 == want && want < (1 << 20) => want *= 4,
+            Err(_) => return false,
+        }
+    }
+}
+
 /// Reads the header of a local GGUF file, reading more of it only when needed.
 pub fn read_file(path: &Path) -> anyhow::Result<GgufInfo> {
     let mut file = std::fs::File::open(path)?;
@@ -288,6 +336,12 @@ impl GgufInfo {
             }
         }
         let interval = self.int("full_attention_interval");
+        // Sparse-attention block indexer cache per full-attention layer (e.g. Qwen4 QSA keeps
+        // raw and pooled indexer keys alongside the main KV cache, matching `mlx.rs`).
+        let indexer_per_token = self
+            .int("attention.indexer.key_length")
+            .and_then(|dim| dim.checked_mul(2)?.checked_mul(F16))
+            .unwrap_or(0);
         let mut cache = KvCache::default();
         for index in slots {
             let kv_heads = per_layer_heads[index];
@@ -305,12 +359,21 @@ impl GgufInfo {
                     cache.fixed = cache.fixed.checked_add(delta)?;
                 }
                 None => {
-                    let delta = kv_heads.checked_mul(key_len.checked_add(value_len)?)?.checked_mul(F16)?;
+                    let delta = kv_heads
+                        .checked_mul(key_len.checked_add(value_len)?)?
+                        .checked_mul(F16)?
+                        .checked_add(indexer_per_token)?;
                     cache.per_token = cache.per_token.checked_add(delta)?;
                 }
             }
         }
         Some(cache)
+    }
+
+    /// Whether this architecture carries a lookup-only PLE/Engram table (`per_layer_token_embd.weight`)
+    /// that llama.cpp streams lazily from disk when larger than [`LAZY_PLE_MIN_BYTES`].
+    pub fn has_lazy_ple_arch(&self) -> bool {
+        matches!(self.arch.as_str(), "qwen4exp" | "gemma4" | "deepseek41")
     }
 
     /// The per-token part of [`GgufInfo::kv_cache`].
@@ -572,5 +635,51 @@ pub(crate) mod tests {
         assert_eq!(dspark.draft_kind("Inkling-2-Mini-dspark-Q8_0.gguf"), Some(DraftKind::Dspark));
         assert_eq!(dspark.draft_kind("model-dflash-Q8_0.gguf"), Some(DraftKind::Dflash));
         assert_eq!(dspark.draft_kind("model-eagle3-Q8_0.gguf"), Some(DraftKind::Eagle3));
+    }
+
+    #[test]
+    fn qwen4_indexer_kv_and_ple_only_shard_detection() {
+        // Qwen4-35B-A3B: 40 layers + 1 embedded MTP (block_count=41), full_attention_interval=4 (10 QSA layers),
+        // head_count_kv=2, key/value=256, indexer.key_length=128 → 10 * (2*512*2 + 128*2*2) = 25,600 B/tok.
+        let data = header(
+            "qwen4exp",
+            &[
+                ("block_count", 41),
+                ("nextn_predict_layers", 1),
+                ("embedding_length", 2048),
+                ("attention.head_count", 16),
+                ("attention.head_count_kv", 2),
+                ("attention.key_length", 256),
+                ("attention.value_length", 256),
+                ("attention.indexer.key_length", 128),
+                ("full_attention_interval", 4),
+            ],
+            &[],
+        );
+        let info = parse(&data).unwrap();
+        assert!(info.has_lazy_ple_arch());
+        assert!(info.has_embedded_mtp());
+        assert_eq!(info.kv_bytes_per_token(), Some(25_600));
+
+        // Synthetic PLE-only shard (GGUF v3, n_tensors=1, n_kv=0, tensor name `per_layer_token_embd.weight`).
+        let mut ple_shard = b"GGUF".to_vec();
+        ple_shard.extend(3u32.to_le_bytes());
+        ple_shard.extend(1u64.to_le_bytes()); // n_tensors
+        ple_shard.extend(0u64.to_le_bytes()); // n_kv
+        let name = PLE_TENSOR_NAME;
+        ple_shard.extend((name.len() as u64).to_le_bytes());
+        ple_shard.extend(name.as_bytes());
+        assert_eq!(is_ple_only_shard(&ple_shard), Ok(true));
+
+        // Non-PLE single-tensor shard is rejected.
+        let mut other = b"GGUF".to_vec();
+        other.extend(3u32.to_le_bytes());
+        other.extend(1u64.to_le_bytes());
+        other.extend(0u64.to_le_bytes());
+        let other_name = "blk.0.attn_q.weight";
+        other.extend((other_name.len() as u64).to_le_bytes());
+        other.extend(other_name.as_bytes());
+        assert_eq!(is_ple_only_shard(&other), Ok(false));
+        assert_eq!(is_ple_only_shard(&data), Ok(false));
     }
 }

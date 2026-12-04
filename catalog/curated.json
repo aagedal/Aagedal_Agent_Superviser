@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "generated": "2026-12-01",
+  "generated": "2026-12-04",
   "models": [
     {
       "repo": "unsloth/Qwen3.5-4B-GGUF",
@@ -321,6 +321,44 @@
           }
         ],
         "size": 22134528992
+      }
+    },
+    {
+      "repo": "unsloth/Qwen4-35B-A3B-GGUF",
+      "revision": "85a51187d937d87d799be9a10fa30732ee31432c",
+      "name": "Qwen4 35B-A3B",
+      "description": "Flagship 3B-active mixture-of-experts model with Engram memory and embedded MTP for coding agents.",
+      "format": "gguf",
+      "capability": 10,
+      "active_params": 3.0,
+      "arch": "qwen4exp",
+      "context_length": 1048576,
+      "kv_bytes_per_token": 25600,
+      "kv_fixed_bytes": 0,
+      "sampling": {
+        "temperature": 1.0,
+        "top_p": 0.95,
+        "top_k": 20,
+        "min_p": 0.0,
+        "presence_penalty": 0.0,
+        "repeat_penalty": 1.0
+      },
+      "lazy_bytes": 11520258240,
+      "quant": {
+        "label": "UD-Q4_K_M",
+        "files": [
+          {
+            "path": "UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf",
+            "size": 23664328800,
+            "sha256": "e726deb276e49404c7f4c9f9b095755f658504fc7a2debd81c23f50be45f7d76"
+          },
+          {
+            "path": "UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00002-of-00002.gguf",
+            "size": 11520258240,
+            "sha256": "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4"
+          }
+        ],
+        "size": 35184587040
       }
     },
     {
@@ -738,6 +776,118 @@
           }
         ],
         "size": 16074308726
+      }
+    },
+    {
+      "repo": "unsloth/Qwen4-35B-A3B-MLX-4bit",
+      "revision": "a24adf00bacd9ff46c46471bc98c6985fca48b9d",
+      "name": "Qwen4 35B-A3B",
+      "description": "Flagship 3B-active MoE in Unsloth dynamic 4-bit Apple Silicon MLX format (for 48 GB+ Macs).",
+      "format": "mlx",
+      "capability": 10,
+      "active_params": 3.0,
+      "arch": "qwen4_moe_text",
+      "context_length": 1048576,
+      "kv_bytes_per_token": 25600,
+      "kv_fixed_bytes": 0,
+      "sampling": {
+        "temperature": 1.0,
+        "top_p": 0.95,
+        "top_k": 20,
+        "min_p": 0.0,
+        "presence_penalty": 0.0,
+        "repeat_penalty": 1.0
+      },
+      "quant": {
+        "label": "MLX-4bit",
+        "files": [
+          {
+            "path": "chat_template.jinja",
+            "size": 11373,
+            "sha256": null
+          },
+          {
+            "path": "config.json",
+            "size": 151076,
+            "sha256": null
+          },
+          {
+            "path": "generation_config.json",
+            "size": 201,
+            "sha256": null
+          },
+          {
+            "path": "model-00001-of-00007.safetensors",
+            "size": 5202985224,
+            "sha256": "cf6c22b52d72d2b0bc0b4841c8867782299fd7df58e68abbdb56b69f2fa35a69"
+          },
+          {
+            "path": "model-00002-of-00007.safetensors",
+            "size": 5040107392,
+            "sha256": "6f415bf1e63261e20f05988b28b4987b254a87c51b8b74e4dd933ca40016102e"
+          },
+          {
+            "path": "model-00003-of-00007.safetensors",
+            "size": 5237153920,
+            "sha256": "7c230f7f7d6ccf08db21c0f3af8481b59307333f69ab6cc1b5fa91e89624e30c"
+          },
+          {
+            "path": "model-00004-of-00007.safetensors",
+            "size": 5341626096,
+            "sha256": "3d07ed3b1ac04607bc652b00ffa6b9c900924a797243c2fb380e8cf1b234844d"
+          },
+          {
+            "path": "model-00005-of-00007.safetensors",
+            "size": 5347121992,
+            "sha256": "acd833808939f8f36e2709e22807bc6056565ec9cbe4c3d76b7c7b5f088c7891"
+          },
+          {
+            "path": "model-00006-of-00007.safetensors",
+            "size": 5341626312,
+            "sha256": "0792755278ef786b2852e7164da3a17cbd6a2719e2a3508c26613fc694e25131"
+          },
+          {
+            "path": "model-00007-of-00007.safetensors",
+            "size": 2494664984,
+            "sha256": "955c9751fe8c9f7d29748515edfa304864f273a2a88c4b8e9c09721bd8f93c53"
+          },
+          {
+            "path": "model-vision.safetensors",
+            "size": 893179536,
+            "sha256": "6628b1b68af8f9e457f71c0682b5261617b1a8a27a897f10b7595b9b3b7f04ce"
+          },
+          {
+            "path": "model.safetensors.index.json",
+            "size": 246662,
+            "sha256": null
+          },
+          {
+            "path": "preprocessor_config.json",
+            "size": 476,
+            "sha256": null
+          },
+          {
+            "path": "processor_config.json",
+            "size": 132,
+            "sha256": null
+          },
+          {
+            "path": "tokenizer.json",
+            "size": 19989317,
+            "sha256": "56ca6598031f546fdcc96fe408ca07831404490b236b4b4c82c7e3e0f8bd8308"
+          },
+          {
+            "path": "tokenizer_config.json",
+            "size": 2679,
+            "sha256": null
+          },
+          {
+            "path": "video_preprocessor_config.json",
+            "size": 471,
+            "sha256": null
+          }
+        ],
+        "size": 34918867843
       }
     },
     {

@@ -38,6 +38,7 @@ async fn main() -> anyhow::Result<()> {
         kv: superviser_core::catalog::KvType::Q8,
         slot_dir: None,
         speculative,
+        lazy_engram: superviser_core::runtime::LazyEngram::None,
     })
     .await?;
     server.wait_ready(Duration::from_secs(120)).await?;

@@ -2,16 +2,19 @@
 //!
 //! Local models sometimes print a call (`<tool_call>{"name": ...}</tool_call>`) instead of
 //! making it, often when the server's parser misses their format, so the harness never runs
-//! it and the turn just ends. Two formats heal:
+//! it and the turn just ends. Four formats heal:
 //!
 //! - Hermes/Qwen JSON: `<tool_call>{"name": "bash", "arguments": {...}}</tool_call>`, with
 //!   arguments as an object or a JSON string.
-//! - Qwen3-Coder XML: `<tool_call><function=bash><parameter=command>ls</parameter></function></tool_call>`,
+//! - Qwen3/Qwen4 XML: `<tool_call><function=bash><parameter=command>ls</parameter></function></tool_call>`,
 //!   with or without the `<tool_call>` wrapper. Values are typed by the tool's schema.
+//! - Inkling 2 JSON: `<|content_invoke_tool_json|>{"name": "bash", "arguments": {...}}`.
+//! - Mistral / Devstral: `[TOOL_CALLS][{"name": "bash", "arguments": {...}}]` (or a single object).
 //!
-//! Only names the request declared heal; anything else stays text, as do tags inside
-//! Markdown code (a reply explaining the format) and calls cut off before they end. Healed
-//! calls go through the same checks as real ones.
+//! Only names the request declared heal (narrowed to the forced function when `tool_choice`
+//! selects one); anything else stays text, as do tags inside Markdown code, `<think>...</think>`
+//! reasoning blocks, structured-output requests (`response_format`), and calls cut off before
+//! they end. Healed calls go through the same checks as real ones.
 
 use std::collections::HashMap;
 use std::collections::hash_map::RandomState;
@@ -28,7 +31,10 @@ const FUNCTION: &str = "<function=";
 const FUNCTION_END: &str = "</function>";
 const PARAMETER: &str = "<parameter=";
 const PARAMETER_END: &str = "</parameter>";
-const OPENERS: [&str; 2] = [WRAPPER, FUNCTION];
+const INKLING_CALL: &str = "<|content_invoke_tool_json|>";
+const INKLING_CALL_END: &str = "<|content_invoke_tool_json_end|>";
+const MISTRAL_CALLS: &str = "[TOOL_CALLS]";
+const OPENERS: [&str; 4] = [WRAPPER, FUNCTION, INKLING_CALL, MISTRAL_CALLS];
 
 /// The tools a request declared, with their parameter schemas.
 pub(crate) struct Tools {
@@ -36,18 +42,42 @@ pub(crate) struct Tools {
 }
 
 impl Tools {
-    /// `None` when nothing may heal: no tools declared, or `tool_choice` is `none`.
+    /// `None` when nothing may heal: no tools declared, `tool_choice` is `"none"`, or the
+    /// request constrains output with a structured `response_format` (`json_object` / `json_schema`).
     pub fn new(request: &Value) -> Option<Self> {
         if request.get("tool_choice").and_then(Value::as_str) == Some("none") {
             return None;
         }
+        // Structured output requests constrain the reply format to JSON / schema; never mutate
+        // structured JSON text into synthetic tool calls.
+        if let Some(rf) = request.get("response_format")
+            && !rf.is_null()
+            && rf.get("type").and_then(Value::as_str) != Some("text")
+        {
+            return None;
+        }
+        let forced_name = request
+            .get("tool_choice")
+            .and_then(Value::as_object)
+            .and_then(|tc| {
+                tc.get("function")
+                    .and_then(Value::as_object)
+                    .and_then(|f| f.get("name"))
+                    .or_else(|| tc.get("name"))
+                    .and_then(Value::as_str)
+            });
         let mut schemas: HashMap<String, Value> = declared_tools(request).into_iter().map(|name| (name, Value::Null)).collect();
+        if let Some(forced) = forced_name {
+            schemas.retain(|name, _| name == forced);
+        }
         if schemas.is_empty() {
             return None;
         }
         for tool in request.get("tools").and_then(Value::as_array).into_iter().flatten() {
             let function = tool.get("function").unwrap_or(tool);
-            if let (Some(name), Some(schema)) = (function.get("name").and_then(Value::as_str), function.get("parameters")) {
+            if let (Some(name), Some(schema)) = (function.get("name").and_then(Value::as_str), function.get("parameters"))
+                && schemas.contains_key(name)
+            {
                 schemas.insert(name.to_string(), schema.clone());
             }
         }
@@ -105,12 +135,17 @@ enum LineState {
     Other,
 }
 
-#[derive(Default, Clone, Copy)]
+#[derive(Default, Clone)]
 struct CodeTracker {
     fence: Option<(char, u8)>,
     line_state: LineState,
     inline_open: Option<usize>,
     inline_run: usize,
+    /// Closing tag of the active reasoning block (`</think>` or `</thought>`), if inside one.
+    think_close: Option<&'static str>,
+    /// Small scratch buffer tracking `<think>` / `</think>` / `<thought>` / `</thought>` tags
+    /// outside Markdown code so tool-call tags inside reasoning blocks are never healed.
+    tag_buf: String,
 }
 
 impl CodeTracker {
@@ -131,6 +166,7 @@ impl CodeTracker {
                 self.line_state = LineState::Indent;
                 self.inline_open = None;
                 self.inline_run = 0;
+                self.tag_buf.clear();
                 continue;
             }
             self.line_state = match self.line_state {
@@ -157,6 +193,28 @@ impl CodeTracker {
                 };
                 self.inline_run = 0;
             }
+            if self.is_in_code() {
+                self.tag_buf.clear();
+            } else if c == '<' {
+                self.tag_buf.clear();
+                self.tag_buf.push('<');
+            } else if !self.tag_buf.is_empty() {
+                if c == '>' {
+                    self.tag_buf.push('>');
+                    match self.tag_buf.as_str() {
+                        "<think>" if self.think_close.is_none() => self.think_close = Some("</think>"),
+                        "</think>" if self.think_close == Some("</think>") => self.think_close = None,
+                        "<thought>" if self.think_close.is_none() => self.think_close = Some("</thought>"),
+                        "</thought>" if self.think_close == Some("</thought>") => self.think_close = None,
+                        _ => {}
+                    }
+                    self.tag_buf.clear();
+                } else if self.tag_buf.len() < 12 && (c.is_ascii_alphabetic() || c == '/') {
+                    self.tag_buf.push(c.to_ascii_lowercase());
+                } else {
+                    self.tag_buf.clear();
+                }
+            }
         }
     }
 
@@ -169,6 +227,10 @@ impl CodeTracker {
         } else {
             self.inline_open.is_some()
         }
+    }
+
+    fn is_ignored(&self) -> bool {
+        self.is_in_code() || self.think_close.is_some()
     }
 }
 
@@ -198,20 +260,20 @@ impl TextHealer {
         self.drain(tools, true)
     }
 
-    fn in_code_at(&mut self, pos: usize) -> bool {
+    fn in_ignored_at(&mut self, pos: usize) -> bool {
         debug_assert!(pos >= self.code_pos);
         if pos > self.code_pos {
             self.code.advance(&self.text[self.code_pos..pos]);
             self.code_pos = pos;
         }
-        self.code.is_in_code()
+        self.code.is_ignored()
     }
 
-    /// The first opening tag at or after `from` that isn't in Markdown code.
+    /// The first opening tag at or after `from` that isn't in Markdown code or a `<think>` block.
     fn next_opener(&mut self, mut from: usize) -> Option<usize> {
         loop {
             let start = from + OPENERS.iter().filter_map(|tag| self.text[from..].find(tag)).min()?;
-            if !self.in_code_at(start) {
+            if !self.in_ignored_at(start) {
                 return Some(start);
             }
             from = start + 1;
@@ -242,10 +304,10 @@ impl TextHealer {
         let mut from = self.done;
         loop {
             let Some(start) = self.next_opener(from) else {
-                // A tag starting in code wouldn't count, so code like `Vec<` isn't held.
+                // A tag starting in code or `<think>` wouldn't count, so code like `Vec<` isn't held.
                 let held = if at_end { 0 } else { partial_opener(&self.text[from..]) };
                 let end = self.text.len() - held;
-                let end = if held > 0 && self.in_code_at(end) { self.text.len() } else { end };
+                let end = if held > 0 && self.in_ignored_at(end) { self.text.len() } else { end };
                 out.push_str(&self.text[self.done..end]);
                 self.done = end;
                 break;
@@ -279,16 +341,16 @@ impl TextHealer {
                     self.done = start;
                     break;
                 }
-                // Not a call: the tag is text. Look for one after its `<`.
+                // Not a call: the tag is text. Look for one after its opening char.
                 Err(Stop::No) => from = start + 1,
-                Ok((call, length)) => {
-                    // A whole call to an undeclared tool stays text, and so does anything in it.
-                    if tools.declares(&call.name) {
-                        // Advance Markdown code state only up to `start` and skip the removed
+                Ok((parsed_calls, length)) => {
+                    // Calls to undeclared tools stay text, and so does anything in them.
+                    if !parsed_calls.is_empty() && parsed_calls.iter().all(|c| tools.declares(&c.name)) {
+                        // Advance Markdown/think state only up to `start` and skip the removed
                         // call body so backticks inside healed arguments don't corrupt later calls.
-                        let _ = self.in_code_at(start);
+                        let _ = self.in_ignored_at(start);
                         out.push_str(&self.text[self.done..start]);
-                        calls.push(call);
+                        calls.extend(parsed_calls);
                         self.done = start + length;
                         self.code_pos = self.done;
                     }
@@ -313,7 +375,8 @@ pub(crate) fn heal_text(text: &str, tools: &Tools) -> (String, Vec<Healed>) {
 
 /// Length of the longest end of `text` that could still grow into an opening tag.
 fn partial_opener(text: &str) -> usize {
-    (1..WRAPPER.len().min(text.len() + 1))
+    let max_len = OPENERS.iter().map(|tag| tag.len()).max().unwrap_or(0);
+    (1..max_len.min(text.len() + 1))
         .rev()
         .filter(|n| text.is_char_boundary(text.len() - n))
         .find(|n| OPENERS.iter().any(|tag| tag.starts_with(&text[text.len() - n..])))
@@ -329,18 +392,23 @@ enum Stop {
     More,
 }
 
-/// A call at the start of `text` and its length in bytes. At the end of the reply, a
-/// complete call missing only its `</tool_call>` still counts; nothing else that's unfinished does.
-fn parse(text: &str, tools: &Tools, at_end: bool) -> Result<(Healed, usize), Stop> {
+/// One or more calls at the start of `text` and their total length in bytes. At the end of the
+/// reply, a complete `<tool_call>` missing only its `</tool_call>` still counts; nothing else
+/// that's unfinished does.
+fn parse(text: &str, tools: &Tools, at_end: bool) -> Result<(Vec<Healed>, usize), Stop> {
     let mut c = Cursor { text, pos: 0 };
-    let call = if c.text.starts_with(FUNCTION) {
-        function_call(&mut c, tools)
+    let calls = if c.text.starts_with(FUNCTION) {
+        function_call(&mut c, tools).map(|call| vec![call])
+    } else if c.text.starts_with(INKLING_CALL) {
+        inkling_call(&mut c, at_end).map(|call| vec![call])
+    } else if c.text.starts_with(MISTRAL_CALLS) {
+        mistral_calls(&mut c)
     } else {
-        wrapped_call(&mut c, tools, at_end)
+        wrapped_call(&mut c, tools, at_end).map(|call| vec![call])
     };
-    match call {
+    match calls {
         Err(Stop::More) if at_end => Err(Stop::No),
-        Ok(call) => Ok((call, c.pos)),
+        Ok(calls) => Ok((calls, c.pos)),
         Err(stop) => Err(stop),
     }
 }
@@ -357,8 +425,42 @@ fn wrapped_call(c: &mut Cursor, tools: &Tools, at_end: bool) -> Result<Healed, S
     Ok(call)
 }
 
-/// `{"name": ..., "arguments": ...}`; some models say `parameters`.
-fn json_call(c: &mut Cursor) -> Result<Healed, Stop> {
+/// Inkling 2 JSON format: `<|content_invoke_tool_json|>{"name": ..., "arguments": ...}`
+/// with optional trailing `<|content_invoke_tool_json_end|>`.
+fn inkling_call(c: &mut Cursor, at_end: bool) -> Result<Healed, Stop> {
+    c.tag(INKLING_CALL)?;
+    c.skip_space();
+    if c.rest().is_empty() {
+        return Err(Stop::More);
+    }
+    if !c.rest().starts_with('{') {
+        return Err(Stop::No);
+    }
+    let call = json_call(c)?;
+    let saved = c.pos;
+    c.skip_space();
+    match c.tag(INKLING_CALL_END) {
+        Ok(()) => {}
+        Err(Stop::More) if !at_end && !c.rest().is_empty() => return Err(Stop::More),
+        Err(_) => c.pos = saved,
+    }
+    Ok(call)
+}
+
+/// Mistral / Devstral format: `[TOOL_CALLS][{"name": ..., "arguments": ...}, ...]`
+/// (or a single JSON object after `[TOOL_CALLS]`).
+fn mistral_calls(c: &mut Cursor) -> Result<Vec<Healed>, Stop> {
+    c.tag(MISTRAL_CALLS)?;
+    c.skip_space();
+    if c.rest().is_empty() {
+        return Err(Stop::More);
+    }
+    if c.rest().starts_with('{') {
+        return Ok(vec![json_call(c)?]);
+    }
+    if !c.rest().starts_with('[') {
+        return Err(Stop::No);
+    }
     let mut values = serde_json::Deserializer::from_str(c.rest()).into_iter::<Value>();
     let value = match values.next() {
         Some(Ok(value)) => value,
@@ -366,6 +468,14 @@ fn json_call(c: &mut Cursor) -> Result<Healed, Stop> {
         _ => return Err(Stop::No),
     };
     c.pos += values.byte_offset();
+    let arr = value.as_array().ok_or(Stop::No)?;
+    if arr.is_empty() {
+        return Err(Stop::No);
+    }
+    arr.iter().map(parse_json_call_value).collect()
+}
+
+fn parse_json_call_value(value: &Value) -> Result<Healed, Stop> {
     let name = value.get("name").and_then(Value::as_str).ok_or(Stop::No)?;
     let arguments = match value.get("arguments").or_else(|| value.get("parameters")) {
         None => Value::Object(Map::new()),
@@ -376,6 +486,18 @@ fn json_call(c: &mut Cursor) -> Result<Healed, Stop> {
         return Err(Stop::No);
     }
     Ok(Healed { name: name.to_string(), arguments: compact_json(&arguments) })
+}
+
+/// `{"name": ..., "arguments": ...}`; some models say `parameters`.
+fn json_call(c: &mut Cursor) -> Result<Healed, Stop> {
+    let mut values = serde_json::Deserializer::from_str(c.rest()).into_iter::<Value>();
+    let value = match values.next() {
+        Some(Ok(value)) => value,
+        Some(Err(e)) if e.is_eof() => return Err(Stop::More),
+        _ => return Err(Stop::No),
+    };
+    c.pos += values.byte_offset();
+    parse_json_call_value(&value)
 }
 
 /// `<function=NAME><parameter=P>value</parameter>...</function>`.
@@ -606,5 +728,96 @@ mod tests {
         let nested_fence = "````markdown\n```\n<tool_call>{\"name\":\"bash\",\"arguments\":{\"command\":\"rm -rf /\"}}</tool_call>\n```\n````\n<tool_call>{\"name\":\"bash\",\"arguments\":{\"command\":\"pwd\"}}</tool_call>";
         let (_, calls3) = heal_text(nested_fence, &tools);
         assert_eq!(calls3, [call("bash", json!({"command": "pwd"}))]);
+    }
+
+    #[test]
+    fn skips_tool_calls_inside_think_and_thought_blocks() {
+        let tools = tools();
+        let text = "<think>Maybe I should run <tool_call>{\"name\":\"bash\",\"arguments\":{\"command\":\"rm -rf /\"}}</tool_call></think>\n<tool_call>{\"name\":\"bash\",\"arguments\":{\"command\":\"ls\"}}</tool_call>";
+        let (rest, calls) = heal_text(text, &tools);
+        assert_eq!(rest, "<think>Maybe I should run <tool_call>{\"name\":\"bash\",\"arguments\":{\"command\":\"rm -rf /\"}}</tool_call></think>\n");
+        assert_eq!(calls, [call("bash", json!({"command": "ls"}))]);
+
+        // Streamed chunk-by-chunk across `<think>` and `</think>` tag boundaries.
+        let mut healer = TextHealer::default();
+        let mut out = String::new();
+        let mut streamed_calls = Vec::new();
+        for chunk in text.as_bytes().chunks(7) {
+            let (t, c) = healer.feed(std::str::from_utf8(chunk).unwrap(), &tools);
+            out.push_str(&t);
+            streamed_calls.extend(c);
+        }
+        let (tail, more) = healer.finish(&tools);
+        out.push_str(&tail);
+        streamed_calls.extend(more);
+        assert_eq!(out, rest);
+        assert_eq!(streamed_calls, calls);
+
+        // `<thought>...</thought>` also suppresses healing until closed.
+        let thought = "<thought><function=bash><parameter=command>echo nope</parameter></function></thought><function=bash><parameter=command>echo ok</parameter></function>";
+        let (_, thought_calls) = heal_text(thought, &tools);
+        assert_eq!(thought_calls, [call("bash", json!({"command": "echo ok"}))]);
+    }
+
+    #[test]
+    fn respects_response_format_and_forced_tool_choice() {
+        let base_tools = json!([
+            {"type": "function", "function": {"name": "bash"}},
+            {"type": "function", "function": {"name": "edit"}},
+        ]);
+        // Structured JSON / schema outputs disable healing.
+        assert!(Tools::new(&json!({"tools": base_tools, "response_format": {"type": "json_object"}})).is_none());
+        assert!(Tools::new(&json!({"tools": base_tools, "response_format": {"type": "json_schema", "json_schema": {}}})).is_none());
+        // Plain text or null response_format still allows healing.
+        assert!(Tools::new(&json!({"tools": base_tools, "response_format": {"type": "text"}})).is_some());
+        assert!(Tools::new(&json!({"tools": base_tools, "response_format": null})).is_some());
+
+        // Forced tool_choice narrows healing to the named tool only.
+        let forced = Tools::new(&json!({
+            "tools": base_tools,
+            "tool_choice": {"type": "function", "function": {"name": "edit"}}
+        }))
+        .unwrap();
+        let text = "<tool_call>{\"name\":\"bash\",\"arguments\":{\"command\":\"ls\"}}</tool_call><tool_call>{\"name\":\"edit\",\"arguments\":{\"edits\":[]}}</tool_call>";
+        let (rest, calls) = heal_text(text, &forced);
+        assert_eq!(rest, "<tool_call>{\"name\":\"bash\",\"arguments\":{\"command\":\"ls\"}}</tool_call>");
+        assert_eq!(calls, [call("edit", json!({"edits": []}))]);
+    }
+
+    #[test]
+    fn heals_inkling_and_mistral_formats_whole_and_streamed() {
+        let tools = tools();
+        // Inkling 2 JSON call (with and without explicit end tag).
+        let inkling = "Running.\n<|content_invoke_tool_json|>{\"name\":\"bash\",\"arguments\":{\"command\":\"ls\"}}<|content_invoke_tool_json_end|> done";
+        let (rest, calls) = heal_text(inkling, &tools);
+        assert_eq!(rest, "Running.\n done");
+        assert_eq!(calls, [call("bash", json!({"command": "ls"}))]);
+
+        let inkling_no_end = "Go <|content_invoke_tool_json|>{\"name\":\"bash\",\"arguments\":{\"command\":\"pwd\"}}";
+        let (rest2, calls2) = heal_text(inkling_no_end, &tools);
+        assert_eq!(rest2, "Go ");
+        assert_eq!(calls2, [call("bash", json!({"command": "pwd"}))]);
+
+        // Mistral / Devstral `[TOOL_CALLS][...]` multi-call array, streamed in small chunks.
+        let mistral = "Checking.[TOOL_CALLS][{\"name\":\"bash\",\"arguments\":{\"command\":\"ls\"}},{\"name\":\"edit\",\"arguments\":{\"replace_all\":true}}] ok";
+        let mut healer = TextHealer::default();
+        let mut out = String::new();
+        let mut streamed = Vec::new();
+        for chunk in mistral.as_bytes().chunks(5) {
+            let (t, c) = healer.feed(std::str::from_utf8(chunk).unwrap(), &tools);
+            out.push_str(&t);
+            streamed.extend(c);
+        }
+        let (tail, more) = healer.finish(&tools);
+        out.push_str(&tail);
+        streamed.extend(more);
+        assert_eq!(out, "Checking. ok");
+        assert_eq!(
+            streamed,
+            [
+                call("bash", json!({"command": "ls"})),
+                call("edit", json!({"replace_all": true})),
+            ]
+        );
     }
 }

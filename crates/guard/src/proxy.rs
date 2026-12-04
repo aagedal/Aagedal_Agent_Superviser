@@ -85,19 +85,37 @@ pub struct UpstreamTarget {
     pub model_override: Option<String>,
     /// Optional per-server ephemeral upstream bearer key overriding `ProxyOptions::upstream_api_key`.
     pub api_key: Option<String>,
+    /// Normalize `reasoning_effort` (`none` → `off`, `medium` → `high`), keep `enable_thinking`
+    /// conflict-free, and inject Qwen4's non-thinking sampling defaults when thinking is off.
+    pub qwen4_thinking: bool,
 }
 
 impl UpstreamTarget {
     pub fn new(url: impl Into<String>) -> Self {
-        Self { url: url.into().trim_end_matches('/').to_string(), model_override: None, api_key: None }
+        Self {
+            url: url.into().trim_end_matches('/').to_string(),
+            model_override: None,
+            api_key: None,
+            qwen4_thinking: false,
+        }
     }
 
     pub fn with_model_override(url: impl Into<String>, model_override: Option<String>) -> Self {
-        Self { url: url.into().trim_end_matches('/').to_string(), model_override, api_key: None }
+        Self {
+            url: url.into().trim_end_matches('/').to_string(),
+            model_override,
+            api_key: None,
+            qwen4_thinking: false,
+        }
     }
 
     pub fn with_api_key(mut self, api_key: Option<String>) -> Self {
         self.api_key = api_key;
+        self
+    }
+
+    pub fn with_qwen4_thinking(mut self, enabled: bool) -> Self {
+        self.qwen4_thinking = enabled;
         self
     }
 }
@@ -259,7 +277,11 @@ impl GuardServer {
     /// Like [`GuardServer::set_upstreams`], allowing per-upstream request `model` overrides
     /// (for backends such as `mlx_lm.server` that expect `"default_model"`).
     pub fn set_upstream_targets(&self, by_model: HashMap<String, UpstreamTarget>, default: Option<UpstreamTarget>) {
-        let trim = |t: UpstreamTarget| UpstreamTarget::with_model_override(t.url, t.model_override).with_api_key(t.api_key);
+        let trim = |t: UpstreamTarget| {
+            UpstreamTarget::with_model_override(t.url, t.model_override)
+                .with_api_key(t.api_key)
+                .with_qwen4_thinking(t.qwen4_thinking)
+        };
         *self.state.upstreams.write().unwrap() = Upstreams {
             by_model: by_model.into_iter().map(|(m, u)| (m, trim(u))).collect(),
             default: default.map(trim),
@@ -568,6 +590,12 @@ async fn forward_inner(state: &Arc<AppState>, request: Request) -> Response {
                 }
                 mutated = true;
             }
+            if upstream.qwen4_thinking
+                && let Some(obj) = req.as_object_mut()
+                && normalize_qwen4_request(obj)
+            {
+                mutated = true;
+            }
             if mutated {
                 let new_body = Bytes::from(crate::compact_json(&req));
                 (new_body, Some(req))
@@ -771,6 +799,88 @@ async fn forward_inner(state: &Arc<AppState>, request: Request) -> Response {
     *response.status_mut() = status;
     *response.headers_mut() = headers;
     response
+}
+
+/// Maps OpenAI-style `reasoning_effort` values (`"none"`, `"medium"`, etc.) onto the exact
+/// allowlist accepted by Qwen4's chat template (`"xhigh" | "high" | "low" | "off"`), keeps
+/// `chat_template_kwargs.enable_thinking` consistent so the template never raises a conflict
+/// exception, and fills in Qwen4's recommended non-thinking sampling defaults (`temperature: 0.7`,
+/// `top_p: 0.8`, `presence_penalty: 1.5`) when thinking is off and the caller didn't override them.
+fn normalize_qwen4_effort(raw: &str) -> &'static str {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "off" | "none" | "minimal" | "false" | "0" => "off",
+        "low" => "low",
+        "xhigh" | "max" => "xhigh",
+        // Qwen4's template only supports `off`, `low`, `high`, `xhigh`; map `medium` and others to `high`.
+        _ => "high",
+    }
+}
+
+fn normalize_qwen4_request(obj: &mut serde_json::Map<String, Value>) -> bool {
+    let top_effort = obj.get("reasoning_effort").and_then(Value::as_str).map(str::to_string);
+    let kw_effort = obj
+        .get("chat_template_kwargs")
+        .and_then(Value::as_object)
+        .and_then(|m| m.get("reasoning_effort"))
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let kw_enable = obj
+        .get("chat_template_kwargs")
+        .and_then(Value::as_object)
+        .and_then(|m| m.get("enable_thinking"))
+        .and_then(Value::as_bool);
+
+    let effective_effort: Option<&'static str> = match (top_effort.as_deref().or(kw_effort.as_deref()), kw_enable) {
+        (Some(raw), Some(false)) => {
+            let _ = raw;
+            Some("off")
+        }
+        (Some(raw), _) => Some(normalize_qwen4_effort(raw)),
+        (None, Some(false)) => Some("off"),
+        (None, Some(true)) => Some("high"),
+        (None, None) => None,
+    };
+
+    let Some(effort) = effective_effort else {
+        return false;
+    };
+
+    let mut mutated = false;
+    let enable = effort != "off";
+
+    if obj.get("reasoning_effort").and_then(Value::as_str) != Some(effort) {
+        obj.insert("reasoning_effort".into(), Value::String(effort.to_string()));
+        mutated = true;
+    }
+
+    let kwargs = obj.entry("chat_template_kwargs").or_insert_with(|| json!({}));
+    if let Some(map) = kwargs.as_object_mut() {
+        if map.get("reasoning_effort").and_then(Value::as_str) != Some(effort) {
+            map.insert("reasoning_effort".into(), Value::String(effort.to_string()));
+            mutated = true;
+        }
+        if map.get("enable_thinking").and_then(Value::as_bool) != Some(enable) {
+            map.insert("enable_thinking".into(), Value::Bool(enable));
+            mutated = true;
+        }
+    }
+
+    // Qwen4 non-thinking mode recommends lower temperature/top_p and presence_penalty 1.5
+    // (while thinking mode uses the server defaults: temp 1.0, top_p 0.95, presence_penalty 0.0).
+    if !enable {
+        for (key, default_val) in [
+            ("temperature", json!(0.7)),
+            ("top_p", json!(0.8)),
+            ("presence_penalty", json!(1.5)),
+        ] {
+            if !obj.contains_key(key) {
+                obj.insert(key.into(), default_val);
+                mutated = true;
+            }
+        }
+    }
+
+    mutated
 }
 
 #[cfg(test)]
@@ -1368,5 +1478,56 @@ mod tests {
                 .contains("[guard] blocked"),
             "missing block notice: {body}"
         );
+    }
+
+    #[test]
+    fn normalizes_qwen4_reasoning_effort_and_non_thinking_sampling() {
+        // `"none"` → `"off"` with conflict-free `enable_thinking: false` and non-thinking sampling defaults.
+        let mut req = json!({
+            "model": "qwen4-35b-a3b",
+            "reasoning_effort": "none",
+            "messages": [{"role": "user", "content": "hi"}]
+        });
+        assert!(normalize_qwen4_request(req.as_object_mut().unwrap()));
+        assert_eq!(req["reasoning_effort"], "off");
+        assert_eq!(req["chat_template_kwargs"]["reasoning_effort"], "off");
+        assert_eq!(req["chat_template_kwargs"]["enable_thinking"], false);
+        assert_eq!(req["temperature"], 0.7);
+        assert_eq!(req["top_p"], 0.8);
+        assert_eq!(req["presence_penalty"], 1.5);
+
+        // Explicit client sampling values are preserved when thinking is off.
+        let mut custom = json!({
+            "reasoning_effort": "off",
+            "temperature": 0.2,
+            "chat_template_kwargs": { "enable_thinking": true }
+        });
+        assert!(normalize_qwen4_request(custom.as_object_mut().unwrap()));
+        assert_eq!(custom["reasoning_effort"], "off");
+        assert_eq!(custom["chat_template_kwargs"]["enable_thinking"], false);
+        assert_eq!(custom["temperature"], 0.2);
+        assert_eq!(custom["top_p"], 0.8);
+
+        // `"medium"` maps to `"high"` (Qwen4 template rejects `"medium"`).
+        let mut med = json!({ "reasoning_effort": "medium" });
+        assert!(normalize_qwen4_request(med.as_object_mut().unwrap()));
+        assert_eq!(med["reasoning_effort"], "high");
+        assert_eq!(med["chat_template_kwargs"]["reasoning_effort"], "high");
+        assert_eq!(med["chat_template_kwargs"]["enable_thinking"], true);
+        assert!(med.get("temperature").is_none());
+
+        // `enable_thinking: false` with a conflicting effort coerces to `"off"`.
+        let mut conflict = json!({
+            "reasoning_effort": "high",
+            "chat_template_kwargs": { "enable_thinking": false }
+        });
+        assert!(normalize_qwen4_request(conflict.as_object_mut().unwrap()));
+        assert_eq!(conflict["reasoning_effort"], "off");
+        assert_eq!(conflict["chat_template_kwargs"]["reasoning_effort"], "off");
+        assert_eq!(conflict["chat_template_kwargs"]["enable_thinking"], false);
+
+        // Untouched when neither reasoning_effort nor enable_thinking is set.
+        let mut plain = json!({ "messages": [] });
+        assert!(!normalize_qwen4_request(plain.as_object_mut().unwrap()));
     }
 }

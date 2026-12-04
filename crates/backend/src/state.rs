@@ -18,7 +18,7 @@ use superviser_core::mlx::{self, MlxRuntimeStatus, MlxServer, MlxServerConfig};
 use superviser_core::paths::{PROTECTED_NAMES, Paths};
 use superviser_core::project::{Project, ProjectJudge};
 use superviser_core::providers::SubscriptionProvider;
-use superviser_core::runtime::{self, DEFAULT_SPEC_DRAFT_N_MAX, LlamaRuntimeInfo, LlamaServer, ModelServer, ServerConfig, Speculative};
+use superviser_core::runtime::{self, DEFAULT_SPEC_DRAFT_N_MAX, LazyEngram, LlamaRuntimeInfo, LlamaServer, ModelServer, ServerConfig, Speculative};
 use superviser_core::sandbox::{self, Isolation, Network};
 use superviser_core::updates::{self, RuntimeUpdateOutcome, RuntimeUpdateState};
 use superviser_core::{opencode, secrets};
@@ -346,6 +346,12 @@ struct Running {
     model: CatalogModel,
     /// What its conversation is saved with, if it may be (GGUF / llama-server only).
     key: Option<conversations::Key>,
+}
+
+fn is_qwen4_model(model: &CatalogModel) -> bool {
+    model.arch.to_ascii_lowercase().starts_with("qwen4")
+        || model.repo.to_ascii_lowercase().contains("qwen4")
+        || model.name.to_ascii_lowercase().contains("qwen4")
 }
 
 /// Where the judge stands, for Settings.
@@ -927,6 +933,7 @@ impl App {
             decision: true,
             sampling: None,
             speculative: Speculative::None,
+            lazy_engram: LazyEngram::None,
             reasoning_budget: None,
             // The judge's threshold was set with a 16-bit cache.
             kv: KvType::F16,
@@ -2122,13 +2129,31 @@ impl App {
                 runtime::detect_speculative(&entry, spare_gpu, spec_n_max)
             };
             let model_memory = base_gpu.saturating_add(draft_reserve);
+            let (initial_lazy_engram, engram_ram_reserve) = if !is_mlx && model.model.lazy_bytes > 0 {
+                let spare_ram = hw.ram_budget.saturating_sub(ram_used.saturating_add(model_memory));
+                let keep_threshold = model
+                    .model
+                    .lazy_bytes
+                    .saturating_add(model.model.lazy_bytes / 10);
+                if spare_ram >= keep_threshold {
+                    (LazyEngram::KeepInRam, model.model.lazy_bytes)
+                } else {
+                    (LazyEngram::StreamFromDisk, 0)
+                }
+            } else {
+                (LazyEngram::None, 0)
+            };
             let prompt_cache = if is_mlx {
                 0
             } else {
                 model.model.prompt_cache(
                     &fit,
-                    hw.ram_budget
-                        .saturating_sub(ram_used.saturating_add(active_mmproj_bytes).saturating_add(draft_reserve)),
+                    hw.ram_budget.saturating_sub(
+                        ram_used
+                            .saturating_add(active_mmproj_bytes)
+                            .saturating_add(draft_reserve)
+                            .saturating_add(engram_ram_reserve),
+                    ),
                 )
             };
             models.retain(|m| m.id != id);
@@ -2155,13 +2180,33 @@ impl App {
                     state,
                     memory: model_memory,
                     speculative: speculative.label(),
-                    ram: model_memory.saturating_add(prompt_cache),
+                    ram: model_memory
+                        .saturating_add(engram_ram_reserve)
+                        .saturating_add(prompt_cache),
                     load_id,
                 },
             );
-            Some((fit, prompt_cache, speculative, draft_reserve, active_mmproj, active_mmproj_bytes))
+            Some((
+                fit,
+                prompt_cache,
+                speculative,
+                draft_reserve,
+                active_mmproj,
+                active_mmproj_bytes,
+                initial_lazy_engram,
+                engram_ram_reserve,
+            ))
         };
-        let Some((mut fit, mut prompt_cache, initial_speculative, mut draft_reserve, mmproj_path, mut mmproj_reserve)) = claimed else {
+        let Some((
+            mut fit,
+            mut prompt_cache,
+            initial_speculative,
+            mut draft_reserve,
+            mmproj_path,
+            mut mmproj_reserve,
+            initial_lazy_engram,
+            mut engram_ram_reserve,
+        )) = claimed else {
             self.touch(id);
             self.sync_upstreams().await;
             self.emit_status();
@@ -2359,10 +2404,15 @@ impl App {
                             server.stop().await;
                             break Err(anyhow::anyhow!("{} was unloaded while it loaded", model.model.name));
                         }
-                        // Hybrid/mixed-cache MLX models may reject `--kv-bits 8`; fall back to 16-bit if it fits.
-                        Err(e) if config.kv != KvType::F16 && !server.is_running() => {
+                        // Hybrid/mixed-cache MLX models (such as Qwen4's CacheList) may reject `--kv-bits 8`
+                        // even when the HTTP thread stays alive after the generation thread dies; fall back to 16-bit if it fits.
+                        Err(e)
+                            if config.kv != KvType::F16
+                                && !e.to_string().contains("does not support model architecture") =>
+                        {
                             self.loading_pids.lock().unwrap().remove(&load_id);
                             clear_pid_if_owned();
+                            server.stop().await;
                             let mut models = self.models.lock().unwrap();
                             let Some(f16) = self.fit_beside_with(&models, &model.model, id, KvType::F16) else {
                                 break Err(e.context(format!(
@@ -2397,6 +2447,13 @@ impl App {
                 if let Some(mmproj) = &mmproj_path {
                     tracing::info!("{}: using companion vision projector {}", model.alias, mmproj.display());
                 }
+                if let Some(engram_label) = initial_lazy_engram.label() {
+                    tracing::info!(
+                        "{}: split Engram shard ({:.1} GB) using {engram_label}",
+                        model.alias,
+                        model.model.lazy_bytes as f64 / 1e9
+                    );
+                }
                 let mut spec_failed = false;
                 let mut config = ServerConfig {
                     binary,
@@ -2412,6 +2469,7 @@ impl App {
                     sampling: curated.and_then(|m| m.sampling),
                     reasoning_budget: curated.and_then(|m| m.reasoning_budget),
                     speculative: initial_speculative,
+                    lazy_engram: initial_lazy_engram,
                     kv: fit.kv,
                     slot_dir: slot_dir.clone(),
                 };
@@ -2481,6 +2539,41 @@ impl App {
                             server.stop().await;
                             break Err(anyhow::anyhow!("{} was unloaded while it loaded", model.model.name));
                         }
+                        // If a split Engram placement flag (`--lazy-mode` / `--load-mode`) or RAM
+                        // pinning failed on startup, step down `KeepInRam` → `StreamFromDisk` → `None`.
+                        Err(e)
+                            if !server.is_running()
+                                && config.lazy_engram.downgrade().is_some()
+                                && (config.lazy_engram == LazyEngram::KeepInRam
+                                    || std::fs::read_to_string(&log_file).is_ok_and(|log| {
+                                        let lower = log.to_ascii_lowercase();
+                                        lower.contains("lazy-mode")
+                                            || lower.contains("load-mode")
+                                            || lower.contains("per_layer_token_embd")
+                                    })) =>
+                        {
+                            let next_engram = config.lazy_engram.downgrade().unwrap();
+                            self.loading_pids.lock().unwrap().remove(&load_id);
+                            clear_pid_if_owned();
+                            tracing::warn!(
+                                "{}: {e:#}; retrying Engram placement as {}",
+                                model.alias,
+                                next_engram.label().unwrap_or("default")
+                            );
+                            if next_engram != LazyEngram::KeepInRam && engram_ram_reserve > 0 {
+                                engram_ram_reserve = 0;
+                                let mut models = self.models.lock().unwrap();
+                                let base_mem = fit
+                                    .required
+                                    .saturating_add(mmproj_reserve)
+                                    .saturating_add(draft_reserve);
+                                if let Some(m) = models.iter_mut().find(|m| m.id == id && m.load_id == load_id) {
+                                    m.ram = base_mem.saturating_add(prompt_cache);
+                                }
+                            }
+                            config.lazy_engram = next_engram;
+                            config.port = runtime::free_port()?;
+                        }
                         // Step down speculative decoding (`Draft+ngram` → `Draft` → `ngram` → `none`)
                         // if llama.cpp rejects the current strategy while loading.
                         Err(e) if !server.is_running() && config.speculative.downgrade().is_some() => {
@@ -2503,15 +2596,35 @@ impl App {
                                 let base_mem = fit.required.saturating_add(mmproj_reserve);
                                 prompt_cache = model.model.prompt_cache(
                                     &fit,
-                                    hw.ram_budget.saturating_sub(ram_used.saturating_add(mmproj_reserve)),
+                                    hw.ram_budget.saturating_sub(
+                                        ram_used
+                                            .saturating_add(mmproj_reserve)
+                                            .saturating_add(engram_ram_reserve),
+                                    ),
                                 );
                                 config.prompt_cache = prompt_cache;
                                 if let Some(m) = models.iter_mut().find(|m| m.id == id && m.load_id == load_id) {
                                     m.memory = base_mem;
-                                    m.ram = base_mem.saturating_add(prompt_cache);
+                                    m.ram = base_mem
+                                        .saturating_add(engram_ram_reserve)
+                                        .saturating_add(prompt_cache);
                                 }
                             }
                             config.speculative = next_spec;
+                            config.port = runtime::free_port()?;
+                        }
+                        // Fallback if split Engram flags still prevented startup after speculative step-down.
+                        Err(e) if !server.is_running() && config.lazy_engram.downgrade().is_some() => {
+                            let next_engram = config.lazy_engram.downgrade().unwrap();
+                            self.loading_pids.lock().unwrap().remove(&load_id);
+                            clear_pid_if_owned();
+                            tracing::warn!(
+                                "{}: {e:#}; retrying Engram placement as {}",
+                                model.alias,
+                                next_engram.label().unwrap_or("default")
+                            );
+                            engram_ram_reserve = 0;
+                            config.lazy_engram = next_engram;
                             config.port = runtime::free_port()?;
                         }
                         // If a companion vision projector prevented loading, retry without `--mmproj`.
@@ -2565,13 +2678,19 @@ impl App {
                                 .saturating_add(draft_reserve);
                             prompt_cache = model.model.prompt_cache(
                                 &fit,
-                                hw.ram_budget
-                                    .saturating_sub(ram_used.saturating_add(mmproj_reserve).saturating_add(draft_reserve)),
+                                hw.ram_budget.saturating_sub(
+                                    ram_used
+                                        .saturating_add(mmproj_reserve)
+                                        .saturating_add(draft_reserve)
+                                        .saturating_add(engram_ram_reserve),
+                                ),
                             );
                             if let Some(m) = models.iter_mut().find(|m| m.id == id && m.load_id == load_id) {
                                 (m.memory, m.ram, m.speculative) = (
                                     model_memory,
-                                    model_memory.saturating_add(prompt_cache),
+                                    model_memory
+                                        .saturating_add(engram_ram_reserve)
+                                        .saturating_add(prompt_cache),
                                     speculative.label(),
                                 );
                             }
@@ -2800,7 +2919,8 @@ impl App {
                         r.server.base_url(),
                         r.server.upstream_model_override().map(str::to_string),
                     )
-                    .with_api_key(r.server.api_key().map(str::to_string)),
+                    .with_api_key(r.server.api_key().map(str::to_string))
+                    .with_qwen4_thinking(is_qwen4_model(&r.model)),
                 )
             })
             .collect();
@@ -2840,6 +2960,7 @@ impl App {
                 r.server.upstream_model_override().map(str::to_string),
             )
             .with_api_key(r.server.api_key().map(str::to_string))
+            .with_qwen4_thinking(is_qwen4_model(&r.model))
         })
     }
 

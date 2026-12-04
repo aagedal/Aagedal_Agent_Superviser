@@ -239,6 +239,40 @@ impl Hub {
         format!("{}/{repo}/resolve/{revision}/{path}", self.endpoint)
     }
 
+    /// Checks whether a remote GGUF shard holds only `per_layer_token_embd.weight` (e.g. an
+    /// Engram/PLE split shard in Qwen4 GGUFs) using a single small range request.
+    pub async fn is_ple_only_shard(&self, repo: &str, revision: &str, path: &str) -> bool {
+        if Self::validate_repo(repo).is_err() {
+            return false;
+        }
+        let url = self.file_url(repo, revision, path);
+        let Ok(response) = self
+            .get(&url)
+            .header(reqwest::header::RANGE, "bytes=0-4095")
+            .send()
+            .await
+        else {
+            return false;
+        };
+        if !response.status().is_success() {
+            return false;
+        }
+        let mut bytes = Vec::with_capacity(4096);
+        let mut stream = response.bytes_stream();
+        while let Some(chunk) = stream.next().await {
+            let Ok(chunk) = chunk else { return false };
+            let remaining = 4096usize.saturating_sub(bytes.len());
+            if remaining == 0 {
+                break;
+            }
+            bytes.extend_from_slice(&chunk[..chunk.len().min(remaining)]);
+            if bytes.len() >= 4096 {
+                break;
+            }
+        }
+        gguf::is_ple_only_shard(&bytes).unwrap_or(false)
+    }
+
     /// The metadata at the start of a GGUF file, read with range requests.
     pub async fn gguf_header(&self, repo: &str, revision: &str, path: &str) -> anyhow::Result<GgufInfo> {
         Self::validate_repo(repo)?;
@@ -425,7 +459,7 @@ fn group_quants(entries: Vec<TreeEntry>) -> Vec<QuantGroup> {
     let mut groups: Vec<QuantGroup> = Vec::new();
     for entry in entries {
         let gguf = if mainline { quant::is_mainline(&entry.path) } else { entry.path.to_ascii_lowercase().ends_with(".gguf") };
-        if entry.kind != "file" || !gguf || quant::is_auxiliary(&entry.path) {
+        if entry.kind != "file" || !gguf || quant::is_auxiliary(&entry.path) || quant::is_draft_file(&entry.path) {
             continue;
         }
         let Some(label) = quant::label(&entry.path) else { continue };
@@ -488,6 +522,21 @@ mod tests {
         assert_eq!(groups.len(), 1);
         assert_eq!(groups[0].label, "UD-Q4_K_M");
         assert_eq!(groups[0].entry_file().unwrap().path, "Mainline_Support/m-UD-Q4_K_M.gguf_file");
+    }
+
+    #[test]
+    fn skips_engram_gguf_files_and_mtp_drafts_in_qwen4_layout() {
+        let groups = group_quants(vec![
+            entry("UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf", 23_000),
+            entry("UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00002-of-00002.gguf", 11_500),
+            entry("engram/Qwen4-35B-A3B-engram-Q8_0.gguf_file", 16_000),
+            entry("MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf", 1_500),
+            entry("mmproj-BF16.gguf", 900),
+        ]);
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].label, "UD-Q4_K_M");
+        assert_eq!(groups[0].size, 34_500);
+        assert_eq!(groups[0].files.len(), 2);
     }
 
     #[test]

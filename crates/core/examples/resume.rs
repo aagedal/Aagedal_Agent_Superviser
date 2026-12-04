@@ -29,6 +29,7 @@ async fn start(model: &Path, work: &Path, conversations: &Conversations, kv: KvT
         decision: false,
         sampling: None,
         speculative: superviser_core::runtime::Speculative::Ngram,
+        lazy_engram: superviser_core::runtime::LazyEngram::None,
         reasoning_budget: None,
         kv,
         slot_dir: Some(conversations.prepare()?.to_path_buf()),

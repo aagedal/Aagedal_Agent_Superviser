@@ -535,7 +535,38 @@ pub fn parse_version_parts(raw: &str) -> Option<Vec<u64>> {
     if parts.is_empty() { None } else { Some(parts) }
 }
 
-/// Returns true if `candidate` is strictly newer than `current`.
+/// Extracts PEP-440 pre/dev/post stage ordering `(rank, num)` after the numeric release segments:
+/// `dev` (0) < `a` (1) < `b` (2) < `rc` (3) < final release (4) < `post` (5).
+fn version_stage(raw: &str) -> (u8, u64) {
+    let base = raw.trim().trim_start_matches(['v', 'V']);
+    // Drop local version suffix (`+g3c5fda5c`) before checking PEP-440 stage markers.
+    let base = base.split('+').next().unwrap_or(base).to_ascii_lowercase();
+    for seg in base.split('.') {
+        let rest = seg.trim_start_matches(|c: char| c.is_ascii_digit());
+        if rest.is_empty() {
+            continue;
+        }
+        for (prefix, rank) in [
+            ("dev", 0u8),
+            ("alpha", 1),
+            ("a", 1),
+            ("beta", 2),
+            ("b", 2),
+            ("rc", 3),
+            ("post", 5),
+        ] {
+            if let Some(after) = rest.strip_prefix(prefix) {
+                let digits: String = after.chars().take_while(|c| c.is_ascii_digit()).collect();
+                let num = digits.parse::<u64>().unwrap_or(0);
+                return (rank, num);
+            }
+        }
+    }
+    (4, 0)
+}
+
+/// Returns true if `candidate` is strictly newer than `current` (PEP-440 aware:
+/// `0.32.3` > `0.32.3.dev42` > `0.32.2`, and `0.32.3.post1` > `0.32.3`).
 pub fn is_newer_version(candidate: &str, current: &str) -> bool {
     let (Some(a), Some(b)) = (parse_version_parts(candidate), parse_version_parts(current)) else {
         return false;
@@ -548,7 +579,7 @@ pub fn is_newer_version(candidate: &str, current: &str) -> bool {
             return av > bv;
         }
     }
-    false
+    version_stage(candidate) > version_stage(current)
 }
 
 fn read_mlx_version_in_site_packages(py_root: &Path) -> Option<String> {
@@ -748,6 +779,39 @@ pub fn runtime_status(paths: &Paths) -> MlxRuntimeStatus {
 const UV_PINNED_VERSION: &str = "0.13.11";
 const UV_ARCHIVE_NAME_ARM64: &str = "uv-aarch64-apple-darwin.tar.gz";
 
+/// First official PyPI `mlx-lm` release expected to include `qwen4_exp` (Qwen4-35B-A3B).
+/// Until PyPI publishes this version or newer, managed installs/upgrades pull the pinned upstream
+/// commit below when `git` is available (falling back to PyPI `mlx-lm` otherwise).
+pub const QWEN4_MIN_PYPI_VERSION: &str = "0.32.3";
+/// Lower-bound dev version tag corresponding to `MLX_LM_QWEN4_GIT_SPEC` (strictly > `0.32.2`
+/// and strictly < `0.32.3`, so the updater upgrades `0.32.2` → pinned commit and later upgrades
+/// cleanly to stable PyPI `0.32.3+`).
+pub const QWEN4_DEV_VERSION_FLOOR: &str = "0.32.3.dev0";
+const MLX_LM_QWEN4_GIT_SPEC: &str =
+    "mlx-lm @ git+https://github.com/ml-explore/mlx-lm.git@3c5fda5c25b7a0822fbd5db7d4b9223a6f9a18ca";
+
+/// Chooses the `mlx-lm` pip requirement spec: uses PyPI `"mlx-lm"` once PyPI has
+/// `QWEN4_MIN_PYPI_VERSION` or newer (or when `git` is unavailable), otherwise uses the pinned
+/// upstream commit that includes `qwen4_exp`.
+async fn preferred_mlx_lm_spec() -> &'static str {
+    if crate::paths::find_program("git").is_none() {
+        return "mlx-lm";
+    }
+    if let Ok(client) = reqwest::Client::builder()
+        .timeout(Duration::from_secs(5))
+        .user_agent("AgentSuperviser")
+        .build()
+        && let Ok(resp) = client.get("https://pypi.org/pypi/mlx-lm/json").send().await
+        && resp.status().is_success()
+        && let Ok(json) = resp.json::<Value>().await
+        && let Some(ver) = json.get("info").and_then(|i| i.get("version")).and_then(Value::as_str)
+        && !is_newer_version(QWEN4_MIN_PYPI_VERSION, ver)
+    {
+        return "mlx-lm";
+    }
+    MLX_LM_QWEN4_GIT_SPEC
+}
+
 fn find_extracted_uv(root: &Path) -> Option<PathBuf> {
     let direct = root.join("uv");
     if direct.is_file() {
@@ -913,7 +977,7 @@ async fn ensure_uv(paths: &Paths) -> anyhow::Result<PathBuf> {
 
 async fn python_supports_mlx(python: &Path) -> bool {
     let check = tokio::process::Command::new(python)
-        .args(["-c", "import sys; raise SystemExit(0 if sys.version_info >= (3, 10) else 1)"])
+        .args(["-c", "import sys; raise SystemExit(0 if sys.version_info >= (3, 11) else 1)"])
         .kill_on_drop(true)
         .output();
     tokio::time::timeout(Duration::from_secs(5), check)
@@ -925,7 +989,7 @@ async fn python_supports_mlx(python: &Path) -> bool {
 
 /// Installs `mlx-lm` into an isolated app-managed virtual environment (`paths.mlx_venv()`),
 /// using `uv` (bootstrapping a standalone `uv` binary automatically when not on `PATH` so no
-/// system Python or Homebrew is required) and falling back to Python >= 3.10 if needed.
+/// system Python or Homebrew is required) and falling back to Python >= 3.11 if needed.
 pub async fn install_managed_runtime(paths: &Paths) -> anyhow::Result<MlxRuntime> {
     install_managed_runtime_with_progress(paths, |_, _| {}).await
 }
@@ -933,6 +997,67 @@ pub async fn install_managed_runtime(paths: &Paths) -> anyhow::Result<MlxRuntime
 fn install_lock() -> &'static tokio::sync::Mutex<()> {
     static INSTALL_LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
     INSTALL_LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+}
+
+async fn run_uv_pip_install<F>(
+    uv: &Path,
+    py: &Path,
+    spec: &str,
+    on_progress: &mut F,
+) -> anyhow::Result<()>
+where
+    F: FnMut(f32, &str),
+{
+    let mut child = tokio::process::Command::new(uv)
+        .args(["pip", "install", "--python"])
+        .arg(py)
+        .args(["--upgrade", spec])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .context("installing mlx-lm with uv")?;
+    let stderr = child.stderr.take();
+    let mut stderr_tail = String::new();
+    let mut frac: f32 = 0.24;
+    if let Some(err_stream) = stderr {
+        use tokio::io::{AsyncBufReadExt, BufReader};
+        let mut lines = BufReader::new(err_stream).lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            let trimmed = line.trim();
+            if !trimmed.is_empty() {
+                if stderr_tail.len() > 4096 {
+                    let mut cut = stderr_tail.len() - 2048;
+                    while cut < stderr_tail.len() && !stderr_tail.is_char_boundary(cut) {
+                        cut += 1;
+                    }
+                    stderr_tail.drain(..cut);
+                }
+                stderr_tail.push_str(trimmed);
+                stderr_tail.push('\n');
+                let lower = trimmed.to_ascii_lowercase();
+                if lower.starts_with("resolved ") {
+                    frac = frac.max(0.26);
+                    on_progress(frac, "Installing Apple MLX runtime — downloading packages…");
+                } else if lower.starts_with("downloading ") || lower.starts_with("downloaded ") {
+                    frac = (frac + 0.008).min(0.34);
+                    let pkg = trimmed.split_whitespace().nth(1).unwrap_or("packages");
+                    on_progress(frac, &format!("Installing Apple MLX runtime — {pkg}…"));
+                } else if lower.starts_with("prepared ") || lower.starts_with("installed ") {
+                    frac = frac.max(0.36);
+                    on_progress(frac, "Finalizing Apple MLX runtime…");
+                }
+            }
+        }
+    }
+    let status = child
+        .wait()
+        .await
+        .context("waiting for uv pip install mlx-lm")?;
+    if !status.success() {
+        bail!("uv pip install {spec} failed: {}", stderr_tail.trim());
+    }
+    Ok(())
 }
 
 async fn install_venv_fresh<F>(paths: &Paths, on_progress: &mut F) -> anyhow::Result<()>
@@ -951,14 +1076,15 @@ where
             ensure_uv(paths).await
         }
     };
+    let spec = preferred_mlx_lm_spec().await;
 
     let install_res: anyhow::Result<()> = match uv_result {
         Ok(uv) => {
-            tracing::info!("installing mlx-lm into {} via uv ({})", venv.display(), uv.display());
+            tracing::info!("installing {spec} into {} via uv ({})", venv.display(), uv.display());
             on_progress(0.14, "Preparing isolated Python environment for MLX…");
             let create = tokio::process::Command::new(&uv)
                 .env("UV_PYTHON_DOWNLOADS", "automatic")
-                .args(["venv", "--python", ">=3.10", "--clear"])
+                .args(["venv", "--python", ">=3.11", "--clear"])
                 .arg(&venv)
                 .kill_on_drop(true)
                 .output()
@@ -972,57 +1098,13 @@ where
             }
             let py = venv.join("bin").join("python");
             on_progress(0.24, "Installing Apple MLX runtime (mlx-lm)…");
-            let mut child = tokio::process::Command::new(&uv)
-                .args(["pip", "install", "--python"])
-                .arg(&py)
-                .args(["--upgrade", "mlx-lm"])
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .kill_on_drop(true)
-                .spawn()
-                .context("installing mlx-lm with uv")?;
-            let stderr = child.stderr.take();
-            let mut stderr_tail = String::new();
-            let mut frac: f32 = 0.24;
-            if let Some(err_stream) = stderr {
-                use tokio::io::{AsyncBufReadExt, BufReader};
-                let mut lines = BufReader::new(err_stream).lines();
-                while let Ok(Some(line)) = lines.next_line().await {
-                    let trimmed = line.trim();
-                    if !trimmed.is_empty() {
-                        if stderr_tail.len() > 4096 {
-                            let mut cut = stderr_tail.len() - 2048;
-                            while cut < stderr_tail.len() && !stderr_tail.is_char_boundary(cut) {
-                                cut += 1;
-                            }
-                            stderr_tail.drain(..cut);
-                        }
-                        stderr_tail.push_str(trimmed);
-                        stderr_tail.push('\n');
-                        let lower = trimmed.to_ascii_lowercase();
-                        if lower.starts_with("resolved ") {
-                            frac = frac.max(0.26);
-                            on_progress(frac, "Installing Apple MLX runtime — downloading packages…");
-                        } else if lower.starts_with("downloading ") || lower.starts_with("downloaded ") {
-                            frac = (frac + 0.008).min(0.34);
-                            let pkg = trimmed.split_whitespace().nth(1).unwrap_or("packages");
-                            on_progress(frac, &format!("Installing Apple MLX runtime — {pkg}…"));
-                        } else if lower.starts_with("prepared ") || lower.starts_with("installed ") {
-                            frac = frac.max(0.36);
-                            on_progress(frac, "Finalizing Apple MLX runtime…");
-                        }
-                    }
+            if let Err(err) = run_uv_pip_install(&uv, &py, spec, on_progress).await {
+                if spec != "mlx-lm" {
+                    tracing::warn!("git mlx-lm install failed ({err:#}); falling back to PyPI mlx-lm");
+                    run_uv_pip_install(&uv, &py, "mlx-lm", on_progress).await?;
+                } else {
+                    return Err(err);
                 }
-            }
-            let status = child
-                .wait()
-                .await
-                .context("waiting for uv pip install mlx-lm")?;
-            if !status.success() {
-                bail!(
-                    "uv pip install mlx-lm failed: {}",
-                    stderr_tail.trim()
-                );
             }
             Ok(())
         }
@@ -1035,11 +1117,11 @@ where
             })?;
             if !python_supports_mlx(&python).await {
                 bail!(
-                    "automatic MLX setup could not download `uv` ({uv_err:#}), and {} is older than Python 3.10 (required by mlx-lm)",
+                    "automatic MLX setup could not download `uv` ({uv_err:#}), and {} is older than Python 3.11 (required by mlx-lm)",
                     python.display()
                 );
             }
-            tracing::info!("installing mlx-lm into {} via python3 -m venv", venv.display());
+            tracing::info!("installing {spec} into {} via python3 -m venv", venv.display());
             on_progress(0.14, "Creating isolated Python environment for MLX…");
             let create = tokio::process::Command::new(&python)
                 .args(["-m", "venv", "--clear"])
@@ -1057,16 +1139,35 @@ where
             let pip = venv.join("bin").join("pip");
             on_progress(0.24, "Installing Apple MLX runtime (mlx-lm)…");
             let install = tokio::process::Command::new(&pip)
-                .args(["install", "--upgrade", "mlx-lm"])
+                .args(["install", "--upgrade", spec])
                 .kill_on_drop(true)
                 .output()
                 .await
                 .context("installing mlx-lm with pip")?;
             if !install.status.success() {
-                bail!(
-                    "pip install mlx-lm failed: {}",
-                    String::from_utf8_lossy(&install.stderr).trim()
-                );
+                if spec != "mlx-lm" {
+                    tracing::warn!(
+                        "pip install {spec} failed ({}); falling back to PyPI mlx-lm",
+                        String::from_utf8_lossy(&install.stderr).trim()
+                    );
+                    let fallback = tokio::process::Command::new(&pip)
+                        .args(["install", "--upgrade", "mlx-lm"])
+                        .kill_on_drop(true)
+                        .output()
+                        .await
+                        .context("installing mlx-lm with pip")?;
+                    if !fallback.status.success() {
+                        bail!(
+                            "pip install mlx-lm failed: {}",
+                            String::from_utf8_lossy(&fallback.stderr).trim()
+                        );
+                    }
+                } else {
+                    bail!(
+                        "pip install mlx-lm failed: {}",
+                        String::from_utf8_lossy(&install.stderr).trim()
+                    );
+                }
             }
             Ok(())
         }
@@ -1118,18 +1219,19 @@ pub async fn upgrade_managed_runtime(paths: &Paths) -> anyhow::Result<MlxRuntime
 
     let venv = paths.mlx_venv();
     let py = venv.join("bin").join("python");
-    let upgraded_in_place = if py.is_file() {
+    let spec = preferred_mlx_lm_spec().await;
+    let upgraded_in_place = if py.is_file() && python_supports_mlx(&py).await {
         let uv = match find_uv(paths) {
             Some(uv) => Ok(uv),
             None => ensure_uv(paths).await,
         };
         match uv {
             Ok(uv) => {
-                tracing::info!("upgrading mlx-lm in {} via uv ({})", venv.display(), uv.display());
+                tracing::info!("upgrading {spec} in {} via uv ({})", venv.display(), uv.display());
                 let out = tokio::process::Command::new(&uv)
                     .args(["pip", "install", "--python"])
                     .arg(&py)
-                    .args(["--upgrade", "mlx-lm"])
+                    .args(["--upgrade", spec])
                     .kill_on_drop(true)
                     .output()
                     .await
@@ -1140,7 +1242,7 @@ pub async fn upgrade_managed_runtime(paths: &Paths) -> anyhow::Result<MlxRuntime
                 let pip = venv.join("bin").join("pip");
                 if pip.is_file() {
                     let out = tokio::process::Command::new(&pip)
-                        .args(["install", "--upgrade", "mlx-lm"])
+                        .args(["install", "--upgrade", spec])
                         .kill_on_drop(true)
                         .output()
                         .await
@@ -1326,13 +1428,50 @@ impl Drop for MlxServer {
 
 /// Tiny inline Python launcher that enforces constant-time Bearer / `x-api-key` authentication
 /// on `mlx_lm.server.APIHandler` (reading the secret from `SUPERVISER_MLX_API_KEY_FILE` so it
-/// never appears in `ps` argv) so sandboxed agents on localhost cannot bypass the guard.
-const MLX_LM_AUTH_WRAPPER: &str = r#"import hmac, os, sys
+/// never appears in `ps` argv) so sandboxed agents on localhost cannot bypass the guard, and
+/// registers a clean compatibility bridge for Qwen4 MoE checkpoints (`qwen4_moe` → `qwen4_exp`)
+/// on `mlx-lm` builds prior to native `qwen4_moe` remapping.
+const MLX_LM_AUTH_WRAPPER: &str = r#"import hmac, importlib.util, os, sys
+from pathlib import Path
 import mlx_lm.server as s
 key_path = os.environ.get("SUPERVISER_MLX_API_KEY_FILE", "")
 expected = open(key_path, "r", encoding="utf-8").read().strip() if key_path else ""
 if not expected:
     raise SystemExit("SUPERVISER_MLX_API_KEY_FILE is missing or empty; refusing to start unauthenticated")
+try:
+    import mlx_lm.utils as _u
+    if importlib.util.find_spec("mlx_lm.models.qwen4_exp") and not importlib.util.find_spec("mlx_lm.models.qwen4_moe"):
+        _u.MODEL_REMAPPING.setdefault("qwen4_moe", "qwen4_exp")
+        _u.MODEL_REMAPPING.setdefault("qwen4_moe_text", "qwen4_exp")
+        from mlx_lm.models.qwen4_exp import config as _q4c
+        _orig_from_dict = _q4c.ModelArgs.from_dict
+        @classmethod
+        def _q4_from_dict(cls, params):
+            if isinstance(params, dict):
+                params = dict(params)
+                if "text_config" not in params:
+                    params = {"model_type": params.get("model_type", "qwen4_moe"), "text_config": params}
+                tc = params.get("text_config")
+                if isinstance(tc, dict) and isinstance(tc.get("layer_types"), list):
+                    tc = dict(tc)
+                    tc["layer_types"] = ["full_attention" if t == "indexed_attention" else t for t in tc["layer_types"]]
+                    params["text_config"] = tc
+            return _orig_from_dict(params)
+        _q4c.ModelArgs.from_dict = _q4_from_dict
+except Exception:
+    pass
+try:
+    import mlx_lm.tokenizer_utils as _tu
+    _orig_load_tok = _tu.load
+    def _compat_load_tok(model_path, *a, **kw):
+        p = Path(model_path)
+        compat = p / "tokenizer-compat"
+        if not (p / "tokenizer.json").is_file() and (compat / "tokenizer.json").is_file():
+            model_path = compat
+        return _orig_load_tok(model_path, *a, **kw)
+    _tu.load = _compat_load_tok
+except Exception:
+    pass
 def _ok(h):
     auth = h.headers.get("Authorization") or ""
     tok = auth[7:] if auth.lower().startswith("bearer ") else (h.headers.get("x-api-key") or "")
@@ -1733,6 +1872,35 @@ mod tests {
         assert_eq!(parsed_hint.bits, Some(4));
         assert_eq!(parsed_hint.quant_label, "MLX-NVFP4");
         assert!(parsed_hint.is_quant_allowed());
+
+        // Real Qwen4-35B-A3B (`qwen4_moe` / `qwen4_moe_text`) layout with 40 hybrid layers.
+        let mut layer_types = Vec::new();
+        for i in 0..40 {
+            layer_types.push(if (i + 1) % 4 == 0 { "full_attention" } else { "linear_attention" });
+        }
+        let qwen4_moe = json!({
+            "model_type": "qwen4_moe",
+            "quantization": { "group_size": 64, "bits": 4, "mode": "affine" },
+            "text_config": {
+                "model_type": "qwen4_moe_text",
+                "num_hidden_layers": 40,
+                "num_attention_heads": 16,
+                "num_key_value_heads": 2,
+                "head_dim": 256,
+                "indexer_n_heads": 4,
+                "indexer_kv_heads": 1,
+                "indexer_head_dim": 128,
+                "layer_types": layer_types,
+                "max_position_embeddings": 1_048_576
+            }
+        });
+        let parsed_moe = MlxConfig::parse(&qwen4_moe, "unsloth/Qwen4-35B-A3B-MLX-4bit").unwrap();
+        assert_eq!(parsed_moe.arch, "qwen4_moe_text");
+        assert_eq!(parsed_moe.context_length, Some(1_048_576));
+        assert_eq!(parsed_moe.bits, Some(4));
+        assert_eq!(parsed_moe.quant_label, "MLX-4bit");
+        // 10 QSA layers × (2*256*4 + 1*128*4) = 10 × 2560 = 25,600 B/token (matches GGUF).
+        assert_eq!(parsed_moe.kv, Some(KvCache { per_token: 25_600, fixed: 0 }));
     }
 
     #[test]
@@ -1919,6 +2087,13 @@ mod tests {
         assert!(is_newer_version("0.30.10", "0.30.4"));
         assert!(!is_newer_version("0.30.4", "0.30.4"));
         assert!(!is_newer_version("0.29.9", "0.30.4"));
+        // PEP-440 dev/final/post ordering (so pinned Qwen4 dev commits upgrade cleanly to 0.32.3+).
+        assert!(is_newer_version("0.32.3.dev0", "0.32.2"));
+        assert!(is_newer_version("0.32.3.dev42+g3c5fda5c", "0.32.3.dev0"));
+        assert!(!is_newer_version("0.32.3.dev0", "0.32.3.dev42+g3c5fda5c"));
+        assert!(is_newer_version("0.32.3", "0.32.3.dev42+g3c5fda5c"));
+        assert!(!is_newer_version("0.32.3.dev42+g3c5fda5c", "0.32.3"));
+        assert!(is_newer_version("0.32.3.post1", "0.32.3"));
 
         let bundled = MlxRuntime {
             kind: MlxBackendKind::MlxLm,

@@ -23,7 +23,8 @@ UV_VERSION="${UV_VERSION:-0.13.11}"
 UV_ARCHIVE_NAME="uv-aarch64-apple-darwin.tar.gz"
 UV_URL_ARM64="https://github.com/astral-sh/uv/releases/download/${UV_VERSION}/${UV_ARCHIVE_NAME}"
 UV_SHA256_URL="${UV_URL_ARM64}.sha256"
-MLX_LM_SPEC="${MLX_LM_SPEC:-mlx-lm}"
+# Pin upstream mlx-lm commit with Qwen4 (`qwen4_exp`) support until PyPI publishes mlx-lm >= 0.32.3.
+MLX_LM_SPEC="${MLX_LM_SPEC:-mlx-lm @ git+https://github.com/ml-explore/mlx-lm.git@3c5fda5c25b7a0822fbd5db7d4b9223a6f9a18ca}"
 
 while [ "$#" -gt 0 ]; do
   case "$1" in
@@ -75,7 +76,8 @@ if [ "$REFRESH" -eq 0 ] \
   && [ -f "$STAMP" ] \
   && grep -q "^target=$TARGET$" "$STAMP" \
   && grep -q "^python=$PYTHON_VERSION$" "$STAMP" \
-  && grep -q "^uv=$UV_VERSION$" "$STAMP"; then
+  && grep -q "^uv=$UV_VERSION$" "$STAMP" \
+  && grep -qF "spec=$MLX_LM_SPEC" "$STAMP"; then
   CACHED_VER="$(tr -d '\r\n' < "$DEST/VERSION")"
   echo "Using cached MLX runtime in $DEST (mlx-lm $CACHED_VER)"
   exit 0
@@ -186,6 +188,7 @@ cat > "$STAMP" <<EOF
 target=$TARGET
 python=$PYTHON_VERSION
 uv=$UV_VERSION
+spec=$MLX_LM_SPEC
 mlx_lm=$MLX_VERSION
 EOF
 
