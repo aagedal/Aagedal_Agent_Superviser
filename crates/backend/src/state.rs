@@ -12,7 +12,7 @@ use superviser_core::catalog::{self, Catalog, CatalogModel, Fit, KvType, ModelFo
 use superviser_core::conversations::{self, Conversations};
 use superviser_core::discover::{self, Discovery, Locations};
 use superviser_core::hardware::Hardware;
-use superviser_core::hub::Hub;
+use superviser_core::hub::{self, Hub};
 use superviser_core::installed::{self, InstalledModel, Source};
 use superviser_core::mlx::{self, MlxRuntimeStatus, MlxServer, MlxServerConfig};
 use superviser_core::paths::{PROTECTED_NAMES, Paths};
@@ -346,6 +346,41 @@ struct Running {
     model: CatalogModel,
     /// What its conversation is saved with, if it may be (GGUF / llama-server only).
     key: Option<conversations::Key>,
+    /// True when the active server can accept multimodal image inputs (`--mmproj` on GGUF, or
+    /// a non-`mlx_lm` MLX backend).
+    vision_enabled: bool,
+}
+
+impl Running {
+    fn no_vision_reason(&self) -> Option<String> {
+        if self.vision_enabled {
+            return None;
+        }
+        match &self.server {
+            ModelServer::Mlx(_) => Some(format!(
+                "{} is running on text-only mlx-lm, which does not support image attachments yet. Remove the image or switch to a GGUF model with a vision projector (mmproj).",
+                self.model.name
+            )),
+            ModelServer::Llama(_) => Some(format!(
+                "{} is loaded without a vision projector (mmproj). Open Settings → Models → On this Mac → Add-ons to download its vision projector, then reload the model.",
+                self.model.name
+            )),
+        }
+    }
+}
+
+/// Optional companion add-ons available in a GGUF model's Hugging Face repository.
+#[derive(Debug, Clone, Default)]
+pub struct CompanionAddons {
+    pub mmprojs: Vec<hub::RemoteFile>,
+    pub engrams: Vec<hub::RemoteFile>,
+}
+
+/// Companion add-ons currently present on disk for an installed model.
+#[derive(Debug, Clone, Default)]
+pub struct InstalledCompanions {
+    pub mmproj: Option<std::path::PathBuf>,
+    pub engram: Option<runtime::CompanionEngram>,
 }
 
 fn is_qwen4_model(model: &CatalogModel) -> bool {
@@ -924,6 +959,7 @@ impl App {
             binary,
             model_path: model.entry_path().context("judge model has no entry file")?,
             mmproj_path: None,
+            ple_path: None,
             alias: model.alias.clone(),
             context: catalog::JUDGE_CONTEXT,
             port: runtime::free_port()?,
@@ -1281,6 +1317,158 @@ impl App {
         let mut events = self.events.lock().unwrap();
         events.push_front(event.clone());
         events.truncate(MAX_EVENTS);
+    }
+
+    /// Companion vision projector (`mmproj`) and Engram (`--ple`) files currently on disk for `model`.
+    pub fn installed_companions(&self, model: &InstalledModel) -> InstalledCompanions {
+        if model.model.format.is_mlx() {
+            return InstalledCompanions::default();
+        }
+        let Some(entry) = model.entry_path() else {
+            return InstalledCompanions::default();
+        };
+        let mmproj = runtime::find_companion_mmproj(&entry);
+        let engram = if model.model.lazy_bytes > 0 || is_qwen4_model(&model.model) {
+            runtime::find_companion_engram(&entry)
+        } else {
+            None
+        };
+        InstalledCompanions { mmproj, engram }
+    }
+
+    /// Queries Hugging Face for optional `mmproj` vision projectors and standalone `--ple` Engram
+    /// precision upgrades published alongside an installed GGUF model.
+    pub async fn fetch_companion_addons(&self, id: &str) -> anyhow::Result<CompanionAddons> {
+        let model = self
+            .find_installed(id)
+            .with_context(|| format!("{id} is not installed"))?;
+        anyhow::ensure!(!model.model.format.is_mlx(), "Add-on companion files apply to GGUF models only.");
+        anyhow::ensure!(!model.model.repo.is_empty(), "{} has no Hugging Face repository", model.model.name);
+        let hub = Self::hub();
+        let revision = if model.model.revision.is_empty() {
+            hub.model_info(&model.model.repo).await?.sha
+        } else {
+            model.model.revision.clone()
+        };
+        let (mmprojs, engrams) = hub.companion_addons(&model.model.repo, &revision).await?;
+        Ok(CompanionAddons { mmprojs, engrams })
+    }
+
+    /// Starts downloading an optional companion file (`mmproj` or standalone `--ple` Engram table)
+    /// into an app-managed model's folder, emitting `AppEvent::Download` progress updates.
+    pub fn start_download_companion(
+        self: &Arc<Self>,
+        model_id: &str,
+        display_name: String,
+        file: hub::RemoteFile,
+    ) -> anyhow::Result<String> {
+        let model = self
+            .find_installed(model_id)
+            .with_context(|| format!("{model_id} is not installed"))?;
+        anyhow::ensure!(
+            model.source == installed::Source::App,
+            "Add-ons can only be downloaded into models managed by Agent Superviser."
+        );
+        let task_id = format!("{model_id}#{}", file.path);
+        let cancel = Arc::new(AtomicBool::new(false));
+        {
+            let mut downloads = self.downloads.lock().unwrap();
+            if downloads.contains_key(&task_id) {
+                bail!("already downloading");
+            }
+            downloads.insert(task_id.clone(), cancel.clone());
+        }
+        let initial = DownloadEvent {
+            id: task_id.clone(),
+            name: display_name.clone(),
+            needs: None,
+            done: 0,
+            total: file.size,
+            finished: false,
+            error: None,
+        };
+        self.active_downloads.lock().unwrap().insert(task_id.clone(), initial.clone());
+        self.bus.emit(AppEvent::Download(initial));
+
+        let app = self.clone();
+        let id_for_task = task_id.clone();
+        tokio::spawn(async move {
+            let _awake = Awake::hold();
+            let mut last = Instant::now();
+            let result = installed::install_companion_file(
+                &Self::hub(),
+                &app.paths,
+                &model,
+                &file,
+                cancel,
+                |p| {
+                    if last.elapsed().as_millis() >= 250 || p.done == p.total {
+                        last = Instant::now();
+                        let ev = DownloadEvent {
+                            id: id_for_task.clone(),
+                            name: display_name.clone(),
+                            needs: None,
+                            done: p.done,
+                            total: p.total,
+                            finished: false,
+                            error: None,
+                        };
+                        app.active_downloads.lock().unwrap().insert(id_for_task.clone(), ev.clone());
+                        app.bus.emit(AppEvent::Download(ev));
+                    }
+                },
+            )
+            .await;
+            app.downloads.lock().unwrap().remove(&id_for_task);
+            app.active_downloads.lock().unwrap().remove(&id_for_task);
+            let (finished, error) = match result {
+                Ok(_) => {
+                    app.bus.emit(AppEvent::Discovery);
+                    (true, None)
+                }
+                Err(e) => (false, Some(format!("{e:#}"))),
+            };
+            app.bus.emit(AppEvent::Download(DownloadEvent {
+                id: id_for_task,
+                name: display_name,
+                needs: None,
+                done: if finished { file.size } else { 0 },
+                total: file.size,
+                finished,
+                error,
+            }));
+        });
+        Ok(task_id)
+    }
+
+    /// Removes the companion vision projector (`mmproj`) from an app-managed model.
+    pub fn remove_companion_mmproj(&self, id: &str) -> anyhow::Result<bool> {
+        let model = self
+            .find_installed(id)
+            .with_context(|| format!("{id} is not installed"))?;
+        let Some(mmproj) = self.installed_companions(&model).mmproj else {
+            return Ok(false);
+        };
+        let removed = installed::remove_companion_file(&self.paths, &model, &mmproj)?;
+        if removed {
+            self.bus.emit(AppEvent::Discovery);
+        }
+        Ok(removed)
+    }
+
+    /// Removes the companion standalone Engram table (`--ple`) from an app-managed model.
+    pub fn remove_companion_engram(&self, id: &str) -> anyhow::Result<bool> {
+        let model = self
+            .find_installed(id)
+            .with_context(|| format!("{id} is not installed"))?;
+        let Some(engram) = self.installed_companions(&model).engram else {
+            return Ok(false);
+        };
+        let removed = installed::remove_companion_file(&self.paths, &model, &engram.path)?;
+        if removed {
+            self.bus.emit(AppEvent::Discovery);
+        }
+        Ok(removed)
     }
 
     /// Starts downloading `model` on the current Tokio runtime and emits `AppEvent::Download` updates.
@@ -2068,6 +2256,15 @@ impl App {
             .as_deref()
             .and_then(|p| std::fs::metadata(p).ok())
             .map_or(0, |m| m.len());
+        let companion_engram = if !is_mlx && (model.model.lazy_bytes > 0 || is_qwen4_model(&model.model)) {
+            runtime::find_companion_engram(&entry)
+        } else {
+            None
+        };
+        let ple_path = companion_engram.as_ref().map(|e| e.path.clone());
+        let effective_engram_bytes = companion_engram
+            .as_ref()
+            .map_or(model.model.lazy_bytes, |e| e.size.max(model.model.lazy_bytes));
         let initial_kv = if matches!(
             existing_mlx_runtime.as_ref().map(|r| r.kind),
             Some(mlx::MlxBackendKind::VllmMlx)
@@ -2129,14 +2326,12 @@ impl App {
                 runtime::detect_speculative(&entry, spare_gpu, spec_n_max)
             };
             let model_memory = base_gpu.saturating_add(draft_reserve);
-            let (initial_lazy_engram, engram_ram_reserve) = if !is_mlx && model.model.lazy_bytes > 0 {
+            let (initial_lazy_engram, engram_ram_reserve) = if !is_mlx && effective_engram_bytes > 0 {
                 let spare_ram = hw.ram_budget.saturating_sub(ram_used.saturating_add(model_memory));
-                let keep_threshold = model
-                    .model
-                    .lazy_bytes
-                    .saturating_add(model.model.lazy_bytes / 10);
+                let keep_threshold = effective_engram_bytes
+                    .saturating_add(effective_engram_bytes / 10);
                 if spare_ram >= keep_threshold {
-                    (LazyEngram::KeepInRam, model.model.lazy_bytes)
+                    (LazyEngram::KeepInRam, effective_engram_bytes)
                 } else {
                     (LazyEngram::StreamFromDisk, 0)
                 }
@@ -2304,7 +2499,7 @@ impl App {
                 self.remember_pid(&file_key, None);
             }
         };
-        let started: anyhow::Result<ModelServer> = async {
+        let started: anyhow::Result<(ModelServer, bool)> = async {
             if is_mlx {
                 let (mlx_rt, auto_installed) = match existing_mlx_runtime {
                     Some(rt) => (rt, false),
@@ -2396,7 +2591,10 @@ impl App {
                         })
                         .await
                     {
-                        Ok(()) => break anyhow::Ok(ModelServer::Mlx(server)),
+                        Ok(()) => {
+                            let vision_enabled = !matches!(server.kind, mlx::MlxBackendKind::MlxLm);
+                            break anyhow::Ok((ModelServer::Mlx(server), vision_enabled));
+                        }
                         // Unloaded or app shutting down while starting: never retry with fallbacks.
                         Err(_) if !still_active() => {
                             self.loading_pids.lock().unwrap().remove(&load_id);
@@ -2447,11 +2645,20 @@ impl App {
                 if let Some(mmproj) = &mmproj_path {
                     tracing::info!("{}: using companion vision projector {}", model.alias, mmproj.display());
                 }
+                if let Some(engram) = &companion_engram {
+                    tracing::info!(
+                        "{}: using companion Engram table {} ({:.1} GB, {})",
+                        model.alias,
+                        engram.path.display(),
+                        engram.size as f64 / 1e9,
+                        engram.label.as_deref().unwrap_or("PLE")
+                    );
+                }
                 if let Some(engram_label) = initial_lazy_engram.label() {
                     tracing::info!(
                         "{}: split Engram shard ({:.1} GB) using {engram_label}",
                         model.alias,
-                        model.model.lazy_bytes as f64 / 1e9
+                        effective_engram_bytes as f64 / 1e9
                     );
                 }
                 let mut spec_failed = false;
@@ -2459,6 +2666,7 @@ impl App {
                     binary,
                     model_path: entry.clone(),
                     mmproj_path,
+                    ple_path,
                     alias: model.alias.clone(),
                     context: fit.context,
                     port: runtime::free_port()?,
@@ -2530,7 +2738,8 @@ impl App {
                             if let Some(spec) = active_spec {
                                 tracing::info!("{}: active speculative decoding: {spec}", model.alias);
                             }
-                            break anyhow::Ok(ModelServer::Llama(server));
+                            let vision_enabled = config.mmproj_path.is_some();
+                            break anyhow::Ok((ModelServer::Llama(server), vision_enabled));
                         }
                         // Unloaded or app shutting down while starting: never retry with fallbacks.
                         Err(_) if !still_active() => {
@@ -2627,6 +2836,14 @@ impl App {
                             config.lazy_engram = next_engram;
                             config.port = runtime::free_port()?;
                         }
+                        // If a companion `--ple` Engram table prevented loading, retry with the built-in shard.
+                        Err(e) if !server.is_running() && config.ple_path.is_some() => {
+                            self.loading_pids.lock().unwrap().remove(&load_id);
+                            clear_pid_if_owned();
+                            tracing::warn!("{}: {e:#}; retrying without companion --ple Engram table", model.alias);
+                            config.ple_path = None;
+                            config.port = runtime::free_port()?;
+                        }
                         // If a companion vision projector prevented loading, retry without `--mmproj`.
                         Err(e) if !server.is_running() && config.mmproj_path.is_some() => {
                             self.loading_pids.lock().unwrap().remove(&load_id);
@@ -2716,7 +2933,7 @@ impl App {
             }
         };
         match started {
-            Ok(mut server) => {
+            Ok((mut server, vision_enabled)) => {
                 // Unloaded or superseded while loading: don't restore or keep it.
                 if !still_active() {
                     self.loading_pids.lock().unwrap().remove(&load_id);
@@ -2757,7 +2974,10 @@ impl App {
                         self.emit_status();
                         bail!("{} was unloaded while it loaded", model.model.name);
                     }
-                    running.insert(id.to_string(), Running { server, model: model.model.clone(), key });
+                    running.insert(
+                        id.to_string(),
+                        Running { server, model: model.model.clone(), key, vision_enabled },
+                    );
                     self.loading_pids.lock().unwrap().remove(&load_id);
                     self.last_activity.lock().unwrap().insert(id.to_string(), Instant::now());
                     set_state(LoadState::Running { context: fit.context });
@@ -2920,7 +3140,8 @@ impl App {
                         r.server.upstream_model_override().map(str::to_string),
                     )
                     .with_api_key(r.server.api_key().map(str::to_string))
-                    .with_qwen4_thinking(is_qwen4_model(&r.model)),
+                    .with_qwen4_thinking(is_qwen4_model(&r.model))
+                    .with_no_vision_reason(r.no_vision_reason()),
                 )
             })
             .collect();
@@ -2961,6 +3182,7 @@ impl App {
             )
             .with_api_key(r.server.api_key().map(str::to_string))
             .with_qwen4_thinking(is_qwen4_model(&r.model))
+            .with_no_vision_reason(r.no_vision_reason())
         })
     }
 

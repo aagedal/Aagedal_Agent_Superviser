@@ -37,6 +37,8 @@ pub struct Config {
     pub scanner: Option<Arc<Scanner>>,
     /// Scanner findings at or above this block the call.
     pub block_severity: Severity,
+    /// Abort streamed local-model responses that enter a runaway repetition loop.
+    pub detect_repetition: bool,
 }
 
 impl Default for Config {
@@ -49,6 +51,7 @@ impl Default for Config {
             on_event: None,
             scanner: Some(Arc::new(Scanner::new())),
             block_severity: Severity::High,
+            detect_repetition: true,
         }
     }
 }
@@ -230,6 +233,10 @@ impl Guard {
 
     pub fn blocking(&self) -> bool {
         self.config.block
+    }
+
+    pub fn detect_repetition(&self) -> bool {
+        self.config.detect_repetition
     }
 
     pub(crate) fn request(&self) -> &Value {

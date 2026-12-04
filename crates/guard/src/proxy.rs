@@ -88,6 +88,9 @@ pub struct UpstreamTarget {
     /// Normalize `reasoning_effort` (`none` → `off`, `medium` → `high`), keep `enable_thinking`
     /// conflict-free, and inject Qwen4's non-thinking sampling defaults when thinking is off.
     pub qwen4_thinking: bool,
+    /// If set, requests containing image attachments are rejected cleanly with this actionable
+    /// message instead of triggering an obscure upstream error or crash.
+    pub no_vision_reason: Option<String>,
 }
 
 impl UpstreamTarget {
@@ -97,6 +100,7 @@ impl UpstreamTarget {
             model_override: None,
             api_key: None,
             qwen4_thinking: false,
+            no_vision_reason: None,
         }
     }
 
@@ -106,6 +110,7 @@ impl UpstreamTarget {
             model_override,
             api_key: None,
             qwen4_thinking: false,
+            no_vision_reason: None,
         }
     }
 
@@ -116,6 +121,11 @@ impl UpstreamTarget {
 
     pub fn with_qwen4_thinking(mut self, enabled: bool) -> Self {
         self.qwen4_thinking = enabled;
+        self
+    }
+
+    pub fn with_no_vision_reason(mut self, reason: Option<String>) -> Self {
+        self.no_vision_reason = reason;
         self
     }
 }
@@ -281,6 +291,7 @@ impl GuardServer {
             UpstreamTarget::with_model_override(t.url, t.model_override)
                 .with_api_key(t.api_key)
                 .with_qwen4_thinking(t.qwen4_thinking)
+                .with_no_vision_reason(t.no_vision_reason)
         };
         *self.state.upstreams.write().unwrap() = Upstreams {
             by_model: by_model.into_iter().map(|(m, u)| (m, trim(u))).collect(),
@@ -564,6 +575,11 @@ async fn forward_inner(state: &Arc<AppState>, request: Request) -> Response {
             "no model is loaded; load one from the Agent Superviser menu",
         );
     };
+    if let Some(reason) = &upstream.no_vision_reason
+        && request_json.as_ref().is_some_and(request_has_image)
+    {
+        return fail(tracker, StatusCode::BAD_REQUEST, reason);
+    }
     let reasoning_level = state.reasoning.read().unwrap().pick(model.as_deref());
     let (body, request_json) = match request_json {
         Some(mut req) if is_model_endpoint => {
@@ -716,6 +732,9 @@ async fn forward_inner(state: &Arc<AppState>, request: Request) -> Response {
                                 tracker.add_bytes_out(out.len() as u64);
                                 yield Ok::<Bytes, std::io::Error>(Bytes::from(out));
                             }
+                            if rewriter.aborted() {
+                                break;
+                            }
                         }
                         Err(e) => {
                             tracker.absorb_usage(rewriter.usage());
@@ -799,6 +818,29 @@ async fn forward_inner(state: &Arc<AppState>, request: Request) -> Response {
     *response.status_mut() = status;
     *response.headers_mut() = headers;
     response
+}
+
+/// Returns true if an OpenAI Chat Completions, Responses API, or Anthropic request includes any
+/// image content part (`image_url`, `image`, or `input_image`).
+fn request_has_image(req: &Value) -> bool {
+    let part_is_image = |part: &Value| {
+        matches!(
+            part.get("type").and_then(Value::as_str),
+            Some("image_url" | "image" | "input_image")
+        )
+    };
+    for key in ["messages", "input"] {
+        if let Some(items) = req.get(key).and_then(Value::as_array) {
+            for item in items {
+                if let Some(parts) = item.get("content").and_then(Value::as_array)
+                    && parts.iter().any(part_is_image)
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 /// Maps OpenAI-style `reasoning_effort` values (`"none"`, `"medium"`, etc.) onto the exact
@@ -1529,5 +1571,117 @@ mod tests {
         // Untouched when neither reasoning_effort nor enable_thinking is set.
         let mut plain = json!({ "messages": [] });
         assert!(!normalize_qwen4_request(plain.as_object_mut().unwrap()));
+
+        // Image attachment detection covers Chat Completions, Anthropic, and Responses API shapes.
+        assert!(!request_has_image(&json!({"messages": [{"role": "user", "content": "hi"}]})));
+        assert!(!request_has_image(&json!({"messages": [{"role": "user", "content": [{"type": "text", "text": "hi"}]}]})));
+        assert!(request_has_image(&json!({"messages": [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}}]}]})));
+        assert!(request_has_image(&json!({"input": [{"role": "user", "content": [{"type": "input_image", "image_url": "data:image/png;base64,AA=="}]}]})));
+    }
+
+    #[tokio::test]
+    async fn rejects_image_attachments_with_clear_error_on_text_only_upstreams() {
+        let upstream = fake_upstream(r#"{"choices":[{"message":{"role":"assistant","content":"ok"}}]}"#, "application/json").await;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let server = GuardServer::start(listener, Config::default(), ProxyOptions::default())
+            .await
+            .unwrap();
+        let target = UpstreamTarget::new(upstream)
+            .with_no_vision_reason(Some("text-only mlx-lm: remove image attachment".into()));
+        server.set_upstream_targets(HashMap::new(), Some(target));
+
+        let client = reqwest::Client::new();
+        // Text-only request passes through normally.
+        let ok = client
+            .post(format!("http://{}/v1/chat/completions", server.addr))
+            .json(&json!({"messages": [{"role": "user", "content": "hello"}]}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ok.status(), 200);
+
+        // Image request gets a clear 400 error before touching upstream.
+        let err = client
+            .post(format!("http://{}/v1/chat/completions", server.addr))
+            .json(&json!({
+                "messages": [{
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": "describe this"},
+                        {"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}}
+                    ]
+                }]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(err.status(), 400);
+        let body: Value = err.json().await.unwrap();
+        assert!(
+            body["error"]["message"]
+                .as_str()
+                .unwrap_or("")
+                .contains("text-only mlx-lm"),
+            "unexpected error body: {body}"
+        );
+    }
+
+    #[tokio::test]
+    async fn proxy_aborts_runaway_sse_repetition_loop_and_stops_upstream() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let sent = Arc::new(AtomicUsize::new(0));
+        let sent_upstream = sent.clone();
+        let phrase = "Wait, let me re-verify that exact configuration path again. ";
+        let app = axum::Router::new().fallback(move || {
+            let sent = sent_upstream.clone();
+            async move {
+                let stream = async_stream::stream! {
+                    for i in 0..200usize {
+                        sent.fetch_add(1, Ordering::Relaxed);
+                        let line = format!(
+                            "data: {{\"id\":\"chatcmpl-loop\",\"choices\":[{{\"index\":0,\"delta\":{{\"content\":{}}}}}]}}\n\n",
+                            serde_json::to_string(phrase).unwrap()
+                        );
+                        yield Ok::<Bytes, std::io::Error>(Bytes::from(line));
+                        if i > 0 {
+                            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+                        }
+                    }
+                };
+                Response::builder()
+                    .header("content-type", "text/event-stream")
+                    .body(Body::from_stream(stream))
+                    .unwrap()
+            }
+        });
+        let up_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let up_addr = up_listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(up_listener, app).await.unwrap() });
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let server = GuardServer::start(listener, Config::default(), ProxyOptions::default())
+            .await
+            .unwrap();
+        server.set_upstream(Some(format!("http://{up_addr}/v1")));
+
+        let client = reqwest::Client::new();
+        let resp = client
+            .post(format!("http://{}/v1/chat/completions", server.addr))
+            .json(&json!({"stream": true, "messages": [{"role": "user", "content": "hi"}]}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        let body = resp.text().await.unwrap();
+        assert!(
+            body.contains("[guard] stopped runaway repetition loop in response"),
+            "expected repetition abort notice in SSE body: {body}"
+        );
+        assert!(body.contains(r#""finish_reason":"length""#), "{body}");
+        assert!(body.ends_with("data: [DONE]\n\n"), "{body}");
+        // Upstream should have been cancelled well before emitting all 200 chunks.
+        let total_sent = sent.load(Ordering::Relaxed);
+        assert!(total_sent < 50, "expected proxy to cancel upstream stream early, sent={total_sent}");
     }
 }

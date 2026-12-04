@@ -213,6 +213,50 @@ impl Backend {
             .map_err(|e| format!("{e:#}"))
     }
 
+    /// Queries Hugging Face for optional `mmproj` vision projectors and standalone `--ple` Engram
+    /// tables published in an installed GGUF model's repository.
+    pub fn fetch_companion_addons(
+        self: &Arc<Self>,
+        model_id: String,
+    ) -> tokio::sync::oneshot::Receiver<std::result::Result<superviser_backend::CompanionAddons, String>> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let app = self.app.clone();
+        self.tokio.spawn(async move {
+            let res = app
+                .fetch_companion_addons(&model_id)
+                .await
+                .map_err(|e| format!("{e:#}"));
+            let _ = tx.send(res);
+        });
+        rx
+    }
+
+    /// Starts downloading an optional companion add-on (`mmproj` or `--ple` Engram table) into an
+    /// app-managed model directory.
+    pub fn start_download_companion(
+        &self,
+        model_id: &str,
+        display_name: String,
+        file: superviser_core::hub::RemoteFile,
+    ) -> std::result::Result<String, String> {
+        let _guard = self.tokio.enter();
+        self.app
+            .start_download_companion(model_id, display_name, file)
+            .map_err(|e| format!("{e:#}"))
+    }
+
+    pub fn remove_companion_mmproj(&self, model_id: &str) -> std::result::Result<bool, String> {
+        self.app
+            .remove_companion_mmproj(model_id)
+            .map_err(|e| format!("{e:#}"))
+    }
+
+    pub fn remove_companion_engram(&self, model_id: &str) -> std::result::Result<bool, String> {
+        self.app
+            .remove_companion_engram(model_id)
+            .map_err(|e| format!("{e:#}"))
+    }
+
     /// Starts downloading the judge model on Tokio.
     pub fn start_download_judge(&self) -> std::result::Result<(), String> {
         let _guard = self.tokio.enter();

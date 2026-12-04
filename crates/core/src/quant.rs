@@ -60,9 +60,15 @@ pub fn local_path(path: &str) -> String {
 
 /// The quant label of a GGUF file path, upper-cased (`Q4_K_M`, `UD-Q4_K_XL`, `BF16`).
 pub fn label(path: &str) -> Option<String> {
-    let path = local_path(path);
     let file = path.rsplit('/').next()?;
-    let stem = file.strip_suffix(".gguf").or_else(|| file.strip_suffix(".GGUF"))?;
+    let lower = file.to_ascii_lowercase();
+    let stem = if lower.ends_with(".gguf") {
+        &file[..file.len() - 5]
+    } else if lower.ends_with(MAINLINE_SUFFIX) {
+        &file[..file.len() - MAINLINE_SUFFIX.len()]
+    } else {
+        return None;
+    };
     let stem = SHARD.replace(stem, "");
     LABEL.captures(&stem).map(|c| c[1].to_ascii_uppercase())
 }

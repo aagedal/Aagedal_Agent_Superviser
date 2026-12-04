@@ -333,6 +333,115 @@ pub async fn install_to(
     Ok(installed)
 }
 
+fn validate_rel_path(path: &str) -> anyhow::Result<()> {
+    let p = Path::new(path);
+    anyhow::ensure!(
+        !path.is_empty()
+            && !path.contains('\\')
+            && p.components().all(|c| matches!(c, std::path::Component::Normal(_))),
+        "unsafe file path {path}"
+    );
+    Ok(())
+}
+
+/// Downloads an optional companion file (e.g. `mmproj-BF16.gguf` or
+/// `engram/Qwen4-35B-A3B-engram-Q8_0.gguf_file`) into an app-managed model's folder, checking
+/// disk space and SHA-256. Refuses to mutate models owned by external caches.
+pub async fn install_companion_file(
+    hub: &Hub,
+    paths: &Paths,
+    model: &InstalledModel,
+    file: &hub::RemoteFile,
+    cancel: Arc<AtomicBool>,
+    mut progress: impl FnMut(Progress),
+) -> anyhow::Result<PathBuf> {
+    anyhow::ensure!(
+        model.source == Source::App,
+        "companion files can only be downloaded into models managed by Agent Superviser"
+    );
+    anyhow::ensure!(!model.model.repo.is_empty(), "model has no Hugging Face repository");
+    anyhow::ensure!(!model.model.revision.is_empty(), "model has no pinned Hugging Face revision");
+    validate_rel_path(&file.path)?;
+
+    let canon_root = std::fs::canonicalize(paths.models())?;
+    let canon_dir = std::fs::canonicalize(&model.dir)?;
+    anyhow::ensure!(
+        canon_dir.starts_with(&canon_root) && canon_dir != canon_root,
+        "refusing to write outside managed models directory: {}",
+        model.dir.display()
+    );
+
+    let dest = canon_dir.join(&file.path);
+    anyhow::ensure!(dest.starts_with(&canon_dir), "unsafe companion path {}", file.path);
+
+    let have = match std::fs::metadata(&dest) {
+        Ok(m) if m.len() == file.size => file.size,
+        _ => std::fs::metadata(hub::part_path(&dest)).map_or(0, |m| m.len()),
+    };
+    let missing = file.size.saturating_sub(have);
+    if let Some(free) = available_space(&canon_dir) {
+        check_space(&file.path, missing, free)?;
+    }
+
+    if std::fs::metadata(&dest).is_ok_and(|m| m.len() == file.size) {
+        if let Some(expected) = &file.sha256 {
+            if verify_sha256(&dest, expected, &cancel).await? {
+                progress(Progress { done: file.size, total: file.size });
+                return Ok(dest);
+            }
+            let _ = tokio::fs::remove_file(&dest).await;
+        } else {
+            progress(Progress { done: file.size, total: file.size });
+            return Ok(dest);
+        }
+    }
+
+    let total = file.size;
+    hub.download(&model.model.repo, &model.model.revision, file, &dest, &cancel, |done| {
+        progress(Progress { done, total })
+    })
+    .await?;
+    progress(Progress { done: total, total });
+    Ok(dest)
+}
+
+/// Deletes a companion file (vision projector or Engram table) inside an app-managed model's
+/// folder without touching the primary model shards or manifest. Returns `true` if deleted.
+pub fn remove_companion_file(paths: &Paths, model: &InstalledModel, target: &Path) -> anyhow::Result<bool> {
+    anyhow::ensure!(
+        model.source == Source::App,
+        "cannot remove companion files from an externally managed model"
+    );
+    let canon_root = std::fs::canonicalize(paths.models())?;
+    let canon_dir = std::fs::canonicalize(&model.dir)?;
+    anyhow::ensure!(
+        canon_dir.starts_with(&canon_root) && canon_dir != canon_root,
+        "refusing to modify {}",
+        model.dir.display()
+    );
+    let Ok(canon_target) = std::fs::canonicalize(target) else {
+        return Ok(false);
+    };
+    anyhow::ensure!(
+        canon_target.starts_with(&canon_dir) && canon_target != canon_dir,
+        "refusing to delete file outside model folder: {}",
+        target.display()
+    );
+    anyhow::ensure!(
+        canon_target.file_name().is_none_or(|n| n != MANIFEST),
+        "refusing to delete model manifest"
+    );
+    for primary in &model.model.quant.files {
+        let primary_path = local_file_dest(&canon_dir, &model.model, &primary.path);
+        if let Ok(canon_primary) = std::fs::canonicalize(&primary_path) {
+            anyhow::ensure!(canon_primary != canon_target, "refusing to delete primary model weight");
+        }
+    }
+    std::fs::remove_file(&canon_target)?;
+    prune_empty_ancestors(canon_target.parent(), &canon_dir);
+    Ok(true)
+}
+
 async fn verify_sha256(path: &Path, expected: &str, cancel: &Arc<AtomicBool>) -> anyhow::Result<bool> {
     use sha2::{Digest, Sha256};
     use tokio::io::AsyncReadExt;
@@ -489,5 +598,43 @@ mod tests {
         let mut bad_file = crate::catalog::Catalog::bundled().models.remove(0);
         bad_file.quant.files[0].path = "../pwn.gguf".into();
         assert!(validate_model(&bad_file).is_err());
+    }
+
+    #[test]
+    fn removes_companion_files_safely_without_touching_primary_weights() {
+        let tmp = std::env::temp_dir().join(format!("superviser-companion-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let paths = Paths::at(&tmp);
+        let model = crate::catalog::Catalog::bundled().models.remove(0);
+        let dir = model_dir(&paths, &model).unwrap();
+        std::fs::create_dir_all(dir.join("engram")).unwrap();
+        let primary = local_file_dest(&dir, &model, &model.quant.files[0].path);
+        if let Some(parent) = primary.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(&primary, b"primary").unwrap();
+        let companion = dir.join("engram").join("engram-Q8_0.gguf_file");
+        std::fs::write(&companion, b"engram").unwrap();
+        let installed = InstalledModel {
+            id: model_id(&model),
+            alias: alias(&model.repo),
+            model,
+            installed_at: "2026-12-04T00:00:00Z".into(),
+            source: Source::App,
+            dir: dir.clone(),
+        };
+        std::fs::write(dir.join(MANIFEST), serde_json::to_string(&installed).unwrap()).unwrap();
+
+        // Refuses to delete primary model weights or manifest.
+        assert!(remove_companion_file(&paths, &installed, &primary).is_err());
+        assert!(remove_companion_file(&paths, &installed, &dir.join(MANIFEST)).is_err());
+
+        // Deletes companion file and prunes the now-empty `engram/` folder.
+        assert!(remove_companion_file(&paths, &installed, &companion).unwrap());
+        assert!(!companion.exists());
+        assert!(!dir.join("engram").exists());
+        assert!(primary.exists());
+
+        let _ = std::fs::remove_dir_all(tmp);
     }
 }

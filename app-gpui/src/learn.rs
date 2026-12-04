@@ -173,7 +173,7 @@ pub const GGUF_CONCEPT: ConceptGuide = ConceptGuide {
     details: &[
         "Portable everywhere: runs on Apple Silicon Metal, Intel Macs, NVIDIA/AMD GPUs, and CPUs via `llama-server`.",
         "Built-in extras: GGUF headers store exact architecture metadata (layer count, context length, KV layout, embedded MTP heads) so Agent Superviser can accurately size memory before loading.",
-        "Companion files: vision models pair a main `.gguf` with an `mmproj-*.gguf` projector; neural speculative decoding can pair with a companion `mtp-*.gguf` or `dspark-*.gguf` drafter.",
+        "Companion files: vision models pair a main `.gguf` with an `mmproj-*.gguf` projector, neural speculative decoding pairs with `mtp-*.gguf` / `dspark-*.gguf`, and Engram models (like Qwen4) can pair with higher-precision `--ple` lookup tables (`engram/*-engram-Q8_0.gguf_file`) via Settings → Models → Add-ons.",
     ],
     tip: Some("Tip: GGUF models support llama.cpp's saved conversation slots (disk KV cache) and full speculative decoding (MTP, DSpark, n-gram)."),
     related: &["runtime", "quantization", "mlx", "speculative"],

@@ -42,6 +42,7 @@ async fn main() -> anyhow::Result<()> {
         binary: runtime::find_llama_server().expect("llama-server on PATH"),
         model_path: installed.entry_path().unwrap(),
         mmproj_path: None,
+        ple_path: None,
         alias: installed.alias.clone(),
         context: 8192,
         port: runtime::free_port()?,

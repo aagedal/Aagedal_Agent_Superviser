@@ -243,6 +243,9 @@ pub struct SettingsWindow {
     last_progress_notify: Instant,
     checking_hf: HashSet<String>,
     checked_hf: HashMap<String, Result<(CatalogModel, Option<Fit>), String>>,
+    expanded_addons_model: Option<String>,
+    loading_addons: HashSet<String>,
+    fetched_addons: HashMap<String, Result<superviser_backend::CompanionAddons, String>>,
     downloads: HashMap<String, (DownloadEvent, Instant)>,
     pending_load: Option<PendingLoad>,
     confirm_delete_model: Option<String>,
@@ -465,6 +468,9 @@ impl SettingsWindow {
             last_progress_notify: Instant::now(),
             checking_hf: HashSet::new(),
             checked_hf: HashMap::new(),
+            expanded_addons_model: None,
+            loading_addons: HashSet::new(),
+            fetched_addons: HashMap::new(),
             downloads,
             pending_load: None,
             confirm_delete_model: None,
@@ -1208,6 +1214,63 @@ impl SettingsWindow {
             }
         }
         cx.notify();
+    }
+
+    pub(super) fn toggle_model_addons(&mut self, model_id: String, cx: &mut Context<Self>) {
+        if self.expanded_addons_model.as_deref() == Some(model_id.as_str()) {
+            self.expanded_addons_model = None;
+            cx.notify();
+            return;
+        }
+        self.expanded_addons_model = Some(model_id.clone());
+        if !self.fetched_addons.contains_key(&model_id) && self.loading_addons.insert(model_id.clone()) {
+            let rx = self.backend.fetch_companion_addons(model_id.clone());
+            cx.spawn(async move |this, cx| {
+                if let Ok(res) = rx.await {
+                    let _ = this.update(cx, |this, cx| {
+                        this.loading_addons.remove(&model_id);
+                        this.fetched_addons.insert(model_id, res);
+                        cx.notify();
+                    });
+                }
+            })
+            .detach();
+        }
+        cx.notify();
+    }
+
+    pub(super) fn start_download_companion(
+        &mut self,
+        model_id: String,
+        display_name: String,
+        file: superviser_core::hub::RemoteFile,
+        cx: &mut Context<Self>,
+    ) {
+        match self.backend.start_download_companion(&model_id, display_name.clone(), file) {
+            Ok(_) => self.set_notice(format!("Downloading {display_name}…"), false, cx),
+            Err(e) => self.set_notice(e, true, cx),
+        }
+    }
+
+    pub(super) fn remove_companion_addon(
+        &mut self,
+        model_id: String,
+        is_engram: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let res = if is_engram {
+            self.backend.remove_companion_engram(&model_id)
+        } else {
+            self.backend.remove_companion_mmproj(&model_id)
+        };
+        match res {
+            Ok(true) => {
+                let what = if is_engram { "Engram table" } else { "vision projector" };
+                self.set_notice(format!("Removed {what}. Reload the model to apply."), false, cx);
+            }
+            Ok(false) => cx.notify(),
+            Err(e) => self.set_notice(e, true, cx),
+        }
     }
 
     fn request_load_model(&mut self, model_id: String, model_name: String, cx: &mut Context<Self>) {

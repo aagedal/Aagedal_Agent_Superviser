@@ -15,6 +15,7 @@ pub mod judge;
 pub mod policy;
 pub mod project;
 pub mod proxy;
+pub mod repetition;
 pub mod rewrite;
 pub mod selfprotect;
 pub mod stats;
