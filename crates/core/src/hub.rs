@@ -76,7 +76,7 @@ pub struct SearchHit {
     pub format: ModelFormat,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 struct TreeEntry {
     #[serde(rename = "type")]
     kind: String,
@@ -86,7 +86,7 @@ struct TreeEntry {
     lfs: Option<Lfs>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 struct Lfs {
     oid: String,
     size: u64,
@@ -216,6 +216,15 @@ impl Hub {
         let url = format!("{}/api/models/{repo}/tree/{revision}?recursive=true", self.endpoint);
         let entries: Vec<TreeEntry> = self.get(&url).send().await?.error_for_status()?.json().await?;
         Ok(group_quants(entries))
+    }
+
+    /// Standalone Engram / PLE lookup tables published alongside a repo's main quants
+    /// (e.g. `engram/Qwen4-35B-A3B-engram-Q8_0.gguf_file`), sorted smallest to largest.
+    pub async fn engram_tables(&self, repo: &str, revision: &str) -> anyhow::Result<Vec<RemoteFile>> {
+        Self::validate_repo(repo)?;
+        let url = format!("{}/api/models/{repo}/tree/{revision}?recursive=true", self.endpoint);
+        let entries: Vec<TreeEntry> = self.get(&url).send().await?.error_for_status()?.json().await?;
+        Ok(collect_engram_tables(entries))
     }
 
     /// All weight, config, and tokenizer files for an MLX safetensors repository at `revision`.
@@ -430,6 +439,32 @@ pub fn part_path(dest: &Path) -> std::path::PathBuf {
     std::path::PathBuf::from(name)
 }
 
+fn collect_engram_tables(entries: Vec<TreeEntry>) -> Vec<RemoteFile> {
+    let mut files: Vec<RemoteFile> = entries
+        .into_iter()
+        .filter(|e| {
+            if e.kind != "file" {
+                return false;
+            }
+            let lower = e.path.replace('\\', "/").to_ascii_lowercase();
+            let ext_ok = lower.ends_with(".gguf") || lower.ends_with(".gguf_file");
+            let is_engram = lower.split('/').any(|seg| seg == "engram")
+                || lower.contains("-engram-")
+                || lower.contains("_engram_");
+            ext_ok && is_engram && quant::label(&e.path).is_none_or(|l| quant::allowed(&l))
+        })
+        .map(|entry| {
+            let (size, sha256) = match entry.lfs {
+                Some(lfs) => (lfs.size, Some(lfs.oid)),
+                None => (entry.size, None),
+            };
+            RemoteFile { path: entry.path, size, sha256 }
+        })
+        .collect();
+    files.sort_by_key(|f| (f.size, f.path.clone()));
+    files
+}
+
 fn collect_mlx_files(entries: Vec<TreeEntry>) -> Vec<RemoteFile> {
     let has_config = entries.iter().any(|e| e.kind == "file" && e.path == "config.json");
     let has_weights = entries
@@ -526,17 +561,23 @@ mod tests {
 
     #[test]
     fn skips_engram_gguf_files_and_mtp_drafts_in_qwen4_layout() {
-        let groups = group_quants(vec![
+        let tree = vec![
             entry("UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf", 23_000),
             entry("UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00002-of-00002.gguf", 11_500),
             entry("engram/Qwen4-35B-A3B-engram-Q8_0.gguf_file", 16_000),
+            entry("engram/Qwen4-35B-A3B-engram-Q2_K.gguf_file", 6_000),
             entry("MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf", 1_500),
             entry("mmproj-BF16.gguf", 900),
-        ]);
+        ];
+        let groups = group_quants(tree.clone());
         assert_eq!(groups.len(), 1);
         assert_eq!(groups[0].label, "UD-Q4_K_M");
         assert_eq!(groups[0].size, 34_500);
         assert_eq!(groups[0].files.len(), 2);
+
+        let engrams = collect_engram_tables(tree);
+        assert_eq!(engrams.len(), 1);
+        assert_eq!(engrams[0].path, "engram/Qwen4-35B-A3B-engram-Q8_0.gguf_file");
     }
 
     #[test]

@@ -287,12 +287,105 @@ pub fn find_companion_mmproj(entry_path: &Path) -> Option<PathBuf> {
     found.into_iter().next().map(|(_, _, path)| path)
 }
 
+/// A standalone companion Engram / per-layer n-gram embedding table discovered alongside a model
+/// (e.g. `engram/Qwen4-35B-A3B-engram-Q8_0.gguf_file`) that can override the model's built-in
+/// Engram shard via `llama-server --ple`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompanionEngram {
+    pub path: PathBuf,
+    pub size: u64,
+    pub label: Option<String>,
+}
+
+/// Searches the main model's directory, its `engram/` subfolder, and its immediate parent (plus
+/// parent's `engram/` subfolder when the model lives in a quant directory such as `UD-Q4_K_M/`)
+/// for a standalone PLE-only Engram lookup table (`per_layer_token_embd.weight`), preferring
+/// higher precision (`BF16` > `F16` > `Q8_0` > `Q6_K` > `Q5_K` > `Q4`).
+pub fn find_companion_engram(entry_path: &Path) -> Option<CompanionEngram> {
+    let entry_canon = std::fs::canonicalize(entry_path).unwrap_or_else(|_| entry_path.to_path_buf());
+    let mut dirs: Vec<(PathBuf, bool)> = Vec::new();
+    if let Some(dir) = entry_path.parent() {
+        dirs.push((dir.to_path_buf(), false));
+        dirs.push((dir.join("engram"), true));
+        if let Some(parent) = dir.parent() {
+            let folder_name = dir
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let is_model_subdir = folder_name == "mainline_support"
+                || quant::allowed(&folder_name)
+                || folder_name.starts_with("ud-");
+            if is_model_subdir {
+                dirs.push((parent.to_path_buf(), false));
+                dirs.push((parent.join("engram"), true));
+            }
+        }
+    }
+
+    let mut found: Vec<(u8, u64, CompanionEngram)> = Vec::new();
+    for (dir, in_engram_dir) in dirs {
+        let Ok(entries) = std::fs::read_dir(&dir) else { continue };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let ext_ok = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("gguf") || e.eq_ignore_ascii_case("gguf_file"));
+            if !ext_ok {
+                continue;
+            }
+            let canon = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+            if canon == entry_canon {
+                continue;
+            }
+            let filename = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            let lower = filename.to_ascii_lowercase();
+            // Never pick up the model's own numbered shard (`-00002-of-00002.gguf`) as an override.
+            if quant::shard(filename).is_some() {
+                continue;
+            }
+            if !in_engram_dir && !lower.contains("engram") && !lower.contains("-ple-") && !lower.contains("_ple_") {
+                continue;
+            }
+            if !gguf::read_ple_only_shard(&path) {
+                continue;
+            }
+            let rank = if lower.contains("bf16") {
+                0u8
+            } else if lower.contains("f16") {
+                1
+            } else if lower.contains("q8") {
+                2
+            } else if lower.contains("q6") {
+                3
+            } else if lower.contains("q5") {
+                4
+            } else if lower.contains("q4") || lower.contains("iq4") {
+                5
+            } else {
+                6
+            };
+            let size = std::fs::metadata(&path).map_or(0, |m| m.len());
+            let label = quant::label(filename);
+            found.push((rank, size, CompanionEngram { path, size, label }));
+        }
+    }
+    found.sort_by_key(|(rank, size, _)| (*rank, std::cmp::Reverse(*size)));
+    found.into_iter().next().map(|(_, _, engram)| engram)
+}
+
 #[derive(Debug, Clone)]
 pub struct ServerConfig {
     pub binary: PathBuf,
     pub model_path: PathBuf,
     /// Optional multimodal projector GGUF (`--mmproj`) for vision-capable models.
     pub mmproj_path: Option<PathBuf>,
+    /// Optional standalone Engram / PLE lookup table (`--ple`) overriding the built-in table.
+    pub ple_path: Option<PathBuf>,
     /// The model name the API answers to.
     pub alias: String,
     pub context: u64,
@@ -759,6 +852,9 @@ pub fn args(config: &ServerConfig) -> Vec<String> {
     if let Some(mmproj) = &config.mmproj_path {
         args.extend(["--mmproj".into(), mmproj.display().to_string()]);
     }
+    if let Some(ple) = &config.ple_path {
+        args.extend(["--ple".into(), ple.display().to_string()]);
+    }
     if config.decision {
         for flag in ["--batch-size", "--ubatch-size"] {
             args.extend([flag.to_string(), config.context.to_string()]);
@@ -1138,6 +1234,7 @@ mod tests {
             binary: "llama-server".into(),
             model_path: "/m/a.gguf".into(),
             mmproj_path: None,
+            ple_path: None,
             alias: "a".into(),
             context: 32768,
             port: 1234,
@@ -1153,9 +1250,11 @@ mod tests {
             slot_dir: None,
         };
         assert!(!args(&config).iter().any(|a| a == "--ubatch-size"));
-        assert!(!args(&config).iter().any(|a| a == "--cache-type-k" || a == "--slot-save-path" || a == "--flash-attn" || a == "--mmproj" || a == "--lazy-mode"));
+        assert!(!args(&config).iter().any(|a| a == "--cache-type-k" || a == "--slot-save-path" || a == "--flash-attn" || a == "--mmproj" || a == "--ple" || a == "--lazy-mode"));
         let with_mmproj = args(&ServerConfig { mmproj_path: Some("/m/mmproj-BF16.gguf".into()), ..config.clone() });
         assert!(with_mmproj.windows(2).any(|w| w == ["--mmproj", "/m/mmproj-BF16.gguf"]));
+        let with_ple = args(&ServerConfig { ple_path: Some("/m/engram/qwen4-engram-Q8_0.gguf_file".into()), ..config.clone() });
+        assert!(with_ple.windows(2).any(|w| w == ["--ple", "/m/engram/qwen4-engram-Q8_0.gguf_file"]));
         let stream_engram = args(&ServerConfig { lazy_engram: LazyEngram::StreamFromDisk, ..config.clone() });
         for pair in [["--load-mode", "mmap"], ["--lazy-mode", "on"], ["-ot", "per_layer_token_embd=CPU"]] {
             assert!(stream_engram.windows(2).any(|w| w == pair), "{pair:?} in {stream_engram:?}");
@@ -1186,6 +1285,7 @@ mod tests {
             binary: "llama-server".into(),
             model_path: "/m/a.gguf".into(),
             mmproj_path: None,
+            ple_path: None,
             alias: "a".into(),
             context: 32768,
             port: 1234,
@@ -1218,6 +1318,7 @@ mod tests {
             binary: "llama-server".into(),
             model_path: "/m/Qwen3.8-27B-UD-Q4_K_M.gguf".into(),
             mmproj_path: None,
+            ple_path: None,
             alias: "qwen3.8-27b".into(),
             context: 65536,
             port: 1234,
@@ -1348,6 +1449,43 @@ mod tests {
         std::fs::write(&f16, b"mmproj-f16").unwrap();
         std::fs::write(&bf16, b"mmproj-bf16").unwrap();
         assert_eq!(find_companion_mmproj(&main_path), Some(bf16));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn finds_companion_engram_table_and_prefers_higher_precision() {
+        let dir = std::env::temp_dir().join(format!("superviser-ple-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let quant_dir = dir.join("UD-Q4_K_M");
+        let engram_dir = dir.join("engram");
+        std::fs::create_dir_all(&quant_dir).unwrap();
+        std::fs::create_dir_all(&engram_dir).unwrap();
+
+        let main_path = quant_dir.join("Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf");
+        std::fs::write(&main_path, b"gguf").unwrap();
+
+        // Build a valid PLE-only GGUF header (`n_tensors = 1`, `per_layer_token_embd.weight`).
+        let mut ple_hdr = b"GGUF".to_vec();
+        ple_hdr.extend(3u32.to_le_bytes());
+        ple_hdr.extend(1u64.to_le_bytes());
+        ple_hdr.extend(0u64.to_le_bytes());
+        let name = "per_layer_token_embd.weight";
+        ple_hdr.extend((name.len() as u64).to_le_bytes());
+        ple_hdr.extend(name.as_bytes());
+
+        // Built-in shard 2 in the quant dir must NEVER be picked as a `--ple` override.
+        std::fs::write(quant_dir.join("Qwen4-35B-A3B-UD-Q4_K_M-00002-of-00002.gguf"), &ple_hdr).unwrap();
+        assert_eq!(find_companion_engram(&main_path), None);
+
+        // Standalone Engram tables under parent `engram/` are discovered, preferring Q8_0 over Q4_K.
+        let q4 = engram_dir.join("Qwen4-35B-A3B-engram-IQ4_NL.gguf_file");
+        let q8 = engram_dir.join("Qwen4-35B-A3B-engram-Q8_0.gguf_file");
+        std::fs::write(&q4, &ple_hdr).unwrap();
+        std::fs::write(&q8, &ple_hdr).unwrap();
+        let found = find_companion_engram(&main_path).expect("should find companion engram");
+        assert_eq!(found.path, q8);
+        assert_eq!(found.label.as_deref(), Some("Q8_0"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

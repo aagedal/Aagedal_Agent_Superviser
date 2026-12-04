@@ -20,6 +20,7 @@ async fn start(model: &Path, work: &Path, conversations: &Conversations, kv: KvT
         binary: runtime::find_llama_server().expect("llama-server"),
         model_path: model.to_path_buf(),
         mmproj_path: None,
+        ple_path: None,
         alias: "resume".into(),
         context: CONTEXT,
         port: runtime::free_port()?,

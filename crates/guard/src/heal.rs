@@ -91,19 +91,241 @@ impl Tools {
     /// An XML parameter's value: JSON when the schema says it isn't a string and it parses as
     /// JSON, else the text as is.
     fn typed(&self, tool: &str, parameter: &str, value: &str) -> Value {
-        let kind = self.schemas.get(tool).and_then(|s| s.get("properties")).and_then(|p| p.get(parameter)).and_then(|p| p.get("type"));
-        let kinds: Vec<&str> = match kind {
-            Some(Value::String(kind)) => vec![kind],
-            Some(Value::Array(kinds)) => kinds.iter().filter_map(Value::as_str).collect(),
-            _ => Vec::new(),
-        };
+        let kinds = self.param_types(tool, parameter);
         if kinds.iter().any(|k| matches!(*k, "number" | "integer" | "boolean" | "object" | "array" | "null"))
-            && let Ok(parsed) = serde_json::from_str(value.trim())
+            && let Some(parsed) = parse_json_lenient(value.trim(), true)
+            && matches_any_schema_type(&parsed, &kinds)
         {
             return parsed;
         }
         Value::String(value.to_string())
     }
+
+    fn param_types(&self, tool: &str, parameter: &str) -> Vec<&str> {
+        let kind = self
+            .schemas
+            .get(tool)
+            .and_then(|s| s.get("properties"))
+            .and_then(|p| p.get(parameter))
+            .and_then(|p| p.get("type"));
+        match kind {
+            Some(Value::String(kind)) => vec![kind.as_str()],
+            Some(Value::Array(kinds)) => kinds.iter().filter_map(Value::as_str).collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// If `tool`'s schema has a single required string parameter (or a single string parameter when
+    /// `required` is absent), returns its name so a bare string argument can be safely wrapped.
+    fn single_string_param(&self, tool: &str) -> Option<&str> {
+        let schema = self.schemas.get(tool)?;
+        let props = schema.get("properties").and_then(Value::as_object)?;
+        let candidate = if let Some(req) = schema.get("required").and_then(Value::as_array) {
+            let names: Vec<&str> = req.iter().filter_map(Value::as_str).collect();
+            if names.len() != 1 {
+                return None;
+            }
+            names[0]
+        } else if props.len() == 1 {
+            props.keys().next()?.as_str()
+        } else {
+            return None;
+        };
+        let types = self.param_types(tool, candidate);
+        (types.is_empty() || types.contains(&"string")).then_some(candidate)
+    }
+
+    /// Coerces an argument value into a JSON object matching `tool`'s schema where unambiguous:
+    /// unwraps double-encoded JSON strings, strips trailing commas / repairs minor unclosed
+    /// braces, coerces bare strings for single-string-param tools, and converts stringified
+    /// primitives (`"30"`, `"true"`) when the schema expects a strictly non-string type.
+    fn coerce_arguments(&self, tool: &str, mut value: Value, allow_close: bool) -> Option<(Value, bool)> {
+        let mut changed = false;
+        // Unwrap up to two layers of JSON-encoded strings (local models occasionally double-encode).
+        for _ in 0..2 {
+            let Value::String(ref s) = value else { break };
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                return Some((Value::Object(Map::new()), true));
+            }
+            if let Some(parsed) = parse_json_lenient(trimmed, allow_close) {
+                value = parsed;
+                changed = true;
+                continue;
+            }
+            if let Some(param) = self.single_string_param(tool) {
+                let mut map = Map::new();
+                map.insert(param.to_string(), Value::String(s.clone()));
+                return Some((Value::Object(map), true));
+            }
+            return None;
+        }
+        let Value::Object(mut map) = value else {
+            return None;
+        };
+        if self.schemas.contains_key(tool) {
+            for (k, v) in map.iter_mut() {
+                let Value::String(s) = v else { continue };
+                let kinds = self.param_types(tool, k);
+                if kinds.is_empty() || kinds.contains(&"string") {
+                    continue;
+                }
+                if let Some(parsed) = parse_json_lenient(s.trim(), true)
+                    && matches_any_schema_type(&parsed, &kinds)
+                {
+                    *v = parsed;
+                    changed = true;
+                }
+            }
+        }
+        Some((Value::Object(map), changed))
+    }
+
+    /// Repairs a completed tool call's raw `arguments` string if it has malformed JSON
+    /// (trailing commas, minor unclosed braces, double-encoded string, bare string for a
+    /// single-string-param tool) or stringified non-string schema fields. Returns `None` when
+    /// `raw_args` is already valid JSON with matching types so untouched calls stay byte-identical.
+    pub fn repair_arguments_str(&self, tool: &str, raw_args: &str) -> Option<String> {
+        if !self.declares(tool) {
+            return None;
+        }
+        let trimmed = raw_args.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        // Fast path: already a valid JSON object — only rewrite if a field needs schema coercion.
+        if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(trimmed) {
+            let (coerced, changed) = self.coerce_arguments(tool, Value::Object(map), true)?;
+            return changed.then(|| compact_json(&coerced));
+        }
+        // Try lenient JSON parsing (trailing commas / unclosed braces / double-encoded string).
+        if let Some(parsed) = parse_json_lenient(trimmed, true)
+            && let Some((coerced, _)) = self.coerce_arguments(tool, parsed, true)
+        {
+            return Some(compact_json(&coerced));
+        }
+        // Bare non-JSON string for a single-string-parameter tool.
+        if let Some(param) = self.single_string_param(tool) {
+            let mut map = Map::new();
+            map.insert(param.to_string(), Value::String(raw_args.to_string()));
+            return Some(compact_json(&Value::Object(map)));
+        }
+        None
+    }
+}
+
+fn matches_any_schema_type(value: &Value, kinds: &[&str]) -> bool {
+    kinds.iter().any(|k| match *k {
+        "integer" => value.as_i64().is_some() || value.as_u64().is_some(),
+        "number" => value.is_number(),
+        "boolean" => value.is_boolean(),
+        "array" => value.is_array(),
+        "object" => value.is_object(),
+        "null" => value.is_null(),
+        "string" => value.is_string(),
+        _ => false,
+    })
+}
+
+/// Removes trailing commas before `}` or `]` outside JSON string literals.
+fn strip_trailing_commas(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = String::with_capacity(raw.len());
+    let mut in_str = false;
+    let mut escaped = false;
+    let mut i = 0;
+    while i < bytes.len() {
+        let ch = raw[i..].chars().next().unwrap();
+        let len = ch.len_utf8();
+        if in_str {
+            out.push(ch);
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_str = false;
+            }
+            i += len;
+            continue;
+        }
+        if ch == '"' {
+            in_str = true;
+            out.push(ch);
+            i += len;
+            continue;
+        }
+        if ch == ',' {
+            let rest = raw[i + len..].trim_start();
+            if rest.starts_with('}') || rest.starts_with(']') {
+                i += len;
+                continue;
+            }
+        }
+        out.push(ch);
+        i += len;
+    }
+    out
+}
+
+/// Closes up to 3 unambiguous unclosed `{` / `[` delimiters at the end of a completed JSON value
+/// (never while inside an unclosed string literal).
+fn close_unbalanced_json(raw: &str) -> Option<String> {
+    let mut stack: Vec<char> = Vec::new();
+    let mut in_str = false;
+    let mut escaped = false;
+    for ch in raw.chars() {
+        if in_str {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_str = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_str = true,
+            '{' => stack.push('}'),
+            '[' => stack.push(']'),
+            '}' | ']' => {
+                if stack.last() == Some(&ch) {
+                    stack.pop();
+                } else {
+                    return None;
+                }
+            }
+            _ => {}
+        }
+    }
+    if in_str || stack.is_empty() || stack.len() > 3 {
+        return None;
+    }
+    let mut closed = raw.trim_end().trim_end_matches(',').to_string();
+    while let Some(closer) = stack.pop() {
+        closed.push(closer);
+    }
+    Some(closed)
+}
+
+fn parse_json_lenient(raw: &str, allow_close: bool) -> Option<Value> {
+    if let Ok(v) = serde_json::from_str::<Value>(raw) {
+        return Some(v);
+    }
+    let cleaned = strip_trailing_commas(raw);
+    if cleaned != raw
+        && let Ok(v) = serde_json::from_str::<Value>(&cleaned)
+    {
+        return Some(v);
+    }
+    if allow_close
+        && let Some(closed) = close_unbalanced_json(&cleaned)
+        && let Ok(v) = serde_json::from_str::<Value>(&closed)
+    {
+        return Some(v);
+    }
+    None
 }
 
 /// A call found in text, arguments as a JSON string.
@@ -400,9 +622,9 @@ fn parse(text: &str, tools: &Tools, at_end: bool) -> Result<(Vec<Healed>, usize)
     let calls = if c.text.starts_with(FUNCTION) {
         function_call(&mut c, tools).map(|call| vec![call])
     } else if c.text.starts_with(INKLING_CALL) {
-        inkling_call(&mut c, at_end).map(|call| vec![call])
+        inkling_call(&mut c, tools, at_end).map(|call| vec![call])
     } else if c.text.starts_with(MISTRAL_CALLS) {
-        mistral_calls(&mut c)
+        mistral_calls(&mut c, tools)
     } else {
         wrapped_call(&mut c, tools, at_end).map(|call| vec![call])
     };
@@ -416,7 +638,21 @@ fn parse(text: &str, tools: &Tools, at_end: bool) -> Result<(Vec<Healed>, usize)
 fn wrapped_call(c: &mut Cursor, tools: &Tools, at_end: bool) -> Result<Healed, Stop> {
     c.tag(WRAPPER)?;
     c.skip_space();
-    let call = if c.rest().starts_with('{') { json_call(c)? } else { function_call(c, tools)? };
+    let call = if c.rest().starts_with('{') {
+        match json_call(c, tools) {
+            Ok(call) => call,
+            Err(Stop::No) => {
+                // Retry with lenient JSON repair (trailing commas / minor unclosed brace) if the
+                // closing `</tool_call>` tag is already present in this block.
+                let body = c.until(WRAPPER_END)?;
+                let value = parse_json_lenient(body.trim(), true).ok_or(Stop::No)?;
+                return parse_json_call_value(&value, tools);
+            }
+            Err(stop) => return Err(stop),
+        }
+    } else {
+        function_call(c, tools)?
+    };
     c.skip_space();
     match c.tag(WRAPPER_END) {
         Err(Stop::More) if at_end => c.pos = c.text.len(),
@@ -427,7 +663,7 @@ fn wrapped_call(c: &mut Cursor, tools: &Tools, at_end: bool) -> Result<Healed, S
 
 /// Inkling 2 JSON format: `<|content_invoke_tool_json|>{"name": ..., "arguments": ...}`
 /// with optional trailing `<|content_invoke_tool_json_end|>`.
-fn inkling_call(c: &mut Cursor, at_end: bool) -> Result<Healed, Stop> {
+fn inkling_call(c: &mut Cursor, tools: &Tools, at_end: bool) -> Result<Healed, Stop> {
     c.tag(INKLING_CALL)?;
     c.skip_space();
     if c.rest().is_empty() {
@@ -436,7 +672,19 @@ fn inkling_call(c: &mut Cursor, at_end: bool) -> Result<Healed, Stop> {
     if !c.rest().starts_with('{') {
         return Err(Stop::No);
     }
-    let call = json_call(c)?;
+    let call = match json_call(c, tools) {
+        Ok(call) => call,
+        Err(Stop::No) => {
+            if let Some(end_idx) = c.rest().find(INKLING_CALL_END) {
+                let body = &c.rest()[..end_idx];
+                let value = parse_json_lenient(body.trim(), true).ok_or(Stop::No)?;
+                c.pos += end_idx + INKLING_CALL_END.len();
+                return parse_json_call_value(&value, tools);
+            }
+            return Err(Stop::No);
+        }
+        Err(stop) => return Err(stop),
+    };
     let saved = c.pos;
     c.skip_space();
     match c.tag(INKLING_CALL_END) {
@@ -449,14 +697,14 @@ fn inkling_call(c: &mut Cursor, at_end: bool) -> Result<Healed, Stop> {
 
 /// Mistral / Devstral format: `[TOOL_CALLS][{"name": ..., "arguments": ...}, ...]`
 /// (or a single JSON object after `[TOOL_CALLS]`).
-fn mistral_calls(c: &mut Cursor) -> Result<Vec<Healed>, Stop> {
+fn mistral_calls(c: &mut Cursor, tools: &Tools) -> Result<Vec<Healed>, Stop> {
     c.tag(MISTRAL_CALLS)?;
     c.skip_space();
     if c.rest().is_empty() {
         return Err(Stop::More);
     }
     if c.rest().starts_with('{') {
-        return Ok(vec![json_call(c)?]);
+        return Ok(vec![json_call(c, tools)?]);
     }
     if !c.rest().starts_with('[') {
         return Err(Stop::No);
@@ -472,24 +720,21 @@ fn mistral_calls(c: &mut Cursor) -> Result<Vec<Healed>, Stop> {
     if arr.is_empty() {
         return Err(Stop::No);
     }
-    arr.iter().map(parse_json_call_value).collect()
+    arr.iter().map(|v| parse_json_call_value(v, tools)).collect()
 }
 
-fn parse_json_call_value(value: &Value) -> Result<Healed, Stop> {
+fn parse_json_call_value(value: &Value, tools: &Tools) -> Result<Healed, Stop> {
     let name = value.get("name").and_then(Value::as_str).ok_or(Stop::No)?;
-    let arguments = match value.get("arguments").or_else(|| value.get("parameters")) {
-        None => Value::Object(Map::new()),
-        Some(Value::String(s)) => serde_json::from_str(s).map_err(|_| Stop::No)?,
+    let raw_args = match value.get("arguments").or_else(|| value.get("parameters")) {
+        None | Some(Value::Null) => Value::Object(Map::new()),
         Some(other) => other.clone(),
     };
-    if !arguments.is_object() {
-        return Err(Stop::No);
-    }
+    let (arguments, _) = tools.coerce_arguments(name, raw_args, true).ok_or(Stop::No)?;
     Ok(Healed { name: name.to_string(), arguments: compact_json(&arguments) })
 }
 
 /// `{"name": ..., "arguments": ...}`; some models say `parameters`.
-fn json_call(c: &mut Cursor) -> Result<Healed, Stop> {
+fn json_call(c: &mut Cursor, tools: &Tools) -> Result<Healed, Stop> {
     let mut values = serde_json::Deserializer::from_str(c.rest()).into_iter::<Value>();
     let value = match values.next() {
         Some(Ok(value)) => value,
@@ -497,7 +742,7 @@ fn json_call(c: &mut Cursor) -> Result<Healed, Stop> {
         _ => return Err(Stop::No),
     };
     c.pos += values.byte_offset();
-    parse_json_call_value(&value)
+    parse_json_call_value(&value, tools)
 }
 
 /// `<function=NAME><parameter=P>value</parameter>...</function>`.
@@ -819,5 +1064,76 @@ mod tests {
                 call("edit", json!({"replace_all": true})),
             ]
         );
+    }
+
+    #[test]
+    fn repairs_malformed_json_and_schema_typed_arguments() {
+        let tools = Tools::new(&json!({"tools": [
+            {
+                "type": "function",
+                "function": {
+                    "name": "bash",
+                    "parameters": {
+                        "type": "object",
+                        "required": ["command"],
+                        "properties": {
+                            "command": {"type": "string"},
+                            "timeout": {"type": "integer"}
+                        }
+                    }
+                }
+            },
+            {
+                "type": "function",
+                "function": {
+                    "name": "edit",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "edits": {"type": "array"},
+                            "replace_all": {"type": "boolean"}
+                        }
+                    }
+                }
+            }
+        ]}))
+        .unwrap();
+
+        // Already-valid JSON with matching types returns None (passthrough untouched).
+        assert_eq!(tools.repair_arguments_str("bash", r#"{"command":"ls","timeout":15}"#), None);
+
+        // Trailing comma + stringified integer repaired cleanly.
+        assert_eq!(
+            tools.repair_arguments_str("bash", r#"{"command": "echo a,}", "timeout": "30",}"#).as_deref(),
+            Some(r#"{"command":"echo a,}","timeout":30}"#)
+        );
+
+        // Unclosed trailing brace repaired cleanly.
+        assert_eq!(
+            tools.repair_arguments_str("bash", r#"{"command":"pwd""#).as_deref(),
+            Some(r#"{"command":"pwd"}"#)
+        );
+
+        // Double-encoded JSON string unwrapped + boolean coerced.
+        let repaired_edit: Value = serde_json::from_str(
+            &tools.repair_arguments_str("edit", r#""{\"replace_all\":\"true\",\"edits\":[1]}""#).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(repaired_edit, json!({"replace_all": true, "edits": [1]}));
+
+        // Single required string parameter coerced from bare string.
+        assert_eq!(
+            tools.repair_arguments_str("bash", "git status").as_deref(),
+            Some(r#"{"command":"git status"}"#)
+        );
+
+        // Wrong-type string stays untouched (doesn't turn `"maybe"` into an error or wrong type).
+        assert_eq!(tools.repair_arguments_str("edit", r#"{"replace_all":"maybe"}"#), None);
+
+        // Healed `<tool_call>` with trailing comma and stringified integer heals cleanly too.
+        let text = "<tool_call>{\"name\":\"bash\",\"arguments\":{\"command\":\"ls\",\"timeout\":\"20\",}}</tool_call>";
+        let (rest, calls) = heal_text(text, &tools);
+        assert_eq!(rest, "");
+        assert_eq!(calls, [call("bash", json!({"command": "ls", "timeout": 20}))]);
     }
 }

@@ -924,6 +924,7 @@ impl App {
             binary,
             model_path: model.entry_path().context("judge model has no entry file")?,
             mmproj_path: None,
+            ple_path: None,
             alias: model.alias.clone(),
             context: catalog::JUDGE_CONTEXT,
             port: runtime::free_port()?,
@@ -2068,6 +2069,15 @@ impl App {
             .as_deref()
             .and_then(|p| std::fs::metadata(p).ok())
             .map_or(0, |m| m.len());
+        let companion_engram = if !is_mlx && (model.model.lazy_bytes > 0 || is_qwen4_model(&model.model)) {
+            runtime::find_companion_engram(&entry)
+        } else {
+            None
+        };
+        let ple_path = companion_engram.as_ref().map(|e| e.path.clone());
+        let effective_engram_bytes = companion_engram
+            .as_ref()
+            .map_or(model.model.lazy_bytes, |e| e.size.max(model.model.lazy_bytes));
         let initial_kv = if matches!(
             existing_mlx_runtime.as_ref().map(|r| r.kind),
             Some(mlx::MlxBackendKind::VllmMlx)
@@ -2129,14 +2139,12 @@ impl App {
                 runtime::detect_speculative(&entry, spare_gpu, spec_n_max)
             };
             let model_memory = base_gpu.saturating_add(draft_reserve);
-            let (initial_lazy_engram, engram_ram_reserve) = if !is_mlx && model.model.lazy_bytes > 0 {
+            let (initial_lazy_engram, engram_ram_reserve) = if !is_mlx && effective_engram_bytes > 0 {
                 let spare_ram = hw.ram_budget.saturating_sub(ram_used.saturating_add(model_memory));
-                let keep_threshold = model
-                    .model
-                    .lazy_bytes
-                    .saturating_add(model.model.lazy_bytes / 10);
+                let keep_threshold = effective_engram_bytes
+                    .saturating_add(effective_engram_bytes / 10);
                 if spare_ram >= keep_threshold {
-                    (LazyEngram::KeepInRam, model.model.lazy_bytes)
+                    (LazyEngram::KeepInRam, effective_engram_bytes)
                 } else {
                     (LazyEngram::StreamFromDisk, 0)
                 }
@@ -2447,11 +2455,20 @@ impl App {
                 if let Some(mmproj) = &mmproj_path {
                     tracing::info!("{}: using companion vision projector {}", model.alias, mmproj.display());
                 }
+                if let Some(engram) = &companion_engram {
+                    tracing::info!(
+                        "{}: using companion Engram table {} ({:.1} GB, {})",
+                        model.alias,
+                        engram.path.display(),
+                        engram.size as f64 / 1e9,
+                        engram.label.as_deref().unwrap_or("PLE")
+                    );
+                }
                 if let Some(engram_label) = initial_lazy_engram.label() {
                     tracing::info!(
                         "{}: split Engram shard ({:.1} GB) using {engram_label}",
                         model.alias,
-                        model.model.lazy_bytes as f64 / 1e9
+                        effective_engram_bytes as f64 / 1e9
                     );
                 }
                 let mut spec_failed = false;
@@ -2459,6 +2476,7 @@ impl App {
                     binary,
                     model_path: entry.clone(),
                     mmproj_path,
+                    ple_path,
                     alias: model.alias.clone(),
                     context: fit.context,
                     port: runtime::free_port()?,
@@ -2625,6 +2643,14 @@ impl App {
                             );
                             engram_ram_reserve = 0;
                             config.lazy_engram = next_engram;
+                            config.port = runtime::free_port()?;
+                        }
+                        // If a companion `--ple` Engram table prevented loading, retry with the built-in shard.
+                        Err(e) if !server.is_running() && config.ple_path.is_some() => {
+                            self.loading_pids.lock().unwrap().remove(&load_id);
+                            clear_pid_if_owned();
+                            tracing::warn!("{}: {e:#}; retrying without companion --ple Engram table", model.alias);
+                            config.ple_path = None;
                             config.port = runtime::free_port()?;
                         }
                         // If a companion vision projector prevented loading, retry without `--mmproj`.
