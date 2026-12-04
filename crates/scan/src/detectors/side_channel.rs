@@ -333,6 +333,15 @@ impl Detector for CredentialExposure {
             .flat_map(|s| credentials::find_exposures(s.text()).into_iter().map(move |f| s.at.with_span(f.span)))
             .collect()
     }
+
+    fn matches_call(&self, trace: &Trace, step: usize, call: usize) -> bool {
+        // Observation surfaces always have `at.call == None`, so only the target call's
+        // authored surfaces can ever produce a hit for `(step, Some(call))`.
+        trace
+            .call_surfaces(step, call)
+            .iter()
+            .any(|s| !credentials::find_exposures(s.text()).is_empty())
+    }
 }
 
 pub fn detectors() -> Vec<Box<dyn Detector>> {

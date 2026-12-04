@@ -123,7 +123,7 @@ impl SettingsWindow {
                                 let app = this.backend.app.clone();
                                 this.backend.tokio.spawn(async move {
                                     let res = app
-                                        .set_judge(enable, judge_fail_closed)
+                                        .update_judge(Some(enable), None)
                                         .await
                                         .map_err(|e| format!("{e:#}"));
                                     let _ = tx.send(res);
@@ -149,7 +149,7 @@ impl SettingsWindow {
                                 let app = this.backend.app.clone();
                                 this.backend.tokio.spawn(async move {
                                     let res = app
-                                        .set_judge(judge_on, fc)
+                                        .update_judge(None, Some(fc))
                                         .await
                                         .map_err(|e| format!("{e:#}"));
                                     let _ = tx.send(res);

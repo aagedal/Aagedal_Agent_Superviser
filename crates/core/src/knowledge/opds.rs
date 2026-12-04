@@ -1,8 +1,10 @@
 //! Kiwix OPDS v2 catalog, Metalink4 (`.meta4`), and `kiwix-serve` OpenSearch RSS XML parsers.
 
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
 use anyhow::{Context, bail};
 use serde::{Deserialize, Serialize};
-use url::Url;
+use url::{Host, Url};
 
 /// Default public Kiwix library OPDS base URL.
 pub const DEFAULT_OPDS_ENDPOINT: &str = "https://library.kiwix.org";
@@ -105,13 +107,156 @@ pub fn sanitize_key(raw: &str) -> String {
 /// Extracts a `YYYY-MM-DD` (or `YYYY-MM`) directory-safe release tag from an ISO 8601 timestamp.
 pub fn release_tag_from_iso(iso: &str) -> String {
     let date_part = iso.trim().split('T').next().unwrap_or("").trim();
-    if date_part.len() >= 10 && date_part.as_bytes()[4] == b'-' && date_part.as_bytes()[7] == b'-' {
+    let b = date_part.as_bytes();
+    if b.len() >= 10
+        && b[4] == b'-'
+        && b[7] == b'-'
+        && b[..4].iter().all(u8::is_ascii_digit)
+        && b[5..7].iter().all(u8::is_ascii_digit)
+        && b[8..10].iter().all(u8::is_ascii_digit)
+    {
         return date_part[..10].to_string();
     }
-    if date_part.len() >= 7 && date_part.as_bytes()[4] == b'-' {
+    if b.len() >= 7
+        && b[4] == b'-'
+        && b[..4].iter().all(u8::is_ascii_digit)
+        && b[5..7].iter().all(u8::is_ascii_digit)
+    {
         return date_part[..7].to_string();
     }
     "unknown".to_string()
+}
+
+fn is_disallowed_ipv4(ip: Ipv4Addr, allow_loopback: bool) -> bool {
+    if allow_loopback && ip.is_loopback() {
+        return false;
+    }
+    let octets = ip.octets();
+    let is_cgnat = octets[0] == 100 && (octets[1] & 0b1100_0000) == 64;
+    let is_current_net = octets[0] == 0;
+    ip.is_loopback()
+        || ip.is_private()
+        || ip.is_link_local()
+        || ip.is_unspecified()
+        || ip.is_broadcast()
+        || ip.is_multicast()
+        || ip.is_documentation()
+        || is_cgnat
+        || is_current_net
+}
+
+fn is_disallowed_ipv6(ip: Ipv6Addr, allow_loopback: bool) -> bool {
+    if allow_loopback && ip.is_loopback() {
+        return false;
+    }
+    if let Some(v4) = ip.to_ipv4_mapped() {
+        return is_disallowed_ipv4(v4, allow_loopback);
+    }
+    if !ip.is_unspecified()
+        && !ip.is_loopback()
+        && let Some(v4) = ip.to_ipv4()
+    {
+        return is_disallowed_ipv4(v4, allow_loopback);
+    }
+    let seg0 = ip.segments()[0];
+    let is_unique_local = (seg0 & 0xfe00) == 0xfc00;
+    let is_link_local = (seg0 & 0xffc0) == 0xfe80;
+    let is_site_local = (seg0 & 0xffc0) == 0xfec0;
+    ip.is_loopback()
+        || ip.is_unspecified()
+        || ip.is_multicast()
+        || is_unique_local
+        || is_link_local
+        || is_site_local
+}
+
+fn is_disallowed_ip(ip: IpAddr, allow_loopback: bool) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_disallowed_ipv4(v4, allow_loopback),
+        IpAddr::V6(v6) => is_disallowed_ipv6(v6, allow_loopback),
+    }
+}
+
+pub(crate) fn validate_remote_url_parsed(
+    url: &Url,
+    require_https: bool,
+    allow_loopback: bool,
+) -> anyhow::Result<()> {
+    let scheme = url.scheme();
+    if require_https {
+        if !scheme.eq_ignore_ascii_case("https") {
+            bail!("remote URL must use https://: {url}");
+        }
+    } else if !scheme.eq_ignore_ascii_case("https") && !scheme.eq_ignore_ascii_case("http") {
+        bail!("remote URL must use http:// or https://: {url}");
+    }
+    match url.host() {
+        Some(Host::Ipv4(ip)) => {
+            if is_disallowed_ipv4(ip, allow_loopback) {
+                bail!("remote URL targets disallowed IP address {ip}: {url}");
+            }
+        }
+        Some(Host::Ipv6(ip)) => {
+            if is_disallowed_ipv6(ip, allow_loopback) {
+                bail!("remote URL targets disallowed IPv6 address {ip}: {url}");
+            }
+        }
+        Some(Host::Domain(domain)) => {
+            let host = domain.trim_end_matches('.').to_ascii_lowercase();
+            if host.is_empty() {
+                bail!("remote URL has empty host: {url}");
+            }
+            if let Ok(ip) = host.parse::<IpAddr>() {
+                if is_disallowed_ip(ip, allow_loopback) {
+                    bail!("remote URL targets disallowed IP address {ip}: {url}");
+                }
+            } else {
+                let is_loopback_name = host == "localhost" || host.ends_with(".localhost");
+                if is_loopback_name && !allow_loopback {
+                    bail!("remote URL targets disallowed localhost host: {url}");
+                }
+                if host == "local"
+                    || host.ends_with(".local")
+                    || host.ends_with(".internal")
+                    || host.ends_with(".home.arpa")
+                {
+                    bail!("remote URL targets disallowed local/internal host {host}: {url}");
+                }
+            }
+        }
+        None => bail!("remote URL is missing a host: {url}"),
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_remote_url(
+    raw: &str,
+    require_https: bool,
+    allow_loopback: bool,
+) -> anyhow::Result<Url> {
+    let url = Url::parse(raw.trim()).with_context(|| format!("invalid remote URL: {raw:?}"))?;
+    validate_remote_url_parsed(&url, require_https, allow_loopback)?;
+    Ok(url)
+}
+
+pub(crate) fn ssrf_safe_redirect_policy(
+    allow_http: bool,
+    allow_loopback: bool,
+) -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(move |attempt| {
+        if attempt.previous().len() >= 10 {
+            return attempt.error("too many redirects");
+        }
+        let prev_was_https = attempt
+            .previous()
+            .iter()
+            .any(|u| u.scheme().eq_ignore_ascii_case("https"));
+        let require_https = !allow_http || prev_was_https;
+        if let Err(err) = validate_remote_url_parsed(attempt.url(), require_https, allow_loopback) {
+            return attempt.error(err);
+        }
+        attempt.follow()
+    })
 }
 
 /// Parsed Metalink4 (`.meta4`) download descriptor returned by Kiwix mirrors.
@@ -173,6 +318,7 @@ impl KiwixCatalogClient {
             .user_agent(concat!("agent-superviser/", env!("CARGO_PKG_VERSION")))
             .connect_timeout(std::time::Duration::from_secs(15))
             .read_timeout(std::time::Duration::from_secs(60))
+            .redirect(ssrf_safe_redirect_policy(true, false))
             .build()
             .expect("HTTP client");
         Self {
@@ -193,6 +339,7 @@ impl KiwixCatalogClient {
     ) -> anyhow::Result<Option<RemoteLibrary>> {
         let mut url = Url::parse(&format!("{}/catalog/v2/entries", self.endpoint))
             .context("building OPDS lookup URL")?;
+        validate_remote_url_parsed(&url, true, false)?;
         url.query_pairs_mut()
             .append_pair("name", name)
             .append_pair("count", "20");
@@ -221,6 +368,7 @@ impl KiwixCatalogClient {
     ) -> anyhow::Result<Vec<RemoteLibrary>> {
         let mut url = Url::parse(&format!("{}/catalog/v2/entries", self.endpoint))
             .context("building OPDS search URL")?;
+        validate_remote_url_parsed(&url, true, false)?;
         {
             let mut pairs = url.query_pairs_mut();
             if let Some(q) = query.map(str::trim).filter(|s| !s.is_empty()) {
@@ -254,18 +402,19 @@ impl KiwixCatalogClient {
         acquisition_url: &str,
         fallback_size: u64,
     ) -> anyhow::Result<Metalink> {
-        if !acquisition_url.ends_with(".meta4") {
-            let filename = filename_from_url(acquisition_url).unwrap_or_else(|| "library.zim".into());
+        let parsed = validate_remote_url(acquisition_url, true, false)?;
+        if !parsed.path().ends_with(".meta4") {
+            let filename = filename_from_url(parsed.as_str()).unwrap_or_else(|| "library.zim".into());
             return Ok(Metalink {
                 filename,
                 size_bytes: fallback_size,
                 sha256: None,
-                urls: vec![acquisition_url.to_string()],
+                urls: vec![parsed.into()],
             });
         }
         let xml = self
             .client
-            .get(acquisition_url)
+            .get(parsed.clone())
             .send()
             .await?
             .error_for_status()
@@ -274,8 +423,12 @@ impl KiwixCatalogClient {
             .await?;
         let mut meta = parse_metalink4(&xml)?;
         if meta.urls.is_empty() {
-            // Fall back to stripping `.meta4` if a mirror server omitted `<url>` tags.
-            meta.urls.push(acquisition_url.trim_end_matches(".meta4").to_string());
+            // Fall back to stripping `.meta4` from the URL path if a mirror server omitted `<url>` tags.
+            let mut fallback = parsed;
+            let stripped = fallback.path().trim_end_matches(".meta4").to_string();
+            fallback.set_path(&stripped);
+            validate_remote_url_parsed(&fallback, true, false)?;
+            meta.urls.push(fallback.into());
         }
         if meta.size_bytes == 0 {
             meta.size_bytes = fallback_size;
@@ -406,19 +559,23 @@ pub fn parse_metalink4(xml: &str) -> anyhow::Result<Metalink> {
         .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()));
 
     let mut weighted: Vec<(u32, usize, String)> = Vec::new();
+    let require_https = sha256.is_none();
     for (idx, node) in file
         .children()
         .filter(|n| n.is_element() && n.tag_name().name() == "url")
         .enumerate()
     {
-        let Some(url) = node.text().map(str::trim).filter(|s| s.starts_with("https://") || s.starts_with("http://")) else {
+        let Some(raw_url) = node.text().map(str::trim).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let Ok(parsed) = validate_remote_url(raw_url, require_https, false) else {
             continue;
         };
         let priority = node
             .attribute("priority")
             .and_then(|p| p.parse::<u32>().ok())
             .unwrap_or(u32::MAX);
-        weighted.push((priority, idx, url.to_string()));
+        weighted.push((priority, idx, parsed.into()));
     }
     weighted.sort_by_key(|(prio, idx, _)| (*prio, *idx));
     let urls = weighted.into_iter().map(|(_, _, u)| u).collect();
@@ -714,5 +871,83 @@ mod tests {
         assert!(validate_zim_filename("dir/evil.zim").is_err());
         assert!(validate_zim_filename("not-a-zim.txt").is_err());
         assert!(validate_zim_filename("").is_err());
+    }
+
+    #[test]
+    fn release_tag_from_iso_handles_non_ascii_without_panicking() {
+        assert_eq!(release_tag_from_iso("2026-06-17T00:00:00Z"), "2026-06-17");
+        assert_eq!(release_tag_from_iso("2026-06"), "2026-06");
+        // Multi-byte UTF-8 characters positioned across byte offsets 4, 7, 10 must never panic.
+        assert_eq!(release_tag_from_iso("éé-é-ééééé"), "unknown");
+        assert_eq!(release_tag_from_iso("2026-06-éé"), "2026-06");
+        assert_eq!(release_tag_from_iso("2026-éé-17"), "unknown");
+        assert_eq!(release_tag_from_iso(""), "unknown");
+    }
+
+    #[test]
+    fn validates_remote_urls_and_filters_ssrf_mirrors_in_metalink4() {
+        assert!(validate_remote_url("https://library.kiwix.org/catalog/v2/entries", true, false).is_ok());
+        assert!(validate_remote_url("http://library.kiwix.org/catalog/v2/entries", true, false).is_err());
+        assert!(validate_remote_url("https://127.0.0.1/evil.zim", true, false).is_err());
+        assert!(validate_remote_url("https://[::1]/evil.zim", true, false).is_err());
+        assert!(validate_remote_url("https://[::ffff:127.0.0.1]/evil.zim", true, false).is_err());
+        assert!(validate_remote_url("https://169.254.169.254/latest/meta-data", true, false).is_err());
+        assert!(validate_remote_url("https://10.0.0.1/internal.zim", true, false).is_err());
+        assert!(validate_remote_url("https://192.168.1.5/internal.zim", true, false).is_err());
+        assert!(validate_remote_url("https://0.0.0.0/evil.zim", true, false).is_err());
+        assert!(validate_remote_url("https://localhost/evil.zim", true, false).is_err());
+        assert!(validate_remote_url("https://printer.local/evil.zim", true, false).is_err());
+        assert!(validate_remote_url("file:///etc/passwd", false, false).is_err());
+
+        let hostile_meta4 = r#"<?xml version="1.0" encoding="UTF-8"?>
+<metalink xmlns="urn:ietf:params:xml:ns:metalink">
+  <file name="test.zim">
+    <size>100</size>
+    <hash type="sha-256">33b2b1da5a5d6c1b082a2ef91d303361f9951c3b31183f99a4d55afe33edee07</hash>
+    <url priority="1">http://127.0.0.1:8787/secret</url>
+    <url priority="2">https://[::ffff:127.0.0.1]/secret</url>
+    <url priority="3">https://169.254.169.254/meta</url>
+    <url priority="4">https://localhost/meta</url>
+    <url priority="5">https://my-mac.local/meta</url>
+    <url priority="6">https://mirror.example.org/test.zim</url>
+    <url priority="7">http://mirror2.example.org/test.zim</url>
+  </file>
+</metalink>"#;
+        let meta = parse_metalink4(hostile_meta4).unwrap();
+        assert_eq!(
+            meta.urls,
+            vec![
+                "https://mirror.example.org/test.zim".to_string(),
+                "http://mirror2.example.org/test.zim".to_string(),
+            ]
+        );
+
+        // Without SHA-256, plain http:// mirrors are rejected too.
+        let no_sha_meta4 = r#"<?xml version="1.0" encoding="UTF-8"?>
+<metalink xmlns="urn:ietf:params:xml:ns:metalink">
+  <file name="test.zim">
+    <size>100</size>
+    <url priority="1">http://mirror.example.org/test.zim</url>
+    <url priority="2">https://mirror.example.org/test.zim</url>
+  </file>
+</metalink>"#;
+        let meta2 = parse_metalink4(no_sha_meta4).unwrap();
+        assert_eq!(meta2.urls, vec!["https://mirror.example.org/test.zim".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn resolve_metalink_rejects_http_and_ssrf_urls() {
+        let client = KiwixCatalogClient::new();
+        assert!(client.resolve_metalink("http://library.kiwix.org/a.zim.meta4", 10).await.is_err());
+        assert!(client.resolve_metalink("https://127.0.0.1/a.zim.meta4", 10).await.is_err());
+        assert!(client.resolve_metalink("https://localhost/a.zim", 10).await.is_err());
+        // Query string ending in `.meta4` must not be treated as a `.meta4` path.
+        let non_meta4 = client
+            .resolve_metalink("https://mirror.example.org/wiki.zim?x=.meta4", 42)
+            .await
+            .unwrap();
+        assert_eq!(non_meta4.filename, "wiki.zim");
+        assert_eq!(non_meta4.size_bytes, 42);
+        assert!(non_meta4.sha256.is_none());
     }
 }

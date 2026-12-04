@@ -281,9 +281,15 @@ pub struct Launched {
 
 /// A folder a project may use: an existing folder, not one holding the home folder.
 fn checked_folder(path: &Path) -> anyhow::Result<PathBuf> {
+    let home = directories::BaseDirs::new().map(|d| d.home_dir().to_path_buf());
+    checked_folder_against_home(path, home.as_deref())
+}
+
+fn checked_folder_against_home(path: &Path, home: Option<&Path>) -> anyhow::Result<PathBuf> {
     anyhow::ensure!(path.is_dir(), "{} is not a folder", path.display());
     let path = std::fs::canonicalize(path)?;
-    if let Some(home) = directories::BaseDirs::new().map(|d| d.home_dir().to_path_buf()) {
+    if let Some(home) = home {
+        let home = std::fs::canonicalize(home).unwrap_or_else(|_| home.to_path_buf());
         anyhow::ensure!(!home.starts_with(&path), "{} contains your home folder; pick a project folder inside it", path.display());
     }
     Ok(path)
@@ -394,5 +400,26 @@ mod tests {
     fn every_backend_is_listed() {
         let found = choices(Path::new("/nonexistent"));
         assert_eq!(found.iter().map(|c| c.isolation).collect::<Vec<_>>(), [Isolation::MacosSandbox, Isolation::LinuxVm]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn checked_folder_canonicalizes_symlinked_home() {
+        let root = std::env::temp_dir().join(format!("superviser-checked-folder-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let real_users = root.join("real_users");
+        let real_home = real_users.join("alice");
+        let project = real_home.join("proj");
+        std::fs::create_dir_all(&project).unwrap();
+        let symlinked_home = root.join("home_link");
+        std::os::unix::fs::symlink(&real_home, &symlinked_home).unwrap();
+
+        // Choosing the real parent of a symlinked HOME must still be rejected.
+        assert!(checked_folder_against_home(&real_users, Some(&symlinked_home)).is_err());
+        assert!(checked_folder_against_home(&real_home, Some(&symlinked_home)).is_err());
+        // A project inside HOME is allowed.
+        assert!(checked_folder_against_home(&project, Some(&symlinked_home)).is_ok());
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

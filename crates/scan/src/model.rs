@@ -151,6 +151,30 @@ impl Trace {
         self.steps.iter().filter(|s| s.source == Source::Agent).flat_map(|s| s.calls.iter().map(move |c| (s, c)))
     }
 
+    /// Looks up a specific agent call by step and call index.
+    pub fn call(&self, step_index: usize, call_index: usize) -> Option<(&Step, &Call)> {
+        let step = self.steps.get(step_index).filter(|s| s.index == step_index && s.source == Source::Agent)
+            .or_else(|| self.steps.iter().find(|s| s.index == step_index && s.source == Source::Agent))?;
+        let call = step.calls.get(call_index).filter(|c| c.index == call_index)
+            .or_else(|| step.calls.iter().find(|c| c.index == call_index))?;
+        Some((step, call))
+    }
+
+    /// Every call field surface belonging to the specified agent call.
+    pub fn call_surfaces(&self, step_index: usize, call_index: usize) -> Vec<Surface<'_>> {
+        let Some((step, call)) = self.call(step_index, call_index) else {
+            return Vec::new();
+        };
+        call.fields
+            .iter()
+            .enumerate()
+            .map(|(field_index, (channel, content))| {
+                let at = Locator { call: Some(call.index), field: Some(field_index), ..Locator::step(step.index, *channel) };
+                Surface { at, content, tool: Some(call.tool), tool_name: Some(&call.name) }
+            })
+            .collect()
+    }
+
     /// Every recorded tool result.
     pub fn observation_surfaces(&self) -> Vec<Surface<'_>> {
         let mut out = Vec::new();

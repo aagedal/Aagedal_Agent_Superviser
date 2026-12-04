@@ -22,7 +22,9 @@ impl SettingsWindow {
         let proxy_stats = self.backend.app.proxy_stats();
         let raw_base_url = self.backend.app.connect_base_url(selected_pid);
         let guard_ready = raw_base_url.is_some();
-        let base_url = raw_base_url.unwrap_or_else(|| "(guard not running)".into());
+        let base_url = raw_base_url
+            .clone()
+            .unwrap_or_else(|| "(guard not running)".into());
         let api_key = self.connect_info.api_key.clone();
         let api_key_ready = !api_key.is_empty() && !api_key.starts_with('(');
         let display_key = if self.reveal_key {
@@ -31,11 +33,22 @@ impl SettingsWindow {
             "•".repeat(api_key.len().clamp(12, 32))
         };
         let llama_ver = self.connect_info.llama_ver.clone();
-        let guides = self.backend.app.connect_guides_for(selected_pid);
         let has_running_model = self.backend.app.latest_model().is_some();
         let connect_models = self.backend.app.connect_models();
         let connect_model_count = connect_models.len();
         let has_connect_model = connect_model_count > 0;
+        let (guide_alias, guide_name, guide_ctx) = match connect_models.first() {
+            Some((m, ctx)) => (m.alias.as_str(), m.model.name.as_str(), *ctx),
+            None => ("", "", superviser_core::catalog::MIN_CONTEXT),
+        };
+        let guides = connect::guides(&connect::ConnectParams {
+            base_url: raw_base_url.as_deref().unwrap_or(""),
+            api_key: if api_key_ready { api_key.as_str() } else { "" },
+            model_alias: guide_alias,
+            model_name: guide_name,
+            context_window: guide_ctx,
+            project_name: selected_project.as_ref().map(|proj| proj.name.as_str()),
+        });
         let model_alias = connect_models
             .first()
             .map(|(m, _)| m.alias.clone())

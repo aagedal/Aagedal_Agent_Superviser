@@ -19,7 +19,12 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 TARGET=""
 REFRESH=0
 PYTHON_VERSION="${PYTHON_VERSION:-3.12.9}"
-UV_VERSION="${UV_VERSION:-0.13.11}"
+UV_PINNED_VERSION="0.13.11"
+UV_PINNED_SHA256="616883f2325f29ae6788147da00ad262cadd54eae17c8c79c61f848697deefbd"
+UV_VERSION="${UV_VERSION:-$UV_PINNED_VERSION}"
+if [ -z "${UV_SHA256:-}" ] && [ "$UV_VERSION" = "$UV_PINNED_VERSION" ]; then
+  UV_SHA256="$UV_PINNED_SHA256"
+fi
 UV_ARCHIVE_NAME="uv-aarch64-apple-darwin.tar.gz"
 UV_URL_ARM64="https://github.com/astral-sh/uv/releases/download/${UV_VERSION}/${UV_ARCHIVE_NAME}"
 UV_SHA256_URL="${UV_URL_ARM64}.sha256"
@@ -74,16 +79,16 @@ if [ "$REFRESH" -eq 0 ] \
   && [ -x "$DEST/uv" ] \
   && [ -f "$DEST/VERSION" ] \
   && [ -f "$STAMP" ] \
-  && grep -q "^target=$TARGET$" "$STAMP" \
-  && grep -q "^python=$PYTHON_VERSION$" "$STAMP" \
-  && grep -q "^uv=$UV_VERSION$" "$STAMP" \
-  && grep -qF "spec=$MLX_LM_SPEC" "$STAMP"; then
+  && grep -qxF "target=$TARGET" "$STAMP" \
+  && grep -qxF "python=$PYTHON_VERSION" "$STAMP" \
+  && grep -qxF "uv=$UV_VERSION" "$STAMP" \
+  && grep -qxF "spec=$MLX_LM_SPEC" "$STAMP"; then
   CACHED_VER="$(tr -d '\r\n' < "$DEST/VERSION")"
   echo "Using cached MLX runtime in $DEST (mlx-lm $CACHED_VER)"
   exit 0
 fi
 
-TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/superviser-mlx-bundle.XXXXXX")"
+TMP_DIR="$(mktemp -d "$BINARIES_DIR/.mlx-stage.XXXXXX")"
 trap 'rm -rf "$TMP_DIR"' EXIT
 
 STAGE="$TMP_DIR/mlx"
@@ -95,10 +100,10 @@ UV_ARCHIVE="$TMP_DIR/$UV_ARCHIVE_NAME"
 UV_SHA_FILE="$TMP_DIR/${UV_ARCHIVE_NAME}.sha256"
 curl --fail --location --silent --show-error --output "$UV_ARCHIVE" "$UV_URL_ARM64"
 if [ -n "${UV_SHA256:-}" ]; then
-  EXPECTED_UV_SHA="$UV_SHA256"
+  EXPECTED_UV_SHA="$(printf '%s' "$UV_SHA256" | tr '[:upper:]' '[:lower:]' | tr -d '\r\n')"
 else
   curl --fail --location --silent --show-error --output "$UV_SHA_FILE" "$UV_SHA256_URL"
-  EXPECTED_UV_SHA="$(awk '{print tolower($1)}' "$UV_SHA_FILE")"
+  EXPECTED_UV_SHA="$(awk 'NF {print tolower($1); exit}' "$UV_SHA_FILE" | tr -d '\r')"
 fi
 if [ "${#EXPECTED_UV_SHA}" -ne 64 ]; then
   echo "Invalid or missing SHA-256 checksum for uv ${UV_VERSION}: '$EXPECTED_UV_SHA'" >&2
@@ -182,6 +187,7 @@ find "$STAGE/python/bin" -mindepth 1 -maxdepth 1 ! -name "python*" -delete 2>/de
 # Smoke-test after trimming (with isolated site-packages) to ensure mlx_lm.server imports cleanly.
 PYTHONNOUSERSITE=1 "$STAGE/python/bin/python3" -c 'import mlx.core, mlx_lm.server; print("OK mlx", mlx.core.__version__)'
 
+rm -f "$STAMP"
 rm -rf "$DEST"
 mv "$STAGE" "$DEST"
 cat > "$STAMP" <<EOF

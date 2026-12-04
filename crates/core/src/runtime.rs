@@ -926,9 +926,19 @@ impl LlamaServer {
             crate::paths::private_dir(parent)?;
         }
         let api_key = std::fs::read_to_string(&config.api_key_file)
-            .ok()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
+            .with_context(|| {
+                format!(
+                    "reading llama-server upstream API key file {}",
+                    config.api_key_file.display()
+                )
+            })?
+            .trim()
+            .to_string();
+        anyhow::ensure!(
+            !api_key.is_empty(),
+            "llama-server upstream API key file {} is empty; refusing to start unauthenticated",
+            config.api_key_file.display()
+        );
         let log = {
             let mut opts = std::fs::OpenOptions::new();
             opts.create(true).write(true).truncate(true);
@@ -955,7 +965,7 @@ impl LlamaServer {
             port: config.port,
             alias: config.alias,
             context: config.context,
-            api_key,
+            api_key: Some(api_key),
             _ephemeral_key_file: None,
             client: reqwest::Client::new(),
             log_file: config.log_file,
@@ -1561,5 +1571,48 @@ mod tests {
         assert_eq!(managed_llama_server(&paths), None);
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn llama_server_start_rejects_missing_or_empty_api_key_file() {
+        let dir = std::env::temp_dir().join(format!("superviser-llama-key-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let base_cfg = |key_file: PathBuf| ServerConfig {
+            binary: PathBuf::from("/bin/true"),
+            model_path: dir.join("m.gguf"),
+            mmproj_path: None,
+            ple_path: None,
+            alias: "m".into(),
+            context: 4096,
+            port: 12345,
+            api_key_file: key_file,
+            log_file: dir.join("llama.log"),
+            prompt_cache: 0,
+            decision: false,
+            sampling: None,
+            speculative: Speculative::None,
+            lazy_engram: LazyEngram::None,
+            reasoning_budget: None,
+            kv: KvType::F16,
+            slot_dir: None,
+        };
+
+        let missing_err = LlamaServer::start(base_cfg(dir.join("missing.key")))
+            .await
+            .err()
+            .expect("missing api key file must fail");
+        assert!(missing_err.to_string().contains("API key file"), "{missing_err:#}");
+
+        let empty_key = dir.join("empty.key");
+        std::fs::write(&empty_key, "   \n").unwrap();
+        let empty_err = LlamaServer::start(base_cfg(empty_key))
+            .await
+            .err()
+            .expect("empty api key file must fail");
+        assert!(empty_err.to_string().contains("empty"), "{empty_err:#}");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

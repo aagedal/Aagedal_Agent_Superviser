@@ -158,15 +158,41 @@ pub fn parse_unified_diff(raw: &str) -> DiffReport {
 
 /// Computes the full working-tree diff (`git diff HEAD` plus newly created untracked text files).
 pub async fn working_tree_diff(root: &Path) -> anyhow::Result<DiffReport> {
-    let diff_out = run_output("git", &["diff", "--no-ext-diff", "--no-textconv", "--no-color", "HEAD"], root, GIT_TIMEOUT).await;
+    let diff_out = run_output(
+        "git",
+        &[
+            "diff",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-color",
+            "--src-prefix=a/",
+            "--dst-prefix=b/",
+            "HEAD",
+        ],
+        root,
+        GIT_TIMEOUT,
+    )
+    .await;
     let mut raw = match diff_out {
         Ok(out) if out.status.success() => String::from_utf8_lossy(&out.stdout).into_owned(),
         _ => {
             // Fallback for repos without an initial commit yet.
-            run_output("git", &["diff", "--no-ext-diff", "--no-textconv", "--no-color"], root, GIT_TIMEOUT)
-                .await
-                .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
-                .unwrap_or_default()
+            run_output(
+                "git",
+                &[
+                    "diff",
+                    "--no-ext-diff",
+                    "--no-textconv",
+                    "--no-color",
+                    "--src-prefix=a/",
+                    "--dst-prefix=b/",
+                ],
+                root,
+                GIT_TIMEOUT,
+            )
+            .await
+            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+            .unwrap_or_default()
         }
     };
 
@@ -273,49 +299,222 @@ fn host_path() -> String {
     parts.join(":")
 }
 
-/// Resolves the repository's `.git/config` path (following a `gitdir:` file for worktrees).
-fn repo_git_config_path(root: &Path) -> Option<PathBuf> {
-    let dot_git = root.join(".git");
-    let meta = std::fs::symlink_metadata(&dot_git).ok()?;
-    if meta.is_dir() {
-        return Some(dot_git.join("config"));
+const MAX_GIT_CONFIG_BYTES: usize = 256 * 1024;
+
+/// Resolves all repo-local Git config files applicable to `root`, walking ancestor directories
+/// to find the nearest `.git`, refusing symlinked `.git` entries, and following worktree
+/// `gitdir:` + `commondir` + `config.worktree` files.
+fn repo_git_config_paths(root: &Path) -> anyhow::Result<Vec<PathBuf>> {
+    for dir in root.ancestors() {
+        let dot_git = dir.join(".git");
+        let meta = match std::fs::symlink_metadata(&dot_git) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e).with_context(|| format!("inspecting {}", dot_git.display())),
+        };
+        if meta.file_type().is_symlink() {
+            bail!(
+                "Refusing to run host git: .git is a symlink ({}).",
+                dot_git.display()
+            );
+        }
+        let mut paths = Vec::new();
+        let mut push_unique = |p: PathBuf| {
+            if !paths.iter().any(|existing| existing == &p) {
+                paths.push(p);
+            }
+        };
+        if meta.is_dir() {
+            push_unique(dot_git.join("config"));
+            let wt_cfg = dot_git.join("config.worktree");
+            if std::fs::symlink_metadata(&wt_cfg).is_ok() {
+                push_unique(wt_cfg);
+            }
+            return Ok(paths);
+        }
+        if meta.is_file() {
+            let content = std::fs::read_to_string(&dot_git)
+                .with_context(|| format!("reading .git file {}", dot_git.display()))?;
+            let line = content
+                .lines()
+                .next()
+                .map(str::trim)
+                .unwrap_or("");
+            let Some(raw) = line.strip_prefix("gitdir:").map(str::trim).filter(|s| !s.is_empty()) else {
+                bail!("Refusing to run host git: invalid .git file ({}).", dot_git.display());
+            };
+            let raw_path = PathBuf::from(raw);
+            let git_dir = if raw_path.is_absolute() {
+                raw_path
+            } else {
+                dir.join(raw_path)
+            };
+            if let Ok(gd_meta) = std::fs::symlink_metadata(&git_dir)
+                && gd_meta.file_type().is_symlink()
+            {
+                bail!(
+                    "Refusing to run host git: gitdir target is a symlink ({}).",
+                    git_dir.display()
+                );
+            }
+            push_unique(git_dir.join("config"));
+            let wt_cfg = git_dir.join("config.worktree");
+            if std::fs::symlink_metadata(&wt_cfg).is_ok() {
+                push_unique(wt_cfg);
+            }
+            let commondir_file = git_dir.join("commondir");
+            if let Ok(cd_meta) = std::fs::symlink_metadata(&commondir_file) {
+                if cd_meta.file_type().is_symlink() {
+                    bail!(
+                        "Refusing to run host git: commondir is a symlink ({}).",
+                        commondir_file.display()
+                    );
+                }
+                if cd_meta.is_file() {
+                    let cd_text = std::fs::read_to_string(&commondir_file)
+                        .with_context(|| format!("reading {}", commondir_file.display()))?;
+                    if let Some(cd_raw) = cd_text.lines().next().map(str::trim).filter(|s| !s.is_empty()) {
+                        let cd_path = PathBuf::from(cd_raw);
+                        let common_dir = if cd_path.is_absolute() {
+                            cd_path
+                        } else {
+                            git_dir.join(cd_path)
+                        };
+                        push_unique(common_dir.join("config"));
+                        let common_wt = common_dir.join("config.worktree");
+                        if std::fs::symlink_metadata(&common_wt).is_ok() {
+                            push_unique(common_wt);
+                        }
+                    }
+                }
+            }
+            return Ok(paths);
+        }
+        bail!(
+            "Refusing to run host git: unsupported .git entry type ({}).",
+            dot_git.display()
+        );
     }
-    if meta.is_file() {
-        let content = std::fs::read_to_string(&dot_git).ok()?;
-        let line = content.lines().next()?.trim();
-        let raw = line.strip_prefix("gitdir:")?.trim();
-        let p = PathBuf::from(raw);
-        let dir = if p.is_absolute() { p } else { root.join(p) };
-        return Some(dir.join("config"));
+    Ok(Vec::new())
+}
+
+/// Reads a Git config file up to `MAX_GIT_CONFIG_BYTES`, refusing files larger than 256 KiB
+/// instead of silently truncating.
+fn read_git_config_bounded(path: &Path) -> anyhow::Result<Option<String>> {
+    use std::io::Read;
+    let file = match std::fs::File::open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e).with_context(|| format!("opening {}", path.display())),
+    };
+    let mut bytes = Vec::new();
+    file.take(MAX_GIT_CONFIG_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .with_context(|| format!("reading {}", path.display()))?;
+    if bytes.len() > MAX_GIT_CONFIG_BYTES {
+        bail!(
+            "Refusing to run host git: repo-local config {} exceeds {} bytes.",
+            path.display(),
+            MAX_GIT_CONFIG_BYTES
+        );
+    }
+    Ok(Some(String::from_utf8_lossy(&bytes).into_owned()))
+}
+
+/// Joins Git config `\` line continuations (lines ending with an odd number of backslashes).
+fn join_git_config_continuations(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut current = String::new();
+    let mut continuing = false;
+    for raw_line in text.lines() {
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        let trailing_bs = line.bytes().rev().take_while(|&b| b == b'\\').count();
+        if trailing_bs % 2 == 1 {
+            current.push_str(&line[..line.len() - 1]);
+            continuing = true;
+        } else {
+            if continuing {
+                current.push_str(line);
+                out.push(std::mem::take(&mut current));
+                continuing = false;
+            } else {
+                out.push(line.to_string());
+            }
+        }
+    }
+    if continuing {
+        out.push(current);
+    }
+    out
+}
+
+/// Splits a `[section]` or `[section "sub"] remainder` line into `(header, remainder)`,
+/// respecting double-quoted subsections so `]` inside quotes does not prematurely close the header.
+fn split_section_header(line: &str) -> Option<(&str, &str)> {
+    let rest = line.strip_prefix('[')?;
+    let mut in_quotes = false;
+    let mut escaped = false;
+    for (idx, ch) in rest.char_indices() {
+        if in_quotes {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_quotes = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_quotes = true,
+            ']' => return Some((&rest[..idx], &rest[idx + 1..])),
+            _ => {}
+        }
     }
     None
 }
 
-/// Scans repo-local `.git/config` for `[filter "<name>"]` sections so we can neutralize their
-/// `clean`, `smudge`, and `process` commands via `GIT_CONFIG_*` overrides.
+/// Extracts the base section name (lowercased) from a Git config section header like
+/// `filter "evil"` or `gpg.ssh` or `remote "origin"`.
+fn base_section_name(header: &str) -> String {
+    let trimmed = header.trim();
+    let cut = trimmed
+        .find(|c: char| c.is_ascii_whitespace() || c == '"' || c == '.')
+        .unwrap_or(trimmed.len());
+    trimmed[..cut].to_ascii_lowercase()
+}
+
+/// Scans repo-local `.git/config` (and worktree/commondir configs) for `[filter "<name>"]`
+/// sections so we can neutralize their `clean`, `smudge`, and `process` commands via `GIT_CONFIG_*` overrides.
 fn repo_filter_names(root: &Path) -> Vec<String> {
-    let Some(cfg_path) = repo_git_config_path(root) else {
+    let Ok(cfg_paths) = repo_git_config_paths(root) else {
         return Vec::new();
     };
-    let Ok(bytes) = std::fs::read(&cfg_path) else {
-        return Vec::new();
-    };
-    let slice = if bytes.len() > 256 * 1024 { &bytes[..256 * 1024] } else { &bytes };
-    let text = String::from_utf8_lossy(slice);
     let mut names = Vec::new();
-    for line in text.lines() {
-        let trimmed = line.trim();
-        if let Some(rest) = trimmed.strip_prefix('[')
-            && let Some(header) = rest.strip_suffix(']')
-        {
-            let header = header.trim();
-            if header.len() > 6 && header[..6].eq_ignore_ascii_case("filter") {
-                let after = header[6..].trim();
-                if let Some(quoted) = after.strip_prefix('"').and_then(|s| s.strip_suffix('"'))
-                    && !quoted.is_empty()
-                    && !names.iter().any(|n| n == quoted)
+    for cfg_path in cfg_paths {
+        let Ok(Some(text)) = read_git_config_bounded(&cfg_path) else {
+            continue;
+        };
+        for raw_line in join_git_config_continuations(&text) {
+            let trimmed = raw_line.trim();
+            if let Some((header, _)) = split_section_header(trimmed) {
+                let header = header.trim();
+                if header
+                    .as_bytes()
+                    .get(..6)
+                    .is_some_and(|b| b.eq_ignore_ascii_case(b"filter"))
+                    && header
+                        .as_bytes()
+                        .get(6)
+                        .is_some_and(|b| b.is_ascii_whitespace())
                 {
-                    names.push(quoted.to_string());
+                    let after = header[6..].trim();
+                    if let Some(quoted) = after.strip_prefix('"').and_then(|s| s.strip_suffix('"'))
+                        && !quoted.is_empty()
+                        && !names.iter().any(|n| n == quoted)
+                    {
+                        names.push(quoted.to_string());
+                    }
                 }
             }
         }
@@ -323,53 +522,75 @@ fn repo_filter_names(root: &Path) -> Vec<String> {
     names
 }
 
-/// Inspects repo-local `.git/config` for dangerous host command-execution directives that an
-/// untrusted repo or compromised agent could plant (`[include]`, `[includeIf]`, `gpg.program`,
-/// `core.sshCommand`, `credential.helper`, `core.askPass`, `ext::` remote URLs).
+/// Inspects repo-local `.git/config` (including worktree/commondir configs) for dangerous host
+/// command-execution directives that an untrusted repo or compromised agent could plant.
 pub(crate) fn check_repo_git_config_safe(root: &Path) -> anyhow::Result<()> {
-    let Some(cfg_path) = repo_git_config_path(root) else {
-        return Ok(());
-    };
-    let Ok(bytes) = std::fs::read(&cfg_path) else {
-        return Ok(());
-    };
-    let slice = if bytes.len() > 256 * 1024 { &bytes[..256 * 1024] } else { &bytes };
-    let text = String::from_utf8_lossy(slice);
-    let mut section = String::new();
-    for raw_line in text.lines() {
-        let line = raw_line.trim();
-        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+    let cfg_paths = repo_git_config_paths(root)?;
+    for cfg_path in cfg_paths {
+        let Some(text) = read_git_config_bounded(&cfg_path)? else {
             continue;
-        }
-        if let Some(rest) = line.strip_prefix('[')
-            && let Some(header) = rest.split(']').next()
-        {
-            section = header.trim().to_ascii_lowercase();
-            if section == "include"
-                || section.starts_with("include ")
-                || section.starts_with("includeif")
-            {
-                bail!(
-                    "Refusing to run host git: repo-local .git/config contains an untrusted `[{header}]` directive."
-                );
+        };
+        let mut section_full = String::new();
+        let mut section_base = String::new();
+        for raw_line in join_git_config_continuations(&text) {
+            let line = raw_line.trim();
+            if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+                continue;
             }
-            continue;
-        }
-        if let Some((k, v)) = line.split_once('=') {
-            let key = k.trim().to_ascii_lowercase();
-            let val = v.trim().to_ascii_lowercase();
-            let full = format!("{section}.{key}");
-            if matches!(
-                key.as_str(),
-                "sshcommand" | "askpass" | "gitproxy" | "fsmonitor" | "hookspath" | "pager"
-            ) || full == "gpg.program"
-                || (section.starts_with("credential") && key == "helper")
-                || (section.starts_with("protocol") && key == "allow" && section.contains("ext"))
-                || val.contains("ext::")
-            {
-                bail!(
-                    "Refusing to run host git: repo-local .git/config sets potentially unsafe `{full}`."
-                );
+            let directive = if line.starts_with('[') {
+                let Some((header, remainder)) = split_section_header(line) else {
+                    bail!(
+                        "Refusing to run host git: malformed section header in {}.",
+                        cfg_path.display()
+                    );
+                };
+                section_full = header.trim().to_ascii_lowercase();
+                section_base = base_section_name(header);
+                if section_base == "include" || section_base == "includeif" {
+                    bail!(
+                        "Refusing to run host git: repo-local .git/config contains an untrusted `[{header}]` directive."
+                    );
+                }
+                let rem = remainder.trim();
+                if rem.is_empty() || rem.starts_with('#') || rem.starts_with(';') {
+                    continue;
+                }
+                rem
+            } else {
+                line
+            };
+            if let Some((k, v)) = directive.split_once('=') {
+                let key = k.trim().to_ascii_lowercase();
+                let val = v.trim().to_ascii_lowercase();
+                let full = format!("{section_full}.{key}");
+                let is_unsafe = matches!(
+                    key.as_str(),
+                    "sshcommand"
+                        | "askpass"
+                        | "gitproxy"
+                        | "fsmonitor"
+                        | "hookspath"
+                        | "pager"
+                        | "alternaterefscommand"
+                ) || (section_base == "gpg" && key == "program")
+                    || (section_base == "credential" && key == "helper")
+                    || (section_base == "protocol"
+                        && key == "allow"
+                        && section_full.contains("ext"))
+                    || (section_base == "remote"
+                        && matches!(key.as_str(), "uploadpack" | "receivepack"))
+                    || (section_base == "core" && key == "editor")
+                    || (section_base == "sequence" && key == "editor")
+                    || (section_base == "diff"
+                        && matches!(key.as_str(), "command" | "textconv" | "external"))
+                    || (section_base == "merge" && key == "driver")
+                    || val.contains("ext::")
+                    || section_full.contains("ext::");
+                if is_unsafe {
+                    bail!(
+                        "Refusing to run host git: repo-local .git/config sets potentially unsafe `{full}`."
+                    );
+                }
             }
         }
     }
@@ -388,6 +609,8 @@ pub(crate) fn hardened_git_config_env(root: &Path, isolate_global: bool) -> Vec<
         ("core.gitProxy".into(), String::new()),
         ("protocol.ext.allow".into(), "never".into()),
         ("diff.external".into(), String::new()),
+        ("diff.mnemonicPrefix".into(), "false".into()),
+        ("diff.noprefix".into(), "false".into()),
     ];
     if isolate_global {
         pairs.extend([
@@ -1281,6 +1504,40 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[tokio::test]
+    async fn working_tree_diff_ignores_mnemonic_and_noprefix_config() {
+        let dir = std::env::temp_dir().join(format!("superviser-git-prefix-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        run_output("git", &["init", "-b", "main"], &dir, Duration::from_secs(5))
+            .await
+            .unwrap();
+        run_output("git", &["config", "user.name", "Test"], &dir, Duration::from_secs(5))
+            .await
+            .unwrap();
+        run_output("git", &["config", "user.email", "test@example.com"], &dir, Duration::from_secs(5))
+            .await
+            .unwrap();
+        run_output("git", &["config", "diff.mnemonicPrefix", "true"], &dir, Duration::from_secs(5))
+            .await
+            .unwrap();
+        run_output("git", &["config", "diff.noprefix", "true"], &dir, Duration::from_secs(5))
+            .await
+            .unwrap();
+
+        std::fs::write(dir.join("hello.txt"), "hello\n").unwrap();
+        commit(&dir, "Initial commit", true).await.unwrap();
+        std::fs::write(dir.join("hello.txt"), "hello world\n").unwrap();
+
+        let report = working_tree_diff(&dir).await.unwrap();
+        assert_eq!(report.files.len(), 1);
+        assert_eq!(report.files[0].path, "hello.txt");
+        assert_eq!((report.files[0].added, report.files[0].removed), (1, 1));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn parses_multi_file_unified_diff_add_modify_delete() {
         let patch = "\
@@ -1393,5 +1650,86 @@ new file mode 100644
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn repo_filter_names_handles_multibyte_utf8_and_inline_filters() {
+        let dir = std::env::temp_dir().join(format!("superviser-git-utf8-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join(".git")).unwrap();
+        std::fs::write(
+            dir.join(".git/config"),
+            "[aééé]\n\tkey = val\n[branch \"café\"]\n\tremote = origin\n[filter \"inline-f\"] clean = evil\n",
+        )
+        .unwrap();
+        assert!(check_repo_git_config_safe(&dir).is_ok());
+        assert_eq!(repo_filter_names(&dir), vec!["inline-f".to_string()]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hardened_git_config_blocks_inline_oversized_symlink_worktree_continuations_and_extended_directives() {
+        let root = std::env::temp_dir().join(format!("superviser-git-rce-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let repo = root.join("repo");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::create_dir_all(repo.join("nested/sub")).unwrap();
+
+        // 1. Inline directive right after `[section]` + extended directives + `\` line continuations.
+        for bad in [
+            "[core] sshCommand = /tmp/evil\n",
+            "[gpg \"ssh\"]\n\tprogram = /tmp/evil\n",
+            "[gpg.openpgp]\n\tprogram = /tmp/evil\n",
+            "[remote \"origin\"]\n\tuploadpack = /tmp/evil\n",
+            "[remote \"origin\"]\n\treceivepack = /tmp/evil\n",
+            "[core]\n\talternateRefsCommand = /tmp/evil\n",
+            "[core]\n\teditor = /tmp/evil\n",
+            "[sequence]\n\teditor = /tmp/evil\n",
+            "[diff \"evil\"]\n\tcommand = /tmp/evil\n",
+            "[diff \"evil\"]\n\ttextconv = /tmp/evil\n",
+            "[merge \"evil\"]\n\tdriver = /tmp/evil\n",
+            "[core]\n\tssh\\\nCommand = /tmp/evil\n",
+            "[url \"ext::sh -c evil\"]\n\tinsteadOf = https://example.com/\n",
+        ] {
+            std::fs::write(repo.join(".git/config"), bad).unwrap();
+            assert!(
+                check_repo_git_config_safe(&repo).is_err(),
+                "expected rejection at root for:\n{bad}"
+            );
+            // Subdirectory walk MUST also catch repo-root `.git/config`!
+            assert!(
+                check_repo_git_config_safe(&repo.join("nested/sub")).is_err(),
+                "expected rejection from subdir for:\n{bad}"
+            );
+        }
+
+        // 2. Oversized (>256 KiB) padded config MUST be refused instead of silently truncated.
+        let mut huge = "# ".to_string() + &"a".repeat(260 * 1024) + "\n";
+        huge.push_str("[core]\n\tsshCommand = /tmp/evil\n");
+        std::fs::write(repo.join(".git/config"), huge).unwrap();
+        assert!(check_repo_git_config_safe(&repo).is_err());
+
+        // 3. Worktree `gitdir:` + `commondir/config` inspection catches unsafe config in common dir.
+        let common_git = root.join("main_repo/.git");
+        let wt_gitdir = common_git.join("worktrees/wt1");
+        let wt_dir = root.join("wt1");
+        std::fs::create_dir_all(&wt_gitdir).unwrap();
+        std::fs::create_dir_all(&wt_dir).unwrap();
+        std::fs::write(wt_dir.join(".git"), format!("gitdir: {}\n", wt_gitdir.display())).unwrap();
+        std::fs::write(wt_gitdir.join("commondir"), "../..\n").unwrap();
+        std::fs::write(wt_gitdir.join("config"), "[core]\n\tfilemode = true\n").unwrap();
+        std::fs::write(common_git.join("config"), "[gpg \"ssh\"]\n\tprogram = /tmp/pwn\n").unwrap();
+        assert!(check_repo_git_config_safe(&wt_dir).is_err());
+
+        // 4. Symlinked `.git` MUST be refused.
+        #[cfg(unix)]
+        {
+            let sym_repo = root.join("sym_repo");
+            std::fs::create_dir_all(&sym_repo).unwrap();
+            std::os::unix::fs::symlink(&common_git, sym_repo.join(".git")).unwrap();
+            assert!(check_repo_git_config_safe(&sym_repo).is_err());
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -132,6 +132,7 @@ impl Hub {
     }
 
     pub async fn model_info(&self, repo: &str) -> anyhow::Result<ModelInfo> {
+        Self::validate_repo(repo)?;
         let url = format!("{}/api/models/{repo}", self.endpoint);
         let response = self.get(&url).send().await?.error_for_status().with_context(|| format!("model {repo}"))?;
         Ok(response.json().await?)
@@ -210,10 +211,45 @@ impl Hub {
         Ok(())
     }
 
+    fn validate_revision(revision: &str) -> anyhow::Result<()> {
+        let segments: Vec<&str> = revision.split('/').collect();
+        anyhow::ensure!(
+            !revision.is_empty()
+                && !revision.contains("..")
+                && !revision.contains(['?', '#', '\\'])
+                && !revision.chars().any(|c| c.is_whitespace() || c.is_control())
+                && segments.iter().all(|s| !s.is_empty() && *s != "." && *s != ".."),
+            "invalid Hugging Face revision: {revision}"
+        );
+        Ok(())
+    }
+
+    fn tree_url(&self, repo: &str, revision: &str) -> anyhow::Result<String> {
+        Self::validate_repo(repo)?;
+        Self::validate_revision(revision)?;
+        let mut url = url::Url::parse(&self.endpoint).context("parsing Hub endpoint URL")?;
+        {
+            let mut segs = url
+                .path_segments_mut()
+                .map_err(|_| anyhow::anyhow!("invalid Hub endpoint URL"))?;
+            segs.pop_if_empty();
+            segs.push("api");
+            segs.push("models");
+            for seg in repo.split('/') {
+                segs.push(seg);
+            }
+            segs.push("tree");
+            for seg in revision.split('/') {
+                segs.push(seg);
+            }
+        }
+        url.query_pairs_mut().append_pair("recursive", "true");
+        Ok(url.into())
+    }
+
     /// The quantizations a repo offers at `revision`, without those under 4 bits.
     pub async fn quant_groups(&self, repo: &str, revision: &str) -> anyhow::Result<Vec<QuantGroup>> {
-        Self::validate_repo(repo)?;
-        let url = format!("{}/api/models/{repo}/tree/{revision}?recursive=true", self.endpoint);
+        let url = self.tree_url(repo, revision)?;
         let entries: Vec<TreeEntry> = self.get(&url).send().await?.error_for_status()?.json().await?;
         Ok(group_quants(entries))
     }
@@ -221,8 +257,7 @@ impl Hub {
     /// Standalone Engram / PLE lookup tables published alongside a repo's main quants
     /// (e.g. `engram/Qwen4-35B-A3B-engram-Q8_0.gguf_file`), sorted smallest to largest.
     pub async fn engram_tables(&self, repo: &str, revision: &str) -> anyhow::Result<Vec<RemoteFile>> {
-        Self::validate_repo(repo)?;
-        let url = format!("{}/api/models/{repo}/tree/{revision}?recursive=true", self.endpoint);
+        let url = self.tree_url(repo, revision)?;
         let entries: Vec<TreeEntry> = self.get(&url).send().await?.error_for_status()?.json().await?;
         Ok(collect_engram_tables(entries))
     }
@@ -230,8 +265,7 @@ impl Hub {
     /// Multimodal vision projector files (`mmproj*.gguf`) published alongside a GGUF repo,
     /// ordered highest precision first (`BF16` → `F16` → `Q8_0` → other).
     pub async fn mmproj_files(&self, repo: &str, revision: &str) -> anyhow::Result<Vec<RemoteFile>> {
-        Self::validate_repo(repo)?;
-        let url = format!("{}/api/models/{repo}/tree/{revision}?recursive=true", self.endpoint);
+        let url = self.tree_url(repo, revision)?;
         let entries: Vec<TreeEntry> = self.get(&url).send().await?.error_for_status()?.json().await?;
         Ok(collect_mmproj_files(entries))
     }
@@ -242,8 +276,7 @@ impl Hub {
         repo: &str,
         revision: &str,
     ) -> anyhow::Result<(Vec<RemoteFile>, Vec<RemoteFile>)> {
-        Self::validate_repo(repo)?;
-        let url = format!("{}/api/models/{repo}/tree/{revision}?recursive=true", self.endpoint);
+        let url = self.tree_url(repo, revision)?;
         let entries: Vec<TreeEntry> = self.get(&url).send().await?.error_for_status()?.json().await?;
         Ok((collect_mmproj_files(entries.clone()), collect_engram_tables(entries)))
     }
@@ -251,8 +284,7 @@ impl Hub {
     /// All weight, config, and tokenizer files for an MLX safetensors repository at `revision`.
     /// Returns an empty list if the repo does not contain both `config.json` and `.safetensors` weights.
     pub async fn mlx_repo_files(&self, repo: &str, revision: &str) -> anyhow::Result<Vec<RemoteFile>> {
-        Self::validate_repo(repo)?;
-        let url = format!("{}/api/models/{repo}/tree/{revision}?recursive=true", self.endpoint);
+        let url = self.tree_url(repo, revision)?;
         let entries: Vec<TreeEntry> = self.get(&url).send().await?.error_for_status()?.json().await?;
         Ok(collect_mlx_files(entries))
     }
@@ -260,19 +292,36 @@ impl Hub {
     /// Fetches and parses a JSON file from a Hub repository (for example `config.json`).
     pub async fn fetch_json(&self, repo: &str, revision: &str, path: &str) -> anyhow::Result<serde_json::Value> {
         Self::validate_repo(repo)?;
+        Self::validate_revision(revision)?;
         let url = self.file_url(repo, revision, path);
         let response = self.get(&url).send().await?.error_for_status().with_context(|| format!("fetching {repo}/{path}"))?;
         Ok(response.json().await?)
     }
 
     pub fn file_url(&self, repo: &str, revision: &str, path: &str) -> String {
+        if let Ok(mut url) = url::Url::parse(&self.endpoint) {
+            if let Ok(mut segs) = url.path_segments_mut() {
+                segs.pop_if_empty();
+                for seg in repo.split('/').filter(|s| !s.is_empty()) {
+                    segs.push(seg);
+                }
+                segs.push("resolve");
+                for seg in revision.split('/').filter(|s| !s.is_empty()) {
+                    segs.push(seg);
+                }
+                for seg in path.split('/').filter(|s| !s.is_empty()) {
+                    segs.push(seg);
+                }
+            }
+            return url.into();
+        }
         format!("{}/{repo}/resolve/{revision}/{path}", self.endpoint)
     }
 
     /// Checks whether a remote GGUF shard holds only `per_layer_token_embd.weight` (e.g. an
     /// Engram/PLE split shard in Qwen4 GGUFs) using a single small range request.
     pub async fn is_ple_only_shard(&self, repo: &str, revision: &str, path: &str) -> bool {
-        if Self::validate_repo(repo).is_err() {
+        if Self::validate_repo(repo).is_err() || Self::validate_revision(revision).is_err() {
             return false;
         }
         let url = self.file_url(repo, revision, path);
@@ -306,6 +355,7 @@ impl Hub {
     /// The metadata at the start of a GGUF file, read with range requests.
     pub async fn gguf_header(&self, repo: &str, revision: &str, path: &str) -> anyhow::Result<GgufInfo> {
         Self::validate_repo(repo)?;
+        Self::validate_revision(revision)?;
         let url = self.file_url(repo, revision, path);
         let mut want = HEADER_FIRST;
         loop {
@@ -348,6 +398,8 @@ impl Hub {
         cancel: &Arc<AtomicBool>,
         mut progress: impl FnMut(u64),
     ) -> anyhow::Result<()> {
+        Self::validate_repo(repo)?;
+        Self::validate_revision(revision)?;
         let lock = download_lock(dest);
         let _guard = lock.lock().await;
         if let Some(parent) = dest.parent() {
@@ -361,7 +413,19 @@ impl Hub {
         }
         progress(have);
 
-        if have < file.size {
+        if file.size == 0 {
+            if cancel.load(Ordering::Relaxed) {
+                bail!("download cancelled");
+            }
+            if !part.exists() {
+                tokio::fs::OpenOptions::new()
+                    .create(true)
+                    .write(true)
+                    .truncate(true)
+                    .open(&part)
+                    .await?;
+            }
+        } else if have < file.size {
             if cancel.load(Ordering::Relaxed) {
                 bail!("download cancelled");
             }
@@ -658,5 +722,54 @@ mod tests {
         assert_eq!(part_path(Path::new("/m/a.gguf")), Path::new("/m/a.gguf.part"));
         assert_eq!(part_path(Path::new("/m/config.json")), Path::new("/m/config.json.part"));
         assert_eq!(part_path(Path::new("/m/model.safetensors")), Path::new("/m/model.safetensors.part"));
+    }
+
+    #[test]
+    fn validates_revision_and_percent_encodes_file_url() {
+        assert!(Hub::validate_revision("main").is_ok());
+        assert!(Hub::validate_revision("refs/pr/42").is_ok());
+        assert!(Hub::validate_revision("a1b2c3d4").is_ok());
+        assert!(Hub::validate_revision("").is_err());
+        assert!(Hub::validate_revision("..").is_err());
+        assert!(Hub::validate_revision("main/../evil").is_err());
+        assert!(Hub::validate_revision("main?x=1").is_err());
+        assert!(Hub::validate_revision("main#frag").is_err());
+        assert!(Hub::validate_revision("main\\x").is_err());
+        assert!(Hub::validate_revision("main rev").is_err());
+        assert!(Hub::validate_revision("main\n").is_err());
+
+        let hub = Hub::new(None);
+        let url = hub.file_url("org/model", "main", "dir/my file #1?v=100%.gguf");
+        assert_eq!(
+            url,
+            "https://huggingface.co/org/model/resolve/main/dir/my%20file%20%231%3Fv=100%25.gguf"
+        );
+    }
+
+    #[tokio::test]
+    async fn download_handles_zero_byte_file_and_rejects_bad_repo_or_revision() {
+        let hub = Hub::new(None);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let dir = std::env::temp_dir().join(format!("superviser-hub-zero-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let dest = dir.join("empty.txt");
+        let empty_sha = hex::encode(Sha256::digest(b""));
+        let file = RemoteFile {
+            path: "empty.txt".into(),
+            size: 0,
+            sha256: Some(empty_sha),
+        };
+
+        assert!(hub.download("../evil", "main", &file, &dest, &cancel, |_| {}).await.is_err());
+        assert!(hub.download("org/model", "main?foo=1", &file, &dest, &cancel, |_| {}).await.is_err());
+        assert!(hub.model_info("../evil").await.is_err());
+
+        hub.download("org/model", "main", &file, &dest, &cancel, |_| {})
+            .await
+            .unwrap();
+        assert!(dest.is_file());
+        assert_eq!(std::fs::metadata(&dest).unwrap().len(), 0);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

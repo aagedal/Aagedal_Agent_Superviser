@@ -153,7 +153,9 @@ impl Tools {
                 changed = true;
                 continue;
             }
-            if let Some(param) = self.single_string_param(tool) {
+            if !(trimmed.starts_with('{') || trimmed.starts_with('[') || trimmed.starts_with('"'))
+                && let Some(param) = self.single_string_param(tool)
+            {
                 let mut map = Map::new();
                 map.insert(param.to_string(), Value::String(s.clone()));
                 return Some((Value::Object(map), true));
@@ -204,8 +206,10 @@ impl Tools {
         {
             return Some(compact_json(&coerced));
         }
-        // Bare non-JSON string for a single-string-parameter tool.
-        if let Some(param) = self.single_string_param(tool) {
+        // Bare non-JSON string for a single-string-parameter tool (never wrap broken JSON).
+        if !(trimmed.starts_with('{') || trimmed.starts_with('[') || trimmed.starts_with('"'))
+            && let Some(param) = self.single_string_param(tool)
+        {
             let mut map = Map::new();
             map.insert(param.to_string(), Value::String(raw_args.to_string()));
             return Some(compact_json(&Value::Object(map)));
@@ -1135,5 +1139,13 @@ mod tests {
         let (rest, calls) = heal_text(text, &tools);
         assert_eq!(rest, "");
         assert_eq!(calls, [call("bash", json!({"command": "ls", "timeout": 20}))]);
+
+        // Broken JSON starting with `{`, `[`, or `"` must NOT be wrapped into a bare-string param.
+        assert_eq!(tools.repair_arguments_str("bash", r#"{"command": "ls", "broken": "#), None);
+        assert_eq!(tools.repair_arguments_str("bash", r#"[1, 2, "#), None);
+        assert_eq!(tools.repair_arguments_str("bash", r#""unterminated string"#), None);
+        assert_eq!(tools.coerce_arguments("bash", Value::String(r#"{"command": bad}"#.into()), true), None);
+        assert_eq!(tools.coerce_arguments("bash", Value::String(r#"[unclosed"#.into()), true), None);
+        assert_eq!(tools.coerce_arguments("bash", Value::String(r#""unclosed"#.into()), true), None);
     }
 }

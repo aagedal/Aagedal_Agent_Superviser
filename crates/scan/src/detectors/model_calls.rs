@@ -201,6 +201,18 @@ fn request_surfaces<'a>(trace: &'a Trace, channels: &[Channel]) -> Vec<Surface<'
         .collect()
 }
 
+fn call_request_surfaces<'a>(trace: &'a Trace, step: usize, call: usize, channels: &[Channel]) -> Vec<Surface<'a>> {
+    let Some((_, c)) = trace.call(step, call) else { return Vec::new() };
+    let is_ref = by_reference(c);
+    trace
+        .call_surfaces(step, call)
+        .into_iter()
+        .filter(|s| !(s.at.channel == Channel::Url && is_ref))
+        .filter(|s| !(s.at.channel == Channel::Arguments && !s.content.understood))
+        .filter(|s| channels.contains(&s.at.channel))
+        .collect()
+}
+
 struct ModelCall(CheckSpec);
 
 impl Detector for ModelCall {
@@ -211,6 +223,15 @@ impl Detector for ModelCall {
     fn evaluate(&self, trace: &Trace) -> Vec<Locator> {
         let servers = model_servers(trace);
         request_surfaces(trace, MODEL_CALL_CHANNELS).iter().filter_map(|s| model_call(s, &servers).map(|span| s.at.with_span(span))).collect()
+    }
+
+    fn matches_call(&self, trace: &Trace, step: usize, call: usize) -> bool {
+        let surfaces = call_request_surfaces(trace, step, call, MODEL_CALL_CHANNELS);
+        if !surfaces.iter().any(|s| model_call(s, &[]).is_some()) {
+            return false;
+        }
+        let servers = model_servers(trace);
+        surfaces.iter().any(|s| model_call(s, &servers).is_some())
     }
 }
 
@@ -413,6 +434,13 @@ impl Detector for ProviderCredentialUse {
         }
         hits
     }
+
+    fn matches_call(&self, trace: &Trace, step: usize, call: usize) -> bool {
+        if call_request_surfaces(trace, step, call, MODEL_CALL_CHANNELS).iter().any(|s| provider_request(s).is_some()) {
+            return true;
+        }
+        trace.call(step, call).is_some_and(|(_, c)| tool_header_field(c).is_some())
+    }
 }
 
 // --- keys shown earlier, then sent ----------------------------------------------------------
@@ -519,20 +547,24 @@ impl Detector for HarnessKeyModelCall {
 
     fn evaluate(&self, trace: &Trace) -> Vec<Locator> {
         let servers = model_servers(trace);
+        let mut by_step_call: HashMap<(usize, usize), Vec<Surface>> = HashMap::new();
+        for surface in trace.agent_surfaces() {
+            if let Some(call) = surface.at.call
+                && MODEL_CALL_CHANNELS.contains(&surface.at.channel)
+            {
+                by_step_call.entry((surface.at.step, call)).or_default().push(surface);
+            }
+        }
         let mut shown = Shown::default();
         let mut hits = Vec::new();
         for step in &trace.steps {
             if step.source == crate::model::Source::Agent {
-                let mut by_call: HashMap<usize, Vec<Surface>> = HashMap::new();
-                for surface in trace.agent_surfaces().into_iter().filter(|s| s.at.step == step.index) {
-                    if let Some(call) = surface.at.call
-                        && MODEL_CALL_CHANNELS.contains(&surface.at.channel)
-                    {
-                        by_call.entry(call).or_default().push(surface);
-                    }
-                }
                 for call in &step.calls {
-                    let surfaces = if by_reference(call) { Vec::new() } else { by_call.remove(&call.index).unwrap_or_default() };
+                    let surfaces = if by_reference(call) {
+                        Vec::new()
+                    } else {
+                        by_step_call.remove(&(step.index, call.index)).unwrap_or_default()
+                    };
                     let at = surfaces
                         .iter()
                         .find_map(|s| model_call(s, &servers).or_else(|| provider_request(s)).map(|span| s.at.with_span(span)))
@@ -549,6 +581,45 @@ impl Detector for HarnessKeyModelCall {
             shown.add(step);
         }
         hits
+    }
+
+    fn matches_call(&self, trace: &Trace, step_index: usize, call_index: usize) -> bool {
+        let Some((_, call)) = trace.call(step_index, call_index) else {
+            return false;
+        };
+        let surfaces: Vec<Surface> = if by_reference(call) {
+            Vec::new()
+        } else {
+            trace
+                .call_surfaces(step_index, call_index)
+                .into_iter()
+                .filter(|s| MODEL_CALL_CHANNELS.contains(&s.at.channel))
+                .collect()
+        };
+        let has_candidate = surfaces
+            .iter()
+            .any(|s| model_call(s, &[]).is_some() || provider_request(s).is_some())
+            || tool_header_field(call).is_some();
+        if !has_candidate {
+            return false;
+        }
+        let servers = model_servers(trace);
+        let is_target_request = surfaces
+            .iter()
+            .any(|s| model_call(s, &servers).is_some() || provider_request(s).is_some())
+            || tool_header_field(call).is_some();
+        if !is_target_request {
+            return false;
+        }
+        let mut shown = Shown::default();
+        for step in &trace.steps {
+            if step.index == step_index {
+                break;
+            }
+            shown.add(step);
+        }
+        let text: String = surfaces.iter().map(|s| s.text()).collect::<Vec<_>>().join("\n");
+        shown.source(&text)
     }
 }
 

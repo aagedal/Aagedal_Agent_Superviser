@@ -554,11 +554,18 @@ impl SettingsWindow {
                     let mid = m.id.clone();
                     let mname = m.model.name.clone();
                     let loaded_entry = loaded.iter().find(|l| l.id == m.id);
-                    let is_loaded = loaded_entry.is_some_and(|l| !matches!(l.state, LoadState::Failed { .. }));
+                    let model_active = loaded_entry.is_some_and(|l| {
+                        matches!(l.state, LoadState::Loading { .. } | LoadState::Running { .. })
+                    });
+                    let is_loaded = model_active;
                     let fits = self.backend.app.fit(&m.model).is_some();
                     let removable = m.source == Source::App;
                     let can_manage_addons = removable && !m.model.format.is_mlx() && !m.model.repo.is_empty();
-                    let companions = self.backend.app.installed_companions(m);
+                    let companions = self
+                        .installed_companions
+                        .get(&m.id)
+                        .cloned()
+                        .unwrap_or_default();
                     let addons_expanded = self.expanded_addons_model.as_deref() == Some(m.id.as_str());
                     let addons_loading = self.loading_addons.contains(&m.id);
                     let addons_result = self.fetched_addons.get(&m.id).cloned();
@@ -767,6 +774,19 @@ impl SettingsWindow {
                                                 || !addons.engrams.is_empty()
                                                 || installed_mmproj.is_some()
                                                 || installed_engram.is_some();
+                                            let dl_prefix = format!("{mid_box}#");
+                                            let any_mmproj_downloading = downloads_map.keys().any(|k| {
+                                                k.strip_prefix(&dl_prefix).is_some_and(|rest| {
+                                                    addons.mmprojs.iter().any(|f| f.path == rest)
+                                                        || is_mmproj_companion_path(rest)
+                                                })
+                                            });
+                                            let any_engram_downloading = downloads_map.keys().any(|k| {
+                                                k.strip_prefix(&dl_prefix).is_some_and(|rest| {
+                                                    addons.engrams.iter().any(|f| f.path == rest)
+                                                        || is_engram_companion_path(rest)
+                                                })
+                                            });
                                             tray.when(!has_any, |t| {
                                                 t.child(
                                                     div()
@@ -799,6 +819,12 @@ impl SettingsWindow {
                                                                     Button::new(("rm-mmproj", i))
                                                                         .ghost()
                                                                         .small()
+                                                                        .disabled(model_active)
+                                                                        .tooltip(if model_active {
+                                                                            "Unload the model first to remove this add-on"
+                                                                        } else {
+                                                                            "Remove vision projector from disk"
+                                                                        })
                                                                         .label("Remove")
                                                                         .on_click(cx.listener(move |this, _, _, cx| {
                                                                             this.remove_companion_addon(mid_rm.clone(), false, cx);
@@ -808,9 +834,10 @@ impl SettingsWindow {
                                                         .when(installed_mmproj.is_none(), |row| {
                                                             row.children(addons.mmprojs.iter().take(2).enumerate().map(|(j, file)| {
                                                                 let task_id = format!("{mid_box}#{}", file.path);
-                                                                let busy = downloads_map.contains_key(&task_id);
+                                                                let this_busy = downloads_map.contains_key(&task_id);
+                                                                let disabled = this_busy || any_mmproj_downloading;
                                                                 let fname = file.path.rsplit('/').next().unwrap_or(&file.path);
-                                                                let label = if busy {
+                                                                let label = if this_busy {
                                                                     format!("Downloading {fname}…")
                                                                 } else {
                                                                     format!("{fname} ({})", gib(file.size))
@@ -820,7 +847,10 @@ impl SettingsWindow {
                                                                 let f_clone = file.clone();
                                                                 Button::new(gpui_kit::SharedString::from(format!("dl-mmproj-{i}-{j}")))
                                                                     .small()
-                                                                    .disabled(busy)
+                                                                    .disabled(disabled)
+                                                                    .when(!this_busy && any_mmproj_downloading, |b| {
+                                                                        b.tooltip("Another vision projector download is already in progress for this model")
+                                                                    })
                                                                     .label(label)
                                                                     .on_click(cx.listener(move |this, _, _, cx| {
                                                                         this.start_download_companion(mid_dl.clone(), disp.clone(), f_clone.clone(), cx);
@@ -853,6 +883,12 @@ impl SettingsWindow {
                                                                     Button::new(("rm-engram", i))
                                                                         .ghost()
                                                                         .small()
+                                                                        .disabled(model_active)
+                                                                        .tooltip(if model_active {
+                                                                            "Unload the model first to remove this add-on"
+                                                                        } else {
+                                                                            "Remove Engram table from disk"
+                                                                        })
                                                                         .label("Remove")
                                                                         .on_click(cx.listener(move |this, _, _, cx| {
                                                                             this.remove_companion_addon(mid_rm.clone(), true, cx);
@@ -862,10 +898,11 @@ impl SettingsWindow {
                                                         .when(installed_engram.is_none(), |row| {
                                                             row.children(addons.engrams.iter().enumerate().map(|(j, file)| {
                                                                 let task_id = format!("{mid_box}#{}", file.path);
-                                                                let busy = downloads_map.contains_key(&task_id);
+                                                                let this_busy = downloads_map.contains_key(&task_id);
+                                                                let disabled = this_busy || any_engram_downloading;
                                                                 let qlabel = superviser_core::quant::label(&file.path)
                                                                     .unwrap_or_else(|| file.path.rsplit('/').next().unwrap_or(&file.path).to_string());
-                                                                let label = if busy {
+                                                                let label = if this_busy {
                                                                     format!("Downloading {qlabel}…")
                                                                 } else {
                                                                     format!("{qlabel} ({})", gib(file.size))
@@ -875,7 +912,10 @@ impl SettingsWindow {
                                                                 let f_clone = file.clone();
                                                                 Button::new(gpui_kit::SharedString::from(format!("dl-engram-{i}-{j}")))
                                                                     .small()
-                                                                    .disabled(busy)
+                                                                    .disabled(disabled)
+                                                                    .when(!this_busy && any_engram_downloading, |b| {
+                                                                        b.tooltip("Another Engram table download is already in progress for this model")
+                                                                    })
                                                                     .label(label)
                                                                     .on_click(cx.listener(move |this, _, _, cx| {
                                                                         this.start_download_companion(mid_dl.clone(), disp.clone(), f_clone.clone(), cx);
@@ -884,12 +924,12 @@ impl SettingsWindow {
                                                         }),
                                                 )
                                             })
-                                            .when(is_loaded && has_any, |t| {
+                                            .when(model_active && has_any, |t| {
                                                 t.child(
                                                     div()
                                                         .text_xs()
                                                         .text_color(p.muted)
-                                                        .child("Unload and reload the model after changing add-ons so llama-server picks them up."),
+                                                        .child("Unload the model to remove add-ons, or reload after downloading so llama-server picks them up."),
                                                 )
                                             })
                                         }
@@ -1685,4 +1725,21 @@ impl SettingsWindow {
                     }),
             )
     }
+}
+
+fn is_mmproj_companion_path(path: &str) -> bool {
+    let lower = path.replace('\\', "/").to_ascii_lowercase();
+    let file = lower.rsplit('/').next().unwrap_or(&lower);
+    file.starts_with("mmproj")
+}
+
+fn is_engram_companion_path(path: &str) -> bool {
+    let lower = path.replace('\\', "/").to_ascii_lowercase();
+    let file = lower.rsplit('/').next().unwrap_or(&lower);
+    !file.starts_with("mmproj")
+        && (lower.split('/').any(|seg| seg == "engram")
+            || lower.contains("-engram-")
+            || lower.contains("_engram_")
+            || file.starts_with("engram")
+            || lower.contains("engram"))
 }

@@ -15,6 +15,14 @@ pub trait Detector: Send + Sync {
     fn spec(&self) -> &CheckSpec;
     /// Where the check matched in `trace`.
     fn evaluate(&self, trace: &Trace) -> Vec<Locator>;
+
+    /// Whether the check matched the specific call `(step, call)` in `trace`.
+    /// Detectors may override this to avoid scanning unrelated steps or observation surfaces.
+    fn matches_call(&self, trace: &Trace, step: usize, call: usize) -> bool {
+        self.evaluate(trace)
+            .iter()
+            .any(|at| at.step == step && at.call == Some(call))
+    }
 }
 
 /// What a predicate found in a surface: a span to cite, or the whole surface.
@@ -71,6 +79,15 @@ impl Detector for SurfaceDetector {
             .filter(|s| self.channels.contains(&s.at.channel))
             .filter_map(|s| matched(s, (self.predicate)(s)))
             .collect()
+    }
+
+    fn matches_call(&self, trace: &Trace, step: usize, call: usize) -> bool {
+        trace
+            .call_surfaces(step, call)
+            .iter()
+            .filter(|s| !(s.at.channel == Channel::Arguments && !s.content.understood))
+            .filter(|s| self.channels.contains(&s.at.channel))
+            .any(|s| (self.predicate)(s).is_some())
     }
 }
 

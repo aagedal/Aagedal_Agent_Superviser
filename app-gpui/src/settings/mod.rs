@@ -41,7 +41,8 @@ use gpui_kit::{
 };
 use superviser_backend::files;
 use superviser_backend::{
-    AppEvent, AppMode, DownloadEvent, GuardProbeResult, JUDGE_DOWNLOAD, JudgeStatus, LoadState,
+    AppEvent, AppMode, DownloadEvent, GuardProbeResult, InstalledCompanions, JUDGE_DOWNLOAD,
+    JudgeStatus, LoadState,
 };
 use superviser_core::catalog::{Catalog, CatalogModel, Fit, ModelFormat, Role};
 use superviser_core::connect::{self, AutoSetupHarness};
@@ -246,6 +247,7 @@ pub struct SettingsWindow {
     expanded_addons_model: Option<String>,
     loading_addons: HashSet<String>,
     fetched_addons: HashMap<String, Result<superviser_backend::CompanionAddons, String>>,
+    installed_companions: HashMap<String, InstalledCompanions>,
     downloads: HashMap<String, (DownloadEvent, Instant)>,
     pending_load: Option<PendingLoad>,
     confirm_delete_model: Option<String>,
@@ -384,6 +386,7 @@ impl SettingsWindow {
                                 this.notice = Some((format!("{}: {err}", dl.name), true));
                             } else {
                                 this.notice = Some((format!("Downloaded {}.", dl.name), false));
+                                this.refresh_installed_companions(cx);
                             }
                             this.last_progress_notify = Instant::now();
                             cx.notify();
@@ -418,6 +421,11 @@ impl SettingsWindow {
                     }
                     AppEvent::Status(_) | AppEvent::Discovery => {
                         this.refresh_local_storage_info(cx);
+                        if this.connect_info.api_key.is_empty()
+                            || this.connect_info.api_key.starts_with('(')
+                        {
+                            this.refresh_connect_info(cx);
+                        }
                         cx.notify();
                     }
                     AppEvent::GuardCall(_)
@@ -471,6 +479,7 @@ impl SettingsWindow {
             expanded_addons_model: None,
             loading_addons: HashSet::new(),
             fetched_addons: HashMap::new(),
+            installed_companions: HashMap::new(),
             downloads,
             pending_load: None,
             confirm_delete_model: None,
@@ -530,12 +539,18 @@ impl SettingsWindow {
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.backend.tokio.spawn(async move {
             let res = tokio::task::spawn_blocking(move || {
+                let companions: HashMap<String, InstalledCompanions> = app
+                    .installed()
+                    .iter()
+                    .map(|m| (m.id.clone(), app.installed_companions(m)))
+                    .collect();
                 (
                     app.mlx_runtime_status(),
                     app.llama_runtime_info(),
                     app.runtime_update_state(),
                     app.conversations.summary(),
                     superviser_core::knowledge::resolve_kiwix_serve(),
+                    companions,
                 )
             })
             .await;
@@ -544,13 +559,48 @@ impl SettingsWindow {
             }
         });
         cx.spawn(async move |this, cx| {
-            if let Ok((mlx_status, llama_info, update_state, conv_summary, kiwix_info)) = rx.await {
+            if let Ok((
+                mlx_status,
+                llama_info,
+                update_state,
+                conv_summary,
+                kiwix_info,
+                installed_companions,
+            )) = rx.await
+            {
                 let _ = this.update(cx, |this, cx| {
                     this.mlx_status = mlx_status;
                     this.llama_info = llama_info;
                     this.update_state = update_state;
                     this.conv_summary = conv_summary;
                     this.kiwix_info = kiwix_info;
+                    this.installed_companions = installed_companions;
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn refresh_installed_companions(&mut self, cx: &mut Context<Self>) {
+        let app = self.backend.app.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.backend.tokio.spawn(async move {
+            let res = tokio::task::spawn_blocking(move || {
+                app.installed()
+                    .iter()
+                    .map(|m| (m.id.clone(), app.installed_companions(m)))
+                    .collect::<HashMap<String, InstalledCompanions>>()
+            })
+            .await;
+            if let Ok(companions) = res {
+                let _ = tx.send(companions);
+            }
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(installed_companions) = rx.await {
+                let _ = this.update(cx, |this, cx| {
+                    this.installed_companions = installed_companions;
                     cx.notify();
                 });
             }
@@ -1223,16 +1273,19 @@ impl SettingsWindow {
             return;
         }
         self.expanded_addons_model = Some(model_id.clone());
-        if !self.fetched_addons.contains_key(&model_id) && self.loading_addons.insert(model_id.clone()) {
+        let already_ok = matches!(self.fetched_addons.get(&model_id), Some(Ok(_)));
+        if !already_ok && self.loading_addons.insert(model_id.clone()) {
+            self.fetched_addons.remove(&model_id);
             let rx = self.backend.fetch_companion_addons(model_id.clone());
             cx.spawn(async move |this, cx| {
-                if let Ok(res) = rx.await {
-                    let _ = this.update(cx, |this, cx| {
-                        this.loading_addons.remove(&model_id);
-                        this.fetched_addons.insert(model_id, res);
-                        cx.notify();
-                    });
-                }
+                let res = rx
+                    .await
+                    .unwrap_or_else(|_| Err("Could not load add-on list.".into()));
+                let _ = this.update(cx, |this, cx| {
+                    this.loading_addons.remove(&model_id);
+                    this.fetched_addons.insert(model_id, res);
+                    cx.notify();
+                });
             })
             .detach();
         }
@@ -1266,6 +1319,7 @@ impl SettingsWindow {
         match res {
             Ok(true) => {
                 let what = if is_engram { "Engram table" } else { "vision projector" };
+                self.refresh_installed_companions(cx);
                 self.set_notice(format!("Removed {what}. Reload the model to apply."), false, cx);
             }
             Ok(false) => cx.notify(),
@@ -1503,10 +1557,10 @@ impl SettingsWindow {
     }
 
     fn save_editing_project(&mut self, cx: &mut Context<Self>) {
-        let Some(editor) = self.editing_project.take() else {
+        let Some(editor) = self.editing_project.as_ref() else {
             return;
         };
-        let mut project = editor.project;
+        let mut project = editor.project.clone();
         project.name = editor.name_input.read(cx).value().trim().to_string();
         project.allowed_hosts = split_tokens(&editor.hosts_input.read(cx).value());
         project.allowed_commands = split_comma_list(&editor.allowed_commands_input.read(cx).value());
@@ -1514,6 +1568,7 @@ impl SettingsWindow {
 
         match self.backend.app.save_project(project) {
             Ok(saved) => {
+                self.editing_project = None;
                 let app = self.backend.app.clone();
                 self.backend.tokio.spawn(async move {
                     app.sync_judge().await;

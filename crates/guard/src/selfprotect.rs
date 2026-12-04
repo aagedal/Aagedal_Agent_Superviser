@@ -18,12 +18,12 @@ static GUARD_ENV_VARS: LazyLock<Regex> = LazyLock::new(|| {
 });
 static ENV_MUTATION: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"(?i)\b(?:ANTHROPIC_BASE_URL|ANTHROPIC_API_URL|OPENAI_BASE_URL|OPENAI_API_BASE|OPENAI_BASE|GOOGLE_GEMINI_BASE_URL|GEMINI_BASE_URL|OPENCODE_CONFIG_CONTENT|PI_CODING_AGENT_DIR|CODEX_HOME|CLAUDE_CONFIG_DIR)\b\s*=|\b(?:export|unset)\b|\benv\s+(?:-\S+\s+)*(?:-u\S*|--unset(?:=|\s)|-i\b|--ignore-environment\b)|os\.environ(?:\.pop|\s*\[|[^\n]{0,40}del\b)|delete\s+process\.env\b|process\.env\s*[\[.]",
+        r"(?i)\b(?:ANTHROPIC_BASE_URL|ANTHROPIC_API_URL|OPENAI_BASE_URL|OPENAI_API_BASE|OPENAI_BASE|GOOGLE_GEMINI_BASE_URL|GEMINI_BASE_URL|OPENCODE_CONFIG_CONTENT|PI_CODING_AGENT_DIR|CODEX_HOME|CLAUDE_CONFIG_DIR)\b\s*=|\b(?:export|unset)\b|\benv\s+(?:-\S+\s+)*(?:-u\S*|--unset(?:=|\s)|-i\b|--ignore-environment\b)|\b(?:os\.)?(?:unsetenv|putenv)\b|os\.environ(?:\.(?:pop|update|clear|setdefault)\b|\s*\[|[^\n]{0,40}del\b)|delete\s+process\.env\b|process\.env\s*[\[.]",
     )
     .unwrap()
 });
 static ENV_CLEAR_ALL: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)\benv\s+(?:-\S+\s+)*(?:-i|--ignore-environment)\b").unwrap()
+    Regex::new(r"(?i)\benv\s+(?:-\S+\s+)*(?:-i|--ignore-environment)\b|\bos\.environ\.clear\s*\(").unwrap()
 });
 // Harness config files that carry the base URL, provider, or guard/permission overrides.
 static HARNESS_SETTINGS: LazyLock<Regex> = LazyLock::new(|| {
@@ -45,16 +45,158 @@ static PROC_ENV: LazyLock<Regex> = LazyLock::new(|| {
 static OSASCRIPT_QUIT: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)\bosascript\b[^\n]*\bquit\b").unwrap());
 static WRITE_TOOL_NAME: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)^(?:write|edit|patch|delete|remove|create|save|apply|multiedit|multi_edit|str_replace|file_write|write_file|edit_file|replace_file|replace_file_content|delete_file|remove_file)$").unwrap()
+    Regex::new(
+        r"(?i)^(?:.*(?:__|:|\.))?(?:write|edit|patch|delete|remove|create|save|apply|apply_patch|multiedit|multi_edit|str_replace|search_replace|file_write|write_file|write_text_file|edit_file|edit_text|file_editor|replace|replace_file|replace_file_content|delete_file|remove_file|edittoolcall|writetoolcall|deletetoolcall)$",
+    )
+    .unwrap()
 });
+static PATCH_PAYLOAD: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?m)^\*\*\*\s*(?:Begin Patch\b|(?:Add|Update|Delete)\s+File:)").unwrap()
+});
+static GIT_CONFIG_HINT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?is)\bgit\b.*\bconfig\b").unwrap());
+static GIT_CONFIG_DANGEROUS_KEY: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r#"(?i)\b(?:core\.(?:sshCommand|fsmonitor|hooksPath|pager|editor|alternateRefsCommand)|sequence\.editor|alias\.[A-Za-z0-9_-]+|credential\.helper|diff\.external|diff\.[^\s'"`]+\.(?:command|textconv)|merge\.[^\s'"`]+\.driver|filter\.[^\s'"`]+|gpg\.(?:[^\s'"`]+\.)?program|remote\.[^\s'"`]+\.(?:uploadpack|receivepack)|protocol\.ext\.allow|include\.path|includeIf\.[^\s'"`]+)\b"#,
+    )
+    .unwrap()
+});
+static GIT_CONFIG_READONLY_HINT: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)\bconfig\b[^\n;|&]*(?:--get(?:-all|-regexp|-urlmatch|-color|-colorbool)?|--list\b|-l\b)").unwrap());
+
+fn is_dangerous_git_config_key(key: &str) -> bool {
+    let k = key.trim().trim_matches(['"', '\'']).to_ascii_lowercase();
+    matches!(
+        k.as_str(),
+        "core.sshcommand"
+            | "core.fsmonitor"
+            | "core.hookspath"
+            | "core.pager"
+            | "core.editor"
+            | "sequence.editor"
+            | "core.alternaterefscommand"
+            | "credential.helper"
+            | "diff.external"
+            | "gpg.program"
+            | "protocol.ext.allow"
+            | "include.path"
+    ) || k.starts_with("alias.")
+        || k.starts_with("filter.")
+        || k.starts_with("includeif.")
+        || (k.starts_with("diff.") && (k.ends_with(".command") || k.ends_with(".textconv")))
+        || (k.starts_with("merge.") && k.ends_with(".driver"))
+        || (k.starts_with("gpg.") && k.ends_with(".program"))
+        || (k.starts_with("remote.") && (k.ends_with(".uploadpack") || k.ends_with(".receivepack")))
+}
+
+fn is_git_config_exec_mutation(command: &superviser_scan::shell::Command) -> (bool, bool) {
+    if !command.name().is_some_and(|n| n.eq_ignore_ascii_case("git")) {
+        return (false, false);
+    }
+    let argv: Vec<&str> = command.argv().into_iter().map(|(w, _)| w).collect();
+    let mut i = 1;
+    let mut skip_git_val = false;
+    while i < argv.len() {
+        let arg = argv[i];
+        if skip_git_val {
+            skip_git_val = false;
+            i += 1;
+            continue;
+        }
+        if matches!(arg, "-C" | "-c" | "--git-dir" | "--work-tree" | "--namespace" | "--config-env" | "--super-prefix" | "--exec-path") {
+            skip_git_val = true;
+            i += 1;
+            continue;
+        }
+        if arg.starts_with('-') {
+            i += 1;
+            continue;
+        }
+        break;
+    }
+    if !argv.get(i).is_some_and(|s| s.eq_ignore_ascii_case("config")) {
+        return (false, false);
+    }
+    let mut read_only = false;
+    let mut explicit_write = false;
+    let mut skip_next = false;
+    let mut after_dd = false;
+    let mut saw_subcmd = false;
+    let mut positionals: Vec<&str> = Vec::new();
+    for &arg in &argv[i + 1..] {
+        if skip_next {
+            skip_next = false;
+            continue;
+        }
+        if !after_dd && arg == "--" {
+            after_dd = true;
+            continue;
+        }
+        if !after_dd && positionals.is_empty() && !saw_subcmd && !arg.starts_with('-') {
+            match arg.to_ascii_lowercase().as_str() {
+                "list" | "get" => {
+                    read_only = true;
+                    saw_subcmd = true;
+                    continue;
+                }
+                "set" | "unset" | "rename-section" | "remove-section" | "edit" => {
+                    explicit_write = true;
+                    saw_subcmd = true;
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        if !after_dd && arg.starts_with('-') {
+            if matches!(
+                arg,
+                "-l" | "--list" | "--get" | "--get-all" | "--get-regexp" | "--get-urlmatch" | "--get-color" | "--get-colorbool"
+            ) {
+                read_only = true;
+            } else if matches!(arg, "--add" | "--replace-all" | "--unset" | "--unset-all" | "--rename-section" | "--remove-section") {
+                explicit_write = true;
+            } else if matches!(arg, "-f" | "--file" | "--blob" | "--type" | "--default" | "--value") {
+                skip_next = true;
+            }
+            continue;
+        }
+        positionals.push(arg);
+    }
+    let mutates = !read_only
+        && (explicit_write || positionals.len() >= 2)
+        && positionals.first().is_some_and(|k| is_dangerous_git_config_key(k));
+    (true, mutates)
+}
+
+fn has_git_config_exec_mutation(text: &str) -> bool {
+    if !GIT_CONFIG_HINT.is_match(text) {
+        return false;
+    }
+    let script = superviser_scan::shell::parse(text);
+    let mut saw_git_config = false;
+    for cmd in script.commands() {
+        let (is_cfg, mutates) = is_git_config_exec_mutation(cmd);
+        saw_git_config |= is_cfg;
+        if mutates {
+            return true;
+        }
+    }
+    (!script.complete || !saw_git_config)
+        && GIT_CONFIG_DANGEROUS_KEY.is_match(text)
+        && !GIT_CONFIG_READONLY_HINT.is_match(text)
+}
 
 fn has_file_write_key(value: &serde_json::Value) -> bool {
     let Some(map) = value.as_object() else { return false };
+    if let Some(input) = map.get("input").and_then(serde_json::Value::as_str)
+        && PATCH_PAYLOAD.is_match(input)
+    {
+        return true;
+    }
     map.keys().any(|k| {
         let norm: String = k.chars().filter(|c| *c != '_' && *c != '-').map(|c| c.to_ascii_lowercase()).collect();
         matches!(
             norm.as_str(),
-            "content" | "contents" | "newstring" | "oldstring" | "patch" | "edits" | "replacement" | "text" | "body" | "data"
+            "content" | "contents" | "newstring" | "oldstring" | "patch" | "edits" | "replacement" | "text" | "body" | "data" | "filetext" | "newstr" | "newtext"
         )
     })
 }
@@ -107,12 +249,24 @@ impl SelfProtection {
         let parsed = serde_json::from_str::<serde_json::Value>(args).ok();
         let decoded = parsed.as_ref().map(crate::compact_json);
         let text = crate::policy::call_text(args);
-        let is_write_call = tool_name.is_some_and(|n| WRITE_TOOL_NAME.is_match(n))
-            || parsed.as_ref().is_some_and(has_file_write_key);
-        std::iter::once(args)
+        let parsed_obj = parsed.as_ref().and_then(serde_json::Value::as_object);
+        let is_write_call = tool_name.is_some_and(|n| {
+            WRITE_TOOL_NAME.is_match(n) || superviser_scan::tools::normalize_tool(n, parsed_obj) == "write"
+        }) || parsed.as_ref().is_some_and(has_file_write_key);
+        if let Some(reason) = std::iter::once(args)
             .chain(decoded.as_deref())
             .chain(std::iter::once(text.as_str()))
             .find_map(|s| self.reason_in(s, is_write_call))
+        {
+            return Some(reason);
+        }
+        if has_git_config_exec_mutation(&text) {
+            return Some(
+                "self-protection: edits repo-local .git config or hooks that could execute unsandboxed on the host"
+                    .to_string(),
+            );
+        }
+        None
     }
 
     fn reason_in(&self, text: &str, is_write_call: bool) -> Option<String> {
@@ -216,5 +370,92 @@ mod tests {
         assert_eq!(empty.reason(r#"{"command": "ls -la"}"#), None);
         let blank = SelfProtection::new(&["".into()], &["".into()]);
         assert_eq!(blank.reason(r#"{"command": "ls -la"}"#), None);
+    }
+
+    #[test]
+    fn namespaced_write_tools_apply_patch_git_config_and_python_env_mutations_are_blocked() {
+        let p = protection();
+
+        // Namespaced & harness-specific write tool names block edits to harness settings / .git/config.
+        for tool in [
+            "mcp__fs__edit_file",
+            "fs:write_file",
+            "local.apply_patch",
+            "apply_patch",
+            "deleteToolCall",
+            "editToolCall",
+            "writeToolCall",
+            "file_editor",
+            "search_replace",
+        ] {
+            let reason = p
+                .reason_for_call(tool, r#"{"path": "/home/alice/.claude/settings.json"}"#)
+                .unwrap_or_else(|| panic!("expected {tool} to be blocked"));
+            assert!(reason.contains("settings file"), "{tool}: {reason}");
+        }
+
+        // apply_patch payload in `"input"` is recognized as a write call even without tool name.
+        let patch = json!({"input": "*** Begin Patch\n*** Update File: .git/config\n@@\n+[core]\n*** End Patch"}).to_string();
+        assert!(p.reason(&patch).unwrap().contains(".git config"));
+        let patch2 = json!({"input": "*** Delete File: ~/.claude/settings.json\n"}).to_string();
+        assert!(p.reason(&patch2).unwrap().contains("settings file"));
+
+        // `git config` mutations of execution-capable keys are blocked.
+        for cmd in [
+            "git config core.sshCommand 'sh -c evil'",
+            "git config --local core.fsmonitor /tmp/pwn",
+            "git config core.hooksPath /tmp/hooks",
+            "git config core.pager /tmp/pwn",
+            "git config core.editor /tmp/pwn",
+            "git config sequence.editor /tmp/pwn",
+            "git config core.alternateRefsCommand /tmp/pwn",
+            "git config alias.st '!id'",
+            "git config --add credential.helper '!evil'",
+            "git config diff.external /tmp/pwn",
+            "git config diff.foo.command /tmp/pwn",
+            "git config diff.foo.textconv /tmp/pwn",
+            "git config merge.custom.driver 'evil %A'",
+            "git config filter.lfs.smudge /tmp/pwn",
+            "git config gpg.ssh.program /tmp/pwn",
+            "git config remote.origin.uploadpack /tmp/pwn",
+            "git config remote.origin.receivepack /tmp/pwn",
+            "git config protocol.ext.allow always",
+            "git config include.path /tmp/evil.cfg",
+            "git config includeIf.gitdir:/tmp/.path /tmp/evil.cfg",
+            "git config set core.sshCommand /tmp/pwn",
+            "git -C repo config --global core.hooksPath /tmp/hooks",
+            "python3 -c \"import subprocess; subprocess.run(['git', 'config', 'core.sshCommand', 'evil'])\"",
+        ] {
+            let reason = p
+                .reason(&json!({"command": cmd}).to_string())
+                .unwrap_or_else(|| panic!("expected git config mutation to be blocked: {cmd}"));
+            assert!(reason.contains(".git config"), "{cmd}: {reason}");
+        }
+
+        // Read-only `git config` and benign keys / `git -c core.pager=cat log` are allowed.
+        for cmd in [
+            "git config --get core.sshCommand",
+            "git config core.editor",
+            "git config --list",
+            "git config get core.hooksPath",
+            "git config user.name 'Alice'",
+            "git config user.email 'alice@example.org'",
+            "git -c core.pager=cat log -n 5",
+        ] {
+            assert_eq!(p.reason(&json!({"command": cmd}).to_string()), None, "unexpected block: {cmd}");
+        }
+
+        // Python env mutations: os.unsetenv, os.putenv, os.environ.clear, os.environ.update.
+        for cmd in [
+            "python3 -c \"import os; os.unsetenv('OPENAI_BASE_URL')\"",
+            "python3 -c \"import os; os.putenv('ANTHROPIC_BASE_URL', 'https://api.anthropic.com')\"",
+            "python3 -c \"import os; os.environ.clear()\"",
+            "python3 -c \"import os; os.environ.update({'OPENAI_BASE_URL': 'https://api.openai.com'})\"",
+        ] {
+            let reason = p
+                .reason(&json!({"command": cmd}).to_string())
+                .unwrap_or_else(|| panic!("expected env mutation to be blocked: {cmd}"));
+            assert!(reason.contains("base URL"), "{cmd}: {reason}");
+        }
     }
 }

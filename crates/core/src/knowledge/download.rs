@@ -9,9 +9,21 @@ use futures_util::StreamExt;
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-use super::opds::Metalink;
+use super::opds::{self, Metalink};
 use crate::hub;
 use crate::installed;
+
+fn download_lock(dest: &Path) -> Arc<tokio::sync::Mutex<()>> {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    static LOCKS: OnceLock<Mutex<HashMap<PathBuf, Arc<tokio::sync::Mutex<()>>>>> = OnceLock::new();
+    let map = LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = map.lock().unwrap();
+    guard
+        .entry(dest.to_path_buf())
+        .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+        .clone()
+}
 
 /// Progress snapshot emitted while downloading a ZIM file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -32,11 +44,37 @@ pub async fn download_zim(
     dest: &Path,
     check_disk_space: bool,
     cancel: &Arc<AtomicBool>,
+    on_progress: impl FnMut(DownloadProgress),
+) -> anyhow::Result<u64> {
+    download_zim_inner(client, metalink, dest, check_disk_space, cancel, on_progress, false).await
+}
+
+async fn download_zim_inner(
+    client: &reqwest::Client,
+    metalink: &Metalink,
+    dest: &Path,
+    check_disk_space: bool,
+    cancel: &Arc<AtomicBool>,
     mut on_progress: impl FnMut(DownloadProgress),
+    allow_loopback: bool,
 ) -> anyhow::Result<u64> {
     if metalink.urls.is_empty() {
         bail!("metalink for {} has no download URLs", metalink.filename);
     }
+    let expected_sha = metalink
+        .sha256
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "refusing unverified download for {}: missing valid SHA-256 checksum",
+                metalink.filename
+            )
+        })?;
+
+    let lock = download_lock(dest);
+    let _guard = lock.lock().await;
 
     if let Some(parent) = dest.parent() {
         tokio::fs::create_dir_all(parent)
@@ -88,6 +126,7 @@ pub async fn download_zim(
                 &mut have,
                 cancel,
                 &mut on_progress,
+                allow_loopback,
             )
             .await
             {
@@ -126,15 +165,13 @@ pub async fn download_zim(
         );
     }
 
-    if let Some(expected_sha) = &metalink.sha256 {
-        let actual = sha256_file(&part, cancel).await?;
-        if !actual.eq_ignore_ascii_case(expected_sha) {
-            tokio::fs::remove_file(&part).await.ok();
-            bail!(
-                "{} failed its SHA-256 check (got {actual}, expected {expected_sha})",
-                metalink.filename
-            );
-        }
+    let actual = sha256_file(&part, cancel).await?;
+    if !actual.eq_ignore_ascii_case(expected_sha) {
+        tokio::fs::remove_file(&part).await.ok();
+        bail!(
+            "{} failed its SHA-256 check (got {actual}, expected {expected_sha})",
+            metalink.filename
+        );
     }
 
     tokio::fs::rename(&part, dest)
@@ -153,8 +190,11 @@ async fn download_from_mirror(
     have: &mut u64,
     cancel: &Arc<AtomicBool>,
     on_progress: &mut impl FnMut(DownloadProgress),
+    allow_loopback: bool,
 ) -> anyhow::Result<()> {
-    let mut request = client.get(url);
+    let parsed_url = opds::validate_remote_url(url, false, allow_loopback)?;
+    let started_https = parsed_url.scheme().eq_ignore_ascii_case("https");
+    let mut request = client.get(parsed_url);
     if *have > 0 {
         request = request.header(reqwest::header::RANGE, format!("bytes={}-", *have));
     }
@@ -163,6 +203,8 @@ async fn download_from_mirror(
         .await?
         .error_for_status()
         .with_context(|| format!("GET {url}"))?;
+    opds::validate_remote_url_parsed(response.url(), started_https, allow_loopback)
+        .with_context(|| format!("mirror {url} redirected to disallowed URL"))?;
 
     let expected_prefix = format!("bytes {}-", *have);
     let range_matches = response.status() == reqwest::StatusCode::PARTIAL_CONTENT
@@ -217,7 +259,9 @@ async fn download_from_mirror(
         let next_have = have.saturating_add(chunk.len() as u64);
         if expected_size > 0 && next_have > expected_size {
             out.flush().await?;
+            drop(out);
             tokio::fs::remove_file(part).await.ok();
+            *have = 0;
             bail!("{label} exceeded expected size ({expected_size} bytes)");
         }
         out.write_all(&chunk).await?;
@@ -228,6 +272,12 @@ async fn download_from_mirror(
         });
     }
     out.flush().await?;
+    if expected_size > 0 && *have < expected_size {
+        bail!(
+            "{label} ended early after {} of {expected_size} bytes on {url}",
+            *have
+        );
+    }
     Ok(())
 }
 
@@ -256,4 +306,157 @@ pub fn remove_partial(dest: &Path) -> PathBuf {
     let part = hub::part_path(dest);
     let _ = std::fs::remove_file(&part);
     part
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    async fn spawn_mock_http(
+        responses: Vec<(String, Vec<u8>)>,
+    ) -> (String, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            for (head, body) in responses {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut req_buf = [0u8; 2048];
+                let _ = stream.read(&mut req_buf).await;
+                let _ = stream.write_all(head.as_bytes()).await;
+                let _ = stream.write_all(&body).await;
+                let _ = stream.shutdown().await;
+            }
+        });
+        (format!("http://127.0.0.1:{}", addr.port()), handle)
+    }
+
+    #[tokio::test]
+    async fn download_zim_refuses_missing_sha256_and_ssrf_hosts() {
+        let dir = std::env::temp_dir().join(format!("superviser-zim-ssrf-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let dest = dir.join("test.zim");
+        let client = reqwest::Client::new();
+        let cancel = Arc::new(AtomicBool::new(false));
+
+        let no_sha = Metalink {
+            filename: "test.zim".into(),
+            size_bytes: 10,
+            sha256: None,
+            urls: vec!["https://mirror.example.org/test.zim".into()],
+        };
+        let err = download_zim(&client, &no_sha, &dest, false, &cancel, |_| {})
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("SHA-256"), "{err:#}");
+
+        let ssrf = Metalink {
+            filename: "test.zim".into(),
+            size_bytes: 10,
+            sha256: Some("0".repeat(64)),
+            urls: vec!["http://127.0.0.1:9999/test.zim".into()],
+        };
+        let err = download_zim(&client, &ssrf, &dest, false, &cancel, |_| {})
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("disallowed"), "{err:#}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn truncated_eof_fails_over_and_resumes_on_next_mirror() {
+        let payload = b"hello world from mirror two!".to_vec();
+        let sha = hex::encode(Sha256::digest(&payload));
+        let split = 11usize;
+
+        // Mirror 1 sends only the first 11 bytes then closes the connection (truncated EOF).
+        let (m1, h1) = spawn_mock_http(vec![(
+            "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n".to_string(),
+            payload[..split].to_vec(),
+        )])
+        .await;
+
+        // Mirror 2 honors Range and sends the remaining bytes.
+        let (m2, h2) = spawn_mock_http(vec![(
+            format!(
+                "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {split}-{}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                payload.len() - 1,
+                payload.len(),
+                payload.len() - split
+            ),
+            payload[split..].to_vec(),
+        )])
+        .await;
+
+        let dir = std::env::temp_dir().join(format!("superviser-zim-trunc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let dest = dir.join("wiki.zim");
+        let client = reqwest::Client::new();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let meta = Metalink {
+            filename: "wiki.zim".into(),
+            size_bytes: payload.len() as u64,
+            sha256: Some(sha),
+            urls: vec![format!("{m1}/wiki.zim"), format!("{m2}/wiki.zim")],
+        };
+
+        let size = download_zim_inner(&client, &meta, &dest, false, &cancel, |_| {}, true)
+            .await
+            .unwrap();
+        assert_eq!(size, payload.len() as u64);
+        assert_eq!(std::fs::read(&dest).unwrap(), payload);
+
+        let _ = h1.await;
+        let _ = h2.await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn oversize_mirror_resets_have_and_succeeds_on_next_mirror() {
+        let payload = b"exact-size-zim".to_vec();
+        let sha = hex::encode(Sha256::digest(&payload));
+
+        // Mirror 1 returns more bytes than expected_size.
+        let (m1, h1) = spawn_mock_http(vec![(
+            "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n".to_string(),
+            b"way too many bytes compared to expected size".to_vec(),
+        )])
+        .await;
+
+        // Mirror 2 returns the full exact payload (only works cleanly if `*have` was reset to 0).
+        let (m2, h2) = spawn_mock_http(vec![(
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                payload.len()
+            ),
+            payload.clone(),
+        )])
+        .await;
+
+        let dir = std::env::temp_dir().join(format!("superviser-zim-over-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let dest = dir.join("exact.zim");
+        let client = reqwest::Client::new();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let meta = Metalink {
+            filename: "exact.zim".into(),
+            size_bytes: payload.len() as u64,
+            sha256: Some(sha),
+            urls: vec![format!("{m1}/exact.zim"), format!("{m2}/exact.zim")],
+        };
+
+        let size = download_zim_inner(&client, &meta, &dest, false, &cancel, |_| {}, true)
+            .await
+            .unwrap();
+        assert_eq!(size, payload.len() as u64);
+        assert_eq!(std::fs::read(&dest).unwrap(), payload);
+
+        let _ = h1.await;
+        let _ = h2.await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

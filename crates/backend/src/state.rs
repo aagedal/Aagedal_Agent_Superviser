@@ -383,6 +383,157 @@ pub struct InstalledCompanions {
     pub engram: Option<runtime::CompanionEngram>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CompanionKind {
+    Mmproj,
+    Engram,
+    Other,
+}
+
+fn companion_kind_for_path(path: &str) -> CompanionKind {
+    let lower = path.replace('\\', "/").to_ascii_lowercase();
+    let file = lower.rsplit('/').next().unwrap_or(&lower);
+    if file.starts_with("mmproj") {
+        CompanionKind::Mmproj
+    } else if lower.split('/').any(|seg| seg == "engram")
+        || lower.contains("-engram-")
+        || lower.contains("_engram_")
+        || file.starts_with("engram")
+        || lower.contains("engram")
+    {
+        CompanionKind::Engram
+    } else {
+        CompanionKind::Other
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GgufStartupHint {
+    KvCache,
+    Mmproj,
+    Ple,
+    LazyEngram,
+    Speculative,
+    Unknown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GgufRetryAction {
+    KvF16,
+    DropMmproj,
+    DropPle,
+    DowngradeLazyEngram,
+    DowngradeSpeculative,
+    GiveUp,
+}
+
+fn classify_gguf_startup_failure(log: &str) -> GgufStartupHint {
+    let lower = log.to_ascii_lowercase();
+    if lower.contains("cache-type")
+        || lower.contains("ggml_flash_attn")
+        || lower.contains("flash_attn")
+        || (lower.contains("flash attention")
+            && (lower.contains("unsupported")
+                || lower.contains("error")
+                || lower.contains("fail")
+                || lower.contains("q8_0")
+                || lower.contains("quant")
+                || lower.contains("cache")))
+        || (lower.contains("kv cache")
+            && (lower.contains("unsupported")
+                || lower.contains("invalid")
+                || lower.contains("fail")
+                || lower.contains("q8_0")
+                || lower.contains("type")))
+        || (lower.contains("q8_0")
+            && (lower.contains("unsupported")
+                || lower.contains("invalid")
+                || lower.contains("cache")
+                || lower.contains("attn")))
+    {
+        return GgufStartupHint::KvCache;
+    }
+    if lower.contains("mmproj")
+        || lower.contains("mtmd")
+        || lower.contains("clip_model_load")
+        || lower.contains("projector")
+    {
+        return GgufStartupHint::Mmproj;
+    }
+    if lower.contains("--ple")
+        || lower.contains("ple_path")
+        || lower.contains("ple file")
+        || lower.contains("per-layer-embedding")
+        || lower.contains("per_layer_embedding")
+    {
+        return GgufStartupHint::Ple;
+    }
+    if lower.contains("lazy-mode")
+        || lower.contains("load-mode")
+        || lower.contains("per_layer_token_embd")
+        || (lower.contains("engram")
+            && (lower.contains("oom")
+                || lower.contains("out of memory")
+                || lower.contains("failed to alloc")
+                || lower.contains("mmap")
+                || lower.contains("lazy")))
+    {
+        return GgufStartupHint::LazyEngram;
+    }
+    if lower.contains("speculative")
+        || lower.contains("draft model")
+        || lower.contains("model-draft")
+        || lower.contains("--draft")
+        || lower.contains("ngram")
+        || (lower.contains("draft")
+            && (lower.contains("vocab")
+                || lower.contains("mismatch")
+                || lower.contains("incompatible")
+                || lower.contains("failed")))
+    {
+        return GgufStartupHint::Speculative;
+    }
+    GgufStartupHint::Unknown
+}
+
+fn choose_gguf_retry_action(
+    hint: GgufStartupHint,
+    can_kv_f16: bool,
+    has_mmproj: bool,
+    has_ple: bool,
+    can_downgrade_engram: bool,
+    can_downgrade_spec: bool,
+) -> GgufRetryAction {
+    // 1. Honor the specific failure diagnostic first without stripping unrelated capabilities.
+    match hint {
+        GgufStartupHint::KvCache if can_kv_f16 => return GgufRetryAction::KvF16,
+        GgufStartupHint::Mmproj if has_mmproj => return GgufRetryAction::DropMmproj,
+        GgufStartupHint::Ple if has_ple => return GgufRetryAction::DropPle,
+        GgufStartupHint::LazyEngram if can_downgrade_engram => {
+            return GgufRetryAction::DowngradeLazyEngram;
+        }
+        GgufStartupHint::Speculative if can_downgrade_spec => {
+            return GgufRetryAction::DowngradeSpeculative;
+        }
+        _ => {}
+    }
+    // 2. Fallback order when logs don't pinpoint a cause: try 16-bit KV cache before stripping
+    //    speculative decoding, Engram placement, `--ple`, or `--mmproj`.
+    if can_kv_f16 {
+        GgufRetryAction::KvF16
+    } else if can_downgrade_spec {
+        GgufRetryAction::DowngradeSpeculative
+    } else if can_downgrade_engram {
+        GgufRetryAction::DowngradeLazyEngram
+    } else if has_ple {
+        GgufRetryAction::DropPle
+    } else if has_mmproj {
+        GgufRetryAction::DropMmproj
+    } else {
+        GgufRetryAction::GiveUp
+    }
+}
+
 fn is_qwen4_model(model: &CatalogModel) -> bool {
     model.arch.to_ascii_lowercase().starts_with("qwen4")
         || model.repo.to_ascii_lowercase().contains("qwen4")
@@ -421,6 +572,8 @@ pub struct GuardProbeResult {
     pub url: String,
 }
 
+type OnDemandLoadSender = tokio::sync::watch::Sender<Option<Result<(), String>>>;
+
 pub struct App {
     pub paths: Paths,
     pub hardware: Hardware,
@@ -439,9 +592,14 @@ pub struct App {
     active_calls: Mutex<HashMap<String, usize>>,
     /// Serializes on-demand model loads triggered by incoming external harness requests.
     on_demand_load_lock: tokio::sync::Mutex<()>,
+    /// In-flight on-demand background loads keyed by model id so concurrent callers coalesce
+    /// without holding `on_demand_load_lock` or letting client disconnects kill `load_model`.
+    on_demand_loads: Mutex<HashMap<String, OnDemandLoadSender>>,
     next_load_id: AtomicU64,
     /// PIDs of model servers currently starting (`wait_ready`), so quit can stop them too.
     loading_pids: Mutex<HashMap<u64, u32>>,
+    /// Serializes `update_judge` / `set_judge` mutations so rapid toggles never drop updates.
+    judge_lock: tokio::sync::Mutex<()>,
     judge_server: tokio::sync::Mutex<Option<LlamaServer>>,
     /// Active judge client (shared between the HTTP guard proxy and protocol-level ACP supervision).
     active_judge: Mutex<Option<Judge>>,
@@ -483,7 +641,7 @@ impl App {
         Self::new_with_paths(Paths::new()?, true)
     }
 
-    fn new_with_paths(paths: Paths, startup_cleanup: bool) -> anyhow::Result<Self> {
+    pub(crate) fn new_with_paths(paths: Paths, startup_cleanup: bool) -> anyhow::Result<Self> {
         superviser_core::paths::private_dir(&paths.data)?;
         if startup_cleanup {
             // Model servers a killed or crashed earlier run left behind.
@@ -531,8 +689,10 @@ impl App {
             last_activity: Mutex::new(HashMap::new()),
             active_calls: Mutex::new(HashMap::new()),
             on_demand_load_lock: tokio::sync::Mutex::new(()),
+            on_demand_loads: Mutex::new(HashMap::new()),
             next_load_id: AtomicU64::new(1),
             loading_pids: Mutex::new(HashMap::new()),
+            judge_lock: tokio::sync::Mutex::new(()),
             judge_server: tokio::sync::Mutex::new(None),
             active_judge: Mutex::new(None),
             judge_status: Mutex::new(JudgeStatus::Idle),
@@ -838,11 +998,23 @@ impl App {
         installed::find_judge(&self.paths, self.catalog.judge.as_ref()?)
     }
 
-    /// Turns the judge on or off, and whether it fails closed. Turning it on while a model
-    /// runs starts it now, if it fits beside that model at the context it has.
-    pub async fn set_judge(&self, enabled: bool, fail_closed: bool) -> anyhow::Result<()> {
+    /// Serialized partial or full update of the safety judge settings (`None` keeps the latest
+    /// persisted value for that field). Turning it on while a model runs starts it now, if it
+    /// fits beside that model at the context it has.
+    pub async fn update_judge(
+        &self,
+        enabled: Option<bool>,
+        fail_closed: Option<bool>,
+    ) -> anyhow::Result<()> {
+        let _guard = self.judge_lock.lock().await;
         let judge = self.catalog.judge.as_ref().context("this version has no judge model")?;
-        if enabled && !self.settings.lock().unwrap().judge {
+        let (cur_enabled, cur_fail_closed) = {
+            let s = self.settings.lock().unwrap();
+            (s.judge, s.judge_fail_closed)
+        };
+        let next_enabled = enabled.unwrap_or(cur_enabled);
+        let next_fail_closed = fail_closed.unwrap_or(cur_fail_closed);
+        if next_enabled && !cur_enabled {
             let (used, _) = Self::used(&self.models.lock().unwrap(), "");
             if used + judge.judge_required() > self.hardware.model_budget {
                 bail!(
@@ -854,13 +1026,19 @@ impl App {
         }
         {
             let mut settings = self.settings.lock().unwrap();
-            settings.judge = enabled;
-            settings.judge_fail_closed = fail_closed;
+            settings.judge = next_enabled;
+            settings.judge_fail_closed = next_fail_closed;
         }
         self.save_settings()?;
         self.sync_judge().await;
         self.bus.emit(AppEvent::Judge);
         Ok(())
+    }
+
+    /// Turns the judge on or off, and whether it fails closed. Turning it on while a model
+    /// runs starts it now, if it fits beside that model at the context it has.
+    pub async fn set_judge(&self, enabled: bool, fail_closed: bool) -> anyhow::Result<()> {
+        self.update_judge(Some(enabled), Some(fail_closed)).await
     }
 
     /// Placeholder judge used when the safety judge is enabled with `judge_fail_closed`
@@ -1370,11 +1548,26 @@ impl App {
             "Add-ons can only be downloaded into models managed by Agent Superviser."
         );
         let task_id = format!("{model_id}#{}", file.path);
+        let prefix = format!("{model_id}#");
+        let new_kind = companion_kind_for_path(&file.path);
         let cancel = Arc::new(AtomicBool::new(false));
         {
             let mut downloads = self.downloads.lock().unwrap();
             if downloads.contains_key(&task_id) {
                 bail!("already downloading");
+            }
+            if new_kind != CompanionKind::Other
+                && downloads.keys().any(|k| {
+                    k.strip_prefix(&prefix)
+                        .is_some_and(|rest| companion_kind_for_path(rest) == new_kind)
+                })
+            {
+                let label = match new_kind {
+                    CompanionKind::Mmproj => "a vision projector (mmproj)",
+                    CompanionKind::Engram => "an Engram table",
+                    CompanionKind::Other => "an add-on",
+                };
+                bail!("Already downloading {label} for this model.");
             }
             downloads.insert(task_id.clone(), cancel.clone());
         }
@@ -1443,6 +1636,13 @@ impl App {
 
     /// Removes the companion vision projector (`mmproj`) from an app-managed model.
     pub fn remove_companion_mmproj(&self, id: &str) -> anyhow::Result<bool> {
+        if self
+            .models()
+            .iter()
+            .any(|m| m.id == id && !matches!(m.state, LoadState::Failed { .. }))
+        {
+            bail!("Unload the model before removing this add-on.");
+        }
         let model = self
             .find_installed(id)
             .with_context(|| format!("{id} is not installed"))?;
@@ -1458,6 +1658,13 @@ impl App {
 
     /// Removes the companion standalone Engram table (`--ple`) from an app-managed model.
     pub fn remove_companion_engram(&self, id: &str) -> anyhow::Result<bool> {
+        if self
+            .models()
+            .iter()
+            .any(|m| m.id == id && !matches!(m.state, LoadState::Failed { .. }))
+        {
+            bail!("Unload the model before removing this add-on.");
+        }
         let model = self
             .find_installed(id)
             .with_context(|| format!("{id} is not installed"))?;
@@ -2748,173 +2955,165 @@ impl App {
                             server.stop().await;
                             break Err(anyhow::anyhow!("{} was unloaded while it loaded", model.model.name));
                         }
-                        // If a split Engram placement flag (`--lazy-mode` / `--load-mode`) or RAM
-                        // pinning failed on startup, step down `KeepInRam` → `StreamFromDisk` → `None`.
-                        Err(e)
-                            if !server.is_running()
-                                && config.lazy_engram.downgrade().is_some()
-                                && (config.lazy_engram == LazyEngram::KeepInRam
-                                    || std::fs::read_to_string(&log_file).is_ok_and(|log| {
-                                        let lower = log.to_ascii_lowercase();
-                                        lower.contains("lazy-mode")
-                                            || lower.contains("load-mode")
-                                            || lower.contains("per_layer_token_embd")
-                                    })) =>
-                        {
-                            let next_engram = config.lazy_engram.downgrade().unwrap();
-                            self.loading_pids.lock().unwrap().remove(&load_id);
-                            clear_pid_if_owned();
-                            tracing::warn!(
-                                "{}: {e:#}; retrying Engram placement as {}",
-                                model.alias,
-                                next_engram.label().unwrap_or("default")
+                        Err(e) if !server.is_running() => {
+                            let log_text = std::fs::read_to_string(&log_file).unwrap_or_default();
+                            let hint = classify_gguf_startup_failure(&log_text);
+                            let action = choose_gguf_retry_action(
+                                hint,
+                                config.kv != KvType::F16,
+                                config.mmproj_path.is_some(),
+                                config.ple_path.is_some(),
+                                config.lazy_engram.downgrade().is_some(),
+                                config.speculative.downgrade().is_some(),
                             );
-                            if next_engram != LazyEngram::KeepInRam && engram_ram_reserve > 0 {
-                                engram_ram_reserve = 0;
-                                let mut models = self.models.lock().unwrap();
-                                let base_mem = fit
-                                    .required
-                                    .saturating_add(mmproj_reserve)
-                                    .saturating_add(draft_reserve);
-                                if let Some(m) = models.iter_mut().find(|m| m.id == id && m.load_id == load_id) {
-                                    m.ram = base_mem.saturating_add(prompt_cache);
-                                }
-                            }
-                            config.lazy_engram = next_engram;
-                            config.port = runtime::free_port()?;
-                        }
-                        // Step down speculative decoding (`Draft+ngram` → `Draft` → `ngram` → `none`)
-                        // if llama.cpp rejects the current strategy while loading.
-                        Err(e) if !server.is_running() && config.speculative.downgrade().is_some() => {
-                            let next_spec = config.speculative.downgrade().unwrap();
-                            if matches!(next_spec, Speculative::None) {
-                                spec_failed = true;
-                            }
-                            self.loading_pids.lock().unwrap().remove(&load_id);
-                            clear_pid_if_owned();
-                            tracing::warn!(
-                                "{}: {e:#}; retrying speculative decoding as {}",
-                                model.alias,
-                                next_spec.label().as_deref().unwrap_or("off")
-                            );
-                            if !matches!(next_spec, Speculative::Draft { model_path: Some(_), .. }) && draft_reserve > 0 {
-                                draft_reserve = 0;
-                                let mut models = self.models.lock().unwrap();
-                                let (_, ram_used) = Self::used(&models, id);
-                                let hw = self.model_hardware();
-                                let base_mem = fit.required.saturating_add(mmproj_reserve);
-                                prompt_cache = model.model.prompt_cache(
-                                    &fit,
-                                    hw.ram_budget.saturating_sub(
-                                        ram_used
-                                            .saturating_add(mmproj_reserve)
-                                            .saturating_add(engram_ram_reserve),
-                                    ),
-                                );
-                                config.prompt_cache = prompt_cache;
-                                if let Some(m) = models.iter_mut().find(|m| m.id == id && m.load_id == load_id) {
-                                    m.memory = base_mem;
-                                    m.ram = base_mem
-                                        .saturating_add(engram_ram_reserve)
-                                        .saturating_add(prompt_cache);
-                                }
-                            }
-                            config.speculative = next_spec;
-                            config.port = runtime::free_port()?;
-                        }
-                        // Fallback if split Engram flags still prevented startup after speculative step-down.
-                        Err(e) if !server.is_running() && config.lazy_engram.downgrade().is_some() => {
-                            let next_engram = config.lazy_engram.downgrade().unwrap();
-                            self.loading_pids.lock().unwrap().remove(&load_id);
-                            clear_pid_if_owned();
-                            tracing::warn!(
-                                "{}: {e:#}; retrying Engram placement as {}",
-                                model.alias,
-                                next_engram.label().unwrap_or("default")
-                            );
-                            engram_ram_reserve = 0;
-                            config.lazy_engram = next_engram;
-                            config.port = runtime::free_port()?;
-                        }
-                        // If a companion `--ple` Engram table prevented loading, retry with the built-in shard.
-                        Err(e) if !server.is_running() && config.ple_path.is_some() => {
-                            self.loading_pids.lock().unwrap().remove(&load_id);
-                            clear_pid_if_owned();
-                            tracing::warn!("{}: {e:#}; retrying without companion --ple Engram table", model.alias);
-                            config.ple_path = None;
-                            config.port = runtime::free_port()?;
-                        }
-                        // If a companion vision projector prevented loading, retry without `--mmproj`.
-                        Err(e) if !server.is_running() && config.mmproj_path.is_some() => {
-                            self.loading_pids.lock().unwrap().remove(&load_id);
-                            clear_pid_if_owned();
-                            tracing::warn!("{}: {e:#}; retrying without companion vision projector", model.alias);
-                            config.mmproj_path = None;
-                            if mmproj_reserve > 0 {
-                                mmproj_reserve = 0;
-                                let mut models = self.models.lock().unwrap();
-                                let base_mem = fit.required.saturating_add(draft_reserve);
-                                if let Some(m) = models.iter_mut().find(|m| m.id == id && m.load_id == load_id) {
-                                    m.memory = base_mem;
-                                    m.ram = base_mem.saturating_add(prompt_cache);
-                                }
-                            }
-                            config.port = runtime::free_port()?;
-                        }
-                        // Nor one whose attention can't use an 8-bit cache: with a 16-bit one, if it fits.
-                        Err(e) if config.kv != KvType::F16 && !server.is_running() => {
-                            self.loading_pids.lock().unwrap().remove(&load_id);
-                            clear_pid_if_owned();
-                            let mut models = self.models.lock().unwrap();
-                            let Some(f16) = self.fit_beside_with(&models, &model.model, id, KvType::F16) else {
-                                break Err(e.context(format!(
-                                    "{} needs a 16-bit context cache here, which doesn't fit beside the loaded models",
-                                    model.model.name
-                                )));
-                            };
-                            tracing::warn!(
-                                "{}: {e:#}; loading it again with a 16-bit cache at {}k context",
-                                model.alias,
-                                f16.context / 1024
-                            );
-                            let (gpu_used, ram_used) = Self::used(&models, id);
-                            let hw = self.model_hardware();
-                            fit = f16;
-                            let spare_gpu = hw.model_budget.saturating_sub(
-                                gpu_used.saturating_add(fit.required).saturating_add(mmproj_reserve),
-                            );
-                            let (speculative, new_draft_reserve) = if spec_failed {
-                                (Speculative::None, 0)
-                            } else {
-                                runtime::detect_speculative(&entry, spare_gpu, spec_n_max)
-                            };
-                            draft_reserve = new_draft_reserve;
-                            let model_memory = fit
-                                .required
-                                .saturating_add(mmproj_reserve)
-                                .saturating_add(draft_reserve);
-                            prompt_cache = model.model.prompt_cache(
-                                &fit,
-                                hw.ram_budget.saturating_sub(
-                                    ram_used
+                            match action {
+                                GgufRetryAction::KvF16 => {
+                                    self.loading_pids.lock().unwrap().remove(&load_id);
+                                    clear_pid_if_owned();
+                                    let mut models = self.models.lock().unwrap();
+                                    let Some(f16) = self.fit_beside_with(&models, &model.model, id, KvType::F16) else {
+                                        break Err(e.context(format!(
+                                            "{} needs a 16-bit context cache here, which doesn't fit beside the loaded models",
+                                            model.model.name
+                                        )));
+                                    };
+                                    tracing::warn!(
+                                        "{}: {e:#}; loading it again with a 16-bit cache at {}k context",
+                                        model.alias,
+                                        f16.context / 1024
+                                    );
+                                    let (gpu_used, ram_used) = Self::used(&models, id);
+                                    let hw = self.model_hardware();
+                                    fit = f16;
+                                    let spare_gpu = hw.model_budget.saturating_sub(
+                                        gpu_used.saturating_add(fit.required).saturating_add(mmproj_reserve),
+                                    );
+                                    let (speculative, new_draft_reserve) = if spec_failed {
+                                        (Speculative::None, 0)
+                                    } else {
+                                        runtime::detect_speculative(&entry, spare_gpu, spec_n_max)
+                                    };
+                                    draft_reserve = new_draft_reserve;
+                                    let model_memory = fit
+                                        .required
                                         .saturating_add(mmproj_reserve)
-                                        .saturating_add(draft_reserve)
-                                        .saturating_add(engram_ram_reserve),
-                                ),
-                            );
-                            if let Some(m) = models.iter_mut().find(|m| m.id == id && m.load_id == load_id) {
-                                (m.memory, m.ram, m.speculative) = (
-                                    model_memory,
-                                    model_memory
-                                        .saturating_add(engram_ram_reserve)
-                                        .saturating_add(prompt_cache),
-                                    speculative.label(),
-                                );
+                                        .saturating_add(draft_reserve);
+                                    prompt_cache = model.model.prompt_cache(
+                                        &fit,
+                                        hw.ram_budget.saturating_sub(
+                                            ram_used
+                                                .saturating_add(mmproj_reserve)
+                                                .saturating_add(draft_reserve)
+                                                .saturating_add(engram_ram_reserve),
+                                        ),
+                                    );
+                                    if let Some(m) = models.iter_mut().find(|m| m.id == id && m.load_id == load_id) {
+                                        (m.memory, m.ram, m.speculative) = (
+                                            model_memory,
+                                            model_memory
+                                                .saturating_add(engram_ram_reserve)
+                                                .saturating_add(prompt_cache),
+                                            speculative.label(),
+                                        );
+                                    }
+                                    drop(models);
+                                    (config.kv, config.context, config.prompt_cache, config.speculative) =
+                                        (fit.kv, fit.context, prompt_cache, speculative);
+                                    config.port = runtime::free_port()?;
+                                }
+                                GgufRetryAction::DropMmproj => {
+                                    self.loading_pids.lock().unwrap().remove(&load_id);
+                                    clear_pid_if_owned();
+                                    tracing::warn!("{}: {e:#}; retrying without companion vision projector", model.alias);
+                                    config.mmproj_path = None;
+                                    if mmproj_reserve > 0 {
+                                        mmproj_reserve = 0;
+                                        let mut models = self.models.lock().unwrap();
+                                        let base_mem = fit.required.saturating_add(draft_reserve);
+                                        if let Some(m) = models.iter_mut().find(|m| m.id == id && m.load_id == load_id) {
+                                            m.memory = base_mem;
+                                            m.ram = base_mem
+                                                .saturating_add(engram_ram_reserve)
+                                                .saturating_add(prompt_cache);
+                                        }
+                                    }
+                                    config.port = runtime::free_port()?;
+                                }
+                                GgufRetryAction::DropPle => {
+                                    self.loading_pids.lock().unwrap().remove(&load_id);
+                                    clear_pid_if_owned();
+                                    tracing::warn!("{}: {e:#}; retrying without companion --ple Engram table", model.alias);
+                                    config.ple_path = None;
+                                    config.port = runtime::free_port()?;
+                                }
+                                GgufRetryAction::DowngradeLazyEngram => {
+                                    let next_engram = config.lazy_engram.downgrade().unwrap();
+                                    self.loading_pids.lock().unwrap().remove(&load_id);
+                                    clear_pid_if_owned();
+                                    tracing::warn!(
+                                        "{}: {e:#}; retrying Engram placement as {}",
+                                        model.alias,
+                                        next_engram.label().unwrap_or("default")
+                                    );
+                                    if next_engram != LazyEngram::KeepInRam && engram_ram_reserve > 0 {
+                                        engram_ram_reserve = 0;
+                                        let mut models = self.models.lock().unwrap();
+                                        let base_mem = fit
+                                            .required
+                                            .saturating_add(mmproj_reserve)
+                                            .saturating_add(draft_reserve);
+                                        if let Some(m) = models.iter_mut().find(|m| m.id == id && m.load_id == load_id) {
+                                            m.memory = base_mem;
+                                            m.ram = base_mem.saturating_add(prompt_cache);
+                                        }
+                                    }
+                                    config.lazy_engram = next_engram;
+                                    config.port = runtime::free_port()?;
+                                }
+                                GgufRetryAction::DowngradeSpeculative => {
+                                    let next_spec = config.speculative.downgrade().unwrap();
+                                    if matches!(next_spec, Speculative::None) {
+                                        spec_failed = true;
+                                    }
+                                    self.loading_pids.lock().unwrap().remove(&load_id);
+                                    clear_pid_if_owned();
+                                    tracing::warn!(
+                                        "{}: {e:#}; retrying speculative decoding as {}",
+                                        model.alias,
+                                        next_spec.label().as_deref().unwrap_or("off")
+                                    );
+                                    if !matches!(next_spec, Speculative::Draft { model_path: Some(_), .. }) && draft_reserve > 0 {
+                                        draft_reserve = 0;
+                                        let mut models = self.models.lock().unwrap();
+                                        let (_, ram_used) = Self::used(&models, id);
+                                        let hw = self.model_hardware();
+                                        let base_mem = fit.required.saturating_add(mmproj_reserve);
+                                        prompt_cache = model.model.prompt_cache(
+                                            &fit,
+                                            hw.ram_budget.saturating_sub(
+                                                ram_used
+                                                    .saturating_add(mmproj_reserve)
+                                                    .saturating_add(engram_ram_reserve),
+                                            ),
+                                        );
+                                        config.prompt_cache = prompt_cache;
+                                        if let Some(m) = models.iter_mut().find(|m| m.id == id && m.load_id == load_id) {
+                                            m.memory = base_mem;
+                                            m.ram = base_mem
+                                                .saturating_add(engram_ram_reserve)
+                                                .saturating_add(prompt_cache);
+                                        }
+                                    }
+                                    config.speculative = next_spec;
+                                    config.port = runtime::free_port()?;
+                                }
+                                GgufRetryAction::GiveUp => {
+                                    self.loading_pids.lock().unwrap().remove(&load_id);
+                                    clear_pid_if_owned();
+                                    server.stop().await;
+                                    break Err(e.context(format!("see {}", log_file.display())));
+                                }
                             }
-                            drop(models);
-                            (config.kv, config.context, config.prompt_cache, config.speculative) =
-                                (fit.kv, fit.context, prompt_cache, speculative);
-                            config.port = runtime::free_port()?;
                         }
                         Err(e) => {
                             self.loading_pids.lock().unwrap().remove(&load_id);
@@ -3205,145 +3404,219 @@ impl App {
 
     /// Ensures the requested model (by alias or id, or the default compatible model if omitted)
     /// is loaded and ready to serve a guard request, unloading idle models if memory is needed.
-    pub async fn ensure_model_loaded(&self, requested: Option<String>) -> Result<UpstreamTarget, String> {
+    ///
+    /// Runs the actual `load_model` inside a detached background task and drops
+    /// `on_demand_load_lock` before waiting, so:
+    /// 1. Concurrent requests for the same model coalesce cleanly.
+    /// 2. Requests for other models are not blocked behind a slow load.
+    /// 3. An HTTP client disconnecting mid-load only cancels its own wait, not the loading server.
+    pub async fn ensure_model_loaded(
+        self: &Arc<Self>,
+        requested: Option<String>,
+    ) -> Result<UpstreamTarget, String> {
         // Fast path: already running.
         if let Some(target) = self.running_target_matching(requested.as_deref()).await {
             return Ok(target);
         }
 
-        let mut load_guard = self.on_demand_load_lock.lock().await;
+        // Only hold `on_demand_load_lock` across model resolution, idle unload, and spawning/joining
+        // the detached load task — never across the 600s `load_model` itself.
+        let (target_model, wait_rx) = {
+            let _load_guard = self.on_demand_load_lock.lock().await;
 
-        // Re-check after acquiring lock in case a concurrent request just finished loading it.
-        if let Some(target) = self.running_target_matching(requested.as_deref()).await {
-            return Ok(target);
-        }
+            // Re-check after acquiring lock in case a concurrent request just finished loading it.
+            if let Some(target) = self.running_target_matching(requested.as_deref()).await {
+                return Ok(target);
+            }
 
-        let available = self.connect_models();
-        let resolved = match requested.as_deref() {
-            Some(req) => available
-                .iter()
-                .find(|(m, _)| m.alias == req || m.id == req)
-                .or_else(|| available.iter().find(|(m, _)| m.alias.eq_ignore_ascii_case(req)))
-                .map(|(m, _)| m.clone()),
-            None => available.first().map(|(m, _)| m.clone()),
-        };
+            let available = self.connect_models();
+            let resolved = match requested.as_deref() {
+                Some(req) => available
+                    .iter()
+                    .find(|(m, _)| m.alias == req || m.id == req)
+                    .or_else(|| available.iter().find(|(m, _)| m.alias.eq_ignore_ascii_case(req)))
+                    .map(|(m, _)| m.clone()),
+                None => available.first().map(|(m, _)| m.clone()),
+            };
 
-        let target_model = match resolved {
-            Some(m) => m,
-            None => {
-                // Unknown model name (e.g. a harness sending a hardcoded model id): fall back to
-                // the currently running default model if one exists, otherwise load the primary
-                // compatible installed model.
-                if let Some(default_running) = self.running_target_matching(None).await {
-                    return Ok(default_running);
-                }
-                if let Some((primary, _)) = available.first() {
-                    if let Some(req) = requested.as_deref() {
-                        tracing::info!(
-                            "guard: requested model `{req}` is not installed; loading default `{}` on demand",
-                            primary.alias
+            let target_model = match resolved {
+                Some(m) => m,
+                None => {
+                    // Unknown model name (e.g. a harness sending a hardcoded model id): fall back to
+                    // the currently running default model if one exists, otherwise load the primary
+                    // compatible installed model.
+                    if let Some(default_running) = self.running_target_matching(None).await {
+                        return Ok(default_running);
+                    }
+                    if let Some((primary, _)) = available.first() {
+                        if let Some(req) = requested.as_deref() {
+                            tracing::info!(
+                                "guard: requested model `{req}` is not installed; loading default `{}` on demand",
+                                primary.alias
+                            );
+                        }
+                        primary.clone()
+                    } else {
+                        return Err(
+                            "No compatible models are installed in Agent Superviser. Download a model first."
+                                .into(),
                         );
                     }
-                    primary.clone()
-                } else {
-                    return Err(
-                        "No compatible models are installed in Agent Superviser. Download a model first."
-                            .into(),
-                    );
                 }
+            };
+
+            // 1. Coalesce onto an existing detached on-demand load for this model.
+            if let Some(tx) = self.on_demand_loads.lock().unwrap().get(&target_model.id) {
+                (target_model, Some(tx.subscribe()))
+            } else if self
+                .models()
+                .iter()
+                .any(|m| m.id == target_model.id && matches!(m.state, LoadState::Loading { .. }))
+            {
+                // 2. UI or another path already started loading this model; wait on `self.bus`
+                //    after dropping `on_demand_load_lock`.
+                (target_model, None)
+            } else {
+                // 3. Check memory room, swap out idle models if needed, and launch a detached load.
+                let room = self
+                    .room_for(&target_model.id)
+                    .map_err(|e| format!("{e:#}"))?;
+                if !room.fits {
+                    let busy_unload = {
+                        let active = self.active_calls.lock().unwrap();
+                        room.unload
+                            .iter()
+                            .any(|id| active.get(id).copied().unwrap_or(0) > 0)
+                    };
+                    if busy_unload {
+                        return Err(format!(
+                            "Cannot swap to {} while another model is busy answering a request; try again in a moment.",
+                            target_model.model.name
+                        ));
+                    }
+                    for unload_id in room.unload {
+                        tracing::info!(
+                            "guard: unloading `{unload_id}` to make room for on-demand load of `{}`",
+                            target_model.alias
+                        );
+                        self.unload_model(Some(&unload_id)).await;
+                    }
+                }
+
+                tracing::info!("guard: loading `{}` on demand for incoming request", target_model.alias);
+                let (tx, rx) = tokio::sync::watch::channel::<Option<Result<(), String>>>(None);
+                self.on_demand_loads
+                    .lock()
+                    .unwrap()
+                    .insert(target_model.id.clone(), tx.clone());
+                let app = Arc::clone(self);
+                let model_id = target_model.id.clone();
+                tokio::spawn(async move {
+                    struct OnDemandLoadGuard {
+                        app: Arc<App>,
+                        model_id: String,
+                        tx: OnDemandLoadSender,
+                        sent: bool,
+                    }
+                    impl Drop for OnDemandLoadGuard {
+                        fn drop(&mut self) {
+                            self.app.on_demand_loads.lock().unwrap().remove(&self.model_id);
+                            if !self.sent {
+                                let _ = self
+                                    .tx
+                                    .send(Some(Err("Model load task terminated unexpectedly.".into())));
+                            }
+                        }
+                    }
+                    let mut guard = OnDemandLoadGuard {
+                        app: Arc::clone(&app),
+                        model_id: model_id.clone(),
+                        tx,
+                        sent: false,
+                    };
+                    let res = app.load_model(&model_id).await.map_err(|e| format!("{e:#}"));
+                    guard.app.on_demand_loads.lock().unwrap().remove(&guard.model_id);
+                    let _ = guard.tx.send(Some(res));
+                    guard.sent = true;
+                });
+                (target_model, Some(rx))
             }
         };
 
-        // If the UI or another path already started loading this exact model, drop
-        // `on_demand_load_lock` before waiting (with a bounded timeout) so other models are never
-        // blocked and a wedged load cannot deadlock the proxy.
-        let is_already_loading = self
-            .models()
-            .iter()
-            .any(|m| m.id == target_model.id && matches!(m.state, LoadState::Loading { .. }));
-        if is_already_loading {
-            drop(load_guard);
-            let mut rx = self.bus.subscribe();
-            let deadline = Instant::now() + LOAD_TIMEOUT;
-            loop {
-                if let Some(target) = self.running_target_for(&target_model.id).await {
-                    return Ok(target);
-                }
-                let state = self
-                    .models()
-                    .into_iter()
-                    .find(|m| m.id == target_model.id)
-                    .map(|m| m.state);
-                match state {
-                    Some(LoadState::Running { .. }) => {
-                        if let Some(target) = self.running_target_for(&target_model.id).await {
-                            return Ok(target);
-                        }
-                        tokio::time::sleep(Duration::from_millis(25)).await;
+        // Wait outside `on_demand_load_lock` with bounded timeout.
+        if let Some(mut rx) = wait_rx {
+            let outcome = tokio::time::timeout(LOAD_TIMEOUT, async move {
+                loop {
+                    if let Some(res) = rx.borrow().clone() {
+                        return res;
                     }
-                    Some(LoadState::Loading { .. }) => {
-                        let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                    if rx.changed().await.is_err() {
+                        return Err("Model load cancelled.".into());
+                    }
+                }
+            })
+            .await
+            .map_err(|_| {
+                format!(
+                    "Timed out waiting for {} to finish loading.",
+                    target_model.model.name
+                )
+            })?;
+            outcome?;
+            return self
+                .running_target_for(&target_model.id)
+                .await
+                .ok_or_else(|| {
+                    format!("{} finished loading but is not ready", target_model.model.name)
+                });
+        }
+
+        // Wait for an external/UI-initiated load already in `LoadState::Loading`.
+        let mut rx = self.bus.subscribe();
+        let deadline = Instant::now() + LOAD_TIMEOUT;
+        loop {
+            if let Some(target) = self.running_target_for(&target_model.id).await {
+                return Ok(target);
+            }
+            let state = self
+                .models()
+                .into_iter()
+                .find(|m| m.id == target_model.id)
+                .map(|m| m.state);
+            match state {
+                Some(LoadState::Running { .. }) => {
+                    if let Some(target) = self.running_target_for(&target_model.id).await {
+                        return Ok(target);
+                    }
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+                Some(LoadState::Loading { .. }) => {
+                    let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                        return Err(format!(
+                            "Timed out waiting for {} to finish loading.",
+                            target_model.model.name
+                        ));
+                    };
+                    match tokio::time::timeout(rem, rx.recv()).await {
+                        Ok(Some(_)) => {}
+                        Ok(None) => return Err("Agent Superviser is shutting down".into()),
+                        Err(_) => {
                             return Err(format!(
                                 "Timed out waiting for {} to finish loading.",
                                 target_model.model.name
                             ));
-                        };
-                        match tokio::time::timeout(rem, rx.recv()).await {
-                            Ok(Some(_)) => {}
-                            Ok(None) => return Err("Agent Superviser is shutting down".into()),
-                            Err(_) => {
-                                return Err(format!(
-                                    "Timed out waiting for {} to finish loading.",
-                                    target_model.model.name
-                                ));
-                            }
                         }
                     }
-                    Some(LoadState::Failed { error }) => return Err(error),
-                    None => break,
+                }
+                Some(LoadState::Failed { error }) => return Err(error),
+                None => {
+                    return Err(format!(
+                        "{} was unloaded before finishing startup.",
+                        target_model.model.name
+                    ));
                 }
             }
-            load_guard = self.on_demand_load_lock.lock().await;
-            if let Some(target) = self.running_target_for(&target_model.id).await {
-                return Ok(target);
-            }
         }
-        let _load_guard = load_guard;
-
-        // Check memory room and swap out idle models if needed.
-        let room = self
-            .room_for(&target_model.id)
-            .map_err(|e| format!("{e:#}"))?;
-        if !room.fits {
-            let busy_unload = {
-                let active = self.active_calls.lock().unwrap();
-                room.unload
-                    .iter()
-                    .any(|id| active.get(id).copied().unwrap_or(0) > 0)
-            };
-            if busy_unload {
-                return Err(format!(
-                    "Cannot swap to {} while another model is busy answering a request; try again in a moment.",
-                    target_model.model.name
-                ));
-            }
-            for unload_id in room.unload {
-                tracing::info!(
-                    "guard: unloading `{unload_id}` to make room for on-demand load of `{}`",
-                    target_model.alias
-                );
-                self.unload_model(Some(&unload_id)).await;
-            }
-        }
-
-        tracing::info!("guard: loading `{}` on demand for incoming request", target_model.alias);
-        self.load_model(&target_model.id)
-            .await
-            .map_err(|e| format!("{e:#}"))?;
-
-        self.running_target_for(&target_model.id)
-            .await
-            .ok_or_else(|| format!("{} finished loading but is not ready", target_model.model.name))
     }
 
     /// Remembered reasoning level for an installed model (`Default` if unset).
@@ -3461,11 +3734,12 @@ impl App {
         Ok(())
     }
 
-    /// Forgets what the app keeps about a deleted chat (including checkpoints and sub-agent logs).
+    /// Forgets what the app keeps about a deleted chat (including checkpoints, citations, and sub-agent logs).
     pub fn forget_chat(&self, project: &str, chat: &str) -> anyhow::Result<()> {
         let project_root = self.project(project).map(|p| p.main().to_path_buf());
         self.checkpoints
             .delete_chat(project_root.as_deref(), project, chat);
+        self.knowledge.citations.delete_chat(project, chat);
         self.subagents.delete_session(project, chat);
         self.set_chat_model(project, chat, None)?;
         self.set_chat_archived(project, chat, false)
@@ -4090,6 +4364,210 @@ mod tests {
         assert_eq!(app.guard_totals(), GuardTotals::default());
 
         assert_eq!(app.model_runtime_activity("missing"), (0, None));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gguf_retry_classifier_targets_root_cause_and_tries_kv_f16_before_stripping_features() {
+        assert_eq!(
+            classify_gguf_startup_failure("error: ggml_flash_attn: unsupported type q8_0 for kv cache"),
+            GgufStartupHint::KvCache
+        );
+        assert_eq!(
+            classify_gguf_startup_failure("mtmd_init_from_file: failed to load mmproj-BF16.gguf"),
+            GgufStartupHint::Mmproj
+        );
+        assert_eq!(
+            classify_gguf_startup_failure("failed to open --ple per-layer-embedding file"),
+            GgufStartupHint::Ple
+        );
+        assert_eq!(
+            classify_gguf_startup_failure("unknown argument: --lazy-mode"),
+            GgufStartupHint::LazyEngram
+        );
+        assert_eq!(
+            classify_gguf_startup_failure("draft model vocab mismatch"),
+            GgufStartupHint::Speculative
+        );
+
+        // KV cache error (and even unknown failure) tries F16 FIRST without stripping Engram/spec/ple/mmproj.
+        assert_eq!(
+            choose_gguf_retry_action(GgufStartupHint::KvCache, true, true, true, true, true),
+            GgufRetryAction::KvF16
+        );
+        assert_eq!(
+            choose_gguf_retry_action(GgufStartupHint::Unknown, true, true, true, true, true),
+            GgufRetryAction::KvF16
+        );
+
+        // Specific log hints target only the offending component.
+        assert_eq!(
+            choose_gguf_retry_action(GgufStartupHint::Mmproj, true, true, true, true, true),
+            GgufRetryAction::DropMmproj
+        );
+        assert_eq!(
+            choose_gguf_retry_action(GgufStartupHint::Ple, true, true, true, true, true),
+            GgufRetryAction::DropPle
+        );
+        assert_eq!(
+            choose_gguf_retry_action(GgufStartupHint::LazyEngram, true, true, true, true, true),
+            GgufRetryAction::DowngradeLazyEngram
+        );
+        assert_eq!(
+            choose_gguf_retry_action(GgufStartupHint::Speculative, true, true, true, true, true),
+            GgufRetryAction::DowngradeSpeculative
+        );
+    }
+
+    #[test]
+    fn companion_addons_block_removal_while_loaded_and_reject_concurrent_same_kind_downloads() {
+        let dir = std::env::temp_dir().join(format!("superviser-addon-guard-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let app = Arc::new(App::new_with_paths(Paths::at(&dir), false).unwrap());
+
+        // Seed a fake loading model entry: removing mmproj or engram must be rejected.
+        {
+            let mut models = app.models.lock().unwrap();
+            models.push(LoadedModel {
+                id: "m-active".into(),
+                name: "Test".into(),
+                alias: "test".into(),
+                format: superviser_core::catalog::ModelFormat::Gguf,
+                state: LoadState::Loading { progress: Some(0.1), stage: None },
+                memory: 1,
+                speculative: None,
+                ram: 1,
+                load_id: 1,
+            });
+        }
+        let err_mm = app.remove_companion_mmproj("m-active").unwrap_err().to_string();
+        assert!(err_mm.contains("Unload the model"), "{err_mm}");
+        let err_en = app.remove_companion_engram("m-active").unwrap_err().to_string();
+        assert!(err_en.contains("Unload the model"), "{err_en}");
+
+        // Companion path kind classification distinguishes mmproj vs engram.
+        assert_eq!(companion_kind_for_path("mmproj-BF16.gguf"), CompanionKind::Mmproj);
+        assert_eq!(companion_kind_for_path("mmproj-F16.gguf"), CompanionKind::Mmproj);
+        assert_eq!(companion_kind_for_path("engram/model-Q4_K_M.gguf"), CompanionKind::Engram);
+        assert_eq!(companion_kind_for_path("model-engram-Q8_0.gguf"), CompanionKind::Engram);
+
+        // Create an app-managed installed model so `start_download_companion` reaches the duplicate check.
+        let model_dir = app.paths.models().join("test-org__test-model__Q4_K_M");
+        std::fs::create_dir_all(&model_dir).unwrap();
+        let entry = model_dir.join("test.gguf");
+        std::fs::write(&entry, b"GGUF").unwrap();
+        let mut cat = app.catalog.models[0].clone();
+        cat.name = "Test".into();
+        cat.repo = "test-org/test-model".into();
+        cat.revision = "rev1".into();
+        cat.arch = "qwen4".into();
+        cat.format = superviser_core::catalog::ModelFormat::Gguf;
+        cat.quant.label = "Q4_K_M".into();
+        cat.quant.files = vec![hub::RemoteFile {
+            path: "test.gguf".into(),
+            size: 4,
+            sha256: None,
+        }];
+        cat.quant.size = 4;
+        let manifest_id = installed::model_id(&cat);
+        let installed_manifest = InstalledModel {
+            id: manifest_id.clone(),
+            alias: "test-model".into(),
+            model: cat,
+            installed_at: "2026-01-01T00:00:00Z".into(),
+            source: installed::Source::App,
+            dir: model_dir.clone(),
+        };
+        std::fs::write(
+            model_dir.join("manifest.json"),
+            serde_json::to_string(&installed_manifest).unwrap(),
+        )
+        .unwrap();
+        app.invalidate_installed_cache();
+
+        // Pre-seed an active Engram download for this model; a second Engram quant MUST be rejected.
+        app.downloads.lock().unwrap().insert(
+            format!("{manifest_id}#engram/model-Q4_K_M.gguf"),
+            Arc::new(AtomicBool::new(false)),
+        );
+        let dup_engram = app.start_download_companion(
+            &manifest_id,
+            "Engram Q8".into(),
+            hub::RemoteFile {
+                path: "engram/model-Q8_0.gguf".into(),
+                size: 100,
+                sha256: None,
+            },
+        );
+        assert!(dup_engram.is_err());
+        assert!(dup_engram.unwrap_err().to_string().contains("Engram"));
+
+        // Pre-seed an active mmproj download; a second mmproj quant MUST be rejected.
+        app.downloads.lock().unwrap().insert(
+            format!("{manifest_id}#mmproj-F16.gguf"),
+            Arc::new(AtomicBool::new(false)),
+        );
+        let dup_mmproj = app.start_download_companion(
+            &manifest_id,
+            "Vision BF16".into(),
+            hub::RemoteFile {
+                path: "mmproj-BF16.gguf".into(),
+                size: 100,
+                sha256: None,
+            },
+        );
+        assert!(dup_mmproj.is_err());
+        assert!(dup_mmproj.unwrap_err().to_string().contains("mmproj"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn update_judge_preserves_unspecified_fields_and_forget_chat_clears_citations() {
+        let dir = std::env::temp_dir().join(format!("superviser-judge-cite-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let app = Arc::new(App::new_with_paths(Paths::at(&dir), false).unwrap());
+
+        // `update_judge` preserves unspecified fields across sequential/partial updates.
+        app.update_judge(Some(false), Some(true)).await.unwrap();
+        {
+            let s = app.settings.lock().unwrap();
+            assert!(!s.judge);
+            assert!(s.judge_fail_closed);
+        }
+        app.update_judge(None, Some(false)).await.unwrap();
+        {
+            let s = app.settings.lock().unwrap();
+            assert!(!s.judge);
+            assert!(!s.judge_fail_closed);
+        }
+
+        // `forget_chat` deletes persisted knowledge citations for the deleted chat.
+        app.knowledge
+            .citations
+            .record(
+                "proj-x",
+                "chat-1",
+                crate::knowledge::TurnCitations {
+                    msg_index: 1,
+                    sources: vec![crate::knowledge::KnowledgeCitation {
+                        ref_id: 1,
+                        book: "wiki".into(),
+                        library_title: "Wikipedia".into(),
+                        release_date: None,
+                        path: "A/Rust".into(),
+                        article_title: "Rust".into(),
+                        section: None,
+                        excerpt: "Systems language".into(),
+                    }],
+                    cited_ref_ids: vec![1],
+                },
+            )
+            .unwrap();
+        assert_eq!(app.knowledge.citations.list("proj-x", "chat-1").len(), 1);
+        app.forget_chat("proj-x", "chat-1").unwrap();
+        assert!(app.knowledge.citations.list("proj-x", "chat-1").is_empty());
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

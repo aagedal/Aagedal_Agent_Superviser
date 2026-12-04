@@ -321,6 +321,13 @@ mod tests {
         assert!(check("XARGS ssh").is_some());
         assert!(check("BASH <<< 'ssh host'").is_some());
         assert!(rules().check("run", r#"{"executable": "ssh", "args": ["host"]}"#).is_some());
+        // Nested substitutions in parameter/arithmetic expansions and wrapper/exec options.
+        assert!(check("echo ${x:-$(ssh host id)}").is_some());
+        assert!(check("echo $(( $(ssh host id) ))").is_some());
+        assert!(check("exec -c ssh host").is_some());
+        assert!(check("exec -l -a fake ssh host").is_some());
+        assert!(check("env --unset https_proxy ssh host").is_some());
+        assert!(check("env -iu FOO ssh host").is_some());
     }
 
     #[test]

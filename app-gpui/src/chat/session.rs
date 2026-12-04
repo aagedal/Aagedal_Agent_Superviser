@@ -65,6 +65,7 @@ impl ChatWindow {
             self.git_status = None;
             self.show_diff_drawer = false;
             self.diff_report = None;
+            self.refresh_workspace_trust();
             self.refresh_skills();
             self.refresh_post_edit_check();
             self.refresh_project_memory();
@@ -482,6 +483,7 @@ impl ChatWindow {
         // Switching chats detaches from any pending draft session creation so buffered events
         // never get stuck intercepting all live updates across chats.
         self.creating_session = false;
+        self.sending_pre_turn = false;
         self.buffered_events.clear();
 
         // Immediately restore known busy state for this session before async load returns.
@@ -991,7 +993,8 @@ impl ChatWindow {
         let is_steer = self.busy
             && self.engine == ChatEngine::Builtin
             && self.active_session.is_some()
-            && !self.creating_session;
+            && !self.creating_session
+            && !self.sending_pre_turn;
         if self.busy && !is_steer {
             return;
         }
@@ -1153,6 +1156,7 @@ impl ChatWindow {
         self.active_skill = None;
         self.send_gen += 1;
         let my_send = self.send_gen;
+        self.last_dispatch_gen = my_send;
         let my_chat = self.chat_gen;
         let start_session = self.active_session.clone();
         let handoff_prefix = self.pending_handoff.take();
@@ -1174,6 +1178,7 @@ impl ChatWindow {
         let raw_images: Vec<ImageAttachment> = images.iter().map(|i| i.attachment.clone()).collect();
         let started_at = Instant::now();
         self.busy = true;
+        self.sending_pre_turn = true;
         self.working_since = Some(started_at);
         self.working_phase = WorkingPhase::StartingAgent;
         if let Some(sid) = &start_session {
@@ -1326,9 +1331,14 @@ impl ChatWindow {
                 Ok(result) => result,
                 Err(_) => {
                     let _ = this.update_in(cx, |this, _window, cx| {
-                        if this.send_gen == my_send {
+                        if this.chat_gen == my_chat && this.last_dispatch_gen == my_send {
                             this.creating_session = false;
+                            this.sending_pre_turn = false;
                             this.buffered_events.clear();
+                            if let Some(sid) = &this.active_session {
+                                this.working_since_by_session.remove(sid);
+                                this.working_phase_by_session.remove(sid);
+                            }
                             this.busy = false;
                             this.working_since = None;
                             cx.notify();
@@ -1339,23 +1349,30 @@ impl ChatWindow {
             };
             let _ = this.update_in(cx, |this, window, cx| {
                 if this.chat_gen != my_chat {
-                    if this.send_gen == my_send {
+                    if this.last_dispatch_gen == my_send {
                         this.creating_session = false;
+                        this.sending_pre_turn = false;
                         this.buffered_events.clear();
                     }
                     if let Ok(target_session) = result {
-                        this.working_since_by_session
-                            .entry(target_session.clone())
-                            .or_insert(started_at);
-                        this.working_phase_by_session
-                            .entry(target_session)
-                            .or_insert(WorkingPhase::ReadingPrompt);
+                        if this.send_gen != my_send {
+                            this.cancel_remote(&pid, &target_session);
+                        } else {
+                            this.working_since_by_session
+                                .entry(target_session.clone())
+                                .or_insert(started_at);
+                            this.working_phase_by_session
+                                .entry(target_session)
+                                .or_insert(WorkingPhase::ReadingPrompt);
+                        }
                     }
                     return;
                 }
                 let cancelled = this.send_gen != my_send;
-                if !cancelled {
+                let superseded = this.last_dispatch_gen != my_send;
+                if !superseded {
                     this.creating_session = false;
+                    this.sending_pre_turn = false;
                 }
                 match result {
                     Ok(target_session) => {
@@ -1363,7 +1380,19 @@ impl ChatWindow {
                             this.provider_auth_needed.insert(provider, false);
                         }
                         if cancelled {
-                            this.cancel_remote(&pid, &target_session);
+                            if !superseded
+                                || this.active_session.as_deref() != Some(target_session.as_str())
+                            {
+                                this.cancel_remote(&pid, &target_session);
+                            }
+                            if !superseded {
+                                this.working_since_by_session.remove(&target_session);
+                                this.working_phase_by_session.remove(&target_session);
+                                this.busy = false;
+                                this.working_since = None;
+                                this.buffered_events.clear();
+                                cx.notify();
+                            }
                             return;
                         }
                         this.archived.remove(&(pid.clone(), target_session.clone()));
@@ -1391,6 +1420,16 @@ impl ChatWindow {
                     }
                     Err(err) => {
                         if cancelled {
+                            if !superseded {
+                                if let Some(sid) = &this.active_session {
+                                    this.working_since_by_session.remove(sid);
+                                    this.working_phase_by_session.remove(sid);
+                                }
+                                this.busy = false;
+                                this.working_since = None;
+                                this.buffered_events.clear();
+                                cx.notify();
+                            }
                             return;
                         }
                         if let Some(provider) = this.engine.subscription()
@@ -1575,8 +1614,9 @@ impl ChatWindow {
 
         cx.notify();
         cx.spawn_in(window, async move |this, cx| {
-            let Ok(result) = rx.await else {
-                return;
+            let result = match rx.await {
+                Ok(res) => res,
+                Err(_) => Err("Context compaction was interrupted unexpectedly.".into()),
             };
             let _ = this.update_in(cx, |this, window, cx| {
                 if this.chat_gen != my_chat {
@@ -1667,16 +1707,25 @@ impl ChatWindow {
 
     pub(super) fn stop_current(&mut self, cx: &mut Context<Self>) {
         self.send_gen += 1;
+        self.buffered_events.clear();
         if !self.queued_followups.is_empty() {
             self.queue_paused = true;
         }
-        if let (Some(pid), Some(sid)) = (self.selected_project.clone(), self.active_session.clone()) {
-            self.cancel_remote(&pid, &sid);
-        } else {
-            // Cancelled before session existed (e.g. while loading model).
+        let was_pre_turn = self.sending_pre_turn;
+        let active = self.selected_project.clone().zip(self.active_session.clone());
+        if let Some((pid, sid)) = active.as_ref() {
+            self.cancel_remote(pid, sid);
+        }
+        if was_pre_turn || active.is_none() {
+            // Cancelled before the backend turn started (e.g. while loading model or creating session).
+            self.sending_pre_turn = false;
+            self.creating_session = false;
             self.busy = false;
             self.working_since = None;
-            self.creating_session = false;
+            if let Some((_, sid)) = active {
+                self.working_since_by_session.remove(&sid);
+                self.working_phase_by_session.remove(&sid);
+            }
             self.blocks.push(ChatBlock::StatusNote {
                 text: "Stopped.".into(),
                 is_error: false,
@@ -1735,6 +1784,7 @@ impl ChatWindow {
         self.busy = false;
         self.working_since = None;
         self.creating_session = false;
+        self.sending_pre_turn = false;
         self.buffered_events.clear();
         self.usage = None;
         self.sessions_error = None;

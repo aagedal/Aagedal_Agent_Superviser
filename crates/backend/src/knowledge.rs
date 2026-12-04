@@ -9,7 +9,7 @@
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -25,7 +25,7 @@ use superviser_core::knowledge::{
 };
 use superviser_core::paths::{Paths, write_private};
 use superviser_core::runtime;
-use tokio::sync::watch;
+use tokio::sync::{Notify, watch};
 
 use crate::events::{AppEvent, EventBus};
 
@@ -248,6 +248,11 @@ pub struct KnowledgeManager {
     bus: EventBus,
     store: Mutex<KnowledgeStore>,
     server: tokio::sync::Mutex<Option<KiwixServer>>,
+    /// Monotonic generation bumped by `stop_server` so an in-flight `ensure_client` startup
+    /// detects supersession and stops its `kiwix-serve` process instead of storing a stale server.
+    server_gen: AtomicU64,
+    /// Wakes an in-flight `ensure_client` `wait_ready` immediately when `stop_server` is called.
+    stop_notify: Notify,
     served_books: Mutex<Vec<RemoteLibrary>>,
     updates: Mutex<Vec<LibraryUpdateStatus>>,
     pub citations: Arc<CitationStore>,
@@ -262,6 +267,8 @@ impl KnowledgeManager {
             bus,
             store: Mutex::new(store),
             server: tokio::sync::Mutex::new(None),
+            server_gen: AtomicU64::new(0),
+            stop_notify: Notify::new(),
             served_books: Mutex::new(Vec::new()),
             updates: Mutex::new(Vec::new()),
             citations,
@@ -331,12 +338,16 @@ impl KnowledgeManager {
     /// a [`KiwixClient`] pointing at it. Starts lazily on first use and restarts automatically
     /// if the active ZIM list changed.
     pub async fn ensure_client(&self) -> anyhow::Result<KiwixClient> {
+        let mut slot = self.server.lock().await;
         let active_zims = self.store.lock().unwrap().active_zim_paths();
         if active_zims.is_empty() {
+            if let Some(mut existing) = slot.take() {
+                existing.stop().await;
+            }
+            self.served_books.lock().unwrap().clear();
             bail!("No offline knowledge libraries are installed or enabled.");
         }
 
-        let mut slot = self.server.lock().await;
         if let Some(existing) = slot.as_mut() {
             if existing.is_running() && existing.zim_files() == active_zims.as_slice() {
                 return Ok(existing.client());
@@ -345,6 +356,7 @@ impl KnowledgeManager {
             *slot = None;
         }
 
+        let start_gen = self.server_gen.load(Ordering::SeqCst);
         let binary = resolve_kiwix_serve()
             .context(
                 "kiwix-serve binary not found (expected bundled sidecar or SUPERVISER_KIWIX_SERVE)",
@@ -359,7 +371,37 @@ impl KnowledgeManager {
             pid_file: Some(self.paths.run().join("kiwix.pid")),
             threads: 4,
         })?;
-        let books = server.wait_ready(READY_TIMEOUT).await?;
+        let wait_superseded = async {
+            loop {
+                let fut = self.stop_notify.notified();
+                tokio::pin!(fut);
+                fut.as_mut().enable();
+                if self.server_gen.load(Ordering::SeqCst) != start_gen {
+                    break;
+                }
+                fut.await;
+            }
+        };
+        let books = tokio::select! {
+            biased;
+            () = wait_superseded => {
+                server.stop().await;
+                bail!("kiwix-serve startup was superseded by a library change or shutdown");
+            }
+            res = server.wait_ready(READY_TIMEOUT) => {
+                match res {
+                    Ok(books) => books,
+                    Err(e) => {
+                        server.stop().await;
+                        return Err(e);
+                    }
+                }
+            }
+        };
+        if self.server_gen.load(Ordering::SeqCst) != start_gen {
+            server.stop().await;
+            bail!("kiwix-serve startup was superseded by a library change or shutdown");
+        }
         *self.served_books.lock().unwrap() = books;
         let client = server.client();
         *slot = Some(server);
@@ -380,9 +422,10 @@ impl KnowledgeManager {
 
     /// Stops the running `kiwix-serve` instance (if any). Safe to call repeatedly or on shutdown.
     pub async fn stop_server(&self) {
-        if let Ok(mut slot) = tokio::time::timeout(Duration::from_secs(3), self.server.lock()).await
-            && let Some(mut server) = slot.take()
-        {
+        self.server_gen.fetch_add(1, Ordering::SeqCst);
+        self.stop_notify.notify_waiters();
+        let mut slot = self.server.lock().await;
+        if let Some(mut server) = slot.take() {
             server.stop().await;
         }
         self.served_books.lock().unwrap().clear();
@@ -431,15 +474,20 @@ impl KnowledgeManager {
         cancel: &Arc<AtomicBool>,
         on_progress: impl FnMut(DownloadProgress),
     ) -> anyhow::Result<InstallOutcome> {
-        let mut temp_store = KnowledgeStore::load(&self.paths);
-        // Download & verify without holding `self.store`'s mutex across async I/O.
-        let outcome = temp_store
-            .install_from_remote(client, remote, cancel, on_progress)
-            .await?;
-        {
+        // Download & verify without holding `self.store`'s mutex or writing `knowledge.json`,
+        // then commit directly onto the live store so concurrent mutations are never lost.
+        let downloaded = KnowledgeStore::download_remote(
+            &self.paths,
+            client,
+            remote,
+            cancel,
+            on_progress,
+        )
+        .await?;
+        let outcome = {
             let mut guard = self.store.lock().unwrap();
-            *guard = KnowledgeStore::load(&self.paths);
-        }
+            guard.commit_downloaded_remote(downloaded)?
+        };
         self.stop_server().await;
         self.bus.emit(AppEvent::Knowledge);
         Ok(outcome)
@@ -1154,6 +1202,115 @@ Graydon Hoare started it in 2006.";
         assert!(!provider.needs_approval(TOOL_KNOWLEDGE_SEARCH, ApprovalPolicy::Everything));
         assert!(!provider.needs_approval(TOOL_KNOWLEDGE_READ, ApprovalPolicy::Everything));
         assert!(provider.prompt_guidance().is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn stop_server_increments_generation_and_wakes_waiters_immediately() {
+        let dir = std::env::temp_dir().join(format!(
+            "superviser-km-gen-test-{}-{}",
+            std::process::id(),
+            now_unix_secs()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let manager = Arc::new(KnowledgeManager::new(Paths::at(&dir), EventBus::new()));
+
+        let gen0 = manager.server_gen.load(Ordering::SeqCst);
+        // Hold `server` lock as if `ensure_client` is mid-startup; `stop_server` MUST still bump
+        // `server_gen` and wake `stop_notify` immediately before waiting for the lock.
+        let slot = manager.server.lock().await;
+        let waiter = {
+            let m = Arc::clone(&manager);
+            tokio::spawn(async move {
+                loop {
+                    let fut = m.stop_notify.notified();
+                    tokio::pin!(fut);
+                    fut.as_mut().enable();
+                    if m.server_gen.load(Ordering::SeqCst) != gen0 {
+                        return m.server_gen.load(Ordering::SeqCst);
+                    }
+                    fut.await;
+                }
+            })
+        };
+        let stopper = {
+            let m = Arc::clone(&manager);
+            tokio::spawn(async move {
+                m.stop_server().await;
+            })
+        };
+        let observed_gen = tokio::time::timeout(Duration::from_secs(2), waiter)
+            .await
+            .expect("waiter should wake immediately on stop_server")
+            .unwrap();
+        assert_eq!(observed_gen, gen0 + 1);
+        drop(slot);
+        tokio::time::timeout(Duration::from_secs(2), stopper)
+            .await
+            .expect("stop_server should complete once lock is released")
+            .unwrap();
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn commit_downloaded_remote_on_live_store_preserves_concurrent_settings_updates() {
+        let dir = std::env::temp_dir().join(format!(
+            "superviser-km-commit-test-{}-{}",
+            std::process::id(),
+            now_unix_secs()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let paths = Paths::at(&dir);
+        let manager = KnowledgeManager::new(paths.clone(), EventBus::new());
+
+        // Simulate a concurrent settings update happening while a remote download was in flight.
+        let mut settings = manager.settings();
+        settings.keep_old_versions = true;
+        settings.stale_after_days = Some(123);
+        manager.update_settings(settings).unwrap();
+
+        // Commit a freshly downloaded snapshot directly onto `self.store`.
+        let zim_path = dir.join("wiki.zim");
+        std::fs::write(&zim_path, b"ZIM\x04dummy").unwrap();
+        let downloaded = superviser_core::knowledge::DownloadedRemote {
+            remote: RemoteLibrary {
+                id: "id1".into(),
+                name: "wikipedia_en_top".into(),
+                flavour: "nopic".into(),
+                title: "Wikipedia".into(),
+                summary: String::new(),
+                language: "eng".into(),
+                category: "wikipedia".into(),
+                updated: "2026-09-14T00:00:00Z".into(),
+                issued: None,
+                size_bytes: 9,
+                article_count: Some(1),
+                media_count: Some(0),
+                acquisition_url: None,
+                content_href: None,
+                has_fulltext_index: false,
+            },
+            key: "wikipedia_en_top_nopic".into(),
+            release_tag: "2026-09-14".into(),
+            filename: "wiki.zim".into(),
+            path: zim_path,
+            size_bytes: 9,
+            sha256: None,
+            downloaded_at_secs: now_unix_secs(),
+        };
+        {
+            let mut guard = manager.store.lock().unwrap();
+            guard.commit_downloaded_remote(downloaded).unwrap();
+        }
+
+        // Both the concurrent settings update AND the newly installed library are preserved on disk.
+        let reloaded = KnowledgeStore::load(&paths);
+        assert!(reloaded.settings().keep_old_versions);
+        assert_eq!(reloaded.settings().stale_after_days, Some(123));
+        assert_eq!(reloaded.libraries().len(), 1);
+        assert_eq!(reloaded.libraries()[0].key, "wikipedia_en_top_nopic");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

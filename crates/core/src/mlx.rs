@@ -778,9 +778,11 @@ pub fn runtime_status(paths: &Paths) -> MlxRuntimeStatus {
     }
 }
 
-/// Pinned `uv` release version for reproducible, checksum-verified bootstrapping.
+/// Pinned `uv` release version and verified SHA-256 digest for reproducible bootstrapping.
 const UV_PINNED_VERSION: &str = "0.13.11";
 const UV_ARCHIVE_NAME_ARM64: &str = "uv-aarch64-apple-darwin.tar.gz";
+const UV_PINNED_SHA256_ARM64: &str =
+    "616883f2325f29ae6788147da00ad262cadd54eae17c8c79c61f848697deefbd";
 
 /// First official PyPI `mlx-lm` release expected to include `qwen4_exp` (Qwen4-35B-A3B).
 /// Until PyPI publishes this version or newer, managed installs/upgrades pull the pinned upstream
@@ -829,11 +831,6 @@ fn find_extracted_uv(root: &Path) -> Option<PathBuf> {
     None
 }
 
-fn parse_sha256_file(text: &str) -> Option<String> {
-    let hex = text.split_whitespace().next()?.trim().to_ascii_lowercase();
-    (hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit())).then_some(hex)
-}
-
 async fn ensure_uv(paths: &Paths) -> anyhow::Result<PathBuf> {
     if let Some(existing) = find_uv(paths) {
         return Ok(existing);
@@ -853,10 +850,6 @@ async fn ensure_uv(paths: &Paths) -> anyhow::Result<PathBuf> {
         let download_url = format!(
             "https://github.com/astral-sh/uv/releases/download/{UV_PINNED_VERSION}/{UV_ARCHIVE_NAME_ARM64}"
         );
-        let release_api_url = format!(
-            "https://api.github.com/repos/astral-sh/uv/releases/tags/{UV_PINNED_VERSION}"
-        );
-        let sha_url = format!("{download_url}.sha256");
         tracing::info!(
             "bootstrapping pinned standalone uv {UV_PINNED_VERSION} into {}",
             target.display()
@@ -866,48 +859,6 @@ async fn ensure_uv(paths: &Paths) -> anyhow::Result<PathBuf> {
             .user_agent("AgentSuperviser")
             .build()
             .context("creating HTTP client for uv download")?;
-
-        // Obtain the expected SHA-256 digest from GitHub's release API metadata (or companion .sha256).
-        let expected_sha = {
-            let api_sha = match client
-                .get(&release_api_url)
-                .header("Accept", "application/vnd.github+json")
-                .send()
-                .await
-            {
-                Ok(resp) if resp.status().is_success() => resp
-                    .json::<serde_json::Value>()
-                    .await
-                    .ok()
-                    .and_then(|v| {
-                        v.get("assets")?
-                            .as_array()?
-                            .iter()
-                            .find(|a| a.get("name").and_then(|n| n.as_str()) == Some(UV_ARCHIVE_NAME_ARM64))
-                            .and_then(|a| a.get("digest")?.as_str())
-                            .and_then(|d| d.strip_prefix("sha256:"))
-                            .and_then(parse_sha256_file)
-                    }),
-                _ => None,
-            };
-            match api_sha {
-                Some(sha) => sha,
-                None => {
-                    let sha_text = client
-                        .get(&sha_url)
-                        .send()
-                        .await
-                        .context("downloading uv SHA-256 checksum")?
-                        .error_for_status()
-                        .context("uv SHA-256 download returned error status")?
-                        .text()
-                        .await
-                        .context("reading uv SHA-256 checksum")?;
-                    parse_sha256_file(&sha_text)
-                        .context("uv SHA-256 checksum file did not contain a valid 64-hex digest")?
-                }
-            }
-        };
 
         let resp = client
             .get(&download_url)
@@ -921,9 +872,9 @@ async fn ensure_uv(paths: &Paths) -> anyhow::Result<PathBuf> {
             use sha2::{Digest, Sha256};
             hex::encode(Sha256::digest(&bytes))
         };
-        if actual_sha != expected_sha {
+        if actual_sha != UV_PINNED_SHA256_ARM64 {
             bail!(
-                "SHA-256 mismatch for uv {UV_PINNED_VERSION}: expected {expected_sha}, got {actual_sha}"
+                "SHA-256 mismatch for uv {UV_PINNED_VERSION}: expected {UV_PINNED_SHA256_ARM64}, got {actual_sha}"
             );
         }
 
@@ -1015,7 +966,7 @@ where
         .args(["pip", "install", "--python"])
         .arg(py)
         .args(["--upgrade", spec])
-        .stdout(Stdio::piped())
+        .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .kill_on_drop(true)
         .spawn()
@@ -1063,6 +1014,55 @@ where
     Ok(())
 }
 
+fn swap_dir_atomically(staging: &Path, target: &Path) -> anyhow::Result<()> {
+    let mut nonce = [0u8; 6];
+    let _ = getrandom::fill(&mut nonce);
+    let target_name = target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("mlx-venv");
+
+    if target.exists() {
+        let backup = target.with_file_name(format!("{target_name}.old-{}", hex::encode(nonce)));
+        std::fs::rename(target, &backup).with_context(|| {
+            format!(
+                "moving previous venv {} aside to {}",
+                target.display(),
+                backup.display()
+            )
+        })?;
+        if let Err(err) = std::fs::rename(staging, target) {
+            // Roll back so an existing working venv is never lost.
+            let _ = std::fs::rename(&backup, target);
+            return Err(err).with_context(|| {
+                format!(
+                    "swapping staged venv {} into {}",
+                    staging.display(),
+                    target.display()
+                )
+            });
+        }
+        let _ = std::fs::remove_dir_all(&backup);
+    } else {
+        std::fs::rename(staging, target).with_context(|| {
+            format!(
+                "moving staged venv {} into {}",
+                staging.display(),
+                target.display()
+            )
+        })?;
+    }
+    Ok(())
+}
+
+fn venv_has_server_entrypoint(venv: &Path) -> bool {
+    let bin = venv.join("bin");
+    bin.join("vllm-mlx").is_file()
+        || bin.join("mlx_lm.server").is_file()
+        || bin.join("mlx_lm").is_file()
+        || (bin.join("python3").is_file() && venv_has_mlx_lm(venv))
+}
+
 async fn install_venv_fresh<F>(paths: &Paths, on_progress: &mut F) -> anyhow::Result<()>
 where
     F: FnMut(f32, &str),
@@ -1071,6 +1071,14 @@ where
     if let Some(parent) = venv.parent() {
         std::fs::create_dir_all(parent)?;
     }
+
+    let mut nonce = [0u8; 6];
+    let _ = getrandom::fill(&mut nonce);
+    let venv_name = venv
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("mlx-venv");
+    let staging = venv.with_file_name(format!("{venv_name}.staging-{}", hex::encode(nonce)));
 
     let uv_result = match find_uv(paths) {
         Some(uv) => Ok(uv),
@@ -1083,12 +1091,12 @@ where
 
     let install_res: anyhow::Result<()> = match uv_result {
         Ok(uv) => {
-            tracing::info!("installing {spec} into {} via uv ({})", venv.display(), uv.display());
+            tracing::info!("installing {spec} into {} via uv ({})", staging.display(), uv.display());
             on_progress(0.14, "Preparing isolated Python environment for MLX…");
             let create = tokio::process::Command::new(&uv)
                 .env("UV_PYTHON_DOWNLOADS", "automatic")
                 .args(["venv", "--python", ">=3.11", "--clear"])
-                .arg(&venv)
+                .arg(&staging)
                 .kill_on_drop(true)
                 .output()
                 .await
@@ -1099,7 +1107,7 @@ where
                     String::from_utf8_lossy(&create.stderr).trim()
                 );
             }
-            let py = venv.join("bin").join("python");
+            let py = staging.join("bin").join("python");
             on_progress(0.24, "Installing Apple MLX runtime (mlx-lm)…");
             if let Err(err) = run_uv_pip_install(&uv, &py, spec, on_progress).await {
                 if spec != "mlx-lm" {
@@ -1124,11 +1132,11 @@ where
                     python.display()
                 );
             }
-            tracing::info!("installing {spec} into {} via python3 -m venv", venv.display());
+            tracing::info!("installing {spec} into {} via python3 -m venv", staging.display());
             on_progress(0.14, "Creating isolated Python environment for MLX…");
             let create = tokio::process::Command::new(&python)
                 .args(["-m", "venv", "--clear"])
-                .arg(&venv)
+                .arg(&staging)
                 .kill_on_drop(true)
                 .output()
                 .await
@@ -1139,7 +1147,7 @@ where
                     String::from_utf8_lossy(&create.stderr).trim()
                 );
             }
-            let pip = venv.join("bin").join("pip");
+            let pip = staging.join("bin").join("pip");
             on_progress(0.24, "Installing Apple MLX runtime (mlx-lm)…");
             let install = tokio::process::Command::new(&pip)
                 .args(["install", "--upgrade", spec])
@@ -1177,11 +1185,68 @@ where
     };
 
     if let Err(err) = install_res {
-        let _ = std::fs::remove_dir_all(&venv);
+        let _ = std::fs::remove_dir_all(&staging);
         return Err(err);
     }
-    let _ = write_version_marker(&venv);
+    if !venv_has_server_entrypoint(&staging) {
+        let _ = std::fs::remove_dir_all(&staging);
+        bail!("mlx-lm installed into staging venv, but no mlx_lm.server executable was found");
+    }
+    let _ = write_version_marker(&staging);
+    if let Err(err) = swap_dir_atomically(&staging, &venv) {
+        let _ = std::fs::remove_dir_all(&staging);
+        return Err(err);
+    }
     Ok(())
+}
+
+async fn run_in_place_upgrade(paths: &Paths, venv: &Path, py: &Path, spec: &str) -> anyhow::Result<()> {
+    let uv = match find_uv(paths) {
+        Some(uv) => Ok(uv),
+        None => ensure_uv(paths).await,
+    };
+    match uv {
+        Ok(uv) => {
+            tracing::info!("upgrading {spec} in {} via uv ({})", venv.display(), uv.display());
+            let out = tokio::process::Command::new(&uv)
+                .args(["pip", "install", "--python"])
+                .arg(py)
+                .args(["--upgrade", spec])
+                .kill_on_drop(true)
+                .output()
+                .await
+                .context("upgrading mlx-lm with uv")?;
+            if !out.status.success() {
+                bail!(
+                    "uv pip install --upgrade {spec} failed: {}",
+                    String::from_utf8_lossy(&out.stderr).trim()
+                );
+            }
+            Ok(())
+        }
+        Err(uv_err) => {
+            let pip = venv.join("bin").join("pip");
+            if !pip.is_file() {
+                bail!(
+                    "could not bootstrap `uv` ({uv_err:#}) and {} is missing",
+                    pip.display()
+                );
+            }
+            let out = tokio::process::Command::new(&pip)
+                .args(["install", "--upgrade", spec])
+                .kill_on_drop(true)
+                .output()
+                .await
+                .context("upgrading mlx-lm with pip")?;
+            if !out.status.success() {
+                bail!(
+                    "pip install --upgrade {spec} failed: {}",
+                    String::from_utf8_lossy(&out.stderr).trim()
+                );
+            }
+            Ok(())
+        }
+    }
 }
 
 /// Same as [`install_managed_runtime`], reporting stage-by-stage progress fractions (`0.0..=0.4`)
@@ -1212,8 +1277,9 @@ where
 }
 
 /// Upgrades `mlx-lm` in the app-managed venv (`paths.mlx_venv()`), creating the venv if the app
-/// was previously running from the bundled MLX runtime. Caller should avoid running while an
-/// MLX model server is actively serving from `paths.mlx_venv()`.
+/// was previously running from the bundled MLX runtime. Never deletes an existing working venv
+/// when an in-place upgrade fails. Caller should avoid running while an MLX model server is
+/// actively serving from `paths.mlx_venv()`.
 pub async fn upgrade_managed_runtime(paths: &Paths) -> anyhow::Result<MlxRuntime> {
     if !is_supported_platform() {
         bail!("MLX requires a Mac with Apple Silicon.");
@@ -1223,44 +1289,29 @@ pub async fn upgrade_managed_runtime(paths: &Paths) -> anyhow::Result<MlxRuntime
     let venv = paths.mlx_venv();
     let py = venv.join("bin").join("python");
     let spec = preferred_mlx_lm_spec().await;
-    let upgraded_in_place = if py.is_file() && python_supports_mlx(&py).await {
-        let uv = match find_uv(paths) {
-            Some(uv) => Ok(uv),
-            None => ensure_uv(paths).await,
-        };
-        match uv {
-            Ok(uv) => {
-                tracing::info!("upgrading {spec} in {} via uv ({})", venv.display(), uv.display());
-                let out = tokio::process::Command::new(&uv)
-                    .args(["pip", "install", "--python"])
-                    .arg(&py)
-                    .args(["--upgrade", spec])
-                    .kill_on_drop(true)
-                    .output()
+    if py.is_file() && python_supports_mlx(&py).await {
+        if let Err(err) = run_in_place_upgrade(paths, &venv, &py, spec).await {
+            if spec != "mlx-lm" {
+                tracing::warn!(
+                    "in-place git mlx-lm upgrade failed ({err:#}); trying PyPI mlx-lm in place"
+                );
+                run_in_place_upgrade(paths, &venv, &py, "mlx-lm")
                     .await
-                    .context("upgrading mlx-lm with uv")?;
-                out.status.success()
-            }
-            Err(_) => {
-                let pip = venv.join("bin").join("pip");
-                if pip.is_file() {
-                    let out = tokio::process::Command::new(&pip)
-                        .args(["install", "--upgrade", spec])
-                        .kill_on_drop(true)
-                        .output()
-                        .await
-                        .context("upgrading mlx-lm with pip")?;
-                    out.status.success()
-                } else {
-                    false
-                }
+                    .with_context(|| {
+                        format!(
+                            "in-place mlx-lm upgrade failed (existing venv at {} preserved)",
+                            venv.display()
+                        )
+                    })?;
+            } else {
+                return Err(err).with_context(|| {
+                    format!(
+                        "in-place mlx-lm upgrade failed (existing venv at {} preserved)",
+                        venv.display()
+                    )
+                });
             }
         }
-    } else {
-        false
-    };
-
-    if upgraded_in_place {
         let _ = write_version_marker(&venv);
     } else {
         install_venv_fresh(paths, &mut |_, _| {}).await?;
@@ -2151,5 +2202,38 @@ mod tests {
         assert!(err2.contains("Out of memory"), "got: {err2}");
 
         assert_eq!(parse_fatal_load_error("INFO - Starting httpd at 127.0.0.1 on port 51223...\n"), None);
+    }
+
+    #[test]
+    fn swap_dir_atomically_replaces_target_and_keeps_pinned_uv_sha_valid() {
+        assert_eq!(UV_PINNED_SHA256_ARM64.len(), 64);
+        assert!(UV_PINNED_SHA256_ARM64.bytes().all(|b| b.is_ascii_hexdigit()));
+
+        let root = std::env::temp_dir().join(format!("superviser-mlx-swap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let staging = root.join("mlx-venv.staging");
+        let target = root.join("mlx-venv");
+        std::fs::create_dir_all(&staging).unwrap();
+        std::fs::write(staging.join("VERSION"), "0.32.3\n").unwrap();
+
+        // Swap into absent target.
+        swap_dir_atomically(&staging, &target).unwrap();
+        assert!(!staging.exists());
+        assert_eq!(std::fs::read_to_string(target.join("VERSION")).unwrap(), "0.32.3\n");
+
+        // Swap over existing target replaces it cleanly and deletes backup.
+        let staging2 = root.join("mlx-venv.staging2");
+        std::fs::create_dir_all(&staging2).unwrap();
+        std::fs::write(staging2.join("VERSION"), "0.33.0\n").unwrap();
+        swap_dir_atomically(&staging2, &target).unwrap();
+        assert!(!staging2.exists());
+        assert_eq!(std::fs::read_to_string(target.join("VERSION")).unwrap(), "0.33.0\n");
+
+        // Failed swap restores original target.
+        let missing_staging = root.join("does-not-exist");
+        assert!(swap_dir_atomically(&missing_staging, &target).is_err());
+        assert_eq!(std::fs::read_to_string(target.join("VERSION")).unwrap(), "0.33.0\n");
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

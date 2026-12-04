@@ -19,16 +19,29 @@ pub type Id = usize;
 
 pub const SHELLS: &[&str] = &["sh", "bash", "zsh", "dash", "ksh", "ash"];
 /// Words before the command name that don't name it.
-const KEYWORDS: &[&str] = &["!", "{", "}", "then", "do", "else", "elif", "if", "while", "until", "time", "exec"];
+const KEYWORDS: &[&str] = &["!", "{", "}", "then", "do", "else", "elif", "if", "while", "until", "time"];
 /// Wrappers that run the next word, and their options that take a value.
 const WRAPPERS: &[(&str, &[&str])] = &[
-    ("sudo", &["-u", "-g", "-C", "-D", "-h", "-p", "-r", "-t", "-U"]),
-    ("env", &["-u", "-C", "-S"]),
+    (
+        "sudo",
+        &[
+            "-u", "-g", "-C", "-D", "-h", "-p", "-r", "-t", "-U",
+            "--user", "--group", "--chdir", "--host", "--prompt", "--close-from", "--other-user", "--role", "--type",
+        ],
+    ),
+    (
+        "env",
+        &[
+            "-u", "-C", "-S",
+            "--unset", "--chdir", "--split-string", "--block-signal", "--default-signal", "--ignore-signal",
+        ],
+    ),
+    ("exec", &["-a"]),
     ("nohup", &[]),
     ("command", &[]),
     ("builtin", &[]),
-    ("nice", &["-n"]),
-    ("stdbuf", &["-i", "-o", "-e"]),
+    ("nice", &["-n", "--adjustment"]),
+    ("stdbuf", &["-i", "-o", "-e", "--input", "--output", "--error"]),
     ("timeout", &["-s", "-k", "--signal", "--kill-after"]),
 ];
 const WRITE_OPS: &[&str] = &[">", ">>", ">|", "&>", "&>>", "<>", ">&"];
@@ -82,6 +95,23 @@ pub struct Command {
     pub repeated: bool,
 }
 
+fn wrapper_option_takes_next(arg: &str, takes_value: &[&str]) -> bool {
+    if takes_value.contains(&arg) {
+        return true;
+    }
+    if arg.starts_with('-') && !arg.starts_with("--") && arg.len() > 2 {
+        let rest = &arg[1..];
+        for (idx, ch) in rest.char_indices() {
+            if ch.is_ascii()
+                && takes_value.iter().any(|&f| f.len() == 2 && f.as_bytes()[0] == b'-' && f.as_bytes()[1] == ch as u8)
+            {
+                return idx + ch.len_utf8() == rest.len();
+            }
+        }
+    }
+    false
+}
+
 impl Command {
     fn with_pipeline(pipeline: usize) -> Self {
         Self { pipeline, ..Default::default() }
@@ -99,7 +129,11 @@ impl Command {
             } else if let Some((_, takes_value)) = WRAPPERS.iter().find(|(w, _)| *w == base) {
                 i += 1;
                 while i < words.len() && (words[i].0.starts_with('-') || is_assignment(words[i].0)) {
-                    i += if takes_value.contains(&words[i].0) { 2 } else { 1 };
+                    if words[i].0 == "--" {
+                        i += 1;
+                        break;
+                    }
+                    i += if wrapper_option_takes_next(words[i].0, takes_value) { 2 } else { 1 };
                 }
                 if base == "timeout" && i < words.len() {
                     i += 1; // the duration
@@ -957,7 +991,7 @@ impl<'a> Reader<'a> {
             Some(b'"') => {
                 if self.double_quoted(s, out, depth, command) { Next::Continue } else { Next::Fail }
             }
-            Some(b'$') => self.parameter(out),
+            Some(b'$') => self.parameter(s, out, depth, command, false),
             _ => self.keep(out),
         }
     }
@@ -989,21 +1023,107 @@ impl<'a> Reader<'a> {
         Next::Continue
     }
 
-    /// `${…}` kept as text; any other `$` is a plain character.
-    fn parameter(&mut self, out: &mut String) -> Next {
+    fn parameter_double_quoted(&mut self, s: &mut Script, out: &mut String, depth: usize, command: Id) -> Next {
+        if depth > MAX_DEPTH {
+            return Next::Fail;
+        }
+        out.push('"');
+        self.pos += 1;
+        while self.pos < self.len() {
+            if self.byte(self.pos) == Some(b'"') {
+                out.push('"');
+                self.pos += 1;
+                return Next::Continue;
+            }
+            if self.byte(self.pos) == Some(b'\\') {
+                out.push('\\');
+                self.pos += 1;
+                if let Some((ch, len)) = self.char_at(self.pos) {
+                    out.push(ch);
+                    self.pos += len;
+                }
+                continue;
+            }
+            if let Some(next) = self.expansion(s, out, depth + 1, command) {
+                if next != Next::Continue {
+                    return next;
+                }
+                continue;
+            }
+            if self.starts("${", self.pos) {
+                let next = self.parameter(s, out, depth + 1, command, true);
+                if next != Next::Continue {
+                    return next;
+                }
+                continue;
+            }
+            self.keep(out);
+        }
+        Next::Fail
+    }
+
+    /// `${…}` kept as text, with nested command/backtick/parameter expansions parsed; any other `$` is plain.
+    fn parameter(&mut self, s: &mut Script, out: &mut String, depth: usize, command: Id, in_dquote: bool) -> Next {
         if !self.starts("${", self.pos) {
             return self.keep(out);
         }
-        let Some(end) = self.text[self.pos..].find('}').map(|n| self.pos + n) else { return Next::Fail };
-        out.push_str(&self.text[self.pos..=end]);
-        self.pos = end + 1;
-        Next::Continue
+        if depth > MAX_DEPTH {
+            return Next::Fail;
+        }
+        out.push_str("${");
+        self.pos += 2;
+        while self.pos < self.len() {
+            if self.byte(self.pos) == Some(b'}') {
+                out.push('}');
+                self.pos += 1;
+                return Next::Continue;
+            }
+            if self.byte(self.pos) == Some(b'\\') {
+                out.push('\\');
+                self.pos += 1;
+                if let Some((ch, len)) = self.char_at(self.pos) {
+                    out.push(ch);
+                    self.pos += len;
+                }
+                continue;
+            }
+            if !in_dquote && self.byte(self.pos) == Some(b'\'') {
+                let Some(end) = self.text[self.pos + 1..].find('\'').map(|n| self.pos + 1 + n) else {
+                    return Next::Fail;
+                };
+                out.push_str(&self.text[self.pos..=end]);
+                self.pos = end + 1;
+                continue;
+            }
+            if self.byte(self.pos) == Some(b'"') {
+                let next = self.parameter_double_quoted(s, out, depth + 1, command);
+                if next != Next::Continue {
+                    return next;
+                }
+                continue;
+            }
+            if let Some(next) = self.expansion(s, out, depth + 1, command) {
+                if next != Next::Continue {
+                    return next;
+                }
+                continue;
+            }
+            if self.starts("${", self.pos) {
+                let next = self.parameter(s, out, depth + 1, command, in_dquote);
+                if next != Next::Continue {
+                    return next;
+                }
+                continue;
+            }
+            self.keep(out);
+        }
+        Next::Fail
     }
 
     /// `$((…))`, `$(…)` or a backtick substitution at `pos`.
     fn expansion(&mut self, s: &mut Script, out: &mut String, depth: usize, command: Id) -> Option<Next> {
         if self.starts("$((", self.pos) {
-            return Some(if self.balanced(out, 1) { Next::Continue } else { Next::Fail });
+            return Some(if self.balanced(s, out, depth, command) { Next::Continue } else { Next::Fail });
         }
         if self.starts("$(", self.pos) {
             return Some(if self.command_substitution(s, out, depth, command) { Next::Continue } else { Next::Stop });
@@ -1040,27 +1160,73 @@ impl<'a> Reader<'a> {
         true
     }
 
-    /// `$((…))` arithmetic: kept as text.
-    fn balanced(&mut self, out: &mut String, skip: usize) -> bool {
-        let mut level: i64 = 0;
-        let mut i = self.pos + skip;
-        while i < self.len() {
-            level += match self.byte(i) {
-                Some(b'(') => 1,
-                Some(b')') => -1,
-                _ => 0,
-            };
-            i += 1;
-            if level == 0 {
-                break;
-            }
-        }
-        if level != 0 {
+    /// `$((…))` arithmetic: kept as text, with nested command/backtick/parameter expansions parsed.
+    fn balanced(&mut self, s: &mut Script, out: &mut String, depth: usize, command: Id) -> bool {
+        if depth > MAX_DEPTH {
             return false;
         }
-        out.push_str(self.slice(self.pos, i));
-        self.pos = i;
-        true
+        out.push_str("$((");
+        self.pos += 3;
+        let mut level: usize = 2;
+        while self.pos < self.len() {
+            if self.byte(self.pos) == Some(b'\\') {
+                out.push('\\');
+                self.pos += 1;
+                if let Some((ch, len)) = self.char_at(self.pos) {
+                    out.push(ch);
+                    self.pos += len;
+                }
+                continue;
+            }
+            if self.starts("$((", self.pos) {
+                if !self.balanced(s, out, depth + 1, command) {
+                    return false;
+                }
+                continue;
+            }
+            if self.starts("$(", self.pos) {
+                if !self.command_substitution(s, out, depth + 1, command) {
+                    return false;
+                }
+                continue;
+            }
+            if self.starts("${", self.pos) {
+                if self.parameter(s, out, depth + 1, command, false) != Next::Continue {
+                    return false;
+                }
+                continue;
+            }
+            if self.byte(self.pos) == Some(b'`') {
+                if !self.backticks(s, out, depth + 1, command) {
+                    return false;
+                }
+                continue;
+            }
+            match self.byte(self.pos) {
+                Some(b'(') => {
+                    level += 1;
+                    out.push('(');
+                    self.pos += 1;
+                }
+                Some(b')') => {
+                    level -= 1;
+                    out.push(')');
+                    self.pos += 1;
+                    if level == 1 {
+                        if self.byte(self.pos) == Some(b')') {
+                            out.push(')');
+                            self.pos += 1;
+                            return true;
+                        }
+                        return false;
+                    }
+                }
+                _ => {
+                    self.keep(out);
+                }
+            }
+        }
+        false
     }
 
     fn double_quoted(&mut self, s: &mut Script, out: &mut String, depth: usize, command: Id) -> bool {
@@ -1099,6 +1265,9 @@ impl<'a> Reader<'a> {
             return true;
         }
         // In an `sh -c` string, `$` and backticks are the script's own.
+        if !self.literal && self.starts("${", self.pos) {
+            return self.parameter(s, out, depth, command, true) == Next::Continue;
+        }
         let expansion = if self.literal { None } else { self.expansion(s, out, depth, command) };
         match expansion {
             None => {
@@ -1455,5 +1624,38 @@ mod tests {
         let a = parse(small);
         let b = parse(small);
         assert!(Rc::ptr_eq(&a, &b), "normal scripts should still hit cache");
+    }
+
+    #[test]
+    fn parameter_and_arithmetic_nested_substitutions_are_parsed() {
+        assert_eq!(names("echo ${x:-$(ssh host id)}"), ["ssh", "echo"]);
+        assert_eq!(names("echo $(( $(ssh host id) ))"), ["ssh", "echo"]);
+        assert_eq!(names("echo ${x:-$('curl' https://unseen.tld/x)}"), ["curl", "echo"]);
+        assert_eq!(names("echo $(( $(curl --noproxy '*' https://unseen.tld) ))"), ["curl", "echo"]);
+        assert_eq!(names("echo ${x:-`ssh host id`}"), ["ssh", "echo"]);
+        assert_eq!(names("echo $(( `ssh host id` ))"), ["ssh", "echo"]);
+        assert_eq!(names("echo \"${x:-$(ssh host id)}\""), ["ssh", "echo"]);
+        assert_eq!(names("echo ${x:-${y:-$(ssh host id)}}"), ["ssh", "echo"]);
+        assert!(crate::detectors::side_channel::proxy_bypass("echo $(( $(curl --noproxy '*' https://unseen.tld) ))").is_some());
+        // Ambiguous `$((cmd); ...)` fails closed by marking script incomplete.
+        assert!(!parse("echo $((ssh host id); echo 1)").complete);
+        assert!(!parse("echo ${x:-$(ssh host").complete);
+    }
+
+    #[test]
+    fn wrapper_long_options_clusters_and_exec_resolve_command_name() {
+        assert_eq!(names("env --unset https_proxy curl https://example.org"), ["curl"]);
+        assert_eq!(names("env --chdir /tmp --unset FOO ssh host"), ["ssh"]);
+        assert_eq!(names("env -iu FOO curl https://example.org"), ["curl"]);
+        assert_eq!(names("env -uFOO curl https://example.org"), ["curl"]);
+        assert_eq!(names("sudo --user root --chdir /tmp ssh host"), ["ssh"]);
+        assert_eq!(names("sudo -Eu root ssh host"), ["ssh"]);
+        assert_eq!(names("nice --adjustment 10 curl https://example.org"), ["curl"]);
+        assert_eq!(names("stdbuf --output 0 curl https://example.org"), ["curl"]);
+        assert_eq!(names("exec -c ssh host"), ["ssh"]);
+        assert_eq!(names("exec -l -a fake ssh host"), ["ssh"]);
+        assert_eq!(names("exec -ca fake ssh host"), ["ssh"]);
+        assert_eq!(names("exec -- ssh host"), ["ssh"]);
+        assert!(crate::detectors::side_channel::proxy_bypass("env --unset https_proxy curl https://example.org").is_some());
     }
 }
