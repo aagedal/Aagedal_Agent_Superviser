@@ -6,7 +6,7 @@ use superviser_core::hardware::{Hardware, model_budget, ram_budget};
 fn main() {
     const GIB: u64 = 1 << 30;
     let catalog = Catalog::bundled();
-    for total_gb in [8, 16, 24, 32, 48, 64, 96, 128] {
+    for total_gb in [8, 16, 24, 32, 36, 48, 64, 96, 128] {
         let total = total_gb * GIB;
         let hardware = Hardware { total_memory: total, model_budget: model_budget(total, true, None), ram_budget: ram_budget(total, true), unified_memory: true, os: "macos", arch: "aarch64" };
         let offers = catalog.offers(&hardware);

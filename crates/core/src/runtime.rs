@@ -22,6 +22,41 @@ pub const DEFAULT_SPEC_DRAFT_N_MAX: u32 = 2;
 /// Extra headroom reserved beyond a companion draft file's weights for its KV cache and buffers.
 const DRAFT_OVERHEAD_BYTES: u64 = 256 << 20;
 
+/// Placement of split per-layer n-gram embedding (`per_layer_token_embd`) shards in `llama.cpp`
+/// (e.g. Qwen4-35B-A3B's ~11.5 GB Engram shard).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LazyEngram {
+    /// Model does not have a split Engram/PLE shard (or defer to `llama-server` defaults).
+    #[default]
+    None,
+    /// Stream the Engram shard lazily from SSD via mmap and keep it off GPU memory
+    /// (`--load-mode mmap --lazy-mode on -ot per_layer_token_embd=CPU`).
+    StreamFromDisk,
+    /// Keep the Engram shard resident in RAM for lower lookup latency (`--lazy-mode off`)
+    /// when the machine has ample spare memory.
+    KeepInRam,
+}
+
+impl LazyEngram {
+    /// Steps down to a safer placement if `llama-server` rejects the current flags on load:
+    /// `KeepInRam` → `StreamFromDisk` → `None`.
+    pub fn downgrade(self) -> Option<Self> {
+        match self {
+            Self::KeepInRam => Some(Self::StreamFromDisk),
+            Self::StreamFromDisk => Some(Self::None),
+            Self::None => None,
+        }
+    }
+
+    pub fn label(self) -> Option<&'static str> {
+        match self {
+            Self::None => None,
+            Self::StreamFromDisk => Some("lazy engram"),
+            Self::KeepInRam => Some("RAM engram"),
+        }
+    }
+}
+
 /// Speculative decoding strategy passed to `llama-server`.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum Speculative {
@@ -272,6 +307,8 @@ pub struct ServerConfig {
     pub sampling: Option<Sampling>,
     /// Speculative decoding strategy (MTP / DSpark / n-gram).
     pub speculative: Speculative,
+    /// Placement of split Engram / PLE shards (`per_layer_token_embd.weight`) for Qwen4-class models.
+    pub lazy_engram: LazyEngram,
     /// Thinking tokens before the model is told to answer; `None` is unlimited.
     pub reasoning_budget: Option<u32>,
     pub kv: KvType,
@@ -727,6 +764,22 @@ pub fn args(config: &ServerConfig) -> Vec<String> {
             args.extend([flag.to_string(), config.context.to_string()]);
         }
     }
+    match config.lazy_engram {
+        LazyEngram::None => {}
+        LazyEngram::StreamFromDisk => {
+            args.extend([
+                "--load-mode".into(),
+                "mmap".into(),
+                "--lazy-mode".into(),
+                "on".into(),
+                "-ot".into(),
+                "per_layer_token_embd=CPU".into(),
+            ]);
+        }
+        LazyEngram::KeepInRam => {
+            args.extend(["--lazy-mode".into(), "off".into()]);
+        }
+    }
     match &config.speculative {
         Speculative::None => {}
         Speculative::Ngram => {
@@ -1094,14 +1147,24 @@ mod tests {
             decision: false,
             sampling: None,
             speculative: Speculative::None,
+            lazy_engram: LazyEngram::None,
             reasoning_budget: None,
             kv: KvType::F16,
             slot_dir: None,
         };
         assert!(!args(&config).iter().any(|a| a == "--ubatch-size"));
-        assert!(!args(&config).iter().any(|a| a == "--cache-type-k" || a == "--slot-save-path" || a == "--flash-attn" || a == "--mmproj"));
+        assert!(!args(&config).iter().any(|a| a == "--cache-type-k" || a == "--slot-save-path" || a == "--flash-attn" || a == "--mmproj" || a == "--lazy-mode"));
         let with_mmproj = args(&ServerConfig { mmproj_path: Some("/m/mmproj-BF16.gguf".into()), ..config.clone() });
         assert!(with_mmproj.windows(2).any(|w| w == ["--mmproj", "/m/mmproj-BF16.gguf"]));
+        let stream_engram = args(&ServerConfig { lazy_engram: LazyEngram::StreamFromDisk, ..config.clone() });
+        for pair in [["--load-mode", "mmap"], ["--lazy-mode", "on"], ["-ot", "per_layer_token_embd=CPU"]] {
+            assert!(stream_engram.windows(2).any(|w| w == pair), "{pair:?} in {stream_engram:?}");
+        }
+        let ram_engram = args(&ServerConfig { lazy_engram: LazyEngram::KeepInRam, ..config.clone() });
+        assert!(ram_engram.windows(2).any(|w| w == ["--lazy-mode", "off"]));
+        assert_eq!(LazyEngram::KeepInRam.downgrade(), Some(LazyEngram::StreamFromDisk));
+        assert_eq!(LazyEngram::StreamFromDisk.downgrade(), Some(LazyEngram::None));
+        assert_eq!(LazyEngram::None.downgrade(), None);
         let q8 = args(&ServerConfig { kv: KvType::Q8, slot_dir: Some("/c/slots".into()), ..config.clone() });
         for pair in [["--flash-attn", "on"], ["--cache-type-k", "q8_0"], ["--cache-type-v", "q8_0"], ["--slot-save-path", "/c/slots"]] {
             assert!(q8.windows(2).any(|w| w == pair), "{pair:?} in {q8:?}");
@@ -1132,6 +1195,7 @@ mod tests {
             decision: false,
             sampling: Some(sampling),
             speculative: Speculative::Ngram,
+            lazy_engram: LazyEngram::None,
             reasoning_budget: Some(16384),
             kv: KvType::Q8,
             slot_dir: None,
@@ -1163,6 +1227,7 @@ mod tests {
             decision: false,
             sampling: None,
             speculative: mtp.clone(),
+            lazy_engram: LazyEngram::None,
             reasoning_budget: None,
             kv: KvType::Q8,
             slot_dir: None,

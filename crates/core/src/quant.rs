@@ -43,9 +43,10 @@ static FIRST_SHARD: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)-0*1-of-
 const MAINLINE_SUFFIX: &str = ".gguf_file";
 
 /// Whether `path` is a GGUF in mainline llama.cpp's layout, published beside files that need
-/// another build; see [`MAINLINE_SUFFIX`].
+/// another build; see [`MAINLINE_SUFFIX`]. Excludes auxiliary files such as standalone `engram/`
+/// lookup tables that also use the `.gguf_file` extension so they never mask the model's `.gguf` quants.
 pub fn is_mainline(path: &str) -> bool {
-    path.to_ascii_lowercase().ends_with(MAINLINE_SUFFIX)
+    path.to_ascii_lowercase().ends_with(MAINLINE_SUFFIX) && !is_auxiliary(path) && !is_draft_file(path)
 }
 
 /// Where a repo file is saved: the same path, with `.gguf_file` renamed to `.gguf` so llama.cpp
@@ -154,10 +155,35 @@ pub fn label_for_file_type(file_type: u64) -> Option<&'static str> {
     })
 }
 
-/// Projector weights for vision models: not a model on their own.
+/// Projector weights, imatrix files, and standalone Engram/PLE swap tables: not models on their own.
 pub fn is_auxiliary(path: &str) -> bool {
-    let file = path.rsplit('/').next().unwrap_or(path).to_ascii_lowercase();
-    file.starts_with("mmproj") || file.contains("imatrix")
+    let normalized = path.replace('\\', "/").to_ascii_lowercase();
+    let file = normalized.rsplit('/').next().unwrap_or(&normalized);
+    let in_engram_dir = normalized.split('/').any(|seg| seg == "engram");
+    file.starts_with("mmproj")
+        || file.contains("imatrix")
+        || in_engram_dir
+        || file.contains("-engram-")
+        || file.contains("_engram_")
+}
+
+/// Standalone speculative-decoding draft files (MTP / DSpark / DFlash / Eagle-3) published
+/// alongside a model's main quants (for example `MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf`).
+pub fn is_draft_file(path: &str) -> bool {
+    let normalized = path.replace('\\', "/").to_ascii_lowercase();
+    let file = normalized.rsplit('/').next().unwrap_or(&normalized);
+    let in_mtp_dir = normalized.split('/').any(|seg| seg == "mtp");
+    in_mtp_dir
+        || file.starts_with("mtp-")
+        || file.starts_with("mtp_")
+        || file.contains("-mtp.")
+        || file.contains("_mtp.")
+        || file.contains("-mtp-")
+        || file.contains("_mtp_")
+        || file.contains("dspark")
+        || file.contains("dflash")
+        || file.contains("eagle3")
+        || file.contains("eagle-3")
 }
 
 #[cfg(test)]
@@ -235,5 +261,11 @@ mod tests {
         assert!(is_entry_file(path));
         assert!(!is_entry_file("Mainline_Support/a-Q4_K_M-00002-of-00003.gguf_file"));
         assert_eq!(local_path("a-Q4_K_M.gguf"), "a-Q4_K_M.gguf");
+
+        // Standalone Engram tables (`engram/*.gguf_file`) and MTP drafts must not trigger mainline mode.
+        assert!(is_auxiliary("engram/Qwen4-35B-A3B-engram-Q8_0.gguf_file"));
+        assert!(!is_mainline("engram/Qwen4-35B-A3B-engram-Q8_0.gguf_file"));
+        assert!(is_draft_file("MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf"));
+        assert!(!is_draft_file("UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf"));
     }
 }

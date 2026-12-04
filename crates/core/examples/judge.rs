@@ -53,6 +53,7 @@ async fn main() -> anyhow::Result<()> {
         decision: true,
         sampling: None,
         speculative: superviser_core::runtime::Speculative::None,
+        lazy_engram: superviser_core::runtime::LazyEngram::None,
         reasoning_budget: None,
         kv: superviser_core::catalog::KvType::F16,
         slot_dir: None,

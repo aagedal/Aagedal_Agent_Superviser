@@ -417,6 +417,17 @@ fn evaluate(candidate: Candidate) -> Result<InstalledModel, String> {
         files.push(RemoteFile { path: rel.clone(), size, sha256: None });
     }
     let size = files.iter().map(|f| f.size).sum();
+    let lazy_bytes = if info.has_lazy_ple_arch() && files.len() > 1 {
+        files
+            .last()
+            .filter(|last| {
+                last.size >= gguf::LAZY_PLE_MIN_BYTES
+                    && gguf::read_ple_only_shard(&candidate.dir.join(&last.path))
+            })
+            .map_or(0, |last| last.size)
+    } else {
+        0
+    };
     let installed_at = std::fs::metadata(candidate.dir.join(&entry))
         .and_then(|m| m.modified())
         .ok()
@@ -446,6 +457,7 @@ fn evaluate(candidate: Candidate) -> Result<InstalledModel, String> {
             sampling: None,
             reasoning_budget: None,
             spec_draft_n_max: None,
+            lazy_bytes,
             quant: QuantGroup { label, files, size },
         },
         installed_at,
@@ -495,6 +507,7 @@ fn evaluate_mlx(candidate: &MlxModel) -> Result<InstalledModel, String> {
             sampling: None,
             reasoning_budget: None,
             spec_draft_n_max: None,
+            lazy_bytes: 0,
             quant: QuantGroup { label, files: info.files, size: info.size },
         },
         installed_at,

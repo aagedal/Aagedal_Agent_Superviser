@@ -1501,7 +1501,17 @@ impl SettingsWindow {
             .map(|f| format!("{}k tokens", f.context / 1024))
             .unwrap_or_else(|| "Too large for this machine".into());
         let mem = fit
-            .map(|f| format!("about {} while running", gib(f.required)))
+            .map(|f| {
+                if model.lazy_bytes > 0 {
+                    format!(
+                        "about {} while running (+ {} Engram on disk / spare RAM)",
+                        gib(f.required),
+                        gib(model.lazy_bytes)
+                    )
+                } else {
+                    format!("about {} while running", gib(f.required))
+                }
+            })
             .unwrap_or_else(|| "—".into());
 
         let id: gpui_kit::ElementId = id.into();

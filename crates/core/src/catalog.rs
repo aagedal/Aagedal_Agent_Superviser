@@ -103,7 +103,15 @@ pub struct CatalogModel {
     /// is active. Defaults to Unsloth's recommended `2`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub spec_draft_n_max: Option<u32>,
+    /// Bytes of lookup-only embedding tables (such as Qwen4's `per_layer_token_embd.weight` Engram)
+    /// that llama.cpp streams lazily from SSD when memory is tight instead of pinning in GPU memory.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub lazy_bytes: u64,
     pub quant: QuantGroup,
+}
+
+fn is_zero(v: &u64) -> bool {
+    *v == 0
 }
 
 /// Sampling a model card recommends, which llama-server uses unless a request says otherwise.
@@ -320,7 +328,8 @@ impl CatalogModel {
     }
 
     pub fn fit_with(&self, budget: u64, kv: KvType) -> Option<Fit> {
-        fit(self.quant.size.saturating_add(kv.bytes(self.kv_fixed_bytes)), self.kv_bytes_per_token, self.context_length, budget, kv)
+        let resident = self.quant.size.saturating_sub(self.lazy_bytes);
+        fit(resident.saturating_add(kv.bytes(self.kv_fixed_bytes)), self.kv_bytes_per_token, self.context_length, budget, kv)
     }
 
     /// About what a conversation of `tokens` takes saved to disk: its KV cells and the
@@ -356,12 +365,24 @@ impl CatalogModel {
             let group = groups.into_iter().find(|g| g.label == label).unwrap();
             let entry = group.entry_file().ok_or_else(|| anyhow::anyhow!("{repo}: no first shard for {label}"))?;
             let header = hub.gguf_header(repo, &info.sha, &entry.path).await;
-            let (arch, context_length, kv) = match &header {
-                Ok(h) => (h.arch.clone(), h.context_length(), h.kv_cache()),
+            let (arch, context_length, kv, has_lazy_ple) = match &header {
+                Ok(h) => (h.arch.clone(), h.context_length(), h.kv_cache(), h.has_lazy_ple_arch()),
                 Err(e) => {
                     tracing::warn!("{repo}: {e:#}");
-                    (String::new(), None, None)
+                    (String::new(), None, None, false)
                 }
+            };
+            let lazy_bytes = if has_lazy_ple && group.files.len() > 1 {
+                if let Some(last) = group.files.last()
+                    && last.size >= crate::gguf::LAZY_PLE_MIN_BYTES
+                    && hub.is_ple_only_shard(repo, &info.sha, &last.path).await
+                {
+                    last.size
+                } else {
+                    0
+                }
+            } else {
+                0
             };
             return Ok(Self {
                 repo: repo.to_string(),
@@ -378,6 +399,7 @@ impl CatalogModel {
                 sampling: None,
                 reasoning_budget: None,
                 spec_draft_n_max: None,
+                lazy_bytes,
                 quant: group,
             });
         }
@@ -414,6 +436,7 @@ impl CatalogModel {
             sampling: None,
             reasoning_budget: None,
             spec_draft_n_max: None,
+            lazy_bytes: 0,
             quant: QuantGroup { label: mlx_cfg.quant_label, files: mlx_files, size },
         })
     }
@@ -532,8 +555,19 @@ mod tests {
             let hardware = Hardware { total_memory: total, model_budget: hardware::model_budget(total, true, None), ram_budget: hardware::ram_budget(total, true), unified_memory: true, os: "macos", arch: "aarch64" };
             Catalog::picks(&catalog.offers(&hardware), total).into_iter().map(|p| (p.role, p.offer.model.name, p.offer.model.format)).collect::<Vec<_>>()
         };
+        // On 64 GB, Qwen4 35B-A3B is both the most capable and fast (3B active), so no separate Fast slot is needed.
         assert_eq!(
             names(64 * GIB),
+            [
+                (Role::MostCapable, "Qwen4 35B-A3B".into(), ModelFormat::Gguf),
+                (Role::Light, "Gemma 4 12B".into(), ModelFormat::Gguf),
+                (Role::Basic, "Qwen3.5 4B".into(), ModelFormat::Gguf),
+                (Role::Mlx, "Qwen4 35B-A3B".into(), ModelFormat::Mlx),
+            ]
+        );
+        // On 32 GB, dense Qwen3.8 27B is MostCapable, so Inkling 2 Mini fills the Fast slot.
+        assert_eq!(
+            names(32 * GIB),
             [
                 (Role::MostCapable, "Qwen3.8 27B".into(), ModelFormat::Gguf),
                 (Role::Fast, "Inkling 2 Mini".into(), ModelFormat::Gguf),
@@ -594,6 +628,36 @@ mod tests {
         assert_eq!(judge.revision.len(), 40);
         assert!(judge.quant.entry_file().is_some());
         assert!(judge.judge_required() < 6 * GIB, "{}", judge.judge_required());
+    }
+
+    #[test]
+    fn lazy_engram_bytes_are_excluded_from_resident_fit() {
+        // Simulates Qwen4-35B-A3B UD-Q4_K_M: 22 GiB resident + 11 GiB lazy Engram shard (33 GiB on disk),
+        // 25,600 B/tok F16 KV → fits on a 36 GB Mac (27 GiB model budget) at 32k/64k when lazy_bytes is set.
+        let mut model = CatalogModel {
+            repo: "unsloth/Qwen4-35B-A3B-GGUF".into(),
+            name: "Qwen4 35B-A3B".into(),
+            description: String::new(),
+            format: ModelFormat::Gguf,
+            revision: "0".repeat(40),
+            arch: "qwen4exp".into(),
+            context_length: Some(1_048_576),
+            kv_bytes_per_token: Some(25_600),
+            kv_fixed_bytes: 0,
+            quant: QuantGroup { label: "UD-Q4_K_M".into(), size: 33 * GIB, files: Vec::new() },
+            lazy_bytes: 0,
+            capability: Some(10),
+            active_params: Some(3.0),
+            sampling: None,
+            reasoning_budget: None,
+            spec_draft_n_max: None,
+        };
+        let budget_36gb = hardware::model_budget(36 * GIB, true, None);
+        assert!(model.fit(budget_36gb).is_none(), "33 GiB resident cannot fit in 36 GB Mac");
+        model.lazy_bytes = 11 * GIB;
+        let fit = model.fit(budget_36gb).expect("22 GiB resident + 11 GiB lazy Engram fits in 36 GB Mac");
+        assert!(fit.context >= 32_768);
+        assert!(fit.required <= budget_36gb);
     }
 
     #[test]
