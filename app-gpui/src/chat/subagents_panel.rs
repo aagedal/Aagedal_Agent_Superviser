@@ -308,10 +308,20 @@ impl ChatWindow {
     ) -> impl IntoElement {
         let running = self.subagents.iter().filter(|s| s.state.is_active()).count();
         let total = self.subagents.len();
-        let heading = if running > 0 {
-            format!("Sub-agents ({running}/{total} active)")
+        let cumulative_tokens: u64 = self
+            .subagents
+            .iter()
+            .filter_map(|s| s.tokens)
+            .fold(0u64, u64::saturating_add);
+        let tok_suffix = if cumulative_tokens > 0 {
+            format!(" · {} tok", Self::format_tokens_short(cumulative_tokens))
         } else {
-            format!("Sub-agents ({total})")
+            String::new()
+        };
+        let heading = if running > 0 {
+            format!("Sub-agents ({running}/{total} active{tok_suffix})")
+        } else {
+            format!("Sub-agents ({total}{tok_suffix})")
         };
 
         h_flex()

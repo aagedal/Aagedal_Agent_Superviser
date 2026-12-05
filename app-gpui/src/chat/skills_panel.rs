@@ -466,6 +466,46 @@ impl ChatWindow {
                             )
                             .into_any_element()
                     }
+                    SlashMenuItem::Shell => {
+                        let shell_on = self.persistent_shell_enabled();
+                        let desc = if shell_on {
+                            "Persistent shell ON (`cwd` & env persist across turns · `/shell reset` or `/shell off`)"
+                        } else {
+                            "Enable persistent shell (`cwd` & exported env persist across `bash` turns)"
+                        };
+                        h_flex()
+                            .id(("slash-item", i))
+                            .cursor_pointer()
+                            .px_2()
+                            .py(px(5.0))
+                            .gap_2()
+                            .items_center()
+                            .rounded(px(6.0))
+                            .border_1()
+                            .border_color(if is_selected { p.accent } else { p.panel })
+                            .when(is_selected, move |d| d.bg(p.chip))
+                            .hover(move |d| d.bg(p.chip))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.activate_slash_item(SlashMenuItem::Shell, window, cx);
+                            }))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                    .text_color(if shell_on { p.good } else { p.text })
+                                    .child("/shell"),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_xs()
+                                    .text_color(p.muted)
+                                    .truncate()
+                                    .child(desc),
+                            )
+                            .into_any_element()
+                    }
                     SlashMenuItem::Memory => {
                         let count = self.project_memory_note_count();
                         let desc = if count > 0 {
@@ -680,6 +720,35 @@ impl ChatWindow {
                                 .text_xs()
                                 .text_color(p.muted)
                                 .child("Inspect MCP servers, run OAuth login (`/mcp auth <server>`), or `/mcp reconnect`"),
+                        )
+                        .into_any_element(),
+                    SlashMenuItem::Import => h_flex()
+                        .id(("slash-item", i))
+                        .cursor_pointer()
+                        .px_2()
+                        .py(px(5.0))
+                        .gap_2()
+                        .items_center()
+                        .rounded(px(6.0))
+                        .border_1()
+                        .border_color(if is_selected { p.accent } else { p.panel })
+                        .when(is_selected, move |d| d.bg(p.chip))
+                        .hover(move |d| d.bg(p.chip))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.activate_slash_item(SlashMenuItem::Import, window, cx);
+                        }))
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                .text_color(p.text)
+                                .child("/import"),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(p.muted)
+                                .child("Migrate MCP servers from Claude Code, Codex CLI, Pi, or OpenCode (dry run)"),
                         )
                         .into_any_element(),
                     SlashMenuItem::Compact => h_flex()
@@ -1625,6 +1694,7 @@ impl ChatWindow {
                 }
                 self.refresh_skills();
                 self.refresh_post_edit_check();
+                self.refresh_persistent_shell();
                 self.blocks.push(ChatBlock::StatusNote {
                     text: "Trusted this project's `.entropy/config.toml` (SHA-256 pinned in `~/.config/entropy/trusted-workspaces.json`). Superviser's sandbox, guard, and project settings remain enforced.".into(),
                     is_error: false,
@@ -1665,6 +1735,7 @@ impl ChatWindow {
                         }
                         self.refresh_skills();
                         self.refresh_post_edit_check();
+                        self.refresh_persistent_shell();
                         self.blocks.push(ChatBlock::StatusNote {
                             text: if removed {
                                 "Revoked trust for this project's `.entropy/config.toml`.".into()
@@ -1951,9 +2022,20 @@ impl ChatWindow {
                                 "Entropy MCP servers:".to_string()
                             }];
                             for st in statuses {
+                                let proto_note = st
+                                    .protocol
+                                    .as_deref()
+                                    .map(|p| {
+                                        if p == superviser_backend::agent::ENTROPY_MCP_STATELESS_PROTOCOL_VERSION {
+                                            format!(" · stateless {p}")
+                                        } else {
+                                            format!(" · proto {p}")
+                                        }
+                                    })
+                                    .unwrap_or_default();
                                 if st.connected {
                                     lines.push(format!(
-                                        "• {} — connected ({} tools, {} resources, {} prompts)",
+                                        "• {} — connected ({} tools, {} resources, {} prompts{proto_note})",
                                         st.name,
                                         st.tools.len(),
                                         st.resources,
@@ -1985,6 +2067,76 @@ impl ChatWindow {
                     this.scroll_if_following();
                 }
                 cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    // --- /import [claude|codex|pi|opencode] [--project] [--apply] [--overwrite] ---
+
+    pub(super) fn handle_import_command(&mut self, arg: &str, cx: &mut Context<Self>) {
+        if self.engine != ChatEngine::Builtin {
+            self.blocks.push(ChatBlock::StatusNote {
+                text: "`/import` is available in built-in Entropy chats.".into(),
+                is_error: false,
+            });
+            cx.notify();
+            return;
+        }
+        let Some(pid) = self.selected_project.clone() else {
+            self.blocks.push(ChatBlock::StatusNote {
+                text: "Select a project first to run `/import`.".into(),
+                is_error: true,
+            });
+            cx.notify();
+            return;
+        };
+
+        let origin_gen = self.chat_gen;
+        let app = self.backend.app.clone();
+        let arg_owned = arg.trim().to_string();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.backend.tokio.spawn(async move {
+            let res = tokio::task::spawn_blocking(move || {
+                superviser_backend::agent::run_import_command(&app, &pid, &arg_owned)
+            })
+            .await
+            .map_err(|e| format!("Import task failed: {e}"))
+            .and_then(|inner| inner.map_err(|e| format!("{e:#}")));
+            let _ = tx.send(res);
+        });
+
+        cx.spawn(async move |this, cx| {
+            let result = rx.await;
+            let _ = this.update(cx, |this, cx| {
+                if this.chat_gen == origin_gen {
+                    match result {
+                        Ok(Ok(outcome)) => {
+                            if outcome.modified_project_config {
+                                this.refresh_workspace_trust();
+                                this.workspace_trust_dismissed_project = None;
+                            }
+                            this.blocks.push(ChatBlock::StatusNote {
+                                text: outcome.message,
+                                is_error: outcome.is_error,
+                            });
+                        }
+                        Ok(Err(err)) => {
+                            this.blocks.push(ChatBlock::StatusNote {
+                                text: format!("Import failed: {err}"),
+                                is_error: true,
+                            });
+                        }
+                        Err(_) => {
+                            this.blocks.push(ChatBlock::StatusNote {
+                                text: "Import task failed unexpectedly.".into(),
+                                is_error: true,
+                            });
+                        }
+                    }
+                    this.scroll_if_following();
+                    cx.notify();
+                }
             });
         })
         .detach();

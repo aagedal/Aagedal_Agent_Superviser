@@ -14,6 +14,7 @@ impl ChatWindow {
         }
         self.selected_project = Some(project_id);
         self.post_edit_check_override = None;
+        self.persistent_shell_override = None;
         self.git_panel = None;
         self.git_notice = None;
         self.git_status = None;
@@ -22,6 +23,7 @@ impl ChatWindow {
         self.refresh_workspace_trust();
         self.refresh_skills();
         self.refresh_post_edit_check();
+        self.refresh_persistent_shell();
         self.refresh_project_memory();
         self.refresh_workspace_files(cx);
         self.show_chat(None, window, cx);
@@ -60,6 +62,7 @@ impl ChatWindow {
         if self.selected_project.as_deref() != Some(project_id.as_str()) {
             self.selected_project = Some(project_id);
             self.post_edit_check_override = None;
+            self.persistent_shell_override = None;
             self.git_panel = None;
             self.git_notice = None;
             self.git_status = None;
@@ -68,6 +71,7 @@ impl ChatWindow {
             self.refresh_workspace_trust();
             self.refresh_skills();
             self.refresh_post_edit_check();
+            self.refresh_persistent_shell();
             self.refresh_project_memory();
             self.refresh_workspace_files(cx);
             self.refresh_git(true, cx);
@@ -965,12 +969,14 @@ impl ChatWindow {
             match local_cmd {
                 LocalSlashCommand::Plan => self.toggle_plan_mode(cx),
                 LocalSlashCommand::Check(mode) => self.handle_check_command(mode, cx),
+                LocalSlashCommand::Shell { arg } => self.handle_shell_command(&arg, cx),
                 LocalSlashCommand::Memory { arg } => self.handle_memory_command(&arg, window, cx),
                 LocalSlashCommand::Learn { focus } => self.learn_memory_from_chat(focus, false, cx),
                 LocalSlashCommand::Undo => self.undo_latest_checkpoint(cx),
                 LocalSlashCommand::Redo => self.redo_checkpoint(cx),
                 LocalSlashCommand::Trust { arg } => self.handle_trust_command(&arg, cx),
                 LocalSlashCommand::Mcp { arg } => self.handle_mcp_command(&arg, cx),
+                LocalSlashCommand::Import { arg } => self.handle_import_command(&arg, cx),
                 LocalSlashCommand::Compact => self.compact_current_chat(window, cx),
                 LocalSlashCommand::Fork => self.fork_at(usize::MAX, window, cx),
                 LocalSlashCommand::NewSkill { name_hint, goal_hint } => {
@@ -2029,10 +2035,132 @@ impl ChatWindow {
         }
     }
 
+    pub(super) fn refresh_persistent_shell(&mut self) {
+        let Some(proj) = self
+            .selected_project
+            .as_deref()
+            .and_then(|id| self.backend.app.project(id))
+        else {
+            self.cached_persistent_shell_configured = false;
+            return;
+        };
+        self.cached_persistent_shell_configured =
+            superviser_backend::agent::configured_persistent_shell(proj.main());
+    }
+
+    pub(super) fn persistent_shell_enabled(&self) -> bool {
+        self.persistent_shell_override
+            .unwrap_or(self.cached_persistent_shell_configured)
+    }
+
     pub(super) fn current_turn_options(&self) -> TurnOptions {
         TurnOptions {
             plan_mode: self.plan_mode,
             post_edit_check: self.post_edit_check_override.clone(),
+            persistent_shell: self.persistent_shell_override,
+        }
+    }
+
+    pub(super) fn toggle_persistent_shell(&mut self, cx: &mut Context<Self>) {
+        let next = !self.persistent_shell_enabled();
+        self.persistent_shell_override = Some(next);
+        if !next
+            && let Some(sid) = self.active_session.as_deref()
+        {
+            self.backend.app.chats.drop_persistent_shell(sid);
+        }
+        self.blocks.push(ChatBlock::StatusNote {
+            text: if next {
+                "Persistent shell **enabled** for this chat (`cd` and exported env vars persist across `bash` turns on macOS Seatbelt projects). Run `/shell reset` to reset cwd/env.".into()
+            } else {
+                "Persistent shell **disabled** (each `bash` call starts fresh at the project root).".into()
+            },
+            is_error: false,
+        });
+        self.scroll_if_following();
+        cx.notify();
+    }
+
+    pub(super) fn handle_shell_command(&mut self, arg: &str, cx: &mut Context<Self>) {
+        if self.engine != ChatEngine::Builtin {
+            self.blocks.push(ChatBlock::StatusNote {
+                text: "`/shell` is available in built-in Entropy chats.".into(),
+                is_error: false,
+            });
+            cx.notify();
+            return;
+        }
+        let sub = arg.trim().to_ascii_lowercase();
+        match sub.as_str() {
+            "" => self.toggle_persistent_shell(cx),
+            "on" | "enable" | "true" | "persistent" => {
+                self.persistent_shell_override = Some(true);
+                self.blocks.push(ChatBlock::StatusNote {
+                    text: "Persistent shell **enabled** for this chat (`cd` and exported env vars persist across `bash` turns on macOS Seatbelt projects).".into(),
+                    is_error: false,
+                });
+                self.scroll_if_following();
+                cx.notify();
+            }
+            "off" | "disable" | "false" | "stateless" => {
+                self.persistent_shell_override = Some(false);
+                if let Some(sid) = self.active_session.as_deref() {
+                    self.backend.app.chats.drop_persistent_shell(sid);
+                }
+                self.blocks.push(ChatBlock::StatusNote {
+                    text: "Persistent shell **disabled** (each `bash` call starts fresh at the project root).".into(),
+                    is_error: false,
+                });
+                self.scroll_if_following();
+                cx.notify();
+            }
+            "reset" => {
+                let reset = self
+                    .active_session
+                    .as_deref()
+                    .is_some_and(|sid| self.backend.app.chats.reset_persistent_shell(sid));
+                self.blocks.push(ChatBlock::StatusNote {
+                    text: if reset {
+                        "Reset persistent shell working directory and exported environment back to project root.".into()
+                    } else {
+                        "No active persistent shell state to reset for this chat.".into()
+                    },
+                    is_error: false,
+                });
+                self.scroll_if_following();
+                cx.notify();
+            }
+            "status" => {
+                let enabled = self.persistent_shell_enabled();
+                let cwd_note = self
+                    .active_session
+                    .as_deref()
+                    .and_then(|sid| self.backend.app.chats.persistent_shell_cwd(sid))
+                    .map(|p| format!(" (current cwd: `{}`)", p.display()))
+                    .unwrap_or_default();
+                let source_note = match self.persistent_shell_override {
+                    Some(_) => "chat override",
+                    None if self.cached_persistent_shell_configured => "Entropy config",
+                    None => "default",
+                };
+                self.blocks.push(ChatBlock::StatusNote {
+                    text: format!(
+                        "Persistent shell is **{}** ({source_note}){cwd_note}. Usage: `/shell [on | off | reset | status]`.",
+                        if enabled { "ON" } else { "OFF" }
+                    ),
+                    is_error: false,
+                });
+                self.scroll_if_following();
+                cx.notify();
+            }
+            _ => {
+                self.blocks.push(ChatBlock::StatusNote {
+                    text: "Usage: `/shell [on | off | reset | status]`".into(),
+                    is_error: false,
+                });
+                self.scroll_if_following();
+                cx.notify();
+            }
         }
     }
 
@@ -2109,12 +2237,14 @@ impl ChatWindow {
 pub(super) enum LocalSlashCommand {
     Plan,
     Check(Option<String>),
+    Shell { arg: String },
     Memory { arg: String },
     Learn { focus: Option<String> },
     Undo,
     Redo,
     Trust { arg: String },
     Mcp { arg: String },
+    Import { arg: String },
     Compact,
     Fork,
     NewSkill { name_hint: String, goal_hint: String },
@@ -2133,6 +2263,9 @@ pub(super) fn parse_local_slash_command(text: &str) -> Option<LocalSlashCommand>
         "check" | "verify" => Some(LocalSlashCommand::Check(
             (!rest.is_empty()).then(|| rest.to_string()),
         )),
+        "shell" | "pshell" | "persistent-shell" => Some(LocalSlashCommand::Shell {
+            arg: rest.to_string(),
+        }),
         "memory" | "remember" => Some(LocalSlashCommand::Memory {
             arg: rest.to_string(),
         }),
@@ -2145,6 +2278,9 @@ pub(super) fn parse_local_slash_command(text: &str) -> Option<LocalSlashCommand>
             arg: rest.to_string(),
         }),
         "mcp" => Some(LocalSlashCommand::Mcp {
+            arg: rest.to_string(),
+        }),
+        "import" => Some(LocalSlashCommand::Import {
             arg: rest.to_string(),
         }),
         "compact" | "summarize" => Some(LocalSlashCommand::Compact),
@@ -2211,6 +2347,22 @@ mod tests {
             parse_local_slash_command("/mcp auth github"),
             Some(LocalSlashCommand::Mcp {
                 arg: "auth github".into(),
+            })
+        );
+        assert_eq!(
+            parse_local_slash_command("/shell"),
+            Some(LocalSlashCommand::Shell { arg: String::new() })
+        );
+        assert_eq!(
+            parse_local_slash_command("/shell reset"),
+            Some(LocalSlashCommand::Shell {
+                arg: "reset".into(),
+            })
+        );
+        assert_eq!(
+            parse_local_slash_command("/import claude --project --apply"),
+            Some(LocalSlashCommand::Import {
+                arg: "claude --project --apply".into(),
             })
         );
         assert_eq!(parse_local_slash_command("/compact"), Some(LocalSlashCommand::Compact));

@@ -27,6 +27,7 @@ impl ChatWindow {
             AppEvent::Projects => {
                 self.rebuild_project_select(window, cx);
                 self.refresh_post_edit_check();
+                self.refresh_persistent_shell();
                 self.refresh_sessions(cx);
                 cx.notify();
             }
@@ -193,6 +194,7 @@ impl ChatWindow {
                         }
                     } else if !busy {
                         self.provider_auth_needed.insert(provider, false);
+                        self.refresh_provider_usage(provider, true, cx);
                     }
                 }
                 if busy {

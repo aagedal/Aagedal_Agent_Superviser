@@ -63,7 +63,7 @@ pub const HARNESS_CONCEPT: ConceptGuide = ConceptGuide {
         "Third-party harnesses on your local server (Server Mode → Connect): point Pi, OpenCode, Codex CLI, or Claude Code *at* Agent Superviser's localhost API so they run your downloaded local Mac models behind the safety guard.",
     ],
     tip: Some("Tip: Use Models → Subscriptions for cloud subscriptions in Chat, and Server → Connect to serve local Mac models to external CLIs."),
-    related: &["context-window", "runtime", "safety-guard"],
+    related: &["context-window", "mcp", "subagents", "runtime", "safety-guard"],
 };
 
 pub const INFERENCE_CONCEPT: ConceptGuide = ConceptGuide {
@@ -111,7 +111,7 @@ pub const CONTEXT_WINDOW_CONCEPT: ConceptGuide = ConceptGuide {
         "Compaction: when a long chat approaches the limit, Agent Superviser can summarize older turns so you can keep working cleanly.",
     ],
     tip: Some("Tip: Click the circular percentage ring in the Chat toolbar to inspect your live token breakdown and KV-cache hit rate."),
-    related: &["token", "kv-cache", "harness", "quantization"],
+    related: &["token", "compaction", "kv-cache", "harness", "quantization"],
 };
 
 pub const EMBEDDING_CONCEPT: ConceptGuide = ConceptGuide {
@@ -176,7 +176,7 @@ pub const GGUF_CONCEPT: ConceptGuide = ConceptGuide {
         "Companion files: vision models pair a main `.gguf` with an `mmproj-*.gguf` projector, neural speculative decoding pairs with `mtp-*.gguf` / `dspark-*.gguf`, and Engram models (like Qwen4) can pair with higher-precision `--ple` lookup tables (`engram/*-engram-Q8_0.gguf_file`) via Settings → Models → Add-ons.",
     ],
     tip: Some("Tip: GGUF models support llama.cpp's saved conversation slots (disk KV cache) and full speculative decoding (MTP, DSpark, n-gram)."),
-    related: &["runtime", "quantization", "mlx", "speculative"],
+    related: &["runtime", "quantization", "engram", "vision-mmproj", "mlx", "speculative"],
 };
 
 pub const MLX_CONCEPT: ConceptGuide = ConceptGuide {
@@ -348,6 +348,150 @@ pub const EAGLE3_CONCEPT: ConceptGuide = ConceptGuide {
     related: &["speculative", "mtp", "dspark", "gguf"],
 };
 
+pub const MCP_CONCEPT: ConceptGuide = ConceptGuide {
+    id: "mcp",
+    short_name: "MCP",
+    category: ConceptCategory::Core,
+    title: "What is MCP (Model Context Protocol)?",
+    badge: "Tool protocol",
+    summary: "MCP is an open standard that lets an agent harness connect to external tools, databases, docs, and APIs through plug-in MCP servers.",
+    details: &[
+        "Two transports — stdio & Streamable HTTP: local MCP servers run as subprocesses over stdio, while remote servers expose HTTP endpoints (including MCP `2026-07-28` stateless HTTP and OAuth 2.0 PKCE + Dynamic Client Registration login via `/mcp auth <server>`).",
+        "Cross-harness migration (`/import`): already configured MCP servers in Claude Code, Codex CLI, Pi, or OpenCode? Run `/import` in Chat to preview and migrate them cleanly into Entropy's config.",
+        "Respects project isolation: Agent Superviser blocks remote HTTP MCP servers on offline (`LocalOnly`) projects, blocks host stdio MCP processes on Linux VM projects, and lets you toggle individual servers per project.",
+    ],
+    tip: Some("Tip: Run `/mcp` in Chat to inspect connected servers and active protocol revisions, or `/import` to bring over servers from other harnesses."),
+    related: &["harness", "workspace-trust", "safety-guard", "lsp"],
+};
+
+pub const LSP_CONCEPT: ConceptGuide = ConceptGuide {
+    id: "lsp",
+    short_name: "LSP",
+    category: ConceptCategory::Core,
+    title: "What is LSP (Language Server Protocol)?",
+    badge: "Code intelligence",
+    summary: "LSP lets the coding agent ask the same background language servers your IDE uses (`rust-analyzer`, `typescript-language-server`, `pyright`, `gopls`) for instant type errors and symbol definitions.",
+    details: &[
+        "Fast post-edit diagnostics (`/check lsp`): right after the agent edits a file, LSP returns exact compiler/type diagnostics in milliseconds without waiting for a full project build.",
+        "Smarter navigation: warm language servers also power symbol lookup, definitions, and references so smaller local models read only the exact lines they need instead of scanning huge files.",
+        "Zero-config auto-detection: Entropy auto-detects installed language servers by file extension, or uses trusted `[lsp.*]` overrides in `.entropy/config.toml`.",
+    ],
+    tip: Some("Tip: Type `/check lsp` in Chat to switch post-edit verification to fast LSP diagnostics."),
+    related: &["harness", "context-window", "mcp", "workspace-trust"],
+};
+
+pub const SUBAGENTS_CONCEPT: ConceptGuide = ConceptGuide {
+    id: "subagents",
+    short_name: "Sub-agents",
+    category: ConceptCategory::Core,
+    title: "Sub-agents & Git worktrees",
+    badge: "Delegation",
+    summary: "Sub-agents are focused helper runs spawned by the main agent to search code, run tests, or draft edits in an isolated Git worktree without crowding the main conversation's context window.",
+    details: &[
+        "Three modes: `read_only` explores files safely, `verify` runs tests/linters on a stateless shell runner, and `worktree` edits code in a temporary linked Git worktree and saves a reviewable unified patch.",
+        "Parallel & lighter-model routing: Entropy can run isolated sub-agents in parallel, route them to a lighter secondary loaded model (protecting your main model's KV cache), and apply overlapping worktree patches with `git apply --3way` fallback.",
+        "Inspectable with token rollups: the Sub-agents bar above Chat tracks live steps, cumulative tokens, diff previews, and follow-up Q&A for every sub-agent.",
+    ],
+    tip: Some("Tip: Worktree sub-agent changes never touch your working tree until you review the diff and click Apply."),
+    related: &["harness", "context-window", "kv-cache", "safety-guard"],
+};
+
+pub const COMPACTION_CONCEPT: ConceptGuide = ConceptGuide {
+    id: "compaction",
+    short_name: "Compaction",
+    category: ConceptCategory::Core,
+    title: "Context pruning & compaction",
+    badge: "Long chats",
+    summary: "Two-stage context management keeps long coding sessions well inside the model's context window without losing critical file definitions or architectural decisions.",
+    details: &[
+        "Stage 1 — fact-preserving pruning: stale bulky tool outputs are shrunk into compact stubs while deterministically keeping key symbol definitions (`Key defs`) so the agent still knows what it read.",
+        "Stage 2 — rolling & background compaction: when history approaches the configured `[compaction]` buffer headroom, Entropy summarizes older turns into a non-destructive checkpoint (and can pre-compute summaries asynchronously in the background so turns don't stall).",
+        "Manual control (`/compact`): compact an idle chat on demand anytime, or click any compaction divider in Chat to inspect the saved summary.",
+    ],
+    tip: Some("Tip: You can tune `[compaction]` `buffer` (e.g. `\"20%\"` or `\"32k\"`) and `background = true` in `~/.config/entropy/config.toml`."),
+    related: &["context-window", "kv-cache", "token", "memory-skills"],
+};
+
+pub const MEMORY_SKILLS_CONCEPT: ConceptGuide = ConceptGuide {
+    id: "memory-skills",
+    short_name: "Memory & Skills",
+    category: ConceptCategory::Core,
+    title: "Project memory & reusable skills",
+    badge: "Persistence",
+    summary: "Project memory (`.entropy/MEMORY.md`) stores concise durable facts for a repo, while Skills (`SKILL.md`) package reusable multi-step instructions you can invoke with `/skill-name`.",
+    details: &[
+        "Compact project memory (`/memory` & `/learn`): short bullets in `.entropy/MEMORY.md` (capped at 3,000 chars) are automatically included in every chat for that project. Run `/learn [focus]` after solving a tricky issue to distill and deduplicate lessons automatically.",
+        "Reusable playbooks (`SKILL.md`): skills live in `.entropy/skills/` or global skill folders and are loaded only when invoked (or matched by description), keeping idle context overhead near zero.",
+        "Trust-aware precedence: untrusted repositories cannot override your global skills with same-named project skills until you explicitly `/trust allow` the workspace.",
+    ],
+    tip: Some("Tip: Keep `.entropy/MEMORY.md` short and durable (build commands, architecture conventions) and put detailed workflows in Skills."),
+    related: &["harness", "context-window", "compaction", "workspace-trust"],
+};
+
+pub const OFFLINE_KNOWLEDGE_CONCEPT: ConceptGuide = ConceptGuide {
+    id: "offline-knowledge",
+    short_name: "Offline Knowledge",
+    category: ConceptCategory::Core,
+    title: "Offline knowledge (Kiwix ZIM)",
+    badge: "Zero VRAM",
+    summary: "Bundled `kiwix-serve` lets local models search and read offline Wikipedia, MDN, DevDocs, ArchWiki, or custom `.zim` archives with verifiable citations — completely offline and using zero extra GPU memory.",
+    details: &[
+        "Read-only & cited: Entropy exposes `knowledge_search` and `knowledge_read` tools (even in Plan mode), tracks every consulted article deterministically, and renders inline `[1]` source cards with excerpts and one-click local browser viewing.",
+        "Helps smaller local models punch above their weight: instead of guessing obscure APIs or facts from quantized weights, a 9B–35B model can look up authoritative documentation locally in milliseconds.",
+        "Managed in Settings → Knowledge: browse curated starter packs, search the live Kiwix OPDS catalog with SHA-256 verification, or import your own `.zim` files.",
+    ],
+    tip: Some("Tip: Toggle Offline Knowledge on or off per project in Settings → Projects → Tools."),
+    related: &["harness", "context-window", "engram", "safety-guard"],
+};
+
+pub const REASONING_GUARDS_CONCEPT: ConceptGuide = ConceptGuide {
+    id: "reasoning-guards",
+    short_name: "Reasoning & Loops",
+    category: ConceptCategory::Core,
+    title: "Reasoning models & repetition guards",
+    badge: "Reliability",
+    summary: "Thinking models spend extra tokens reasoning step-by-step before acting; Entropy and Superviser's guard balance thinking budgets, preserve active-turn reasoning, and abort degenerate repetition loops early.",
+    details: &[
+        "Reasoning effort & replay: choose Default, Off, Low, Medium, or High thinking effort per model. Entropy automatically replays active-turn `reasoning_content` for models that expect it (and retries cleanly if a server rejects it) while recovering mid-thought truncations.",
+        "Dual-channel repetition guard: both Entropy and Superviser's proxy watch streaming `content` and `reasoning` channels incrementally to catch runaway token/sentence loops early without false positives on repetitive code boilerplate.",
+        "Schema-aware tool repair: if a local model emits slightly malformed JSON arguments or text-embedded `<tool_call>` blocks, schema-aware repair heals them before execution and guard scanning.",
+    ],
+    tip: Some("Tip: Lower reasoning effort to Low or Medium on quick edits to save time and context window; raise to High for tricky debugging."),
+    related: &["inference", "token", "context-window", "safety-guard"],
+};
+
+pub const ENGRAM_CONCEPT: ConceptGuide = ConceptGuide {
+    id: "engram",
+    short_name: "Engram / PLE",
+    category: ConceptCategory::Models,
+    title: "What is Engram / PLE (`--ple`)?",
+    badge: "Conditional memory",
+    summary: "Engram (Per-Layer Embedding / PLE) gives models like Qwen4 a huge hash-indexed lookup table of static knowledge and n-gram patterns that costs almost zero compute per token.",
+    details: &[
+        "Memory lookup vs. neural compute: instead of spending transformer layers reconstructing common facts, syntax, or entity names, Engram fetches pre-computed embeddings in O(1) time and gates them into the residual stream.",
+        "Precision matters for lookup tables: quantizing a model's main weights to 4-bit works well, but lookup tables benefit from 8-bit precision — so Settings → Models → Add-ons lets you pair a standalone `Q8_0` Engram shard (`--ple`) alongside a 4-bit GGUF.",
+        "Lazy SSD streaming: `llama-server` can memory-map large Engram shards lazily (`--lazy-mode on --load-mode mmap`) so they don't bloat unified RAM.",
+    ],
+    tip: Some("Tip: On supported models like Qwen4, check Settings → Models → Add-ons to download the higher-precision Engram table."),
+    related: &["gguf", "quantization", "moe", "offline-knowledge"],
+};
+
+pub const VISION_MMPROJ_CONCEPT: ConceptGuide = ConceptGuide {
+    id: "vision-mmproj",
+    short_name: "Vision (mmproj)",
+    category: ConceptCategory::Models,
+    title: "Vision projectors (`mmproj`) & multimodal models",
+    badge: "Multimodal",
+    summary: "A vision projector (`mmproj-*.gguf`) is a lightweight companion encoder that converts screenshots, diagrams, and photos into visual tokens the main language model can read.",
+    details: &[
+        "Optional add-on for GGUF: keeping the vision encoder in a separate `mmproj` file lets text-only users skip the extra download and RAM, while enabling image attachments in Chat as soon as the add-on is installed in Settings → Models → Add-ons.",
+        "Text-only guard: if you attach an image while talking to a text-only model (or a GGUF without its `mmproj` installed), Superviser warns you cleanly instead of sending broken image payloads.",
+        "Visual token cost: each attached image consumes visual tokens from the same context window as text — Superviser estimates image token cost before you send.",
+    ],
+    tip: Some("Tip: Paste screenshots straight into Chat (⌘V) to debug UI layouts or error dialogs with a vision-enabled model."),
+    related: &["gguf", "token", "context-window", "mlx"],
+};
+
 pub const SAFETY_GUARD_CONCEPT: ConceptGuide = ConceptGuide {
     id: "safety-guard",
     short_name: "Guard & Sandbox",
@@ -360,18 +504,59 @@ pub const SAFETY_GUARD_CONCEPT: ConceptGuide = ConceptGuide {
         "Works for every harness: protects both the built-in Chat agent and external harnesses connected in Server Mode.",
     ],
     tip: Some("Tip: Review every scanned tool call and tweak per-project permissions under Settings → Projects and Safety."),
-    related: &["harness", "runtime"],
+    related: &["harness", "workspace-trust", "persistent-shell", "runtime"],
+};
+
+pub const WORKSPACE_TRUST_CONCEPT: ConceptGuide = ConceptGuide {
+    id: "workspace-trust",
+    short_name: "Workspace Trust",
+    category: ConceptCategory::Safety,
+    title: "Workspace trust & SHA-256 pinning (`/trust`)",
+    badge: "Fail-closed",
+    summary: "Repo-local `.entropy/config.toml` files can declare hooks, custom tools, MCP servers, and system prompt overrides — so Agent Superviser blocks those sensitive settings until you explicitly approve the file's SHA-256 hash.",
+    details: &[
+        "Tamper-evident pinning: trusting a project stores its exact `.entropy/config.toml` SHA-256 digest in `~/.config/entropy/trusted-workspaces.json` (`0o600`). If a `git pull` or commit changes the file, sensitive fields automatically re-gate until you re-trust.",
+        "Safe defaults still work: harmless preferences (like `[compaction]` buffer settings) apply immediately while executable or security-sensitive fields (`[mcp.*]`, `[lsp.*]`, `[[hooks]]`, `[[tools]]`, `post_edit_check`, `persistent_shell`, `.entropy/SYSTEM.md`) stay gated.",
+        "Superviser stays authoritative: even after `/trust allow`, Agent Superviser's own project sandbox, network policy, blocked programs, and guard proxy always stay enforced.",
+    ],
+    tip: Some("Tip: Use `/trust status`, `/trust allow`, or `/trust revoke` in Chat — or click Trust & Save on the inline warning banner."),
+    related: &["safety-guard", "mcp", "memory-skills", "persistent-shell"],
+};
+
+pub const PERSISTENT_SHELL_CONCEPT: ConceptGuide = ConceptGuide {
+    id: "persistent-shell",
+    short_name: "Persistent Shell",
+    category: ConceptCategory::Safety,
+    title: "Persistent vs. stateless shell (`/shell`)",
+    badge: "Shell state",
+    summary: "By default each `bash` tool call starts fresh at the project root (stateless). Opt-in persistent shell (`/shell on`) preserves `cd` directory changes and exported env vars across turns inside your sandbox.",
+    details: &[
+        "When to turn ON: helpful when working inside nested subdirectories, activating virtual environments, or carrying exported build variables across sequential commands.",
+        "Hardened state handoff: state is exchanged through private `0o700`/`0o600` temp files inside the Seatbelt sandbox while scrubbing dangerous loader/agent variables (`LD_*`, `DYLD_*`, `PATH`, `SSH_AUTH_SOCK`, `DOCKER_HOST`).",
+        "Checks stay isolated: `post_edit_check`, hooks, custom tools, and `verify` sub-agents always run on the stateless inner runner from the project root so background checks never race on your interactive `cwd`.",
+    ],
+    tip: Some("Tip: Type `/shell on`, `/shell off`, `/shell reset`, or `/shell status` in Chat (supported on macOS Seatbelt projects)."),
+    related: &["safety-guard", "workspace-trust", "harness", "subagents"],
 };
 
 /// Ordered catalog of all learning concepts shown in Settings → Learn.
 pub const ALL_CONCEPTS: &[&ConceptGuide] = &[
     &HARNESS_CONCEPT,
+    &MCP_CONCEPT,
+    &LSP_CONCEPT,
+    &SUBAGENTS_CONCEPT,
+    &COMPACTION_CONCEPT,
+    &MEMORY_SKILLS_CONCEPT,
+    &OFFLINE_KNOWLEDGE_CONCEPT,
+    &REASONING_GUARDS_CONCEPT,
     &INFERENCE_CONCEPT,
     &TOKEN_CONCEPT,
     &CONTEXT_WINDOW_CONCEPT,
     &EMBEDDING_CONCEPT,
     &QUANTIZATION_CONCEPT,
     &MOE_CONCEPT,
+    &ENGRAM_CONCEPT,
+    &VISION_MMPROJ_CONCEPT,
     &GGUF_CONCEPT,
     &MLX_CONCEPT,
     &RUNTIME_CONCEPT,
@@ -385,6 +570,8 @@ pub const ALL_CONCEPTS: &[&ConceptGuide] = &[
     &DFLASH_CONCEPT,
     &EAGLE3_CONCEPT,
     &SAFETY_GUARD_CONCEPT,
+    &WORKSPACE_TRUST_CONCEPT,
+    &PERSISTENT_SHELL_CONCEPT,
 ];
 
 /// Finds a concept guide by its stable `id` (e.g. `"kv-cache"`, `"mtp"`, `"gguf"`).

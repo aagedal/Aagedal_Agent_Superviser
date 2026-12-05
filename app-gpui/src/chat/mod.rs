@@ -43,7 +43,7 @@ use superviser_backend::{
 };
 use superviser_core::project::Approvals;
 use superviser_core::providers::{
-    self, AuthState as ProviderAuthState, ProviderProbe, SubscriptionProvider,
+    self, AuthState as ProviderAuthState, ProviderProbe, ProviderUsageLimits, SubscriptionProvider,
 };
 use superviser_core::sandbox::Isolation;
 use entropy::Chat;
@@ -89,6 +89,8 @@ pub struct ChatWindow {
     provider_models: HashMap<SubscriptionProvider, Vec<AcpModelOption>>,
     provider_selected_model: HashMap<SubscriptionProvider, String>,
     provider_auth_needed: HashMap<SubscriptionProvider, bool>,
+    provider_usage: HashMap<SubscriptionProvider, ProviderUsageLimits>,
+    provider_usage_loading: HashSet<SubscriptionProvider>,
     selected_project: Option<String>,
     filter_project: Option<String>,
     show_projects_popout: bool,
@@ -122,6 +124,7 @@ pub struct ChatWindow {
     builtin_msg_count: usize,
     compacting: bool,
     copied_block: Option<usize>,
+    copied_code_key: Option<u64>,
     usage: Option<UsageTelemetry>,
     last_turn_metrics: Option<TurnMetrics>,
     session_metrics: TurnMetrics,
@@ -130,6 +133,8 @@ pub struct ChatWindow {
     cached_post_edit_configured: Option<String>,
     cached_post_edit_detected: Option<String>,
     cached_post_edit_is_lsp: bool,
+    persistent_shell_override: Option<bool>,
+    cached_persistent_shell_configured: bool,
     starting_note: Option<String>,
     sessions_error: Option<String>,
     pending_send: Option<PendingSend>,
@@ -476,6 +481,8 @@ impl ChatWindow {
             provider_models: HashMap::new(),
             provider_selected_model,
             provider_auth_needed: HashMap::new(),
+            provider_usage: HashMap::new(),
+            provider_usage_loading: HashSet::new(),
             selected_project: selected_project.clone(),
             filter_project: None,
             show_projects_popout: false,
@@ -507,6 +514,7 @@ impl ChatWindow {
             builtin_msg_count: 0,
             compacting: false,
             copied_block: None,
+            copied_code_key: None,
             usage: None,
             last_turn_metrics: None,
             session_metrics: TurnMetrics::default(),
@@ -515,6 +523,8 @@ impl ChatWindow {
             cached_post_edit_configured: None,
             cached_post_edit_detected: None,
             cached_post_edit_is_lsp: false,
+            persistent_shell_override: None,
+            cached_persistent_shell_configured: false,
             starting_note: None,
             sessions_error: None,
             pending_send: None,
@@ -621,6 +631,7 @@ impl ChatWindow {
         this.refresh_workspace_trust();
         this.refresh_skills();
         this.refresh_post_edit_check();
+        this.refresh_persistent_shell();
         this.refresh_project_memory();
         this.probe_subscription_providers(cx);
         if selected_project.is_some() {
@@ -699,6 +710,7 @@ impl ChatWindow {
                     {
                         this.refresh_sessions(cx);
                     }
+                    this.refresh_enabled_provider_usage(false, cx);
                     cx.notify();
                 });
             }
@@ -789,10 +801,12 @@ impl ChatWindow {
                             {
                                 this.sessions_error = None;
                             }
+                            this.refresh_provider_usage(provider, false, cx);
                             cx.notify();
                         }
                         ProviderAuthState::SignedOut => {
                             this.provider_auth_needed.insert(provider, true);
+                            this.provider_usage.remove(&provider);
                             cx.notify();
                         }
                         ProviderAuthState::NotInstalled
@@ -801,6 +815,77 @@ impl ChatWindow {
                     }
                 });
             }
+        })
+        .detach();
+    }
+
+    pub(super) fn refresh_enabled_provider_usage(
+        &mut self,
+        force: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let mut providers_to_check = self.backend.app.enabled_subscription_providers();
+        if let Some(active) = self.engine.subscription()
+            && !providers_to_check.contains(&active)
+        {
+            providers_to_check.push(active);
+        }
+        for provider in providers_to_check {
+            self.refresh_provider_usage(provider, force, cx);
+        }
+    }
+
+    pub(super) fn refresh_provider_usage(
+        &mut self,
+        provider: SubscriptionProvider,
+        force: bool,
+        cx: &mut Context<Self>,
+    ) {
+        const CACHE_TTL_SECS: i64 = 60;
+        if self.provider_usage_loading.contains(&provider) {
+            return;
+        }
+        if let Some(probe) = self.provider_probes.get(&provider)
+            && matches!(
+                probe.auth,
+                ProviderAuthState::NotInstalled
+                    | ProviderAuthState::AdapterMissing
+                    | ProviderAuthState::SignedOut
+            )
+        {
+            return;
+        }
+        let now_unix = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs() as i64);
+        if !force
+            && let Some(existing) = self.provider_usage.get(&provider)
+            && now_unix.saturating_sub(existing.fetched_at_unix) < CACHE_TTL_SECS
+        {
+            return;
+        }
+
+        let plan_hint = self
+            .provider_probes
+            .get(&provider)
+            .and_then(|p| p.detail.clone());
+        self.provider_usage_loading.insert(provider);
+        cx.notify();
+
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.backend.tokio.spawn(async move {
+            let limits = providers::fetch_usage_limits(provider, plan_hint).await;
+            let _ = tx.send(limits);
+        });
+        cx.spawn(async move |this, cx| {
+            let result = rx.await.ok().flatten();
+            let _ = this.update(cx, |this, cx| {
+                this.provider_usage_loading.remove(&provider);
+                if let Some(limits) = result {
+                    this.provider_usage.insert(provider, limits);
+                }
+                cx.notify();
+            });
         })
         .detach();
     }

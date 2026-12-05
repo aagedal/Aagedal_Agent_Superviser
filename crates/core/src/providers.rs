@@ -62,7 +62,7 @@ impl SubscriptionProvider {
     pub fn account_label(self) -> &'static str {
         match self {
             Self::Antigravity => "Google subscription",
-            Self::Claude => "Claude Pro / Max",
+            Self::Claude => "Claude Pro / Max / Ultra",
             Self::Codex => "ChatGPT Plus / Pro",
             Self::OpenCodeGo => "OpenCode Go subscription",
         }
@@ -188,6 +188,825 @@ impl ProviderProbe {
 
     pub fn is_signed_in(&self) -> bool {
         self.auth == AuthState::SignedIn
+    }
+}
+
+/// One rolling quota/usage window (e.g. 5-hour burst limit or 7-day weekly limit).
+#[derive(Debug, Clone, PartialEq)]
+pub struct UsageWindow {
+    /// Short label for UI display (e.g. `"5-hour"`, `"Weekly"`, or a model-group bucket name).
+    pub label: String,
+    /// Remaining allowance percentage (`0.0..=100.0`).
+    pub remaining_pct: f32,
+    /// Optional Unix timestamp (seconds) when this window resets.
+    pub resets_at_unix: Option<i64>,
+    /// Optional reset countdown in seconds supplied directly by the provider.
+    pub resets_in_secs: Option<u64>,
+}
+
+impl UsageWindow {
+    /// Remaining percentage rounded to `0..=100`.
+    pub fn remaining_rounded(&self) -> u8 {
+        self.remaining_pct.clamp(0.0, 100.0).round() as u8
+    }
+
+    /// Formats a compact human-readable reset countdown (e.g. `"resets in 2h 15m"`).
+    pub fn format_reset(&self, now_unix: i64) -> Option<String> {
+        let secs = if let Some(at) = self.resets_at_unix {
+            let delta = at - now_unix;
+            if delta <= 0 {
+                return Some("resets soon".into());
+            }
+            delta as u64
+        } else {
+            self.resets_in_secs?
+        };
+        Some(format_reset_countdown(secs))
+    }
+}
+
+/// Subscription quota / usage-limit snapshot for an external [`SubscriptionProvider`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProviderUsageLimits {
+    pub provider: SubscriptionProvider,
+    /// Optional detected plan/tier label (e.g. `"Claude Ultra"`, `"Claude Max"`, `"ChatGPT Pro"`).
+    pub plan_label: Option<String>,
+    /// True when the account is known to be on a plan with no 5-hour cap (e.g. Claude Ultra).
+    pub no_five_hour_limit: bool,
+    /// Rolling 5-hour window (`None` on plans without a 5-hour cap such as Claude Ultra).
+    pub five_hour: Option<UsageWindow>,
+    /// Rolling 7-day weekly window.
+    pub weekly: Option<UsageWindow>,
+    /// Additional provider-specific quota buckets (e.g. Antigravity model-group quotas).
+    pub extra_windows: Vec<UsageWindow>,
+    /// Optional status note when live quota data isn't exposed via a standalone API.
+    pub note: Option<String>,
+    /// Unix timestamp (seconds) when this snapshot was fetched.
+    pub fetched_at_unix: i64,
+}
+
+impl ProviderUsageLimits {
+    pub fn has_limits(&self) -> bool {
+        self.five_hour.is_some() || self.weekly.is_some() || !self.extra_windows.is_empty()
+    }
+
+    /// Lowest remaining percentage across all active windows (for at-a-glance badges/color).
+    pub fn lowest_remaining_pct(&self) -> Option<f32> {
+        let mut min_val: Option<f32> = None;
+        for w in self
+            .five_hour
+            .iter()
+            .chain(self.weekly.iter())
+            .chain(self.extra_windows.iter())
+        {
+            let pct = w.remaining_pct.clamp(0.0, 100.0);
+            min_val = Some(match min_val {
+                Some(cur) => cur.min(pct),
+                None => pct,
+            });
+        }
+        min_val
+    }
+
+    /// Compact toolbar suffix showing remaining allowance (e.g. `"5h 63% · 7d 74%"` or `"7d 74%"` on Claude Ultra).
+    pub fn compact_toolbar_summary(&self) -> Option<String> {
+        match (&self.five_hour, &self.weekly) {
+            (Some(h), Some(w)) => Some(format!(
+                "5h {}% · 7d {}%",
+                h.remaining_rounded(),
+                w.remaining_rounded()
+            )),
+            (None, Some(w)) => Some(format!("7d {}%", w.remaining_rounded())),
+            (Some(h), None) => Some(format!("5h {}%", h.remaining_rounded())),
+            (None, None) => self
+                .lowest_remaining_pct()
+                .map(|pct| format!("{}% left", pct.round() as u8)),
+        }
+    }
+
+    /// Multi-detail summary suitable for tooltips on provider switcher pills or the toolbar button.
+    pub fn tooltip_summary(&self, now_unix: i64) -> Option<String> {
+        if !self.has_limits() {
+            return self.note.clone();
+        }
+        let mut parts = Vec::new();
+        if let Some(plan) = &self.plan_label {
+            parts.push(plan.clone());
+        }
+        if let Some(h) = &self.five_hour {
+            let mut s = format!("5h: {}% left", h.remaining_rounded());
+            if let Some(r) = h.format_reset(now_unix) {
+                s.push_str(&format!(" ({r})"));
+            }
+            parts.push(s);
+        }
+        if let Some(w) = &self.weekly {
+            let mut s = format!("Weekly: {}% left", w.remaining_rounded());
+            if let Some(r) = w.format_reset(now_unix) {
+                s.push_str(&format!(" ({r})"));
+            }
+            parts.push(s);
+        }
+        if self.five_hour.is_none() && self.weekly.is_none() {
+            for b in self.extra_windows.iter().take(3) {
+                let mut s = format!("{}: {}% left", b.label, b.remaining_rounded());
+                if let Some(r) = b.format_reset(now_unix) {
+                    s.push_str(&format!(" ({r})"));
+                }
+                parts.push(s);
+            }
+        }
+        Some(parts.join(" · "))
+    }
+}
+
+fn format_reset_countdown(secs: u64) -> String {
+    if secs < 60 {
+        return "resets soon".into();
+    }
+    let days = secs / 86_400;
+    let hours = (secs % 86_400) / 3_600;
+    let mins = (secs % 3_600) / 60;
+    if days > 0 {
+        if hours > 0 {
+            format!("resets in {days}d {hours}h")
+        } else {
+            format!("resets in {days}d")
+        }
+    } else if hours > 0 {
+        if mins > 0 {
+            format!("resets in {hours}h {mins}m")
+        } else {
+            format!("resets in {hours}h")
+        }
+    } else {
+        format!("resets in {mins}m")
+    }
+}
+
+fn now_unix_secs() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64)
+}
+
+/// Parses an RFC-3339 timestamp (e.g. `"2026-12-06T04:59:59.123456+00:00"` or `"...Z"`)
+/// into Unix epoch seconds without requiring extra parser features.
+pub fn parse_rfc3339_unix(raw: &str) -> Option<i64> {
+    let s = raw.trim();
+    let (date_part, rest) = s.split_once(['T', 't', ' '])?;
+    let mut d_it = date_part.split('-');
+    let year: i64 = d_it.next()?.parse().ok()?;
+    let month: u32 = d_it.next()?.parse().ok()?;
+    let day: u32 = d_it.next()?.parse().ok()?;
+    if d_it.next().is_some() || !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+
+    // Split timezone suffix (`Z`, `+HH:MM`, `-HH:MM`).
+    let (time_part, tz_offset_secs): (&str, i64) = if let Some(t) = rest.strip_suffix(['Z', 'z']) {
+        (t, 0)
+    } else {
+        let idx = rest.rfind(['+', '-'])?;
+        let sign: i64 = if &rest[idx..=idx] == "+" { 1 } else { -1 };
+        let tz = &rest[idx + 1..];
+        let (zh, zm) = tz.split_once(':')?;
+        let hours: i64 = zh.parse().ok()?;
+        let mins: i64 = zm.parse().ok()?;
+        if !(0..=23).contains(&hours) || !(0..=59).contains(&mins) {
+            return None;
+        }
+        (&rest[..idx], sign * (hours * 3600 + mins * 60))
+    };
+
+    let main_time = time_part.split('.').next()?;
+    let mut t_it = main_time.split(':');
+    let hour: i64 = t_it.next()?.parse().ok()?;
+    let min: i64 = t_it.next()?.parse().ok()?;
+    let sec: i64 = t_it.next().unwrap_or("0").parse().ok()?;
+    if !(0..=23).contains(&hour) || !(0..=59).contains(&min) || !(0..=60).contains(&sec) {
+        return None;
+    }
+
+    // Howard Hinnant's civil-from-days inverse (days since 1970-01-01).
+    let y = year - i64::from(month <= 2);
+    let era = y.div_euclid(400);
+    let yoe = (y - era * 400) as u64;
+    let m = month as u64;
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + (day as u64) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + (doe as i64) - 719_468;
+
+    Some(days * 86_400 + hour * 3_600 + min * 60 + sec - tz_offset_secs)
+}
+
+fn format_claude_plan_label(raw: &str) -> Option<String> {
+    let lower = raw.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return None;
+    }
+    if lower.contains("ultra") {
+        Some("Claude Ultra".into())
+    } else if lower.contains("max") {
+        Some("Claude Max".into())
+    } else if lower.contains("pro") {
+        Some("Claude Pro".into())
+    } else if lower.contains("team") {
+        Some("Claude Team".into())
+    } else if lower.contains("enterprise") {
+        Some("Claude Enterprise".into())
+    } else {
+        None
+    }
+}
+
+fn format_codex_plan_label(raw: &str) -> Option<String> {
+    let lower = raw.trim().to_ascii_lowercase();
+    match lower.as_str() {
+        "" => None,
+        "plus" => Some("ChatGPT Plus".into()),
+        "pro" => Some("ChatGPT Pro".into()),
+        "team" => Some("ChatGPT Team".into()),
+        "business" => Some("ChatGPT Business".into()),
+        "enterprise" => Some("ChatGPT Enterprise".into()),
+        "education" | "edu" => Some("ChatGPT Edu".into()),
+        "free" => Some("ChatGPT Free".into()),
+        _ => Some(format!("ChatGPT {}", raw.trim())),
+    }
+}
+
+/// Parses Anthropic's `/api/oauth/usage` JSON into [`ProviderUsageLimits`].
+///
+/// Accounts on the **Claude Ultra** plan have no 5-hour rolling cap (only a weekly limit), so
+/// `five_hour` is always omitted when the plan is Ultra or when the API returns `five_hour: null`.
+pub fn parse_claude_usage_json(
+    val: &Value,
+    plan_hint: Option<&str>,
+    now_unix: i64,
+) -> Option<ProviderUsageLimits> {
+    let api_plan = val
+        .get("subscription_type")
+        .or_else(|| val.get("subscriptionType"))
+        .or_else(|| val.get("plan"))
+        .or_else(|| val.get("plan_type"))
+        .and_then(Value::as_str);
+    let combined_plan = api_plan.or(plan_hint);
+    let plan_label = combined_plan.and_then(format_claude_plan_label);
+    let is_ultra = combined_plan
+        .is_some_and(|p| p.to_ascii_lowercase().contains("ultra"))
+        || plan_hint.is_some_and(|p| p.to_ascii_lowercase().contains("ultra"));
+
+    let parse_bucket = |obj: &Value, label: &str| -> Option<UsageWindow> {
+        let util = obj.get("utilization").and_then(Value::as_f64)? as f32;
+        if !util.is_finite() {
+            return None;
+        }
+        let resets_at_unix = obj
+            .get("resets_at")
+            .and_then(Value::as_str)
+            .and_then(parse_rfc3339_unix);
+        Some(UsageWindow {
+            label: label.into(),
+            remaining_pct: (100.0 - util).clamp(0.0, 100.0),
+            resets_at_unix,
+            resets_in_secs: None,
+        })
+    };
+
+    let five_hour = if is_ultra {
+        None
+    } else {
+        val.get("five_hour")
+            .filter(|v| v.is_object())
+            .and_then(|v| parse_bucket(v, "5-hour"))
+    };
+    let weekly = val
+        .get("seven_day")
+        .filter(|v| v.is_object())
+        .and_then(|v| parse_bucket(v, "Weekly"));
+
+    if five_hour.is_none() && weekly.is_none() {
+        return None;
+    }
+
+    Some(ProviderUsageLimits {
+        provider: SubscriptionProvider::Claude,
+        plan_label,
+        no_five_hour_limit: is_ultra || (five_hour.is_none() && weekly.is_some()),
+        five_hour,
+        weekly,
+        extra_windows: Vec::new(),
+        note: None,
+        fetched_at_unix: now_unix,
+    })
+}
+
+/// Parses OpenAI Codex `wham/usage` JSON (or local Codex session `rate_limits` JSON) into
+/// [`ProviderUsageLimits`], classifying windows dynamically by their window duration.
+pub fn parse_codex_usage_json(val: &Value, now_unix: i64) -> Option<ProviderUsageLimits> {
+    let plan_label = val
+        .get("plan_type")
+        .or_else(|| val.get("planType"))
+        .and_then(Value::as_str)
+        .and_then(format_codex_plan_label);
+
+    let rl = val
+        .get("rate_limit")
+        .or_else(|| val.get("rate_limits"))
+        .filter(|v| v.is_object())
+        .unwrap_or(val);
+
+    let mut five_hour: Option<UsageWindow> = None;
+    let mut weekly: Option<UsageWindow> = None;
+    let mut extra_windows: Vec<UsageWindow> = Vec::new();
+
+    for key in [
+        "primary_window",
+        "secondary_window",
+        "primary",
+        "secondary",
+    ] {
+        let Some(w) = rl.get(key).filter(|v| v.is_object()) else {
+            continue;
+        };
+        let Some(used) = w.get("used_percent").and_then(Value::as_f64) else {
+            continue;
+        };
+        if !used.is_finite() {
+            continue;
+        }
+        let window_secs = w
+            .get("limit_window_seconds")
+            .and_then(Value::as_u64)
+            .or_else(|| {
+                w.get("window_minutes")
+                    .and_then(Value::as_u64)
+                    .map(|m| m.saturating_mul(60))
+            });
+        let resets_at_unix = w
+            .get("reset_at")
+            .or_else(|| w.get("resets_at"))
+            .and_then(|v| {
+                v.as_i64()
+                    .or_else(|| v.as_str().and_then(parse_rfc3339_unix))
+            });
+        let resets_in_secs = w
+            .get("reset_after_seconds")
+            .and_then(Value::as_u64);
+        let remaining_pct = (100.0 - used as f32).clamp(0.0, 100.0);
+
+        match window_secs {
+            Some(s) if s <= 21_600 => {
+                if five_hour.is_none() {
+                    five_hour = Some(UsageWindow {
+                        label: "5-hour".into(),
+                        remaining_pct,
+                        resets_at_unix,
+                        resets_in_secs,
+                    });
+                }
+            }
+            Some(s) if s >= 259_200 => {
+                if weekly.is_none() {
+                    weekly = Some(UsageWindow {
+                        label: "Weekly".into(),
+                        remaining_pct,
+                        resets_at_unix,
+                        resets_in_secs,
+                    });
+                }
+            }
+            _ => {
+                let fallback_label = if key.starts_with("primary") && five_hour.is_none() {
+                    "5-hour"
+                } else if weekly.is_none() {
+                    "Weekly"
+                } else {
+                    "Quota"
+                };
+                if fallback_label == "5-hour" {
+                    five_hour = Some(UsageWindow {
+                        label: "5-hour".into(),
+                        remaining_pct,
+                        resets_at_unix,
+                        resets_in_secs,
+                    });
+                } else if fallback_label == "Weekly" {
+                    weekly = Some(UsageWindow {
+                        label: "Weekly".into(),
+                        remaining_pct,
+                        resets_at_unix,
+                        resets_in_secs,
+                    });
+                } else {
+                    extra_windows.push(UsageWindow {
+                        label: fallback_label.into(),
+                        remaining_pct,
+                        resets_at_unix,
+                        resets_in_secs,
+                    });
+                }
+            }
+        }
+    }
+
+    if five_hour.is_none() && weekly.is_none() && extra_windows.is_empty() {
+        return None;
+    }
+
+    Some(ProviderUsageLimits {
+        provider: SubscriptionProvider::Codex,
+        plan_label,
+        no_five_hour_limit: five_hour.is_none() && weekly.is_some(),
+        five_hour,
+        weekly,
+        extra_windows,
+        note: None,
+        fetched_at_unix: now_unix,
+    })
+}
+
+/// Extracts the most recent `rate_limits` snapshot from the tail of a Codex session JSONL file.
+pub fn parse_codex_session_jsonl_usage(tail_text: &str, now_unix: i64) -> Option<ProviderUsageLimits> {
+    for line in tail_text.lines().rev() {
+        let trimmed = line.trim();
+        if !trimmed.contains("rate_limits") {
+            continue;
+        }
+        let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
+            continue;
+        };
+        let candidate = val
+            .pointer("/payload/rate_limits")
+            .or_else(|| val.get("rate_limits"));
+        if let Some(rl) = candidate
+            && let Some(limits) = parse_codex_usage_json(rl, now_unix)
+        {
+            return Some(limits);
+        }
+    }
+    None
+}
+
+/// Parses `agy usage --json` output into [`ProviderUsageLimits`].
+pub fn parse_antigravity_usage_json(val: &Value, now_unix: i64) -> Option<ProviderUsageLimits> {
+    let data = val
+        .pointer("/command/data")
+        .or_else(|| val.get("data"))
+        .unwrap_or(val);
+
+    let mut five_hour: Option<UsageWindow> = None;
+    let mut weekly: Option<UsageWindow> = None;
+    let mut extra_windows: Vec<UsageWindow> = Vec::new();
+    let mut seen_labels: std::collections::HashSet<String> = std::collections::HashSet::new();
+
+    let mut collect_bucket = |bucket: &Value, fallback_name: Option<&str>| {
+        let remaining_pct = if let Some(frac) = bucket
+            .get("remaining_fraction")
+            .or_else(|| bucket.get("remainingFraction"))
+            .and_then(Value::as_f64)
+        {
+            let pct = if frac <= 1.0 { frac * 100.0 } else { frac };
+            pct as f32
+        } else if let Some(rem) = bucket
+            .get("remaining_percent")
+            .or_else(|| bucket.get("remainingPercent"))
+            .and_then(Value::as_f64)
+        {
+            rem as f32
+        } else if let Some(used) = bucket
+            .get("used_percent")
+            .or_else(|| bucket.get("utilization"))
+            .and_then(Value::as_f64)
+        {
+            (100.0 - used) as f32
+        } else {
+            return;
+        };
+        if !remaining_pct.is_finite() {
+            return;
+        }
+        let label = bucket
+            .get("label")
+            .or_else(|| bucket.get("display_name"))
+            .or_else(|| bucket.get("name"))
+            .or_else(|| bucket.get("id"))
+            .and_then(Value::as_str)
+            .or(fallback_name)
+            .unwrap_or("Quota")
+            .trim()
+            .to_string();
+        let resets_at_unix = bucket
+            .get("reset_time")
+            .or_else(|| bucket.get("resetTime"))
+            .or_else(|| bucket.get("resets_at"))
+            .and_then(|v| {
+                v.as_i64()
+                    .or_else(|| v.as_str().and_then(parse_rfc3339_unix))
+            });
+        let resets_in_secs = bucket
+            .get("reset_in_seconds")
+            .or_else(|| bucket.get("resetInSeconds"))
+            .and_then(Value::as_u64);
+
+        let lower = label.to_ascii_lowercase();
+        let win = UsageWindow {
+            label: label.clone(),
+            remaining_pct: remaining_pct.clamp(0.0, 100.0),
+            resets_at_unix,
+            resets_in_secs,
+        };
+        if (lower.contains("5h") || lower.contains("5-hour") || lower.contains("five_hour"))
+            && five_hour.is_none()
+        {
+            five_hour = Some(UsageWindow {
+                label: "5-hour".into(),
+                ..win
+            });
+        } else if (lower.contains("week") || lower.contains("7d") || lower.contains("seven_day"))
+            && weekly.is_none()
+        {
+            weekly = Some(UsageWindow {
+                label: "Weekly".into(),
+                ..win
+            });
+        } else if seen_labels.insert(lower) && extra_windows.len() < 4 {
+            extra_windows.push(win);
+        }
+    };
+
+    if let Some(groups) = data.get("groups").and_then(Value::as_array) {
+        for group in groups {
+            let group_name = group
+                .get("label")
+                .or_else(|| group.get("name"))
+                .or_else(|| group.get("id"))
+                .and_then(Value::as_str);
+            if let Some(buckets) = group.get("buckets").and_then(Value::as_array) {
+                for b in buckets {
+                    collect_bucket(b, group_name);
+                }
+            } else {
+                collect_bucket(group, group_name);
+            }
+        }
+    }
+    if let Some(buckets) = data.get("buckets").and_then(Value::as_array) {
+        for b in buckets {
+            collect_bucket(b, None);
+        }
+    }
+    if let Some(five) = data.get("five_hour").filter(|v| v.is_object()) {
+        collect_bucket(five, Some("5-hour"));
+    }
+    if let Some(wk) = data.get("seven_day").or_else(|| data.get("weekly")).filter(|v| v.is_object()) {
+        collect_bucket(wk, Some("Weekly"));
+    }
+
+    if five_hour.is_none() && weekly.is_none() && extra_windows.is_empty() {
+        return None;
+    }
+
+    let plan_label = data
+        .get("plan")
+        .or_else(|| data.get("tier"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| s.trim().to_string());
+
+    Some(ProviderUsageLimits {
+        provider: SubscriptionProvider::Antigravity,
+        plan_label,
+        no_five_hour_limit: false,
+        five_hour,
+        weekly,
+        extra_windows,
+        note: None,
+        fetched_at_unix: now_unix,
+    })
+}
+
+fn read_claude_oauth_credentials() -> Option<(String, Option<String>)> {
+    let parse_creds = |text: &str| -> Option<(String, Option<String>)> {
+        let val: Value = serde_json::from_str(text.trim()).ok()?;
+        let oauth = val.get("claudeAiOauth").unwrap_or(&val);
+        let token = oauth
+            .get("accessToken")
+            .or_else(|| oauth.get("access_token"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())?
+            .to_string();
+        let plan = oauth
+            .get("subscriptionType")
+            .or_else(|| oauth.get("rateLimitTier"))
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        Some((token, plan))
+    };
+
+    #[cfg(target_os = "macos")]
+    {
+        let mut cmd = Command::new("/usr/bin/security");
+        cmd.args([
+            "find-generic-password",
+            "-s",
+            "Claude Code-credentials",
+            "-w",
+        ]);
+        if let Some(out) = run_with_timeout(cmd, Duration::from_secs(3))
+            && out.status.success()
+            && let Some(parsed) = parse_creds(&String::from_utf8_lossy(&out.stdout))
+        {
+            return Some(parsed);
+        }
+    }
+
+    let base = directories::BaseDirs::new()?;
+    let path = base.home_dir().join(".claude").join(".credentials.json");
+    let text = std::fs::read_to_string(path).ok()?;
+    parse_creds(&text)
+}
+
+fn codex_home_dir() -> Option<PathBuf> {
+    if let Some(v) = std::env::var_os("CODEX_HOME").filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(v));
+    }
+    directories::BaseDirs::new().map(|d| d.home_dir().join(".codex"))
+}
+
+fn read_codex_auth_tokens() -> Option<(String, Option<String>)> {
+    let path = codex_home_dir()?.join("auth.json");
+    let text = std::fs::read_to_string(path).ok()?;
+    let val: Value = serde_json::from_str(&text).ok()?;
+    let tokens = val.get("tokens").unwrap_or(&val);
+    let access_token = tokens
+        .get("access_token")
+        .or_else(|| tokens.get("accessToken"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?
+        .to_string();
+    let account_id = tokens
+        .get("account_id")
+        .or_else(|| tokens.get("accountId"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    Some((access_token, account_id))
+}
+
+fn read_latest_codex_session_usage(now_unix: i64) -> Option<ProviderUsageLimits> {
+    use std::io::{Read as _, Seek as _, SeekFrom};
+    let sessions_dir = codex_home_dir()?.join("sessions");
+    if !sessions_dir.is_dir() {
+        return None;
+    }
+    // Collect up to the 5 most recently modified `.jsonl` files (bounded traversal).
+    let mut stack = vec![sessions_dir];
+    let mut candidates: Vec<(std::time::SystemTime, PathBuf)> = Vec::new();
+    let mut visited = 0usize;
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            visited += 1;
+            if visited > 512 {
+                break;
+            }
+            let path = entry.path();
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            if meta.is_dir() {
+                stack.push(path);
+            } else if path.extension().and_then(|e| e.to_str()) == Some("jsonl") {
+                let mtime = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+                candidates.push((mtime, path));
+            }
+        }
+    }
+    candidates.sort_by_key(|a| std::cmp::Reverse(a.0));
+    for (_, path) in candidates.into_iter().take(5) {
+        let Ok(mut file) = std::fs::File::open(&path) else {
+            continue;
+        };
+        let len = file.metadata().map(|m| m.len()).unwrap_or(0);
+        const TAIL_BYTES: u64 = 128 * 1024;
+        if len > TAIL_BYTES {
+            let _ = file.seek(SeekFrom::End(-(TAIL_BYTES as i64)));
+        }
+        let mut buf = Vec::new();
+        if file.take(TAIL_BYTES).read_to_end(&mut buf).is_err() {
+            continue;
+        }
+        let text = String::from_utf8_lossy(&buf);
+        if let Some(limits) = parse_codex_session_jsonl_usage(&text, now_unix) {
+            return Some(limits);
+        }
+    }
+    None
+}
+
+/// Fetches current subscription quota/usage limits (5-hour and weekly remaining %) for `provider`.
+///
+/// Runs asynchronously with short timeouts and fails gracefully (`None`) when credentials or
+/// network access are unavailable. Never logs credentials or access tokens.
+pub async fn fetch_usage_limits(
+    provider: SubscriptionProvider,
+    plan_hint: Option<String>,
+) -> Option<ProviderUsageLimits> {
+    const USAGE_HTTP_TIMEOUT: Duration = Duration::from_secs(6);
+    let now_unix = now_unix_secs();
+
+    match provider {
+        SubscriptionProvider::Claude => {
+            let creds = tokio::task::spawn_blocking(read_claude_oauth_credentials)
+                .await
+                .ok()
+                .flatten()?;
+            let (token, cred_plan) = creds;
+            let effective_hint = cred_plan.or(plan_hint);
+            let client = reqwest::Client::builder()
+                .timeout(USAGE_HTTP_TIMEOUT)
+                .build()
+                .ok()?;
+            let resp = client
+                .get("https://api.anthropic.com/api/oauth/usage")
+                .bearer_auth(&token)
+                .header("anthropic-beta", "oauth-2025-04-20")
+                .header("Accept", "application/json")
+                .header("User-Agent", "agent-superviser")
+                .send()
+                .await
+                .ok()?;
+            if !resp.status().is_success() {
+                return None;
+            }
+            let val: Value = resp.json().await.ok()?;
+            parse_claude_usage_json(&val, effective_hint.as_deref(), now_unix)
+        }
+        SubscriptionProvider::Codex => {
+            if let Some((token, account_id)) =
+                tokio::task::spawn_blocking(read_codex_auth_tokens)
+                    .await
+                    .ok()
+                    .flatten()
+                && let Ok(client) = reqwest::Client::builder()
+                    .timeout(USAGE_HTTP_TIMEOUT)
+                    .build()
+            {
+                let mut req = client
+                    .get("https://chatgpt.com/backend-api/wham/usage")
+                    .bearer_auth(&token)
+                    .header("Accept", "application/json")
+                    .header("User-Agent", "agent-superviser");
+                if let Some(acc) = account_id {
+                    req = req.header("ChatGPT-Account-Id", acc);
+                }
+                if let Ok(resp) = req.send().await
+                    && resp.status().is_success()
+                    && let Ok(val) = resp.json::<Value>().await
+                    && let Some(limits) = parse_codex_usage_json(&val, now_unix)
+                {
+                    return Some(limits);
+                }
+            }
+            // Offline / fallback: read the latest rate-limit snapshot recorded by Codex CLI.
+            tokio::task::spawn_blocking(move || read_latest_codex_session_usage(now_unix))
+                .await
+                .ok()
+                .flatten()
+        }
+        SubscriptionProvider::Antigravity => {
+            tokio::task::spawn_blocking(move || {
+                let bin = antigravity::binary()?;
+                let mut cmd = Command::new(bin);
+                cmd.args(["usage", "--json"]);
+                antigravity::sanitize_command_env(&mut cmd);
+                let out = run_with_timeout(cmd, Duration::from_secs(8))?;
+                if !out.status.success() {
+                    return None;
+                }
+                let val: Value = serde_json::from_slice(&out.stdout).ok()?;
+                parse_antigravity_usage_json(&val, now_unix)
+            })
+            .await
+            .ok()
+            .flatten()
+        }
+        SubscriptionProvider::OpenCodeGo => Some(ProviderUsageLimits {
+            provider: SubscriptionProvider::OpenCodeGo,
+            plan_label: Some("OpenCode Go".into()),
+            no_five_hour_limit: false,
+            five_hour: None,
+            weekly: None,
+            extra_windows: Vec::new(),
+            note: Some("Check opencode.ai for live 5-hour & weekly Go limits.".into()),
+            fetched_at_unix: now_unix,
+        }),
     }
 }
 
@@ -737,7 +1556,7 @@ pub fn login_script(provider: SubscriptionProvider, binary: &Path) -> String {
              # Generated by Agent Superviser: Claude Code subscription sign-in.\n\
              unset CLAUDECODE CLAUDE_CODE_ENTRYPOINT CLAUDE_CODE_SSE_PORT CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC ANTHROPIC_BASE_URL ANTHROPIC_AUTH_TOKEN ANTHROPIC_API_KEY\n\
              printf '\\033]0;Claude Code Login\\007'\n\
-             echo 'Signing in to Claude Code (Claude Pro / Max subscription)...'\n\
+             echo 'Signing in to Claude Code (Claude Pro / Max / Ultra subscription)...'\n\
              echo\n\
              {quoted} auth login\n\
              status=$?\n\
@@ -914,5 +1733,160 @@ mod tests {
         assert!(is_localhost_url("http://127.0.0.1:8787"));
         assert!(is_localhost_url("http://localhost:8787/v1"));
         assert!(!is_localhost_url("https://api.anthropic.com"));
+    }
+
+    #[test]
+    fn parses_rfc3339_timestamps_and_reset_countdowns() {
+        let ts = parse_rfc3339_unix("2026-12-06T04:59:59.000000+00:00").unwrap();
+        let ts_z = parse_rfc3339_unix("2026-12-06T04:59:59Z").unwrap();
+        assert_eq!(ts, ts_z);
+        assert_eq!(
+            parse_rfc3339_unix("2026-12-06T06:59:59+02:00").unwrap(),
+            ts
+        );
+
+        let w = UsageWindow {
+            label: "Weekly".into(),
+            remaining_pct: 74.0,
+            resets_at_unix: Some(ts),
+            resets_in_secs: None,
+        };
+        assert_eq!(
+            w.format_reset(ts - (4 * 86_400 + 3 * 3_600 + 120)).as_deref(),
+            Some("resets in 4d 3h")
+        );
+        assert_eq!(
+            w.format_reset(ts - (2 * 3_600 + 15 * 60)).as_deref(),
+            Some("resets in 2h 15m")
+        );
+        assert_eq!(w.format_reset(ts - 30).as_deref(), Some("resets soon"));
+    }
+
+    #[test]
+    fn parses_claude_pro_max_and_ultra_usage_limits() {
+        let now = parse_rfc3339_unix("2026-12-05T00:00:00Z").unwrap();
+
+        // Pro / Max: both 5-hour and weekly limits present.
+        let pro_json: Value = serde_json::json!({
+            "five_hour": { "utilization": 37.0, "resets_at": "2026-12-05T03:00:00Z" },
+            "seven_day": { "utilization": 26.0, "resets_at": "2026-12-10T00:00:00Z" }
+        });
+        let pro = parse_claude_usage_json(&pro_json, Some("max"), now).unwrap();
+        assert_eq!(pro.plan_label.as_deref(), Some("Claude Max"));
+        assert!(!pro.no_five_hour_limit);
+        assert_eq!(pro.five_hour.as_ref().unwrap().remaining_rounded(), 63);
+        assert_eq!(pro.weekly.as_ref().unwrap().remaining_rounded(), 74);
+        assert_eq!(
+            pro.compact_toolbar_summary().as_deref(),
+            Some("5h 63% · 7d 74%")
+        );
+
+        // Claude Ultra: no 5-hour limit, only weekly — even if API sends a placeholder five_hour object.
+        let ultra_json: Value = serde_json::json!({
+            "five_hour": { "utilization": 0.0, "resets_at": null },
+            "seven_day": { "utilization": 18.0, "resets_at": "2026-12-11T00:00:00Z" }
+        });
+        let ultra = parse_claude_usage_json(&ultra_json, Some("ultra"), now).unwrap();
+        assert_eq!(ultra.plan_label.as_deref(), Some("Claude Ultra"));
+        assert!(ultra.no_five_hour_limit);
+        assert!(ultra.five_hour.is_none(), "Claude Ultra must not display a 5-hour limit");
+        assert_eq!(ultra.weekly.as_ref().unwrap().remaining_rounded(), 82);
+        assert_eq!(ultra.compact_toolbar_summary().as_deref(), Some("7d 82%"));
+
+        // Claude Ultra with null `five_hour` and no explicit hint still detects weekly-only cleanly.
+        let null_5h: Value = serde_json::json!({
+            "five_hour": null,
+            "seven_day": { "utilization": 40.0, "resets_at": "2026-12-11T00:00:00Z" }
+        });
+        let weekly_only = parse_claude_usage_json(&null_5h, None, now).unwrap();
+        assert!(weekly_only.five_hour.is_none());
+        assert!(weekly_only.no_five_hour_limit);
+        assert_eq!(weekly_only.weekly.as_ref().unwrap().remaining_rounded(), 60);
+    }
+
+    #[test]
+    fn parses_codex_wham_usage_and_session_jsonl_fallback() {
+        let now = 1_780_000_000;
+        let plus_json: Value = serde_json::json!({
+            "plan_type": "plus",
+            "rate_limit": {
+                "primary_window": {
+                    "used_percent": 22,
+                    "limit_window_seconds": 18000,
+                    "reset_after_seconds": 7200,
+                    "reset_at": now + 7200
+                },
+                "secondary_window": {
+                    "used_percent": 15,
+                    "limit_window_seconds": 604800,
+                    "reset_after_seconds": 345600,
+                    "reset_at": now + 345600
+                }
+            }
+        });
+        let plus = parse_codex_usage_json(&plus_json, now).unwrap();
+        assert_eq!(plus.plan_label.as_deref(), Some("ChatGPT Plus"));
+        assert_eq!(plus.five_hour.as_ref().unwrap().remaining_rounded(), 78);
+        assert_eq!(plus.weekly.as_ref().unwrap().remaining_rounded(), 85);
+        assert_eq!(
+            plus.compact_toolbar_summary().as_deref(),
+            Some("5h 78% · 7d 85%")
+        );
+
+        // Weekly-only plan (e.g. team/pro without 5h window) places 604800s primary into weekly.
+        let weekly_json: Value = serde_json::json!({
+            "plan_type": "team",
+            "rate_limit": {
+                "primary_window": {
+                    "used_percent": 9,
+                    "limit_window_seconds": 604800,
+                    "reset_after_seconds": 584279
+                },
+                "secondary_window": null
+            }
+        });
+        let team = parse_codex_usage_json(&weekly_json, now).unwrap();
+        assert!(team.five_hour.is_none());
+        assert!(team.no_five_hour_limit);
+        assert_eq!(team.weekly.as_ref().unwrap().remaining_rounded(), 91);
+
+        // Local Codex session JSONL fallback.
+        let jsonl = format!(
+            "{}\n{}\n",
+            r#"{"type":"other"}"#,
+            r#"{"payload":{"rate_limits":{"primary":{"used_percent":35,"window_minutes":300},"secondary":{"used_percent":10,"window_minutes":10080}}}}"#
+        );
+        let from_log = parse_codex_session_jsonl_usage(&jsonl, now).unwrap();
+        assert_eq!(from_log.five_hour.as_ref().unwrap().remaining_rounded(), 65);
+        assert_eq!(from_log.weekly.as_ref().unwrap().remaining_rounded(), 90);
+    }
+
+    #[test]
+    fn parses_antigravity_usage_json_buckets() {
+        let now = parse_rfc3339_unix("2026-12-05T00:00:00Z").unwrap();
+        let agy_json: Value = serde_json::json!({
+            "command": {
+                "data": {
+                    "groups": [
+                        {
+                            "label": "Gemini",
+                            "buckets": [
+                                {
+                                    "id": "gemini-pro",
+                                    "label": "Gemini Pro",
+                                    "remaining_fraction": 0.84,
+                                    "reset_in_seconds": 10800
+                                }
+                            ]
+                        }
+                    ]
+                }
+            }
+        });
+        let parsed = parse_antigravity_usage_json(&agy_json, now).unwrap();
+        assert_eq!(parsed.extra_windows.len(), 1);
+        assert_eq!(parsed.extra_windows[0].label, "Gemini Pro");
+        assert_eq!(parsed.extra_windows[0].remaining_rounded(), 84);
+        assert_eq!(parsed.compact_toolbar_summary().as_deref(), Some("84% left"));
     }
 }
