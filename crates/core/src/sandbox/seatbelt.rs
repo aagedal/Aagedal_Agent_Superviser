@@ -72,17 +72,18 @@ const HIDDEN_IN_HOME: &[&str] = &[
 /// persistence (`~/.config/git/config`, `~/.config/fish/conf.d`) or rename hidden subdirs out
 /// from under Seatbelt deny rules.
 pub const COMMON_CONFIG_DIRS_IN_HOME: &[&str] = &[
-    ".npm",
+    ".npm/_cacache",
     ".bun/install/cache",
     ".pnpm-store",
-    "Library/pnpm",
+    "Library/pnpm/store",
     ".yarn",
     ".cargo/registry",
     ".cargo/git",
     "go/pkg/mod",
     ".gradle/caches",
     ".m2/repository",
-    ".local/share/uv",
+    "Library/Caches/uv",
+    ".cache/uv",
 ];
 
 /// Harness config and executable directories under `$HOME` that must remain read-only.
@@ -91,6 +92,9 @@ const WRITE_DENIED_IN_HOME: &[&str] = &[
     ".config/entropy",
     ".bun/bin",
     ".deno/bin",
+    ".npm/_npx",
+    ".local/share/uv/python",
+    ".local/share/uv/tools",
 ];
 
 /// Programs that start processes outside the sandbox, or read the keychain.
@@ -847,7 +851,7 @@ mod tests {
     fn enforced_on_child_processes() {
         let root = real(&std::env::temp_dir()).join(format!("superviser-sandbox-{}", std::process::id()));
         let (home, temp, project) = (root.join("home"), root.join("tmp"), root.join("home/code/app"));
-        for dir in [&home.join(".ssh"), &home.join(".npm"), &home.join(".local/share/opencode"), &home.join("state/keys"), &temp, &project.join(".git/hooks")] {
+        for dir in [&home.join(".ssh"), &home.join(".npm/_cacache"), &home.join(".npm/_npx"), &home.join(".local/share/opencode"), &home.join("state/keys"), &temp, &project.join(".git/hooks")] {
             std::fs::create_dir_all(dir).unwrap();
         }
         std::fs::write(home.join(".ssh/id_ed25519"), "secret").unwrap();
@@ -874,7 +878,8 @@ mod tests {
             probe("blocked_program", "sh -c uname"),
             probe("copy_blocked_program", "cp /usr/bin/uname /tmp/u_copy"),
             probe("other_program", "sh -c hostname"),
-            probe("write_npm", &format!("sh -c 'echo x > {}/.npm/made.txt'", home.display())),
+            probe("write_npm_cache", &format!("sh -c 'echo x > {}/.npm/_cacache/made.txt'", home.display())),
+            probe("write_npm_npx", &format!("sh -c 'echo x > {}/.npm/_npx/made.txt'", home.display())),
             probe("write_temp", &format!("sh -c 'echo x > {}/made.txt'", temp.display())),
             probe("read_ssh", &format!("sh -c 'cat {}/.ssh/id_ed25519'", home.display())),
             probe("read_opencode_auth", &format!("sh -c 'cat {}/.local/share/opencode/auth.json'", home.display())),
@@ -888,7 +893,7 @@ mod tests {
         let out = run(&policy, &script);
         let expect = [
             "write_project=yes", "write_git_config=no", "write_git_hook=no", "rename_git_dir=no", "write_home=no", "write_related=yes",
-            "blocked_program=no", "copy_blocked_program=no", "other_program=yes", "write_npm=yes", "write_temp=yes", "read_ssh=no",
+            "blocked_program=no", "copy_blocked_program=no", "other_program=yes", "write_npm_cache=yes", "write_npm_npx=no", "write_temp=yes", "read_ssh=no",
             "read_opencode_auth=no", "read_guard_key=yes", "read_upstream_key=no", "open_app=no", "osascript=no", "internet=no",
         ];
         for line in expect {
@@ -945,6 +950,7 @@ mod tests {
         let home = Path::new("/Users/a");
         let strict = Policy::for_home_with_options(Path::new("/Users/a/code/app"), home, Path::new("/private/tmp"), Network::LocalOnly, false);
         let strict_profile = strict.profile();
+        assert!(!strict_profile.contains("\"/Users/a/.npm/_cacache\""));
         assert!(!strict_profile.contains("\"/Users/a/.npm\""));
         assert!(!strict_profile.contains("\"/Users/a/.config\""));
         assert!(!strict_profile.contains("\"/Users/a/.cache\""));
@@ -954,7 +960,15 @@ mod tests {
         let allow_pos = common_profile.find("(allow file-write*").unwrap();
         let deny_write_pos = common_profile.find(";; Harness config directories remain read-only.").unwrap();
         let hidden_pos = common_profile.find(";; Credentials, other agents' sessions").unwrap();
-        assert!(common_profile.contains("\"/Users/a/.npm\""));
+        assert!(common_profile.contains("\"/Users/a/.npm/_cacache\""));
+        assert!(!common_profile.contains("(subpath \"/Users/a/.npm\")"));
+        assert!(common_profile.contains("\"/Users/a/.npm/_npx\""));
+        assert!(common_profile.contains("\"/Users/a/Library/pnpm/store\""));
+        assert!(!common_profile.contains("(subpath \"/Users/a/Library/pnpm\")"));
+        assert!(common_profile.contains("\"/Users/a/Library/Caches/uv\""));
+        assert!(!common_profile.contains("(subpath \"/Users/a/.local/share/uv\")"));
+        assert!(common_profile.contains("\"/Users/a/.local/share/uv/python\""));
+        assert!(common_profile.contains("\"/Users/a/.local/share/uv/tools\""));
         // Blanket ~/.config and ~/.cache are never made writable.
         assert!(!common_profile.contains("(subpath \"/Users/a/.config\")"));
         assert!(!common_profile.contains("(subpath \"/Users/a/.cache\")"));
