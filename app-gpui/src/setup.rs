@@ -31,6 +31,13 @@ use crate::windows::{
 };
 use crate::{Dismiss, NextStep, PrevStep, SelectStep1, SelectStep2, SelectStep3, SelectStep4};
 
+fn is_chat_model_download(id: &str) -> bool {
+    id != JUDGE_DOWNLOAD
+        && !id.starts_with("knowledge:")
+        && !id.starts_with("pack:")
+        && !id.contains('#')
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SetupStep {
     Mode,
@@ -122,7 +129,8 @@ impl SetupWindow {
                             this.downloads.remove(&dl.id);
                             if let Some(err) = dl.error {
                                 this.error = Some(format!("{}: {err}", dl.name));
-                            } else if dl.id != JUDGE_DOWNLOAD && this.chosen_model.is_none() {
+                            } else if is_chat_model_download(&dl.id) && this.chosen_model.is_none()
+                            {
                                 this.chosen_model = Some(dl.id);
                             }
                             this.last_progress_notify = Instant::now();
@@ -270,7 +278,7 @@ impl SetupWindow {
             } else {
                 let mode = self.backend.app.mode();
                 let model_id = self.resolved_model().map(|(id, _, _)| id);
-                let has_downloading = self.downloads.keys().any(|id| id != JUDGE_DOWNLOAD);
+                let has_downloading = self.downloads.keys().any(|id| is_chat_model_download(id));
                 let model_ok = model_id.is_some() || has_downloading;
                 match mode {
                     AppMode::Chat => {
@@ -742,7 +750,7 @@ impl Render for SetupWindow {
         let downloading_model = self
             .downloads
             .values()
-            .find(|(d, _)| d.id != JUDGE_DOWNLOAD)
+            .find(|(d, _)| is_chat_model_download(&d.id))
             .map(|(d, _)| d.name.clone());
 
         let step_color = |i: usize, total: usize| -> (gpui_kit::Hsla, gpui_kit::Hsla) {

@@ -18,8 +18,11 @@ pub(super) struct PendingDeleteFirstUpdate {
 
 impl SettingsWindow {
     pub(super) fn run_knowledge_search(&mut self, cx: &mut Context<Self>) {
+        self.knowledge_search_gen = self.knowledge_search_gen.wrapping_add(1);
+        let my_gen = self.knowledge_search_gen;
         let query = self.knowledge_search_input.read(cx).value().trim().to_string();
         if query.is_empty() {
+            self.knowledge_searching = false;
             self.knowledge_search_results.clear();
             self.knowledge_search_error = None;
             cx.notify();
@@ -30,22 +33,26 @@ impl SettingsWindow {
         let rx = self.backend.search_kiwix_catalog(query);
         cx.notify();
         cx.spawn(async move |this, cx| {
-            if let Ok(result) = rx.await {
-                let _ = this.update(cx, |this, cx| {
-                    this.knowledge_searching = false;
-                    match result {
-                        Ok(entries) => {
-                            this.knowledge_search_results = entries;
-                            this.knowledge_search_error = None;
-                        }
-                        Err(err) => {
-                            this.knowledge_search_results.clear();
-                            this.knowledge_search_error = Some(err);
-                        }
+            let result = rx
+                .await
+                .unwrap_or_else(|_| Err("Catalog search cancelled.".to_string()));
+            let _ = this.update(cx, |this, cx| {
+                if this.knowledge_search_gen != my_gen {
+                    return;
+                }
+                this.knowledge_searching = false;
+                match result {
+                    Ok(entries) => {
+                        this.knowledge_search_results = entries;
+                        this.knowledge_search_error = None;
                     }
-                    cx.notify();
-                });
-            }
+                    Err(err) => {
+                        this.knowledge_search_results.clear();
+                        this.knowledge_search_error = Some(err);
+                    }
+                }
+                cx.notify();
+            });
         })
         .detach();
     }
@@ -70,45 +77,46 @@ impl SettingsWindow {
         let rx = self.backend.check_knowledge_updates();
         cx.notify();
         cx.spawn(async move |this, cx| {
-            if let Ok((statuses, pack_statuses)) = rx.await {
-                let _ = this.update(cx, |this, cx| {
-                    this.knowledge_checking_updates = false;
-                    if !silent {
-                        let available = statuses
+            let outcome = rx.await;
+            let _ = this.update(cx, |this, cx| {
+                this.knowledge_checking_updates = false;
+                if let Ok((statuses, pack_statuses)) = outcome
+                    && !silent
+                {
+                    let available = statuses
+                        .iter()
+                        .filter(|s| matches!(s, LibraryUpdateStatus::UpdateAvailable { .. }))
+                        .count()
+                        + pack_statuses
                             .iter()
-                            .filter(|s| matches!(s, LibraryUpdateStatus::UpdateAvailable { .. }))
-                            .count()
-                            + pack_statuses
-                                .iter()
-                                .filter(|s| matches!(s, PackUpdateStatus::UpdateAvailable { .. }))
-                                .count();
-                        let aging = statuses
+                            .filter(|s| matches!(s, PackUpdateStatus::UpdateAvailable { .. }))
+                            .count();
+                    let aging = statuses
+                        .iter()
+                        .filter(|s| matches!(s, LibraryUpdateStatus::AgingOffline { .. }))
+                        .count()
+                        + pack_statuses
                             .iter()
-                            .filter(|s| matches!(s, LibraryUpdateStatus::AgingOffline { .. }))
-                            .count()
-                            + pack_statuses
-                                .iter()
-                                .filter(|s| matches!(s, PackUpdateStatus::AgingOffline { .. }))
-                                .count();
-                        let msg = if available > 0 {
-                            format!(
-                                "{available} offline {} {} a newer release available.",
-                                if available == 1 { "source" } else { "sources" },
-                                if available == 1 { "has" } else { "have" }
-                            )
-                        } else if aging > 0 {
-                            format!(
-                                "Offline: {aging} {} past your age threshold.",
-                                if aging == 1 { "source is" } else { "sources are" }
-                            )
-                        } else {
-                            "All installed offline libraries and guide packs are up to date.".into()
-                        };
-                        this.set_notice(msg, false, cx);
-                    }
-                    cx.notify();
-                });
-            }
+                            .filter(|s| matches!(s, PackUpdateStatus::AgingOffline { .. }))
+                            .count();
+                    let msg = if available > 0 {
+                        format!(
+                            "{available} offline {} {} a newer release available.",
+                            if available == 1 { "source" } else { "sources" },
+                            if available == 1 { "has" } else { "have" }
+                        )
+                    } else if aging > 0 {
+                        format!(
+                            "Offline: {aging} {} past your age threshold.",
+                            if aging == 1 { "source is" } else { "sources are" }
+                        )
+                    } else {
+                        "All installed offline libraries and guide packs are up to date.".into()
+                    };
+                    this.set_notice(msg, false, cx);
+                }
+                cx.notify();
+            });
         })
         .detach();
     }
@@ -1188,7 +1196,13 @@ impl SettingsWindow {
                                                     "Download"
                                                 })
                                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                                    if let Err(err) = this
+                                                    if already {
+                                                        this.trigger_knowledge_update(
+                                                            key.clone(),
+                                                            remote.clone(),
+                                                            cx,
+                                                        );
+                                                    } else if let Err(err) = this
                                                         .backend
                                                         .start_download_knowledge(remote.clone(), false)
                                                     {
