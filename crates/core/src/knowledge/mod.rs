@@ -5,6 +5,7 @@
 pub mod download;
 pub mod html;
 pub mod opds;
+pub mod packs;
 pub mod server;
 
 use std::path::{Path, PathBuf};
@@ -20,6 +21,12 @@ pub use html::{DEFAULT_MAX_CHARS, ExtractedArticle, html_to_markdown};
 pub use opds::{
     DEFAULT_OPDS_ENDPOINT, KiwixCatalogClient, Metalink, RemoteLibrary, SearchHit, SearchResponse,
     library_key, release_tag_from_iso, sanitize_key, validate_zim_filename,
+};
+pub use packs::{
+    CURATED_GUIDE_PACKS, CuratedGuidePack, ExtractStats, GuidePackIndex, IndexedGuide,
+    InstalledGuidePack, PACK_BOOK_PREFIX, PackSearchHit, PackUpdateStatus, RemoteGuidePack,
+    check_pack_update, curated_guide_pack, download_and_extract_pack, extract_markdown_tar_gz,
+    github_http_client, pack_book_id, resolve_github_pack, strip_pack_book_id,
 };
 pub use server::{
     ArticleContent, KIWIX_BINARY_ENV, KIWIX_BUNDLED_FOLDER, KiwixClient, KiwixRuntimeInfo,
@@ -291,6 +298,8 @@ impl InstalledLibrary {
 pub struct KnowledgeState {
     pub settings: KnowledgeSettings,
     pub libraries: Vec<InstalledLibrary>,
+    /// Installed offline Agent Guide / Skill Packs (curated GitHub Markdown packs or linked folders).
+    pub packs: Vec<InstalledGuidePack>,
     pub last_update_check_secs: u64,
 }
 
@@ -401,6 +410,126 @@ impl KnowledgeStore {
 
     pub fn library(&self, key: &str) -> Option<&InstalledLibrary> {
         self.state.libraries.iter().find(|l| l.key == key)
+    }
+
+    pub fn packs(&self) -> &[InstalledGuidePack] {
+        &self.state.packs
+    }
+
+    pub fn pack(&self, key: &str) -> Option<&InstalledGuidePack> {
+        self.state.packs.iter().find(|p| p.key == key)
+    }
+
+    /// Enabled guide packs whose on-disk directory still exists.
+    pub fn active_packs(&self) -> Vec<InstalledGuidePack> {
+        self.state
+            .packs
+            .iter()
+            .filter(|p| p.enabled && p.path.is_dir())
+            .cloned()
+            .collect()
+    }
+
+    /// Registers or replaces an installed guide pack and persists `knowledge/state.json`.
+    pub fn register_pack(&mut self, pack: InstalledGuidePack) -> anyhow::Result<InstalledGuidePack> {
+        let key = pack.key.clone();
+        if let Some(existing) = self.state.packs.iter_mut().find(|p| p.key == key) {
+            let preserve_enabled = existing.enabled;
+            *existing = pack.clone();
+            existing.enabled = preserve_enabled || pack.enabled;
+        } else {
+            self.state.packs.push(pack.clone());
+        }
+        self.save()?;
+        Ok(self.pack(&key).cloned().unwrap_or(pack))
+    }
+
+    /// Links a local directory of Markdown guides as an offline Agent Guide Pack (`managed = false`).
+    pub fn import_local_pack(
+        &mut self,
+        source_dir: &Path,
+        title_override: Option<&str>,
+    ) -> anyhow::Result<InstalledGuidePack> {
+        if !source_dir.is_dir() {
+            bail!("Guide folder does not exist: {}", source_dir.display());
+        }
+        let canon = std::fs::canonicalize(source_dir).unwrap_or_else(|_| source_dir.to_path_buf());
+        let folder_name = canon
+            .file_name()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("local-guides");
+        let base_key = sanitize_key(folder_name);
+        let title = title_override
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .unwrap_or_else(|| folder_name.replace(['-', '_'], " "));
+
+        let index = GuidePackIndex::load_dir(&base_key, &title, &canon)?;
+        if index.is_empty() {
+            bail!(
+                "No Markdown (.md) guides found in {}",
+                canon.display()
+            );
+        }
+        let pack = InstalledGuidePack {
+            key: base_key,
+            title,
+            summary: format!("Local Markdown folder ({})", canon.display()),
+            topic_hint: String::new(),
+            source_repo: None,
+            version: None,
+            released_at: None,
+            downloaded_at_secs: now_unix_secs(),
+            path: canon,
+            guide_count: index.len(),
+            size_bytes: index.total_bytes(),
+            sha256: None,
+            enabled: true,
+            managed: false,
+        };
+        self.register_pack(pack)
+    }
+
+    /// Enables or disables an installed guide pack without removing its files.
+    pub fn set_pack_enabled(&mut self, key: &str, enabled: bool) -> anyhow::Result<()> {
+        let pack = self
+            .state
+            .packs
+            .iter_mut()
+            .find(|p| p.key == key)
+            .with_context(|| format!("guide pack not found: {key}"))?;
+        pack.enabled = enabled;
+        self.save()
+    }
+
+    /// Removes a guide pack from the store; deletes its directory on disk only if `managed == true`
+    /// and strictly inside `<data>/knowledge/packs/`.
+    pub fn delete_pack(&mut self, key: &str) -> anyhow::Result<u64> {
+        let idx = self
+            .state
+            .packs
+            .iter()
+            .position(|p| p.key == key)
+            .with_context(|| format!("guide pack not found: {key}"))?;
+        let pack = self.state.packs.remove(idx);
+        let reclaimed = if pack.managed {
+            let root = self.paths.knowledge_packs_dir();
+            if let (Ok(canon_root), Ok(canon_pack)) = (
+                std::fs::canonicalize(&root),
+                std::fs::canonicalize(&pack.path),
+            ) && canon_pack.starts_with(&canon_root)
+                && canon_pack != canon_root
+            {
+                let _ = std::fs::remove_dir_all(&canon_pack);
+            }
+            pack.size_bytes
+        } else {
+            0
+        };
+        self.save()?;
+        Ok(reclaimed)
     }
 
     /// Destination path for a managed snapshot: `<data>/knowledge/<key>/<release_tag>/<filename>`.

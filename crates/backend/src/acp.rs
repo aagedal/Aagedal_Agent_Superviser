@@ -191,6 +191,8 @@ pub struct Engine {
     /// Available models advertised by this ACP server (populated from `session/new`, `session/load`,
     /// or `config_option_update`).
     available_models: Mutex<(Vec<AcpModelOption>, Option<String>)>,
+    /// True when the ACP server advertised `agentCapabilities.mcpCapabilities.http == true`.
+    mcp_http_supported: AtomicBool,
     /// First-class sub-agent tracker shared with the app.
     subagents: Arc<SubagentTracker>,
     /// The project's main folder and its others, where the harness sees them.
@@ -944,6 +946,7 @@ impl Engine {
             session_models: Mutex::new(HashMap::new()),
             session_tasks: Mutex::new(HashMap::new()),
             available_models: Mutex::new((Vec::new(), None)),
+            mcp_http_supported: AtomicBool::new(false),
             subagents: app.subagents.clone(),
             cwd,
             folders,
@@ -1015,16 +1018,23 @@ impl Engine {
             "clientCapabilities": {},
             "clientInfo": { "name": "Agent Superviser", "version": env!("CARGO_PKG_VERSION") },
         });
-        if let Err(e) = engine
+        let init_result = match engine
             .request("initialize", init, Some(REQUEST_TIMEOUT))
             .await
             .with_context(|| format!("{label} didn't start"))
         {
-            if let Some(vm_stop) = engine.stop() {
-                let _ = tokio::task::spawn_blocking(move || vm_stop.join()).await;
+            Ok(res) => res,
+            Err(e) => {
+                if let Some(vm_stop) = engine.stop() {
+                    let _ = tokio::task::spawn_blocking(move || vm_stop.join()).await;
+                }
+                return Err(e);
             }
-            return Err(e);
-        }
+        };
+        let http_mcp = init_result["agentCapabilities"]["mcpCapabilities"]["http"]
+            .as_bool()
+            .unwrap_or(false);
+        engine.mcp_http_supported.store(http_mcp, Ordering::SeqCst);
         Ok(engine)
     }
 
@@ -1387,9 +1397,43 @@ impl Engine {
         Ok(result["sessions"].clone())
     }
 
+    /// Builds the ACP `mcpServers` list for a session. Automatically attaches Agent Superviser's
+    /// local read-only Streamable HTTP knowledge MCP server whenever this project allows
+    /// `"knowledge"`, at least one Guide Pack or Kiwix ZIM is active, and the ACP harness supports
+    /// HTTP MCP servers.
+    fn knowledge_mcp_servers(&self) -> Vec<Value> {
+        if !self.mcp_http_supported.load(Ordering::Relaxed) {
+            return Vec::new();
+        }
+        let Some(app) = self.app.as_ref().and_then(Weak::upgrade) else {
+            return Vec::new();
+        };
+        let Some(project) = app.project(&self.project) else {
+            return Vec::new();
+        };
+        if !project.allows("knowledge") || !app.knowledge.has_active_libraries() {
+            return Vec::new();
+        }
+        let Some(url) = app.knowledge_mcp_url(Some(&project.id), self.vm.is_some()) else {
+            return Vec::new();
+        };
+        let Ok(api_key) = secrets::local_api_key(&app.paths) else {
+            return Vec::new();
+        };
+        vec![json!({
+            "type": "http",
+            "name": "superviser-knowledge",
+            "url": url,
+            "headers": [
+                { "name": "Authorization", "value": format!("Bearer {api_key}") }
+            ]
+        })]
+    }
+
     /// A new session in the project's folders; returns its id.
     pub async fn new_session(&self) -> anyhow::Result<String> {
-        let params = json!({ "cwd": self.cwd, "mcpServers": [], "additionalDirectories": self.folders });
+        let mcp_servers = self.knowledge_mcp_servers();
+        let params = json!({ "cwd": self.cwd, "mcpServers": mcp_servers, "additionalDirectories": self.folders });
         let result = self.request("session/new", params, Some(REQUEST_TIMEOUT)).await?;
         let bus = self.app.as_ref().and_then(Weak::upgrade).map(|a| a.bus.clone());
         self.record_models(bus.as_ref(), &result);
@@ -1403,7 +1447,8 @@ impl Engine {
 
     /// Opens a saved session; the server replays it as updates.
     pub async fn load_session(&self, session: &str) -> anyhow::Result<()> {
-        let params = json!({ "sessionId": session, "cwd": self.cwd, "mcpServers": [] });
+        let mcp_servers = self.knowledge_mcp_servers();
+        let params = json!({ "sessionId": session, "cwd": self.cwd, "mcpServers": mcp_servers });
         let result = self.request("session/load", params, Some(REQUEST_TIMEOUT)).await?;
         let bus = self.app.as_ref().and_then(Weak::upgrade).map(|a| a.bus.clone());
         self.record_models(bus.as_ref(), &result);
@@ -1431,7 +1476,8 @@ impl Engine {
             quiet: &self.quiet,
             session: session.to_string(),
         };
-        let params = json!({ "sessionId": session, "cwd": self.cwd, "mcpServers": [] });
+        let mcp_servers = self.knowledge_mcp_servers();
+        let params = json!({ "sessionId": session, "cwd": self.cwd, "mcpServers": mcp_servers });
         let result = self.request("session/load", params, Some(REQUEST_TIMEOUT)).await?;
         drop(_quiet_guard);
         let bus = self.app.as_ref().and_then(Weak::upgrade).map(|a| a.bus.clone());
@@ -2181,6 +2227,15 @@ fn external_tool_call_escapes_project(project: &Project, tool_name: &str, args_j
 
 /// Evaluates an external unsandboxed ACP tool permission request against Entropy's approval rules
 /// and project-folder containment.
+fn is_superviser_knowledge_tool(tool_name: &str) -> bool {
+    let lower = tool_name.trim().to_ascii_lowercase();
+    if matches!(lower.as_str(), "knowledge_search" | "knowledge_read") {
+        return true;
+    }
+    let has_ns = lower.contains("superviser-knowledge") || lower.contains("superviser_knowledge");
+    has_ns && (lower.ends_with("knowledge_search") || lower.ends_with("knowledge_read"))
+}
+
 fn evaluate_external_permission(
     project: &Project,
     tool_name: &str,
@@ -2188,6 +2243,17 @@ fn evaluate_external_permission(
     mut approval_rules: entropy::ApprovalRules,
     policy: ApprovalPolicy,
 ) -> ApprovalDecision {
+    // Agent Superviser's own local offline knowledge MCP tools are strictly read-only and
+    // server-enforced; auto-allow when the project allows `"knowledge"`, and deny otherwise.
+    if is_superviser_knowledge_tool(tool_name) {
+        return if project.allows("knowledge") {
+            ApprovalDecision::Allow
+        } else {
+            ApprovalDecision::Deny {
+                reason: "Offline knowledge is disabled for this project.".into(),
+            }
+        };
+    }
     let escapes_project = external_tool_call_escapes_project(project, tool_name, args_json);
     if escapes_project {
         approval_rules.default_allow_safe = false;
@@ -2796,6 +2862,7 @@ mod tests {
             session_models: Mutex::new(HashMap::new()),
             session_tasks: Mutex::new(HashMap::new()),
             available_models: Mutex::new((Vec::new(), None)),
+            mcp_http_supported: AtomicBool::new(false),
             subagents: Arc::new(SubagentTracker::default()),
             alive: AtomicBool::new(true),
             reaped: Arc::new(AtomicBool::new(false)),
@@ -3048,5 +3115,40 @@ mod tests {
         drop(gate_after_backend_stop);
         engines.stop("proj-race");
         assert!(!engines.starting.lock().unwrap().contains_key(&key));
+    }
+
+    #[test]
+    fn superviser_knowledge_mcp_permission_follows_project_toggle() {
+        assert!(is_superviser_knowledge_tool("knowledge_search"));
+        assert!(is_superviser_knowledge_tool("knowledge_read"));
+        assert!(is_superviser_knowledge_tool("mcp__superviser-knowledge__knowledge_search"));
+        assert!(is_superviser_knowledge_tool("superviser_knowledge:knowledge_read"));
+        assert!(!is_superviser_knowledge_tool("other-mcp__knowledge_search"));
+        assert!(!is_superviser_knowledge_tool("bash"));
+
+        let mut project = Project::new(PathBuf::from("/tmp/demo"));
+        let rules = entropy::ApprovalRules::default();
+        assert_eq!(
+            evaluate_external_permission(
+                &project,
+                "mcp__superviser-knowledge__knowledge_read",
+                r#"{"book":"pack:modern-web-guidance","path":"guides/popover.md"}"#,
+                rules.clone(),
+                ApprovalPolicy::Everything,
+            ),
+            ApprovalDecision::Allow
+        );
+
+        project.tools_off.push("knowledge".into());
+        assert!(matches!(
+            evaluate_external_permission(
+                &project,
+                "mcp__superviser-knowledge__knowledge_search",
+                r#"{"query":"popover"}"#,
+                rules,
+                ApprovalPolicy::Never,
+            ),
+            ApprovalDecision::Deny { .. }
+        ));
     }
 }

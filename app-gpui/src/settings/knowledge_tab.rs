@@ -1,9 +1,10 @@
-//! Settings → Knowledge tab: offline Kiwix ZIM library catalog, live OPDS search, local `.zim`
-//! import, version switching/cleanup, and staleness/update preferences.
+//! Settings → Knowledge tab: offline Agent Guide Packs, Kiwix ZIM library catalog, live OPDS
+//! search, local `.zim` and Markdown folder import, version switching/cleanup, and update settings.
 
 use superviser_core::knowledge::{
-    CURATED_LIBRARIES, CuratedCategory, DiskSwapPlan, LibraryUpdateStatus, RemoteLibrary,
-    STALE_THRESHOLD_PRESETS_DAYS, now_unix_secs, release_tag_from_iso,
+    CURATED_GUIDE_PACKS, CURATED_LIBRARIES, CuratedCategory, DiskSwapPlan, LibraryUpdateStatus,
+    PackUpdateStatus, RemoteGuidePack, RemoteLibrary, STALE_THRESHOLD_PRESETS_DAYS, now_unix_secs,
+    release_tag_from_iso,
 };
 
 use super::*;
@@ -53,10 +54,12 @@ impl SettingsWindow {
         if self.knowledge_checking_updates {
             return;
         }
-        if self.backend.app.knowledge.libraries().is_empty() {
+        if self.backend.app.knowledge.libraries().is_empty()
+            && self.backend.app.knowledge.packs().is_empty()
+        {
             if !silent {
                 self.set_notice(
-                    "Install an offline library first to check for updates.",
+                    "Install an offline library or guide pack first to check for updates.",
                     false,
                     cx,
                 );
@@ -67,31 +70,39 @@ impl SettingsWindow {
         let rx = self.backend.check_knowledge_updates();
         cx.notify();
         cx.spawn(async move |this, cx| {
-            if let Ok(statuses) = rx.await {
+            if let Ok((statuses, pack_statuses)) = rx.await {
                 let _ = this.update(cx, |this, cx| {
                     this.knowledge_checking_updates = false;
                     if !silent {
                         let available = statuses
                             .iter()
                             .filter(|s| matches!(s, LibraryUpdateStatus::UpdateAvailable { .. }))
-                            .count();
+                            .count()
+                            + pack_statuses
+                                .iter()
+                                .filter(|s| matches!(s, PackUpdateStatus::UpdateAvailable { .. }))
+                                .count();
                         let aging = statuses
                             .iter()
                             .filter(|s| matches!(s, LibraryUpdateStatus::AgingOffline { .. }))
-                            .count();
+                            .count()
+                            + pack_statuses
+                                .iter()
+                                .filter(|s| matches!(s, PackUpdateStatus::AgingOffline { .. }))
+                                .count();
                         let msg = if available > 0 {
                             format!(
                                 "{available} offline {} {} a newer release available.",
-                                if available == 1 { "library" } else { "libraries" },
+                                if available == 1 { "source" } else { "sources" },
                                 if available == 1 { "has" } else { "have" }
                             )
                         } else if aging > 0 {
                             format!(
                                 "Offline: {aging} {} past your age threshold.",
-                                if aging == 1 { "library is" } else { "libraries are" }
+                                if aging == 1 { "source is" } else { "sources are" }
                             )
                         } else {
-                            "All installed offline libraries are up to date.".into()
+                            "All installed offline libraries and guide packs are up to date.".into()
                         };
                         this.set_notice(msg, false, cx);
                     }
@@ -162,8 +173,10 @@ impl SettingsWindow {
         let is_dark = cx.theme().mode == ThemeMode::Dark;
         let p = palette(is_dark);
         let libraries = self.backend.app.knowledge.libraries();
+        let packs = self.backend.app.knowledge.packs();
         let settings = self.backend.app.knowledge.settings();
         let updates = self.backend.app.knowledge.cached_updates();
+        let pack_updates = self.backend.app.knowledge.cached_pack_updates();
         let now_secs = now_unix_secs();
 
         let update_by_key: HashMap<String, LibraryUpdateStatus> = updates
@@ -177,8 +190,20 @@ impl SettingsWindow {
                 (k, u)
             })
             .collect();
+        let pack_update_by_key: HashMap<String, PackUpdateStatus> = pack_updates
+            .into_iter()
+            .map(|u| {
+                let k = match &u {
+                    PackUpdateStatus::UpToDate { key, .. } => key.clone(),
+                    PackUpdateStatus::UpdateAvailable { key, .. } => key.clone(),
+                    PackUpdateStatus::AgingOffline { key, .. } => key.clone(),
+                };
+                (k, u)
+            })
+            .collect();
 
         let installed_keys: HashSet<String> = libraries.iter().map(|l| l.key.clone()).collect();
+        let installed_pack_keys: HashSet<String> = packs.iter().map(|pk| pk.key.clone()).collect();
 
         let (kiwix_label, kiwix_color) = match &self.kiwix_info {
             Some(info) => {
@@ -225,6 +250,53 @@ impl SettingsWindow {
                                 h_flex()
                                     .gap_2()
                                     .items_center()
+                                    .child(
+                                        Button::new("knowledge-import-pack")
+                                            .small()
+                                            .label("Import guides…")
+                                            .tooltip("Link a local folder of Markdown (.md) agent guides")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                let entity = cx.entity().downgrade();
+                                                let backend = this.backend.clone();
+                                                choose_folder(
+                                                    "Choose a folder of Markdown guides",
+                                                    move |path, cx| {
+                                                        let (tx, rx) = tokio::sync::oneshot::channel();
+                                                        let app = backend.app.clone();
+                                                        backend.tokio.spawn(async move {
+                                                            let res = tokio::task::spawn_blocking(move || {
+                                                                app.knowledge
+                                                                    .import_local_pack(&path, None)
+                                                                    .map_err(|e| format!("{e:#}"))
+                                                            })
+                                                            .await
+                                                            .unwrap_or_else(|e| Err(format!("{e}")));
+                                                            let _ = tx.send(res);
+                                                        });
+                                                        cx.spawn(async move |cx| {
+                                                            if let Ok(res) = rx.await {
+                                                                let _ = entity.update(cx, |this, cx| {
+                                                                    match res {
+                                                                        Ok(pack) => this.set_notice(
+                                                                            format!(
+                                                                                "Added guide pack {} ({} guides).",
+                                                                                pack.title, pack.guide_count
+                                                                            ),
+                                                                            false,
+                                                                            cx,
+                                                                        ),
+                                                                        Err(err) => this.set_notice(err, true, cx),
+                                                                    }
+                                                                    cx.notify();
+                                                                });
+                                                            }
+                                                        })
+                                                        .detach();
+                                                    },
+                                                    cx,
+                                                );
+                                            })),
+                                    )
                                     .child(
                                         Button::new("knowledge-import-zim")
                                             .small()
@@ -276,7 +348,7 @@ impl SettingsWindow {
                                             .small()
                                             .disabled(
                                                 self.knowledge_checking_updates
-                                                    || libraries.is_empty(),
+                                                    || (libraries.is_empty() && packs.is_empty()),
                                             )
                                             .label(if self.knowledge_checking_updates {
                                                 "Checking…"
@@ -290,7 +362,7 @@ impl SettingsWindow {
                             ),
                     )
                     .child(div().text_sm().text_color(p.muted).child(
-                        "Give small local models offline encyclopedic and developer reference lookup via bundled Kiwix ZIM archives. Uses disk only — zero extra GPU memory and works fully air-gapped.",
+                        "Give Entropy and external ACP harnesses (OpenCode, Claude, Codex, Antigravity) offline Agent Guide Packs and Kiwix ZIM reference lookup. Uses disk only — zero extra GPU memory and works fully air-gapped.",
                     ))
                     .child(div().text_xs().text_color(kiwix_color).child(kiwix_label)),
             )
@@ -351,6 +423,230 @@ impl SettingsWindow {
                                         })),
                                 ),
                         ),
+                )
+            })
+            // Installed Agent Guide Packs
+            .when(!packs.is_empty(), |col| {
+                col.child(
+                    v_flex()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                .child(format!("Installed Agent Guide Packs ({})", packs.len())),
+                        )
+                        .children(packs.iter().enumerate().map(|(idx, pack)| {
+                            let dl_key = format!("pack:{}", pack.key);
+                            let is_downloading = self.downloads.contains_key(&dl_key);
+                            let confirming_delete =
+                                self.confirm_delete_pack.as_deref() == Some(pack.key.as_str());
+                            let pack_age = pack.age_days(now_secs);
+                            let pack_date = pack
+                                .released_at
+                                .as_deref()
+                                .map(release_tag_from_iso)
+                                .filter(|d| d != "unknown");
+
+                            let update_banner: Option<(String, gpui_kit::Hsla, Option<RemoteGuidePack>)> =
+                                match pack_update_by_key.get(&pack.key) {
+                                    Some(PackUpdateStatus::UpdateAvailable {
+                                        past_threshold,
+                                        latest,
+                                        ..
+                                    }) => {
+                                        let label = format!(
+                                            "{} ({})",
+                                            if *past_threshold {
+                                                "Update suggested"
+                                            } else {
+                                                "Newer release"
+                                            },
+                                            latest.version
+                                        );
+                                        let color = if *past_threshold { p.warn } else { p.accent };
+                                        Some((label, color, Some((**latest).clone())))
+                                    }
+                                    Some(PackUpdateStatus::AgingOffline { age_days, .. }) => Some((
+                                        format!("Offline copy is {} old", format_age_days(*age_days)),
+                                        p.warn,
+                                        None,
+                                    )),
+                                    _ => None,
+                                };
+
+                            let mut meta_parts = vec![format!(
+                                "{} {}",
+                                pack.guide_count,
+                                if pack.guide_count == 1 { "guide" } else { "guides" }
+                            )];
+                            if pack.size_bytes > 0 {
+                                meta_parts.push(format_bytes(pack.size_bytes));
+                            }
+                            if let Some(ver) = pack.version.as_deref().filter(|s| !s.is_empty()) {
+                                meta_parts.push(ver.to_string());
+                            } else if let Some(d) = pack_date {
+                                meta_parts.push(format!("Updated {d}"));
+                            }
+                            if let Some(days) = pack_age {
+                                meta_parts.push(format!("{} old", format_age_days(days)));
+                            }
+                            if !pack.managed {
+                                meta_parts.push("Linked folder".into());
+                            }
+
+                            let key_toggle = pack.key.clone();
+                            let key_del = pack.key.clone();
+                            let key_del_confirm = pack.key.clone();
+
+                            v_flex()
+                                .p_3()
+                                .gap_2()
+                                .rounded(px(10.0))
+                                .bg(p.panel)
+                                .border_1()
+                                .border_color(p.line)
+                                .child(
+                                    h_flex()
+                                        .justify_between()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(
+                                            h_flex()
+                                                .gap_2()
+                                                .items_center()
+                                                .child(
+                                                    Checkbox::new(("kpack-en", idx))
+                                                        .checked(pack.enabled)
+                                                        .on_click(cx.listener(
+                                                            move |this, checked, _, cx| {
+                                                                if let Err(e) = this
+                                                                    .backend
+                                                                    .app
+                                                                    .knowledge
+                                                                    .set_pack_enabled(&key_toggle, *checked)
+                                                                {
+                                                                    this.set_notice(format!("{e:#}"), true, cx);
+                                                                }
+                                                                cx.notify();
+                                                            },
+                                                        )),
+                                                )
+                                                .child(
+                                                    v_flex()
+                                                        .child(
+                                                            h_flex()
+                                                                .gap_1p5()
+                                                                .items_center()
+                                                                .child(
+                                                                    div()
+                                                                        .text_sm()
+                                                                        .font_weight(
+                                                                            gpui_kit::FontWeight::MEDIUM,
+                                                                        )
+                                                                        .child(pack.title.clone()),
+                                                                )
+                                                                .child(Tag::secondary().small().child("Guide Pack")),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .text_xs()
+                                                                .text_color(p.muted)
+                                                                .child(meta_parts.join(" · ")),
+                                                        ),
+                                                ),
+                                        )
+                                        .child(
+                                            h_flex()
+                                                .gap_1p5()
+                                                .items_center()
+                                                .when_some(
+                                                    update_banner
+                                                        .as_ref()
+                                                        .and_then(|(_, _, r)| r.clone()),
+                                                    |row, remote| {
+                                                        row.child(
+                                                            Button::new(("kpack-upd", idx))
+                                                                .primary()
+                                                                .xsmall()
+                                                                .disabled(is_downloading)
+                                                                .label(if is_downloading {
+                                                                    "Updating…"
+                                                                } else {
+                                                                    "Update"
+                                                                })
+                                                                .on_click(cx.listener(
+                                                                    move |this, _, _, cx| {
+                                                                        if let Err(err) = this
+                                                                            .backend
+                                                                            .start_download_guide_pack(
+                                                                                remote.clone(),
+                                                                            )
+                                                                        {
+                                                                            this.set_notice(err, true, cx);
+                                                                        } else {
+                                                                            cx.notify();
+                                                                        }
+                                                                    },
+                                                                )),
+                                                        )
+                                                    },
+                                                )
+                                                .when(!confirming_delete, |row| {
+                                                    row.child(
+                                                        Button::new(("kpack-del", idx))
+                                                            .ghost()
+                                                            .xsmall()
+                                                            .label("Remove")
+                                                            .on_click(cx.listener(
+                                                                move |this, _, _, cx| {
+                                                                    this.confirm_delete_pack =
+                                                                        Some(key_del.clone());
+                                                                    cx.notify();
+                                                                },
+                                                            )),
+                                                    )
+                                                })
+                                                .when(confirming_delete, |row| {
+                                                    row.child(
+                                                        Button::new(("kpack-del-yes", idx))
+                                                            .danger()
+                                                            .xsmall()
+                                                            .label("Confirm remove")
+                                                            .on_click(cx.listener(
+                                                                move |this, _, _, cx| {
+                                                                    this.confirm_delete_pack = None;
+                                                                    if let Err(e) = this
+                                                                        .backend
+                                                                        .app
+                                                                        .knowledge
+                                                                        .delete_pack(&key_del_confirm)
+                                                                    {
+                                                                        this.set_notice(format!("{e:#}"), true, cx);
+                                                                    }
+                                                                    cx.notify();
+                                                                },
+                                                            )),
+                                                    )
+                                                    .child(
+                                                        Button::new(("kpack-del-no", idx))
+                                                            .ghost()
+                                                            .xsmall()
+                                                            .label("Cancel")
+                                                            .on_click(cx.listener(
+                                                                |this, _, _, cx| {
+                                                                    this.confirm_delete_pack = None;
+                                                                    cx.notify();
+                                                                },
+                                                            )),
+                                                    )
+                                                }),
+                                        ),
+                                )
+                                .when_some(update_banner, |card, (msg, color, _)| {
+                                    card.child(div().text_xs().text_color(color).child(msg))
+                                })
+                        })),
                 )
             })
             // Installed libraries
@@ -774,7 +1070,7 @@ impl SettingsWindow {
                     .child(
                         Checkbox::new("knowledge-auto-check")
                             .checked(settings.auto_check_updates)
-                            .label("Automatically check Kiwix for newer releases when online")
+                            .label("Automatically check for newer library & guide pack releases when online")
                             .on_click(cx.listener(|this, checked, _, cx| {
                                 let mut next = this.backend.app.knowledge.settings();
                                 next.auto_check_updates = *checked;
@@ -785,7 +1081,8 @@ impl SettingsWindow {
                             })),
                     ),
             )
-            // Curated starter libraries
+            // Curated Agent Guide Packs & Starter Libraries
+            .child(self.render_curated_packs_section(&installed_pack_keys, cx))
             .child(self.render_curated_section(
                 "General Knowledge (Wikipedia)",
                 &wiki_picks,
@@ -905,6 +1202,92 @@ impl SettingsWindow {
                         ))
                     }),
             )
+    }
+
+    fn render_curated_packs_section(
+        &self,
+        installed_pack_keys: &HashSet<String>,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let is_dark = cx.theme().mode == ThemeMode::Dark;
+        let p = palette(is_dark);
+
+        v_flex()
+            .gap_2()
+            .child(
+                div()
+                    .text_sm()
+                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                    .child("Agent Guides & Skill Packs"),
+            )
+            .children(CURATED_GUIDE_PACKS.iter().enumerate().map(|(i, pack)| {
+                let installed = installed_pack_keys.contains(pack.key);
+                let dl_id = format!("pack:{}", pack.key);
+                let downloading = self.downloads.contains_key(&dl_id);
+                let pack_key = pack.key.to_string();
+                let approx_bytes = pack.approx_size_mb.saturating_mul(1_000_000);
+
+                h_flex()
+                    .p_3()
+                    .justify_between()
+                    .items_center()
+                    .gap_3()
+                    .rounded(px(10.0))
+                    .bg(p.panel)
+                    .border_1()
+                    .border_color(p.line)
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_0p5()
+                            .child(
+                                h_flex()
+                                    .gap_2()
+                                    .items_center()
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                            .child(pack.title),
+                                    )
+                                    .when(pack.recommended, |r| {
+                                        r.child(Tag::secondary().small().child("Recommended"))
+                                    })
+                                    .when(installed, |r| {
+                                        r.child(Tag::success().small().child("Installed"))
+                                    }),
+                            )
+                            .child(div().text_xs().text_color(p.muted).child(pack.tagline))
+                            .child(div().text_xs().text_color(p.muted).child(format!(
+                                "Approx. {} · {} · Works across Entropy & ACP harnesses",
+                                format_bytes(approx_bytes),
+                                pack.license
+                            ))),
+                    )
+                    .child(
+                        Button::new(("kpack-cur-dl", i))
+                            .small()
+                            .disabled(downloading)
+                            .label(if downloading {
+                                "Downloading…"
+                            } else if installed {
+                                "Update"
+                            } else {
+                                "Download"
+                            })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if let Err(err) = this
+                                    .backend
+                                    .start_download_curated_guide_pack(pack_key.clone())
+                                {
+                                    this.set_notice(err, true, cx);
+                                } else {
+                                    cx.notify();
+                                }
+                            })),
+                    )
+            }))
     }
 
     fn render_curated_section(

@@ -22,7 +22,8 @@ pub use attachments::ImageAttachment;
 pub use checkpoints::{CheckpointStore, TurnCheckpoint};
 pub use events::{AcpEvent, AppEvent, ChatEvent, DownloadEvent, EventBus};
 pub use knowledge::{
-    CitationStore, KnowledgeCitation, KnowledgeManager, KnowledgeToolProvider, TurnCitations,
+    CitationStore, KnowledgeCitation, KnowledgeManager, KnowledgeOpenTarget, KnowledgeToolProvider,
+    TurnCitations,
 };
 pub use state::{
     App, AppMode, CompanionAddons, DEFAULT_GUARD_PORT, GuardProbeResult, GuardTotals,

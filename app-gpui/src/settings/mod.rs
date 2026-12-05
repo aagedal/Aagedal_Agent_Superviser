@@ -282,6 +282,7 @@ pub struct SettingsWindow {
     knowledge_checking_updates: bool,
     knowledge_auto_checked: bool,
     confirm_delete_knowledge: Option<String>,
+    confirm_delete_pack: Option<String>,
     pending_knowledge_swap: Option<knowledge_tab::PendingDeleteFirstUpdate>,
     kiwix_info: Option<superviser_core::knowledge::KiwixRuntimeInfo>,
     _subscriptions: Vec<Subscription>,
@@ -517,6 +518,7 @@ impl SettingsWindow {
             knowledge_checking_updates: false,
             knowledge_auto_checked: false,
             confirm_delete_knowledge: None,
+            confirm_delete_pack: None,
             pending_knowledge_swap: None,
             kiwix_info: None,
             _subscriptions: vec![sub, hf_sub, safety_sub, learn_cmd_sub, knowledge_sub],
@@ -526,7 +528,8 @@ impl SettingsWindow {
         this.refresh_subscription_providers(cx);
         this.ensure_live_stats_ticker(cx);
         if this.backend.app.knowledge.settings().auto_check_updates
-            && !this.backend.app.knowledge.libraries().is_empty()
+            && (!this.backend.app.knowledge.libraries().is_empty()
+                || !this.backend.app.knowledge.packs().is_empty())
         {
             this.knowledge_auto_checked = true;
             this.run_knowledge_update_check(true, cx);
@@ -895,7 +898,8 @@ impl SettingsWindow {
         if switched_to_knowledge
             && !self.knowledge_auto_checked
             && self.backend.app.knowledge.settings().auto_check_updates
-            && !self.backend.app.knowledge.libraries().is_empty()
+            && (!self.backend.app.knowledge.libraries().is_empty()
+                || !self.backend.app.knowledge.packs().is_empty())
         {
             self.knowledge_auto_checked = true;
             self.run_knowledge_update_check(true, cx);
