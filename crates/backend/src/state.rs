@@ -1325,6 +1325,7 @@ impl App {
         let call_app = Arc::downgrade(self);
         let load_app = Arc::downgrade(self);
         let stats_app = Arc::downgrade(self);
+        let mcp_app = Arc::downgrade(self);
         let options = ProxyOptions {
             api_key: Some(secrets::local_api_key(&self.paths)?),
             upstream_api_key: Some(secrets::upstream_api_key(&self.paths)?),
@@ -1355,6 +1356,21 @@ impl App {
                 if let Some(app) = stats_app.upgrade() {
                     app.bus.emit(AppEvent::ProxyStats);
                 }
+            })),
+            // Stateless Streamable HTTP MCP server exposing offline knowledge & agent guide packs
+            // across all harnesses (OpenCode, Claude, Codex, Antigravity, Pi, etc.).
+            on_mcp_request: Some(Arc::new(move |project_id, body| {
+                let mcp_app = mcp_app.clone();
+                Box::pin(async move {
+                    let Some(app) = mcp_app.upgrade() else {
+                        return (503, None);
+                    };
+                    let allowed = match project_id.as_deref() {
+                        Some(pid) => app.project(pid).is_some_and(|p| p.allows("knowledge")),
+                        None => app.knowledge.has_active_libraries(),
+                    };
+                    app.knowledge.handle_mcp_jsonrpc(allowed, &body).await
+                })
             })),
         };
         let server = GuardServer::start(listener, config, options).await?;
@@ -1396,6 +1412,20 @@ impl App {
 
     pub fn guard_url(&self) -> Option<String> {
         self.guard.lock().unwrap().as_ref().map(|g| format!("http://{}/v1", g.addr))
+    }
+
+    /// URL of the guard's built-in stateless Streamable HTTP MCP endpoint for offline knowledge
+    /// and agent guide packs (`/knowledge/mcp` or `/projects/<id>/knowledge/mcp`).
+    pub fn knowledge_mcp_url(&self, project_id: Option<&str>, in_linux_vm: bool) -> Option<String> {
+        let base = if in_linux_vm {
+            "http://127.0.0.1:8787".to_string()
+        } else {
+            self.guard_url()?.trim_end_matches("/v1").to_string()
+        };
+        match project_id {
+            Some(pid) => Some(format!("{base}/projects/{pid}/knowledge/mcp")),
+            None => Some(format!("{base}/knowledge/mcp")),
+        }
     }
 
     /// Snapshot of live HTTP guard proxy connection data and statistics.
@@ -1981,6 +2011,185 @@ impl App {
                 let mut last = Instant::now();
                 app.knowledge
                     .install_remote(&client, &remote, &cancel, |p| {
+                        if last.elapsed().as_millis() >= 250
+                            || (p.bytes_total > 0 && p.bytes_done == p.bytes_total)
+                        {
+                            last = Instant::now();
+                            let ev = DownloadEvent {
+                                id: task_id.clone(),
+                                name: display_title.clone(),
+                                needs: None,
+                                done: p.bytes_done,
+                                total: p.bytes_total,
+                                finished: false,
+                                error: None,
+                            };
+                            app.active_downloads
+                                .lock()
+                                .unwrap()
+                                .insert(task_id.clone(), ev.clone());
+                            app.bus.emit(AppEvent::Download(ev));
+                        }
+                    })
+                    .await
+            }
+            .await;
+            app.downloads.lock().unwrap().remove(&task_id);
+            app.active_downloads.lock().unwrap().remove(&task_id);
+            let (finished, error) = match result {
+                Ok(_) => (true, None),
+                Err(e) => (false, Some(format!("{e:#}"))),
+            };
+            app.bus.emit(AppEvent::Download(DownloadEvent {
+                id: task_id,
+                name: display_title,
+                needs: None,
+                done: 0,
+                total: 0,
+                finished,
+                error,
+            }));
+            app.bus.emit(AppEvent::Knowledge);
+        });
+        Ok(id)
+    }
+
+    /// Downloads and installs (or updates) a resolved GitHub Agent Guide Pack.
+    pub fn start_download_guide_pack(
+        self: &Arc<Self>,
+        remote: superviser_core::knowledge::RemoteGuidePack,
+    ) -> anyhow::Result<String> {
+        let key = remote.key.clone();
+        let id = format!("pack:{key}");
+        let cancel = Arc::new(AtomicBool::new(false));
+        {
+            let mut downloads = self.downloads.lock().unwrap();
+            if downloads.contains_key(&id) {
+                bail!("already downloading {}", remote.title);
+            }
+            downloads.insert(id.clone(), cancel.clone());
+        }
+        let name = if remote.title.is_empty() {
+            key.clone()
+        } else {
+            remote.title.clone()
+        };
+        let initial = DownloadEvent {
+            id: id.clone(),
+            name: name.clone(),
+            needs: None,
+            done: 0,
+            total: remote.approx_size_bytes,
+            finished: false,
+            error: None,
+        };
+        self.active_downloads
+            .lock()
+            .unwrap()
+            .insert(id.clone(), initial.clone());
+        self.bus.emit(AppEvent::Download(initial));
+
+        let app = self.clone();
+        let task_id = id.clone();
+        tokio::spawn(async move {
+            let _awake = Awake::hold();
+            let mut last = Instant::now();
+            let result = app
+                .knowledge
+                .install_remote_pack(&remote, &cancel, |p| {
+                    if last.elapsed().as_millis() >= 250
+                        || (p.bytes_total > 0 && p.bytes_done == p.bytes_total)
+                    {
+                        last = Instant::now();
+                        let ev = DownloadEvent {
+                            id: task_id.clone(),
+                            name: name.clone(),
+                            needs: None,
+                            done: p.bytes_done,
+                            total: p.bytes_total,
+                            finished: false,
+                            error: None,
+                        };
+                        app.active_downloads
+                            .lock()
+                            .unwrap()
+                            .insert(task_id.clone(), ev.clone());
+                        app.bus.emit(AppEvent::Download(ev));
+                    }
+                })
+                .await;
+            app.downloads.lock().unwrap().remove(&task_id);
+            app.active_downloads.lock().unwrap().remove(&task_id);
+            let (finished, error) = match result {
+                Ok(_) => (true, None),
+                Err(e) => (false, Some(format!("{e:#}"))),
+            };
+            app.bus.emit(AppEvent::Download(DownloadEvent {
+                id: task_id,
+                name,
+                needs: None,
+                done: 0,
+                total: 0,
+                finished,
+                error,
+            }));
+            app.bus.emit(AppEvent::Knowledge);
+        });
+        Ok(id)
+    }
+
+    /// Resolves a curated Agent Guide Pack by `key` via GitHub and downloads its latest release.
+    pub fn start_download_curated_guide_pack(
+        self: &Arc<Self>,
+        pack_key: String,
+    ) -> anyhow::Result<String> {
+        let pack = superviser_core::knowledge::curated_guide_pack(&pack_key)
+            .with_context(|| format!("unknown curated guide pack: {pack_key}"))?;
+        let id = format!("pack:{}", pack.key);
+        let cancel = Arc::new(AtomicBool::new(false));
+        {
+            let mut downloads = self.downloads.lock().unwrap();
+            if downloads.contains_key(&id) {
+                bail!("already downloading {}", pack.title);
+            }
+            downloads.insert(id.clone(), cancel.clone());
+        }
+        let display_title = pack.title.to_string();
+        let approx_bytes = pack.approx_size_mb * 1024 * 1024;
+        let initial = DownloadEvent {
+            id: id.clone(),
+            name: display_title.clone(),
+            needs: None,
+            done: 0,
+            total: approx_bytes,
+            finished: false,
+            error: None,
+        };
+        self.active_downloads
+            .lock()
+            .unwrap()
+            .insert(id.clone(), initial.clone());
+        self.bus.emit(AppEvent::Download(initial));
+
+        let app = self.clone();
+        let task_id = id.clone();
+        tokio::spawn(async move {
+            let _awake = Awake::hold();
+            let http = superviser_core::knowledge::github_http_client();
+            let result = async {
+                let remote = superviser_core::knowledge::resolve_github_pack(
+                    &http,
+                    pack.key,
+                    pack.repo,
+                    pack.title,
+                    pack.tagline,
+                    pack.topic_hint,
+                    approx_bytes,
+                )
+                .await?;
+                let mut last = Instant::now();
+                app.knowledge
+                    .install_remote_pack(&remote, &cancel, |p| {
                         if last.elapsed().as_millis() >= 250
                             || (p.bytes_total > 0 && p.bytes_done == p.bytes_total)
                         {

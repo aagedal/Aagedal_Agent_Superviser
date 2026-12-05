@@ -56,6 +56,7 @@ async fn main() -> anyhow::Result<()> {
         on_model_call: None,
         on_load_model: None,
         on_stats_change: None,
+        on_mcp_request: None,
     };
     let guard = GuardServer::start(tokio::net::TcpListener::bind(("127.0.0.1", port)).await?, config, options).await?;
     guard.set_upstream(Some(server.base_url()));

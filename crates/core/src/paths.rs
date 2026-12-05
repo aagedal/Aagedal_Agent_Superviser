@@ -121,6 +121,11 @@ impl Paths {
         self.data.join("knowledge")
     }
 
+    /// Offline Agent Guide / Skill Packs (`<data>/knowledge/packs/<key>/`).
+    pub fn knowledge_packs_dir(&self) -> PathBuf {
+        self.knowledge().join("packs")
+    }
+
     /// Persisted offline knowledge library catalog, active snapshots, and update settings.
     pub fn knowledge_state(&self) -> PathBuf {
         self.knowledge().join("state.json")

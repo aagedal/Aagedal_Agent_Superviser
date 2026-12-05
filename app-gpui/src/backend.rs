@@ -289,6 +289,28 @@ impl Backend {
             .map_err(|e| format!("{e:#}"))
     }
 
+    /// Downloads and installs (or updates) a resolved GitHub Agent Guide Pack on Tokio.
+    pub fn start_download_guide_pack(
+        &self,
+        remote: superviser_core::knowledge::RemoteGuidePack,
+    ) -> std::result::Result<String, String> {
+        let _guard = self.tokio.enter();
+        self.app
+            .start_download_guide_pack(remote)
+            .map_err(|e| format!("{e:#}"))
+    }
+
+    /// Resolves a curated Agent Guide Pack by `key` via GitHub and downloads its latest release.
+    pub fn start_download_curated_guide_pack(
+        &self,
+        pack_key: String,
+    ) -> std::result::Result<String, String> {
+        let _guard = self.tokio.enter();
+        self.app
+            .start_download_curated_guide_pack(pack_key)
+            .map_err(|e| format!("{e:#}"))
+    }
+
     /// Searches the live Kiwix OPDS catalog on Tokio.
     pub fn search_kiwix_catalog(
         self: &Arc<Self>,
@@ -308,22 +330,28 @@ impl Backend {
         rx
     }
 
-    /// Checks installed offline knowledge libraries for newer releases on Tokio.
+    /// Checks installed offline knowledge libraries and Agent Guide Packs for newer releases.
     pub fn check_knowledge_updates(
         self: &Arc<Self>,
-    ) -> tokio::sync::oneshot::Receiver<Vec<superviser_core::knowledge::LibraryUpdateStatus>> {
+    ) -> tokio::sync::oneshot::Receiver<(
+        Vec<superviser_core::knowledge::LibraryUpdateStatus>,
+        Vec<superviser_core::knowledge::PackUpdateStatus>,
+    )> {
         let (tx, rx) = tokio::sync::oneshot::channel();
         let app = self.app.clone();
         self.tokio.spawn(async move {
             let client = superviser_core::knowledge::KiwixCatalogClient::new();
-            let statuses = app.knowledge.check_updates(&client).await;
-            let _ = tx.send(statuses);
+            let (zim_statuses, pack_statuses) = tokio::join!(
+                app.knowledge.check_updates(&client),
+                app.knowledge.check_pack_updates()
+            );
+            let _ = tx.send((zim_statuses, pack_statuses));
         });
         rx
     }
 
-    /// Lazily ensures `kiwix-serve` is running and opens a port-independent offline article in
-    /// the user's default web browser.
+    /// Opens a port-independent offline citation: a local Markdown guide file for Agent Guide
+    /// Packs, or a `kiwix-serve` browser URL for Kiwix ZIM libraries.
     pub fn open_knowledge_article(
         self: &Arc<Self>,
         book: String,
@@ -335,11 +363,17 @@ impl Backend {
         self.tokio.spawn(async move {
             let res = match app
                 .knowledge
-                .open_article_url(&book, &path, section.as_deref())
+                .open_article_target(&book, &path, section.as_deref())
                 .await
             {
-                Ok(url) => superviser_backend::files::open_local_url(&url)
-                    .map_err(|e| format!("could not open browser for {url}: {e}")),
+                Ok(superviser_backend::KnowledgeOpenTarget::Url(url)) => {
+                    superviser_backend::files::open_local_url(&url)
+                        .map_err(|e| format!("could not open browser for {url}: {e}"))
+                }
+                Ok(superviser_backend::KnowledgeOpenTarget::File(file)) => {
+                    superviser_backend::files::open_local_markdown_file(&file)
+                        .map_err(|e| format!("could not open guide {}: {e}", file.display()))
+                }
                 Err(e) => Err(format!("{e:#}")),
             };
             let _ = tx.send(res);

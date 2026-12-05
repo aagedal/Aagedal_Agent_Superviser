@@ -64,6 +64,9 @@ pub struct ProxyOptions {
     pub on_load_model: Option<LoadModelHook>,
     /// Optional callback invoked when connection statistics change (request start/finish/reset).
     pub on_stats_change: Option<StatsHook>,
+    /// Optional stateless Streamable HTTP MCP handler mounted at `/knowledge/mcp` and
+    /// `/projects/<id>/knowledge/mcp` (authenticated by `api_key`, never forwarded upstream).
+    pub on_mcp_request: Option<McpHook>,
 }
 
 /// See [`ProxyOptions::on_model_call`].
@@ -72,6 +75,14 @@ pub type CallHook = Arc<dyn Fn(Option<&str>) -> Box<dyn Send> + Send + Sync>;
 /// See [`ProxyOptions::on_load_model`].
 pub type LoadModelHook = Arc<
     dyn Fn(Option<String>) -> Pin<Box<dyn Future<Output = Result<UpstreamTarget, String>> + Send>>
+        + Send
+        + Sync,
+>;
+
+/// See [`ProxyOptions::on_mcp_request`]. Receives `(optional_project_id, request_body)` and
+/// returns `(http_status_code, optional_json_response_body)`.
+pub type McpHook = Arc<
+    dyn Fn(Option<String>, Bytes) -> Pin<Box<dyn Future<Output = (u16, Option<Value>)> + Send>>
         + Send
         + Sync,
 >;
@@ -431,12 +442,12 @@ async fn forward_inner(state: &Arc<AppState>, request: Request) -> Response {
     }
     // A project's requests come to `/projects/<id>/…` and go upstream without the prefix.
     let path_and_query = parts.uri.path_and_query().map_or("/", |p| p.as_str());
-    let (project, path_and_query) = match split_path(path_and_query) {
+    let (project_id, project, path_and_query) = match split_path(path_and_query) {
         Some((id, rest)) => match state.projects.read().unwrap().get(id) {
             Some(rules) => {
                 tracker.set_project(Some(rules.name.clone()));
                 tracker.set_endpoint(rest.split('?').next().unwrap_or(&rest).to_string());
-                (Some(rules.clone()), rest)
+                (Some(id.to_string()), Some(rules.clone()), rest)
             }
             None => {
                 return fail(
@@ -446,8 +457,67 @@ async fn forward_inner(state: &Arc<AppState>, request: Request) -> Response {
                 );
             }
         },
-        None => (None, path_and_query.to_string()),
+        None => (None, None, path_and_query.to_string()),
     };
+    // Built-in stateless Streamable HTTP MCP endpoint for offline knowledge & agent guide packs
+    // (`/knowledge/mcp` or `/projects/<id>/knowledge/mcp`). Authenticated above, never forwarded.
+    let stripped_path = path_and_query.split('?').next().unwrap_or(&path_and_query);
+    if stripped_path == "/knowledge/mcp" {
+        if let Some(mcp_hook) = &state.options.on_mcp_request {
+            if parts.method == Method::DELETE {
+                tracker.set_status(StatusCode::NO_CONTENT.as_u16());
+                tracker.finish();
+                return StatusCode::NO_CONTENT.into_response();
+            }
+            if parts.method == Method::GET {
+                tracker.set_status(StatusCode::METHOD_NOT_ALLOWED.as_u16());
+                tracker.finish();
+                return (
+                    StatusCode::METHOD_NOT_ALLOWED,
+                    [(header::ALLOW, "POST, DELETE, OPTIONS")],
+                )
+                    .into_response();
+            }
+            if parts.method != Method::POST {
+                return fail(
+                    tracker,
+                    StatusCode::METHOD_NOT_ALLOWED,
+                    "MCP endpoint accepts POST requests",
+                );
+            }
+            let bytes = match axum::body::to_bytes(body, 1 << 20).await {
+                Ok(b) => b,
+                Err(e) => {
+                    return fail(
+                        tracker,
+                        StatusCode::BAD_REQUEST,
+                        &format!("failed to read MCP request body: {e}"),
+                    );
+                }
+            };
+            tracker.set_bytes_in(bytes.len() as u64);
+            let (status_code, payload) = mcp_hook(project_id, bytes).await;
+            let status = StatusCode::from_u16(status_code).unwrap_or(StatusCode::OK);
+            tracker.set_status(status.as_u16());
+            return match payload {
+                Some(val) => {
+                    let text = val.to_string();
+                    tracker.add_bytes_out(text.len() as u64);
+                    tracker.finish();
+                    (status, [(header::CONTENT_TYPE, "application/json")], text).into_response()
+                }
+                None => {
+                    tracker.finish();
+                    status.into_response()
+                }
+            };
+        }
+        return fail(
+            tracker,
+            StatusCode::NOT_FOUND,
+            "offline knowledge MCP endpoint is not enabled",
+        );
+    }
     // Advertise every available (or loaded) model on `/v1/models` so harnesses can discover and
     // request any installed model on demand (and normalize aliases for servers like MLX).
     if parts.method == Method::GET && path_and_query.split('?').next().is_some_and(|p| p.ends_with("/v1/models") || p == "/models") {
@@ -959,6 +1029,7 @@ mod tests {
             on_model_call: None,
             on_load_model: None,
             on_stats_change: None,
+            on_mcp_request: None,
         };
         let server = GuardServer::start(listener, Config::default(), options).await.unwrap();
         server.set_upstream(upstream);
@@ -1280,6 +1351,7 @@ mod tests {
                 })
             })),
             on_stats_change: None,
+            on_mcp_request: None,
         };
         let server = GuardServer::start(listener, Config::default(), options).await.unwrap();
         server.set_available_models(vec!["qwen3-27b".into(), "gemma-4b".into()]);
@@ -1683,5 +1755,80 @@ mod tests {
         // Upstream should have been cancelled well before emitting all 200 chunks.
         let total_sent = sent.load(Ordering::Relaxed);
         assert!(total_sent < 50, "expected proxy to cancel upstream stream early, sent={total_sent}");
+    }
+
+    #[tokio::test]
+    async fn knowledge_mcp_endpoint_enforces_auth_and_routes_project_id() {
+        let seen: Arc<std::sync::Mutex<Vec<Option<String>>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen_hook = seen.clone();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let options = ProxyOptions {
+            api_key: Some("secret-key".into()),
+            on_mcp_request: Some(Arc::new(move |project_id, _body| {
+                let seen = seen_hook.clone();
+                Box::pin(async move {
+                    seen.lock().unwrap().push(project_id.clone());
+                    (200, Some(json!({ "ok": true, "project": project_id })))
+                })
+            })),
+            ..ProxyOptions::default()
+        };
+        let server = GuardServer::start(listener, Config::default(), options).await.unwrap();
+        server.set_projects(HashMap::from([(
+            "proj1".to_string(),
+            ProjectRules {
+                name: "Demo".into(),
+                ..ProjectRules::default()
+            },
+        )]));
+
+        let client = reqwest::Client::new();
+        // Unauthenticated request is rejected before reaching the MCP hook.
+        let unauth = client
+            .post(format!("http://{}/knowledge/mcp", server.addr))
+            .json(&json!({"jsonrpc":"2.0","id":1,"method":"ping"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(unauth.status(), 401);
+
+        // Authenticated global request passes project_id = None.
+        let global = client
+            .post(format!("http://{}/knowledge/mcp", server.addr))
+            .bearer_auth("secret-key")
+            .json(&json!({"jsonrpc":"2.0","id":1,"method":"ping"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(global.status(), 200);
+        let gjson: Value = global.json().await.unwrap();
+        assert_eq!(gjson["project"], Value::Null);
+
+        // Authenticated project-scoped request passes project_id = Some("proj1").
+        let scoped = client
+            .post(format!("http://{}/projects/proj1/knowledge/mcp", server.addr))
+            .bearer_auth("secret-key")
+            .json(&json!({"jsonrpc":"2.0","id":2,"method":"ping"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(scoped.status(), 200);
+        let sjson: Value = scoped.json().await.unwrap();
+        assert_eq!(sjson["project"], "proj1");
+
+        // GET returns 405 Method Not Allowed for stateless Streamable HTTP MCP.
+        let get_resp = client
+            .get(format!("http://{}/knowledge/mcp", server.addr))
+            .bearer_auth("secret-key")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(get_resp.status(), 405);
+
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![None, Some("proj1".to_string())]
+        );
     }
 }

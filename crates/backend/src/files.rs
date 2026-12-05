@@ -258,6 +258,29 @@ pub fn open_local_url(url: &str) -> std::io::Result<()> {
     spawn_system_open(url)
 }
 
+/// Opens a verified local Markdown guide file (`.md`/`.markdown`, never executable) in the user's
+/// default viewer or editor.
+pub fn open_local_markdown_file(path: &Path) -> std::io::Result<()> {
+    if !path.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "markdown guide file does not exist",
+        ));
+    }
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("");
+    if !ext.eq_ignore_ascii_case("md") && !ext.eq_ignore_ascii_case("markdown") {
+        return Err(std::io::Error::other("only .md/.markdown guide files"));
+    }
+    if runs_code(path) {
+        return Err(std::io::Error::other("refusing to open executable file"));
+    }
+    let arg = path.to_string_lossy();
+    spawn_system_open(&arg)
+}
+
 fn spawn_system_open(url: &str) -> std::io::Result<()> {
     let opener = if cfg!(target_os = "macos") {
         "/usr/bin/open"

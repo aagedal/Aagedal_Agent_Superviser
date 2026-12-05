@@ -6,6 +6,7 @@
 //! - Persistent per-chat [`CitationStore`] (`<data>/knowledge/citations/<project>/<chat>.json`)
 //!   storing port-independent `(book, path, section)` references and contextual article excerpts.
 
+use std::collections::HashMap;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -18,10 +19,12 @@ use entropy::{ApprovalPolicy, OutputCallback, ToolProvider};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use superviser_core::knowledge::{
-    DEFAULT_MAX_CHARS, DiskSwapPlan, DownloadProgress, InstallOutcome, InstalledLibrary,
-    KiwixCatalogClient, KiwixClient, KiwixServer, KiwixServerConfig, KnowledgeSettings,
-    KnowledgeStore, LibraryUpdateStatus, RemoteLibrary, now_unix_secs, release_tag_from_iso,
-    resolve_kiwix_serve,
+    ArticleContent, DEFAULT_MAX_CHARS, DiskSwapPlan, DownloadProgress, GuidePackIndex,
+    InstallOutcome, InstalledGuidePack, InstalledLibrary, KiwixCatalogClient, KiwixClient,
+    KiwixServer, KiwixServerConfig, KnowledgeSettings, KnowledgeStore, LibraryUpdateStatus,
+    PackUpdateStatus, RemoteGuidePack, RemoteLibrary, SearchHit, SearchResponse,
+    check_pack_update, download_and_extract_pack, github_http_client, now_unix_secs,
+    release_tag_from_iso, resolve_kiwix_serve, strip_pack_book_id,
 };
 use superviser_core::paths::{Paths, write_private};
 use superviser_core::runtime;
@@ -241,8 +244,17 @@ fn sanitize_segment(s: &str) -> String {
     }
 }
 
-/// Shared backend manager for offline Kiwix ZIM libraries, lazy `kiwix-serve` lifecycle,
-/// update checks, and persistent per-chat citations.
+/// Target returned when opening a saved offline knowledge citation from the UI.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum KnowledgeOpenTarget {
+    /// Localhost `kiwix-serve` article URL (for Kiwix `.zim` libraries).
+    Url(String),
+    /// On-disk Markdown guide file path (for Agent Guide Packs).
+    File(PathBuf),
+}
+
+/// Shared backend manager for offline Kiwix ZIM libraries, Agent Guide Packs, lazy `kiwix-serve`
+/// lifecycle, update checks, stateless MCP serving, and persistent per-chat citations.
 pub struct KnowledgeManager {
     paths: Paths,
     bus: EventBus,
@@ -255,6 +267,8 @@ pub struct KnowledgeManager {
     stop_notify: Notify,
     served_books: Mutex<Vec<RemoteLibrary>>,
     updates: Mutex<Vec<LibraryUpdateStatus>>,
+    pack_updates: Mutex<Vec<PackUpdateStatus>>,
+    pack_indexes: Mutex<HashMap<String, Arc<GuidePackIndex>>>,
     pub citations: Arc<CitationStore>,
 }
 
@@ -271,17 +285,67 @@ impl KnowledgeManager {
             stop_notify: Notify::new(),
             served_books: Mutex::new(Vec::new()),
             updates: Mutex::new(Vec::new()),
+            pack_updates: Mutex::new(Vec::new()),
+            pack_indexes: Mutex::new(HashMap::new()),
             citations,
         }
     }
 
-    /// Fast in-memory check for whether at least one enabled library has an existing `.zim` file.
+    /// Fast in-memory check for whether at least one enabled Kiwix ZIM or Agent Guide Pack exists.
     pub fn has_active_libraries(&self) -> bool {
+        let store = self.store.lock().unwrap();
+        !store.active_zim_paths().is_empty() || !store.active_packs().is_empty()
+    }
+
+    /// Fast in-memory check for whether at least one enabled Kiwix `.zim` archive exists.
+    pub fn has_active_zims(&self) -> bool {
         !self.store.lock().unwrap().active_zim_paths().is_empty()
     }
 
     pub fn libraries(&self) -> Vec<InstalledLibrary> {
         self.store.lock().unwrap().libraries().to_vec()
+    }
+
+    pub fn packs(&self) -> Vec<InstalledGuidePack> {
+        self.store.lock().unwrap().packs().to_vec()
+    }
+
+    pub fn cached_pack_updates(&self) -> Vec<PackUpdateStatus> {
+        self.pack_updates.lock().unwrap().clone()
+    }
+
+    /// Loads (or returns a cached) BM25 index for an installed guide pack `key`.
+    fn load_pack_index(&self, key: &str) -> anyhow::Result<Arc<GuidePackIndex>> {
+        if let Some(cached) = self.pack_indexes.lock().unwrap().get(key).cloned() {
+            return Ok(cached);
+        }
+        let pack = self
+            .store
+            .lock()
+            .unwrap()
+            .pack(key)
+            .cloned()
+            .with_context(|| format!("guide pack not found: {key}"))?;
+        let index = Arc::new(GuidePackIndex::load_dir(&pack.key, &pack.title, &pack.path)?);
+        self.pack_indexes
+            .lock()
+            .unwrap()
+            .insert(key.to_string(), index.clone());
+        Ok(index)
+    }
+
+    fn invalidate_pack_index(&self, key: &str) {
+        self.pack_indexes.lock().unwrap().remove(key);
+    }
+
+    fn resolve_pack_key(&self, book: &str) -> Option<String> {
+        if let Some(key) = strip_pack_book_id(book) {
+            let store = self.store.lock().unwrap();
+            return store.pack(key).map(|p| p.key.clone());
+        }
+        let trimmed = book.trim();
+        let store = self.store.lock().unwrap();
+        store.pack(trimmed).map(|p| p.key.clone())
     }
 
     pub fn settings(&self) -> KnowledgeSettings {
@@ -298,11 +362,30 @@ impl KnowledgeManager {
         Ok(())
     }
 
-    /// One-line summaries of currently enabled libraries for inclusion in Entropy's system prompt.
+    /// One-line summaries of currently enabled Agent Guide Packs and Kiwix libraries for inclusion
+    /// in Entropy's system prompt and MCP tool descriptions.
     pub fn active_library_prompt_lines(&self) -> Vec<String> {
         let store = self.store.lock().unwrap();
         let served = self.served_books.lock().unwrap();
         let mut lines = Vec::new();
+        for pack in store.active_packs() {
+            let mut line = format!("- {}", pack.title);
+            if let Some(ver) = pack.version.as_deref().filter(|s| !s.is_empty()) {
+                line.push_str(&format!(" ({ver})"));
+            } else if let Some(d) = pack
+                .released_at
+                .as_deref()
+                .map(release_tag_from_iso)
+                .filter(|d| d != "unknown")
+            {
+                line.push_str(&format!(" ({d})"));
+            }
+            line.push_str(&format!(" [book: `{}`]", pack.book_id()));
+            if !pack.topic_hint.is_empty() {
+                line.push_str(&format!(" — {}", pack.topic_hint));
+            }
+            lines.push(line);
+        }
         for lib in store.libraries() {
             if !lib.enabled {
                 continue;
@@ -408,6 +491,25 @@ impl KnowledgeManager {
         Ok(client)
     }
 
+    /// Resolves a port-independent `(book, path, section)` citation into either a local Markdown
+    /// guide file (for Agent Guide Packs) or a live localhost `kiwix-serve` URL (for Kiwix ZIMs).
+    pub async fn open_article_target(
+        &self,
+        book: &str,
+        path: &str,
+        section: Option<&str>,
+    ) -> anyhow::Result<KnowledgeOpenTarget> {
+        if let Some(pack_key) = self.resolve_pack_key(book) {
+            let index = self.load_pack_index(&pack_key)?;
+            let file = index
+                .resolve_file_path(path)
+                .with_context(|| format!("guide `{path}` not found in pack `{pack_key}`"))?;
+            return Ok(KnowledgeOpenTarget::File(file));
+        }
+        let url = self.open_article_url(book, path, section).await?;
+        Ok(KnowledgeOpenTarget::Url(url))
+    }
+
     /// Resolves a port-independent `(book, path, section)` citation into a live clickable
     /// localhost URL, lazily starting `kiwix-serve` if it is not currently running.
     pub async fn open_article_url(
@@ -418,6 +520,150 @@ impl KnowledgeManager {
     ) -> anyhow::Result<String> {
         let client = self.ensure_client().await?;
         client.article_url(book, path, section)
+    }
+
+    /// Searches across all enabled Agent Guide Packs and Kiwix ZIM libraries (or a single
+    /// `library` book ID when provided). Never starts `kiwix-serve` if only Guide Packs are
+    /// queried or active.
+    pub async fn search_all(
+        &self,
+        query: &str,
+        library: Option<&str>,
+        limit: usize,
+    ) -> anyhow::Result<SearchResponse> {
+        let query = query.trim();
+        if query.is_empty() {
+            return Ok(SearchResponse {
+                total_results: 0,
+                hits: Vec::new(),
+            });
+        }
+        let limit = limit.clamp(1, MAX_SEARCH_LIMIT);
+
+        // If `library` explicitly targets an installed Guide Pack, search only that pack.
+        if let Some(lib_filter) = library.map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(pack_key) = self.resolve_pack_key(lib_filter) {
+                let enabled = self
+                    .store
+                    .lock()
+                    .unwrap()
+                    .pack(&pack_key)
+                    .is_some_and(|p| p.enabled);
+                if !enabled {
+                    bail!("Guide pack `{pack_key}` is currently disabled.");
+                }
+                let index = self.load_pack_index(&pack_key)?;
+                let pack_hits = index.search(query, limit);
+                let total_results = pack_hits.len() as u64;
+                let hits = pack_hits.into_iter().map(|h| h.hit).collect();
+                return Ok(SearchResponse {
+                    total_results,
+                    hits,
+                });
+            }
+            let client = self.ensure_client().await?;
+            return client.search(query, Some(lib_filter), limit).await;
+        }
+
+        // Unfiltered search: query enabled Guide Packs in-process + Kiwix ZIMs (if any enabled).
+        let active_packs = self.store.lock().unwrap().active_packs();
+        let has_zims = self.has_active_zims();
+        if active_packs.is_empty() && !has_zims {
+            bail!("No offline knowledge libraries or guide packs are installed or enabled.");
+        }
+
+        let mut pack_scored = Vec::new();
+        for pack in &active_packs {
+            if let Ok(index) = self.load_pack_index(&pack.key) {
+                pack_scored.extend(index.search(query, limit));
+            }
+        }
+        pack_scored.sort_by(|a, b| {
+            b.score
+                .partial_cmp(&a.score)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        let pack_total = pack_scored.len() as u64;
+
+        let zim_resp = if has_zims {
+            match self.ensure_client().await {
+                Ok(client) => match client.search(query, None, limit).await {
+                    Ok(resp) => Some(resp),
+                    Err(e) if !pack_scored.is_empty() => {
+                        tracing::warn!("kiwix-serve search failed while guide packs succeeded: {e:#}");
+                        None
+                    }
+                    Err(e) => return Err(e),
+                },
+                Err(e) if !pack_scored.is_empty() => {
+                    tracing::warn!("kiwix-serve unavailable while guide packs succeeded: {e:#}");
+                    None
+                }
+                Err(e) => return Err(e),
+            }
+        } else {
+            None
+        };
+
+        let pack_hits: Vec<SearchHit> = pack_scored.into_iter().map(|h| h.hit).collect();
+        match zim_resp {
+            None => Ok(SearchResponse {
+                total_results: pack_total,
+                hits: pack_hits.into_iter().take(limit).collect(),
+            }),
+            Some(zim) if pack_hits.is_empty() => Ok(zim),
+            Some(zim) => {
+                // Blend Guide Pack hits and Kiwix hits cleanly so neither drowns out the other.
+                let mut merged = Vec::with_capacity(limit);
+                let mut pi = pack_hits.into_iter();
+                let mut zi = zim.hits.into_iter();
+                while merged.len() < limit {
+                    let mut pushed = false;
+                    if let Some(p) = pi.next() {
+                        merged.push(p);
+                        pushed = true;
+                    }
+                    if merged.len() < limit
+                        && let Some(z) = zi.next()
+                    {
+                        merged.push(z);
+                        pushed = true;
+                    }
+                    if !pushed {
+                        break;
+                    }
+                }
+                Ok(SearchResponse {
+                    total_results: pack_total.saturating_add(zim.total_results),
+                    hits: merged,
+                })
+            }
+        }
+    }
+
+    /// Reads an article or guide from either an enabled Agent Guide Pack or `kiwix-serve`.
+    pub async fn read_any_article(
+        &self,
+        book: &str,
+        path: &str,
+        section: Option<&str>,
+        max_chars: Option<usize>,
+    ) -> anyhow::Result<ArticleContent> {
+        if let Some(pack_key) = self.resolve_pack_key(book) {
+            let enabled = self
+                .store
+                .lock()
+                .unwrap()
+                .pack(&pack_key)
+                .is_some_and(|p| p.enabled);
+            if !enabled {
+                bail!("Guide pack `{pack_key}` is currently disabled.");
+            }
+            let index = self.load_pack_index(&pack_key)?;
+            return index.read_guide(path, section, max_chars);
+        }
+        let client = self.ensure_client().await?;
+        client.read_article(book, path, section, max_chars).await
     }
 
     /// Stops the running `kiwix-serve` instance (if any). Safe to call repeatedly or on shutdown.
@@ -431,8 +677,19 @@ impl KnowledgeManager {
         self.served_books.lock().unwrap().clear();
     }
 
-    /// Resolves `(library_title, release_date)` for a local `kiwix-serve` book identifier.
+    /// Resolves `(library_title, release_date)` for a Guide Pack or local `kiwix-serve` book ID.
     pub(crate) fn describe_book(&self, book_id: &str) -> (String, Option<String>) {
+        if let Some(pack_key) = self.resolve_pack_key(book_id)
+            && let Some(pack) = self.store.lock().unwrap().pack(&pack_key).cloned()
+        {
+            let tag = pack.version.or_else(|| {
+                pack.released_at
+                    .as_deref()
+                    .map(release_tag_from_iso)
+                    .filter(|d| d != "unknown")
+            });
+            return (pack.title, tag);
+        }
         if let Some(served) = self
             .served_books
             .lock()
@@ -583,10 +840,99 @@ impl KnowledgeManager {
         self.updates.lock().unwrap().clone()
     }
 
-    /// Number of installed libraries that are past the user's staleness threshold (either with a
-    /// newer Kiwix release available or aging offline).
+    /// Downloads and installs (or updates) a GitHub-backed Agent Guide Pack, invalidates any
+    /// cached index, and notifies listeners.
+    pub async fn install_remote_pack(
+        &self,
+        remote: &RemoteGuidePack,
+        cancel: &Arc<AtomicBool>,
+        on_progress: impl FnMut(DownloadProgress),
+    ) -> anyhow::Result<InstalledGuidePack> {
+        let http = github_http_client();
+        let installed =
+            download_and_extract_pack(&http, &self.paths, remote, cancel, on_progress).await?;
+        let saved = {
+            let mut store = self.store.lock().unwrap();
+            store.register_pack(installed)?
+        };
+        self.invalidate_pack_index(&saved.key);
+        self.pack_updates
+            .lock()
+            .unwrap()
+            .retain(|u| match u {
+                PackUpdateStatus::UpToDate { key, .. }
+                | PackUpdateStatus::UpdateAvailable { key, .. }
+                | PackUpdateStatus::AgingOffline { key, .. } => key != &saved.key,
+            });
+        self.bus.emit(AppEvent::Knowledge);
+        Ok(saved)
+    }
+
+    /// Imports an existing local directory of Markdown guides as an offline Agent Guide Pack.
+    pub fn import_local_pack(
+        &self,
+        source_dir: &Path,
+        title_override: Option<&str>,
+    ) -> anyhow::Result<InstalledGuidePack> {
+        let saved = {
+            let mut store = self.store.lock().unwrap();
+            store.import_local_pack(source_dir, title_override)?
+        };
+        self.invalidate_pack_index(&saved.key);
+        self.bus.emit(AppEvent::Knowledge);
+        Ok(saved)
+    }
+
+    pub fn set_pack_enabled(&self, key: &str, enabled: bool) -> anyhow::Result<()> {
+        {
+            let mut store = self.store.lock().unwrap();
+            store.set_pack_enabled(key, enabled)?;
+        }
+        self.invalidate_pack_index(key);
+        self.bus.emit(AppEvent::Knowledge);
+        Ok(())
+    }
+
+    pub fn delete_pack(&self, key: &str) -> anyhow::Result<u64> {
+        let reclaimed = {
+            let mut store = self.store.lock().unwrap();
+            store.delete_pack(key)?
+        };
+        self.invalidate_pack_index(key);
+        self.pack_updates
+            .lock()
+            .unwrap()
+            .retain(|u| match u {
+                PackUpdateStatus::UpToDate { key: k, .. }
+                | PackUpdateStatus::UpdateAvailable { key: k, .. }
+                | PackUpdateStatus::AgingOffline { key: k, .. } => k != key,
+            });
+        self.bus.emit(AppEvent::Knowledge);
+        Ok(reclaimed)
+    }
+
+    /// Checks installed Agent Guide Packs against GitHub (degrading gracefully offline) and
+    /// caches the results.
+    pub async fn check_pack_updates(&self) -> Vec<PackUpdateStatus> {
+        let (packs, settings) = {
+            let store = self.store.lock().unwrap();
+            (store.packs().to_vec(), store.settings().clone())
+        };
+        let http = github_http_client();
+        let now = now_unix_secs();
+        let mut statuses = Vec::with_capacity(packs.len());
+        for pack in &packs {
+            statuses.push(check_pack_update(&http, pack, &settings, now).await);
+        }
+        *self.pack_updates.lock().unwrap() = statuses.clone();
+        self.bus.emit(AppEvent::Knowledge);
+        statuses
+    }
+
+    /// Number of installed libraries and guide packs that are past the user's staleness threshold.
     pub fn stale_update_count(&self) -> usize {
-        self.updates
+        let zim_stale = self
+            .updates
             .lock()
             .unwrap()
             .iter()
@@ -599,7 +945,319 @@ impl KnowledgeManager {
                     } | LibraryUpdateStatus::AgingOffline { .. }
                 )
             })
-            .count()
+            .count();
+        let pack_stale = self
+            .pack_updates
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|status| {
+                matches!(
+                    status,
+                    PackUpdateStatus::UpdateAvailable {
+                        past_threshold: true,
+                        ..
+                    } | PackUpdateStatus::AgingOffline { .. }
+                )
+            })
+            .count();
+        zim_stale + pack_stale
+    }
+
+    /// Handles one stateless Streamable HTTP MCP JSON-RPC 2.0 request so *any* harness (OpenCode,
+    /// Claude, Codex, Antigravity, Pi, etc.) can use installed Agent Guide Packs and Kiwix ZIMs
+    /// through the exact same read-only `knowledge_search` / `knowledge_read` interface.
+    pub async fn handle_mcp_jsonrpc(
+        &self,
+        project_allows_knowledge: bool,
+        body: &[u8],
+    ) -> (u16, Option<Value>) {
+        let msg: Value = match serde_json::from_slice(body) {
+            Ok(v) => v,
+            Err(e) => {
+                return (
+                    400,
+                    Some(json!({
+                        "jsonrpc": "2.0",
+                        "id": Value::Null,
+                        "error": { "code": -32700, "message": format!("Parse error: {e}") }
+                    })),
+                );
+            }
+        };
+
+        let id = msg.get("id").cloned();
+        let Some(method) = msg.get("method").and_then(Value::as_str) else {
+            return (
+                400,
+                Some(json!({
+                    "jsonrpc": "2.0",
+                    "id": id.unwrap_or(Value::Null),
+                    "error": { "code": -32600, "message": "Invalid Request: missing method" }
+                })),
+            );
+        };
+
+        // JSON-RPC notifications (no `id`) receive 202 Accepted with no body per Streamable HTTP MCP.
+        let Some(req_id) = id else {
+            return (202, None);
+        };
+
+        let ok = |result: Value| {
+            (
+                200,
+                Some(json!({
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": result
+                })),
+            )
+        };
+        let err = |code: i64, message: String| {
+            (
+                200,
+                Some(json!({
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "error": { "code": code, "message": message }
+                })),
+            )
+        };
+
+        match method {
+            "initialize" => {
+                let protocol_version = msg["params"]["protocolVersion"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("2025-03-26");
+                let lines = self.active_library_prompt_lines();
+                let instructions = if project_allows_knowledge && !lines.is_empty() {
+                    format!(
+                        "Read-only offline knowledge & agent guides:\n{}\n\
+                         Consult `knowledge_search` then `knowledge_read` for modern web standards, API docs, or reference facts.",
+                        lines.join("\n")
+                    )
+                } else {
+                    String::new()
+                };
+                let mut res = json!({
+                    "protocolVersion": protocol_version,
+                    "capabilities": {
+                        "tools": { "listChanged": false }
+                    },
+                    "serverInfo": {
+                        "name": "superviser-knowledge",
+                        "version": env!("CARGO_PKG_VERSION")
+                    }
+                });
+                if !instructions.is_empty() {
+                    res["instructions"] = Value::String(instructions);
+                }
+                ok(res)
+            }
+            "ping" => ok(json!({})),
+            "tools/list" => {
+                if !project_allows_knowledge || !self.has_active_libraries() {
+                    return ok(json!({ "tools": [] }));
+                }
+                let active_summary = self.mcp_active_summary();
+                ok(json!({
+                    "tools": [
+                        {
+                            "name": TOOL_KNOWLEDGE_SEARCH,
+                            "description": format!(
+                                "Search local offline Agent Guide Packs and Kiwix reference libraries (read-only, 100% offline).{active_summary} Returns matching titles, book IDs, paths, and snippets; follow up with knowledge_read."
+                            ),
+                            "inputSchema": {
+                                "type": "object",
+                                "properties": {
+                                    "query": {
+                                        "type": "string",
+                                        "description": "Search terms (e.g. 'animate dialog backdrop', 'CSS anchor positioning', or 'WebGPU compute shaders')."
+                                    },
+                                    "library": {
+                                        "type": "string",
+                                        "description": "Optional book ID (e.g. 'pack:modern-web-guidance') to restrict the search to one pack or library."
+                                    },
+                                    "limit": {
+                                        "type": "integer",
+                                        "description": "Maximum number of hits to return (1–15, default 6)."
+                                    }
+                                },
+                                "required": ["query"]
+                            },
+                            "annotations": {
+                                "readOnlyHint": true,
+                                "destructiveHint": false,
+                                "idempotentHint": true,
+                                "openWorldHint": false
+                            }
+                        },
+                        {
+                            "name": TOOL_KNOWLEDGE_READ,
+                            "description": "Read a guide or reference article (or a specific heading section) from a local offline Agent Guide Pack or Kiwix library as clean Markdown.",
+                            "inputSchema": {
+                                "type": "object",
+                                "properties": {
+                                    "book": {
+                                        "type": "string",
+                                        "description": "Book ID returned by knowledge_search (e.g. 'pack:modern-web-guidance')."
+                                    },
+                                    "path": {
+                                        "type": "string",
+                                        "description": "Guide or article path (or guide slug) returned by knowledge_search."
+                                    },
+                                    "section": {
+                                        "type": "string",
+                                        "description": "Optional heading name to jump directly to a specific section."
+                                    },
+                                    "max_chars": {
+                                        "type": "integer",
+                                        "description": "Maximum characters to return (default 5000, max 12000)."
+                                    }
+                                },
+                                "required": ["book", "path"]
+                            },
+                            "annotations": {
+                                "readOnlyHint": true,
+                                "destructiveHint": false,
+                                "idempotentHint": true,
+                                "openWorldHint": false
+                            }
+                        }
+                    ]
+                }))
+            }
+            "tools/call" => {
+                if !project_allows_knowledge {
+                    return ok(json!({
+                        "content": [{ "type": "text", "text": "Offline knowledge is disabled for this project." }],
+                        "isError": true
+                    }));
+                }
+                let tool_name = msg["params"]["name"].as_str().unwrap_or("");
+                let args = &msg["params"]["arguments"];
+                match tool_name {
+                    TOOL_KNOWLEDGE_SEARCH => {
+                        let Some(query) = args.get("query").and_then(Value::as_str).map(str::trim)
+                        else {
+                            return ok(json!({
+                                "content": [{ "type": "text", "text": "Missing required parameter `query`." }],
+                                "isError": true
+                            }));
+                        };
+                        if query.is_empty() {
+                            return ok(json!({
+                                "content": [{ "type": "text", "text": "Parameter `query` must not be empty." }],
+                                "isError": true
+                            }));
+                        }
+                        let library = args
+                            .get("library")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty());
+                        let limit = args
+                            .get("limit")
+                            .and_then(Value::as_u64)
+                            .map(|n| (n as usize).clamp(1, MAX_SEARCH_LIMIT))
+                            .unwrap_or(DEFAULT_SEARCH_LIMIT);
+
+                        match self.search_all(query, library, limit).await {
+                            Ok(res) => ok(json!({
+                                "content": [{ "type": "text", "text": format_search_results(query, &res) }],
+                                "isError": false
+                            })),
+                            Err(e) => ok(json!({
+                                "content": [{ "type": "text", "text": format!("Offline knowledge search failed: {e:#}") }],
+                                "isError": true
+                            })),
+                        }
+                    }
+                    TOOL_KNOWLEDGE_READ => {
+                        let Some(book) = args.get("book").and_then(Value::as_str).map(str::trim)
+                        else {
+                            return ok(json!({
+                                "content": [{ "type": "text", "text": "Missing required parameter `book`." }],
+                                "isError": true
+                            }));
+                        };
+                        let Some(path) = args.get("path").and_then(Value::as_str).map(str::trim)
+                        else {
+                            return ok(json!({
+                                "content": [{ "type": "text", "text": "Missing required parameter `path`." }],
+                                "isError": true
+                            }));
+                        };
+                        let section = args
+                            .get("section")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty());
+                        let max_chars = args
+                            .get("max_chars")
+                            .and_then(Value::as_u64)
+                            .map(|n| (n as usize).clamp(512, MAX_TOOL_MAX_CHARS))
+                            .unwrap_or(DEFAULT_TOOL_MAX_CHARS.min(DEFAULT_MAX_CHARS));
+
+                        match self
+                            .read_any_article(book, path, section, Some(max_chars))
+                            .await
+                        {
+                            Ok(article) => {
+                                let (lib_title, release_date) = self.describe_book(&article.book);
+                                let citation = KnowledgeCitation {
+                                    ref_id: 1,
+                                    book: article.book.clone(),
+                                    library_title: lib_title,
+                                    release_date,
+                                    path: article.path.clone(),
+                                    article_title: if article.title.trim().is_empty() {
+                                        article.path.clone()
+                                    } else {
+                                        article.title.trim().to_string()
+                                    },
+                                    section: article.matched_section.clone(),
+                                    excerpt: String::new(),
+                                };
+                                ok(json!({
+                                    "content": [{ "type": "text", "text": format_article_result(&citation, &article) }],
+                                    "isError": false
+                                }))
+                            }
+                            Err(e) => ok(json!({
+                                "content": [{ "type": "text", "text": format!("Failed to read offline article `{book}/{path}`: {e:#}") }],
+                                "isError": true
+                            })),
+                        }
+                    }
+                    other => err(-32602, format!("Unknown tool: {other}")),
+                }
+            }
+            other => err(-32601, format!("Method not found: {other}")),
+        }
+    }
+
+    fn mcp_active_summary(&self) -> String {
+        let store = self.store.lock().unwrap();
+        let mut names = Vec::new();
+        for p in store.active_packs() {
+            if p.topic_hint.is_empty() {
+                names.push(format!("{} (`{}`)", p.title, p.book_id()));
+            } else {
+                names.push(format!("{} (`{}`: {})", p.title, p.book_id(), p.topic_hint));
+            }
+        }
+        for lib in store.libraries() {
+            if lib.enabled && lib.active_snapshot().is_some_and(|s| s.path.is_file()) {
+                names.push(lib.title.clone());
+            }
+        }
+        if names.is_empty() {
+            String::new()
+        } else {
+            format!(" Active sources: {}.", names.join("; "))
+        }
     }
 }
 
@@ -626,10 +1284,10 @@ impl KnowledgeToolProvider {
             return String::new();
         }
         format!(
-            "\n\n## Offline Knowledge Libraries\n\
-             You have read-only access to local offline reference libraries via `{TOOL_KNOWLEDGE_SEARCH}` and `{TOOL_KNOWLEDGE_READ}`:\n\
+            "\n\n## Offline Knowledge & Agent Guides\n\
+             You have read-only access to local offline agent guides and reference libraries via `{TOOL_KNOWLEDGE_SEARCH}` and `{TOOL_KNOWLEDGE_READ}`:\n\
              {}\n\
-             Use these tools when you need factual, historical, scientific, or API reference details you are not certain about rather than guessing. \
+             Use these tools when you need up-to-date implementation patterns, best practices, or factual/API reference details rather than guessing. \
              When you rely on facts from `{TOOL_KNOWLEDGE_READ}`, cite the source inline using its reference tag (for example `[1]`, `[2]`).",
             lines.join("\n")
         )
@@ -685,17 +1343,17 @@ impl ToolProvider for KnowledgeToolProvider {
                 "type": "function",
                 "function": {
                     "name": TOOL_KNOWLEDGE_SEARCH,
-                    "description": "Search local offline Kiwix knowledge libraries (such as Wikipedia, MDN, or DevDocs). Returns matching article titles, book IDs, paths, and short snippets. Follow up with knowledge_read to inspect an article.",
+                    "description": "Search local offline Agent Guide Packs and Kiwix reference libraries (such as Modern Web Guidance, Wikipedia, MDN, or DevDocs). Returns matching titles, book IDs, paths, and short snippets. Follow up with knowledge_read to inspect a guide or article.",
                     "parameters": {
                         "type": "object",
                         "properties": {
                             "query": {
                                 "type": "string",
-                                "description": "Search terms (e.g. 'WebGPU compute shaders' or 'Battle of Hastings')."
+                                "description": "Search terms (e.g. 'animate dialog backdrop', 'CSS anchor positioning', or 'WebGPU compute shaders')."
                             },
                             "library": {
                                 "type": "string",
-                                "description": "Optional book ID to restrict the search to a single offline library."
+                                "description": "Optional book ID (e.g. 'pack:modern-web-guidance') to restrict the search to a single offline pack or library."
                             },
                             "limit": {
                                 "type": "integer",
@@ -710,17 +1368,17 @@ impl ToolProvider for KnowledgeToolProvider {
                 "type": "function",
                 "function": {
                     "name": TOOL_KNOWLEDGE_READ,
-                    "description": "Read an article (or a specific section of an article) from a local offline Kiwix library as clean Markdown. Returns a reference tag like [1] you can cite inline in your answer.",
+                    "description": "Read a guide or article (or a specific section) from a local offline Agent Guide Pack or Kiwix library as clean Markdown. Returns a reference tag like [1] you can cite inline in your answer.",
                     "parameters": {
                         "type": "object",
                         "properties": {
                             "book": {
                                 "type": "string",
-                                "description": "Book ID returned by knowledge_search."
+                                "description": "Book ID returned by knowledge_search (e.g. 'pack:modern-web-guidance')."
                             },
                             "path": {
                                 "type": "string",
-                                "description": "Article path returned by knowledge_search."
+                                "description": "Guide or article path (or guide slug) returned by knowledge_search."
                             },
                             "section": {
                                 "type": "string",
@@ -776,11 +1434,6 @@ impl KnowledgeToolProvider {
             Err(e) => return format!("Invalid JSON arguments for {name}: {e}"),
         };
 
-        let client = match self.manager.ensure_client().await {
-            Ok(c) => c,
-            Err(e) => return format!("Offline knowledge server unavailable: {e:#}"),
-        };
-
         match name {
             TOOL_KNOWLEDGE_SEARCH => {
                 let Some(query) = args.get("query").and_then(Value::as_str).map(str::trim) else {
@@ -800,7 +1453,7 @@ impl KnowledgeToolProvider {
                     .map(|n| (n as usize).clamp(1, MAX_SEARCH_LIMIT))
                     .unwrap_or(DEFAULT_SEARCH_LIMIT);
 
-                match client.search(query, library, limit).await {
+                match self.manager.search_all(query, library, limit).await {
                     Ok(res) => format_search_results(query, &res),
                     Err(e) => format!("Offline knowledge search failed: {e:#}"),
                 }
@@ -823,7 +1476,11 @@ impl KnowledgeToolProvider {
                     .map(|n| (n as usize).clamp(512, MAX_TOOL_MAX_CHARS))
                     .unwrap_or(DEFAULT_TOOL_MAX_CHARS.min(DEFAULT_MAX_CHARS));
 
-                match client.read_article(book, path, section, Some(max_chars)).await {
+                match self
+                    .manager
+                    .read_any_article(book, path, section, Some(max_chars))
+                    .await
+                {
                     Ok(article) => {
                         let citation = self.record_read(
                             &article.book,
@@ -1311,6 +1968,100 @@ Graydon Hoare started it in 2006.";
         assert_eq!(reloaded.settings().stale_after_days, Some(123));
         assert_eq!(reloaded.libraries().len(), 1);
         assert_eq!(reloaded.libraries()[0].key, "wikipedia_en_top_nopic");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn guide_pack_search_read_and_mcp_work_without_kiwix() {
+        let dir = std::env::temp_dir().join(format!(
+            "superviser-pack-mcp-test-{}-{}",
+            std::process::id(),
+            now_unix_secs()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let pack_dir = dir.join("web-guides");
+        std::fs::create_dir_all(pack_dir.join("css")).unwrap();
+        std::fs::write(
+            pack_dir.join("css/popover.md"),
+            "---\nname: native-popover\ndescription: Build accessible popovers using the HTML popover attribute.\nweb-feature-ids:\n  - popover\n---\n# Native Popover\n\n## Usage\nAdd `popover` to your element and `popovertarget` to the trigger button.\n",
+        )
+        .unwrap();
+
+        let paths = Paths::at(dir.join("data"));
+        let manager = Arc::new(KnowledgeManager::new(paths, EventBus::new()));
+        assert!(!manager.has_active_libraries());
+
+        let pack = manager
+            .import_local_pack(&pack_dir, Some("Modern Web Guidance"))
+            .unwrap();
+        assert!(manager.has_active_libraries());
+        assert!(!manager.has_active_zims());
+        assert_eq!(pack.guide_count, 1);
+
+        // MCP initialize + tools/list + tools/call
+        let (status, init_resp) = manager
+            .handle_mcp_jsonrpc(
+                true,
+                br#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26"}}"#,
+            )
+            .await;
+        assert_eq!(status, 200);
+        let init_json = init_resp.unwrap();
+        assert_eq!(init_json["result"]["serverInfo"]["name"], "superviser-knowledge");
+
+        let (status, list_resp) = manager
+            .handle_mcp_jsonrpc(true, br#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#)
+            .await;
+        assert_eq!(status, 200);
+        assert_eq!(list_resp.unwrap()["result"]["tools"].as_array().unwrap().len(), 2);
+
+        // Disabled project fails closed (returns empty tools list and error on tools/call).
+        let (_, denied_list) = manager
+            .handle_mcp_jsonrpc(false, br#"{"jsonrpc":"2.0","id":3,"method":"tools/list"}"#)
+            .await;
+        assert!(denied_list.unwrap()["result"]["tools"].as_array().unwrap().is_empty());
+
+        let (_, search_resp) = manager
+            .handle_mcp_jsonrpc(
+                true,
+                br#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"knowledge_search","arguments":{"query":"accessible popover attribute"}}}"#,
+            )
+            .await;
+        let search_text = search_resp.unwrap()["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(search_text.contains("Native Popover"));
+        assert!(search_text.contains(&pack.book_id()));
+
+        let read_req = serde_json::to_vec(&json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "tools/call",
+            "params": {
+                "name": "knowledge_read",
+                "arguments": {
+                    "book": pack.book_id(),
+                    "path": "native-popover",
+                    "section": "Usage"
+                }
+            }
+        }))
+        .unwrap();
+        let (_, read_resp) = manager.handle_mcp_jsonrpc(true, &read_req).await;
+        let read_text = read_resp.unwrap()["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(read_text.contains("popovertarget"));
+
+        // Citation open target resolves to the local Markdown file without kiwix-serve.
+        let target = manager
+            .open_article_target(&pack.book_id(), "css/popover.md", None)
+            .await
+            .unwrap();
+        assert!(matches!(target, KnowledgeOpenTarget::File(p) if p.ends_with("popover.md")));
 
         let _ = std::fs::remove_dir_all(&dir);
     }
