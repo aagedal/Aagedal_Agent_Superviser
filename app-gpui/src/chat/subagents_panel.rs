@@ -314,7 +314,7 @@ impl ChatWindow {
             .filter_map(|s| s.tokens)
             .fold(0u64, u64::saturating_add);
         let tok_suffix = if cumulative_tokens > 0 {
-            format!(" · {} tok", Self::format_tokens_short(cumulative_tokens))
+            format!(" · {}", Self::format_tokens_short(cumulative_tokens))
         } else {
             String::new()
         };

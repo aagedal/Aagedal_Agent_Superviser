@@ -413,7 +413,7 @@ impl ChatWindow {
     pub(super) fn show_chat(&mut self, session_id: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
         self.chat_gen += 1;
         let mine = self.chat_gen;
-        self.send_gen += 1;
+        self.transcript_find_idx = 0;
         self.active_session = session_id.clone();
         self.draft_open = false;
         self.active_parent_id = None;
@@ -1366,7 +1366,7 @@ impl ChatWindow {
                     }
                     if let Ok(target_session) = result {
                         if this.send_gen != my_send {
-                            this.cancel_remote(&pid, &target_session);
+                            this.cancel_remote(engine, &pid, &target_session);
                         } else {
                             this.working_since_by_session
                                 .entry(target_session.clone())
@@ -1393,7 +1393,7 @@ impl ChatWindow {
                             if !superseded
                                 || this.active_session.as_deref() != Some(target_session.as_str())
                             {
-                                this.cancel_remote(&pid, &target_session);
+                                this.cancel_remote(engine, &pid, &target_session);
                             }
                             if !superseded {
                                 this.working_since_by_session.remove(&target_session);
@@ -1728,7 +1728,7 @@ impl ChatWindow {
         let was_pre_turn = self.sending_pre_turn;
         let active = self.selected_project.clone().zip(self.active_session.clone());
         if let Some((pid, sid)) = active.as_ref() {
-            self.cancel_remote(pid, sid);
+            self.cancel_remote(self.engine, pid, sid);
         }
         if was_pre_turn || active.is_none() {
             // Cancelled before the backend turn started (e.g. while loading model or creating session).
@@ -1791,6 +1791,8 @@ impl ChatWindow {
             return;
         };
         let handoff = build_harness_handoff_context(pending.from.short_label(), &self.blocks);
+        self.chat_gen += 1;
+        self.transcript_find_idx = 0;
         self.pending_handoff = (!handoff.is_empty()).then_some(handoff);
         self.engine = pending.to;
         self.active_session = None;
@@ -1869,13 +1871,13 @@ impl ChatWindow {
         cx.notify();
     }
 
-    pub(super) fn cancel_remote(&self, project_id: &str, session_id: &str) {
+    pub(super) fn cancel_remote(&self, engine: ChatEngine, project_id: &str, session_id: &str) {
         let app = self.backend.app.clone();
         let pid = project_id.to_string();
         let sid = session_id.to_string();
-        match self.engine {
+        match engine {
             ChatEngine::OpenCode | ChatEngine::Subscription(_) => {
-                let backend = self.engine.acp_backend().unwrap_or(AcpBackend::OpenCode);
+                let backend = engine.acp_backend().unwrap_or(AcpBackend::OpenCode);
                 self.backend.tokio.spawn(async move {
                     if let Some(eng) = app.engines.running_for(backend, &pid).await {
                         let _ = eng.cancel(&sid).await;
