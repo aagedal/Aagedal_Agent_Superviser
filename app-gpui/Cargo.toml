@@ -18,7 +18,7 @@ serde_json.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-gpui-kit = { version = "0.11", features = ["tree-sitter-rust", "tree-sitter-bash", "tree-sitter-javascript", "tree-sitter-python", "tree-sitter-markdown", "tree-sitter-markdown-inline", "tree-sitter-diff"] }
+gpui-kit = { version = "0.11", features = ["tree-sitter-rust", "tree-sitter-bash", "tree-sitter-javascript", "tree-sitter-typescript", "tree-sitter-tsx", "tree-sitter-python", "tree-sitter-markdown", "tree-sitter-markdown-inline", "tree-sitter-diff", "tree-sitter-toml", "tree-sitter-yaml", "tree-sitter-swift", "tree-sitter-go", "tree-sitter-html", "tree-sitter-css", "tree-sitter-sql", "tree-sitter-c", "tree-sitter-cpp", "tree-sitter-make", "tree-sitter-zig"] }
 tray-icon = "0.25"
 muda = "0.20"
 image = { version = "0.25", default-features = false, features = ["png"] }

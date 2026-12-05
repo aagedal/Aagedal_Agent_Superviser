@@ -926,6 +926,21 @@ fn explain_command(cmd: &str) -> Option<CommandExplanation> {
             "Lightweight terminal coding agent harness well suited to local models.",
             None,
         ),
+        "entropy" => exp(
+            "entropy",
+            "Agent Superviser's standalone Rust coding agent harness (TUI, ACP, RPC, worktree sessions, persistent shell, and MCP OAuth).",
+            None,
+        ),
+        "kiwix-serve" => exp(
+            "kiwix-serve",
+            "Local HTTP server that serves offline `.zim` knowledge archives (Wikipedia, MDN, DevDocs, ArchWiki) with zero internet access.",
+            None,
+        ),
+        "kiwix-manage" => exp(
+            "kiwix-manage",
+            "Manages Kiwix library XML catalogs referencing local `.zim` archive files.",
+            None,
+        ),
 
         // --- JS/TS, build systems & compilers ---
         "tsc" => exp("tsc (TypeScript compiler)", "Type-checks and compiles TypeScript files.", None),
@@ -937,6 +952,16 @@ fn explain_command(cmd: &str) -> Option<CommandExplanation> {
         "vite" => exp("vite", "Frontend dev server and production bundler.", None),
         "next" => exp("next (Next.js)", "Runs, builds, or lints a Next.js web application.", None),
         "tsx" => exp("tsx", "Executes TypeScript files directly without a separate build step.", None),
+        "uvx" => exp("uvx (uv tool run)", "Runs a Python CLI tool in a temporary isolated environment without installing it globally.", None),
+        "poetry" => exp("poetry", "Python dependency, virtual environment, and packaging manager.", None),
+        "mypy" => exp("mypy", "Static type checker for Python source code.", None),
+        "pyright" => exp("pyright", "Fast static type checker for Python.", None),
+        "rustfmt" => exp("rustfmt", "Formats Rust source code according to standard Rust style guidelines.", Some("Modifies files unless `--check` is passed.")),
+        "swiftlint" => exp("swiftlint", "Lints Swift code for style and convention violations.", None),
+        "swiftformat" => exp("swiftformat", "Automatically formats Swift source code.", Some("Rewrites files unless `--lint` or `--dryrun` is passed.")),
+        "golangci-lint" => exp("golangci-lint", "Fast meta-linter that runs dozens of Go linters in parallel.", None),
+        "zig" => exp("zig", "Zig compiler, build system, and cross-compiling C/C++ toolchain.", None),
+        "meson" => exp("meson", "Modern high-level build system (commonly paired with Ninja).", None),
         "clang" | "clang++" | "gcc" | "cc" => exp(
             cmd,
             "C/C++ compiler that compiles source files into object files or executables.",
@@ -947,11 +972,31 @@ fn explain_command(cmd: &str) -> Option<CommandExplanation> {
         "just" => exp("just", "Command runner for project recipes defined in a justfile.", None),
         "pkg-config" => exp("pkg-config", "Prints compiler and linker flags for installed C/C++ libraries.", None),
 
-        // --- Containers & cloud CLIs ---
+        // --- Containers, sandboxes, Linux & cloud CLIs ---
         "kubectl" => exp(
             "kubectl",
             "Controls Kubernetes clusters (inspect pods, logs, deployments, and apply manifests).",
             Some("Talks to remote Kubernetes clusters over the network."),
+        ),
+        "helm" => exp(
+            "helm",
+            "Kubernetes package manager for installing and upgrading Helm charts.",
+            Some("Modifies Kubernetes cluster releases over the network."),
+        ),
+        "terraform" => exp(
+            "terraform",
+            "Infrastructure-as-code CLI for planning and applying cloud resources.",
+            Some("`apply` and `destroy` modify real cloud infrastructure."),
+        ),
+        "aws" => exp(
+            "aws (AWS CLI)",
+            "Amazon Web Services command-line interface for cloud resources.",
+            Some("Talks to AWS over the network using cloud credentials."),
+        ),
+        "gcloud" => exp(
+            "gcloud (Google Cloud CLI)",
+            "Google Cloud Platform command-line interface for cloud resources.",
+            Some("Talks to Google Cloud over the network using cloud credentials."),
         ),
         "podman" => exp(
             "podman",
@@ -962,6 +1007,86 @@ fn explain_command(cmd: &str) -> Option<CommandExplanation> {
             "container (Apple Containers)",
             "macOS native Linux container CLI used for lightweight VM-isolated sandboxes.",
             None,
+        ),
+        "bwrap" => exp(
+            "bwrap (Bubblewrap)",
+            "Unprivileged Linux sandbox that isolates filesystem mounts, PIDs, and network namespaces.",
+            None,
+        ),
+        "unshare" => exp(
+            "unshare",
+            "Runs a Linux program in newly created isolated namespaces (mount, PID, network, user).",
+            None,
+        ),
+        "systemctl" => exp(
+            "systemctl",
+            "Controls and inspects Linux systemd services and background units.",
+            Some("`start`, `stop`, `restart`, and `enable` change system/user services."),
+        ),
+        "journalctl" => exp(
+            "journalctl",
+            "Queries and tails logs recorded by Linux systemd-journald.",
+            None,
+        ),
+        "apt" | "apt-get" => exp(
+            cmd,
+            "Debian/Ubuntu package manager for installing, updating, and removing system packages.",
+            Some("Modifies installed system packages and uses the network."),
+        ),
+        "pacman" => exp(
+            "pacman",
+            "Arch Linux package manager for installing, upgrading, and querying system packages.",
+            Some("Modifies installed system packages and uses the network."),
+        ),
+        "dnf" => exp(
+            "dnf",
+            "Fedora/RHEL package manager for installing, updating, and removing RPM packages.",
+            Some("Modifies installed system packages and uses the network."),
+        ),
+        "mise" => exp(
+            "mise",
+            "Polyglot dev-tool version manager and task runner (manages Node, Python, Rust, env vars).",
+            None,
+        ),
+        "direnv" => exp(
+            "direnv",
+            "Automatically loads and unloads directory-scoped environment variables from `.envrc`.",
+            None,
+        ),
+        "tmux" => exp(
+            "tmux",
+            "Terminal multiplexer for persistent split panes, windows, and detachable sessions.",
+            None,
+        ),
+        "psql" => exp(
+            "psql (PostgreSQL CLI)",
+            "Interactive and scripted SQL client for PostgreSQL databases.",
+            Some("Can read or modify database data."),
+        ),
+        "redis-cli" => exp(
+            "redis-cli",
+            "Command-line client for inspecting and querying a Redis server.",
+            Some("Can read or modify Redis keys."),
+        ),
+        "ffmpeg" => exp(
+            "ffmpeg",
+            "Audio/video converter, transcoder, and stream processing toolkit.",
+            None,
+        ),
+        "delta" => exp(
+            "delta",
+            "Syntax-highlighting pager for Git and unified diffs.",
+            None,
+        ),
+        "ast-grep" | "sg" => exp(
+            cmd,
+            "Structural code search and rewrite tool that matches syntax trees (ASTs) rather than plain text.",
+            None,
+        ),
+        "http" | "xh" => exp(
+            cmd,
+            "Human-friendly HTTP client for inspecting and testing APIs from the terminal.",
+            Some("Uses the network."),
         ),
 
         // --- Transfers, archives, patching & permissions ---
@@ -1203,13 +1328,24 @@ fn explain_subcommand(cmd: &str, sub: &str) -> Option<CommandExplanation> {
         ("kubectl", "delete") => exp("kubectl delete", "Deletes resources from the Kubernetes cluster.", Some("Removes resources from the cluster.")),
         ("kubectl", "exec") => exp("kubectl exec", "Runs an interactive or one-off command inside a running pod.", None),
 
-        // mlx_lm / hf / agy
+        // mlx_lm / hf / agy / terraform / systemctl / tmux / mise
         ("mlx_lm", "server") => exp("mlx_lm server", "Starts Apple Silicon MLX's local OpenAI-compatible HTTP server.", None),
         ("mlx_lm", "generate") => exp("mlx_lm generate", "Runs a one-off local text generation using an MLX model.", None),
         ("mlx_lm", "convert") => exp("mlx_lm convert", "Converts and optionally quantizes a Hugging Face model into MLX format.", None),
         ("hf" | "huggingface-cli", "download") => exp(&format!("{cmd} download"), "Downloads model or dataset files from the Hugging Face Hub.", Some("Uses the network.")),
         ("hf" | "huggingface-cli", "cache") => exp(&format!("{cmd} cache"), "Inspects or cleans the local Hugging Face download cache.", None),
         ("agy", "acp") => exp("agy acp", "Starts Antigravity in Agent Client Protocol (ACP) mode for IDE/supervisor integration.", None),
+        ("terraform", "plan") => exp("terraform plan", "Previews infrastructure changes Terraform would make without modifying cloud resources.", None),
+        ("terraform", "apply") => exp("terraform apply", "Creates, updates, or replaces cloud resources to match Terraform config.", Some("Modifies real cloud infrastructure.")),
+        ("terraform", "destroy") => exp("terraform destroy", "Tears down all cloud resources managed by this Terraform state.", Some("Deletes cloud infrastructure.")),
+        ("terraform", "init") => exp("terraform init", "Downloads provider plugins and initializes the Terraform working directory.", None),
+        ("systemctl", "status") => exp("systemctl status", "Shows whether a systemd unit is active along with its recent log lines.", None),
+        ("systemctl", "start" | "stop" | "restart" | "reload") => exp(&format!("systemctl {sub}"), &format!("Runs `{sub}` on the target systemd service."), Some("Changes running service state.")),
+        ("tmux", "new" | "new-session") => exp(&format!("tmux {sub}"), "Creates a new persistent tmux terminal session.", None),
+        ("tmux", "attach" | "a") => exp(&format!("tmux {sub}"), "Re-attaches your terminal to an existing tmux session.", None),
+        ("tmux", "ls" | "list-sessions") => exp(&format!("tmux {sub}"), "Lists all active tmux sessions.", None),
+        ("mise", "install") => exp("mise install", "Installs all tool versions declared in `mise.toml` / `.tool-versions`.", Some("Downloads language runtimes.")),
+        ("mise", "run") => exp("mise run", "Executes a named task defined in `mise.toml`.", None),
 
         _ => return None,
     })
@@ -1505,7 +1641,7 @@ fn lookup_single_flag(cmd: &str, flag: &str) -> Option<&'static str> {
         ("kubectl", "-f" | "--filename") => Some("Specifies the YAML/JSON manifest file or folder to apply or delete."),
         ("kubectl", "-l" | "--selector") => Some("Filters resources by label selector (e.g. `app=api`)."),
 
-        // llama-server / mlx_lm
+        // llama-server / mlx_lm / entropy / kiwix-serve / bwrap
         ("llama-server" | "llama-cli" | "mlx_lm" | "mlx_lm.server", "--model" | "-m") => Some("Path to the local model file (GGUF) or MLX model directory."),
         ("llama-server" | "mlx_lm" | "mlx_lm.server", "--host") => Some("Network interface to bind (`127.0.0.1` keeps it local-only on this Mac)."),
         ("llama-server" | "mlx_lm" | "mlx_lm.server", "--port") => Some("Local TCP port the inference server listens on."),
@@ -1516,11 +1652,33 @@ fn lookup_single_flag(cmd: &str, flag: &str) -> Option<&'static str> {
         ("llama-server", "--lazy-mode") => Some("Controls whether large Engram / PLE lookup shards stream lazily from disk (`on`) or stay resident in RAM (`off`)."),
         ("llama-server", "--load-mode") => Some("Selects how model weights are mapped into memory (e.g. `mmap` for streaming lazy shards from SSD)."),
         ("llama-server", "--flash-attn") => Some("Enables Flash Attention for faster, lower-memory long-context inference."),
+        ("llama-server", "--jinja") => Some("Enables Jinja chat-template rendering required for native tool calling."),
+        ("llama-server", "--reasoning-format") => Some("Controls how thinking/reasoning blocks are parsed and returned in responses."),
         ("llama-server", "--cache-type-k" | "--cache-type-v") => Some("Sets the quantization format for the KV cache (e.g. `q8_0` halves KV-cache RAM)."),
         ("mlx_lm" | "mlx_lm.server", "--kv-bits") => Some("Quantizes the MLX KV cache to the given bit-width (e.g. `8`) to save unified memory."),
         ("mlx_lm" | "mlx_lm.server" | "mlx_lm.server_v2", "--prefill-step-size") => Some("Prompt tokens processed per prefill chunk (keeping this around `512` caps peak attention RAM when KV cache is quantized)."),
         ("mlx_lm" | "mlx_lm.server", "--draft-model") => Some("Smaller companion MLX model used to draft candidate tokens for speculative decoding."),
         ("mlx_lm" | "mlx_lm.server_v2", "--prompt-cache-bytes") => Some("Maximum unified memory budget reserved for cached prompt prefixes."),
+        ("entropy", "-w" | "--worktree") => Some("Starts or re-attaches an isolated persistent Git worktree session (`--worktree=name` or auto-named)."),
+        ("entropy", "--persistent-shell") => Some("Preserves working directory (`cd`) and exported env vars across `bash` tool turns."),
+        ("entropy", "--mcp-auth") => Some("Runs interactive MCP OAuth 2.0 PKCE + Dynamic Client Registration login for the named server."),
+        ("entropy", "--acp") => Some("Runs Entropy in Agent Client Protocol (ACP) stdio mode for IDE/editor integration."),
+        ("entropy", "--rpc") => Some("Runs Entropy in headless JSON-RPC stdio mode for scripted automation."),
+        ("entropy", "--sandbox") => Some("Sets the OS sandbox policy (`workspace`, `workspace-net`, or `off`)."),
+        ("entropy", "--web-fetch") => Some("Enables the opt-in SSRF-protected `web_fetch` tool."),
+        ("entropy", "--trust-workspace") => Some("Trusts the current project's `.entropy/config.toml` SHA-256 digest."),
+        ("kiwix-serve", "--port" | "-p") => Some("Local TCP port that `kiwix-serve` listens on."),
+        ("kiwix-serve", "--address" | "-i") => Some("Bind address for `kiwix-serve` (`127.0.0.1` keeps offline archives localhost-only)."),
+        ("kiwix-serve", "--library") => Some("Loads a Kiwix XML library file listing multiple `.zim` archives."),
+        ("bwrap", "--ro-bind" | "--ro-bind-try") => Some("Bind-mounts a host path read-only inside the Bubblewrap sandbox."),
+        ("bwrap", "--bind") => Some("Bind-mounts a host path read-write inside the Bubblewrap sandbox."),
+        ("bwrap", "--unshare-net") => Some("Isolates the sandbox in an empty network namespace (blocks all internet access)."),
+        ("bwrap", "--unshare-pid") => Some("Isolates the sandbox in its own PID namespace so host processes are hidden."),
+        ("bwrap", "--die-with-parent") => Some("Ensures the sandboxed child exits immediately if its parent process dies."),
+        ("systemctl" | "journalctl", "--user") => Some("Targets your user-scoped systemd session instead of system-wide root services."),
+        ("journalctl", "-u" | "--unit") => Some("Filters journal logs to a specific systemd service unit."),
+        ("journalctl", "-f" | "--follow") => Some("Streams new log entries live as they arrive."),
+        ("journalctl", "-n" | "--lines") => Some("Shows only the last N log lines."),
 
         // rm / cp / mv / mkdir / ln / chmod / chown / rsync / diff / patch
         ("rm" | "cp", "-r" | "-R" | "--recursive") => Some("Applies recursively to folders and everything inside them."),
@@ -1825,5 +1983,35 @@ mod tests {
         // Unquoted and backslash-escaped multi-byte UTF-8 characters must never panic.
         let utf8 = parse_command(r#"ls ~/Dokumenter/ø && echo café \é "naïve \ü" 2>&1"#);
         assert!(!utf8.is_empty());
+    }
+
+    #[test]
+    fn explains_entropy_kiwix_bwrap_and_modern_dev_clis() {
+        let ent = parse_command("entropy --worktree=fix-bug --persistent-shell --sandbox workspace");
+        assert_eq!(ent[0].text, "entropy");
+        assert!(ent[0].explanation.is_some());
+        assert!(ent[1].explanation.is_some(), "--worktree=fix-bug should explain");
+        assert!(ent[2].explanation.is_some(), "--persistent-shell should explain");
+        assert!(ent[3].explanation.is_some(), "--sandbox should explain");
+
+        let kw = parse_command("kiwix-serve --address 127.0.0.1 --port 8888 docs.zim");
+        assert!(kw[0].explanation.is_some());
+        assert!(kw[1].explanation.is_some());
+        assert!(kw[3].explanation.is_some());
+
+        let bw = parse_command("bwrap --ro-bind /usr /usr --unshare-net --die-with-parent sh -c true");
+        assert!(bw[0].explanation.is_some());
+        assert!(bw[1].explanation.is_some());
+        assert!(bw[4].explanation.is_some());
+        assert!(bw[5].explanation.is_some());
+
+        let tf = parse_command("terraform apply && journalctl --user -u app -f");
+        assert!(tf[0].explanation.is_some());
+        assert_eq!(tf[1].kind, TokenKind::Subcommand);
+        assert!(tf[1].explanation.as_ref().unwrap().note.is_some());
+        assert!(tf[3].explanation.is_some());
+        assert!(tf[4].explanation.is_some());
+        assert!(tf[5].explanation.is_some());
+        assert!(tf[7].explanation.is_some());
     }
 }

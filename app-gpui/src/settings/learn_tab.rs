@@ -12,22 +12,50 @@ use super::*;
 
 const MAP_LAYERS: &[(&str, &str, &[&str])] = &[
     (
-        "1. Agent & Prompt",
-        "Your prompt, tools, and working memory",
-        &["harness", "safety-guard", "context-window", "token", "embedding"],
+        "1. Agent, Tools & Safety",
+        "Your harness, plug-in tools, sub-agents, offline knowledge, and sandbox boundaries",
+        &[
+            "harness",
+            "mcp",
+            "lsp",
+            "subagents",
+            "memory-skills",
+            "offline-knowledge",
+            "safety-guard",
+            "workspace-trust",
+            "persistent-shell",
+        ],
     ),
     (
-        "2. Model & Format",
-        "How neural weights are structured, compressed, and packaged on disk",
-        &["quantization", "moe", "gguf", "mlx"],
+        "2. Working Memory & Reasoning",
+        "Tokens, context window, pruning/compaction, embeddings, and thinking guards",
+        &[
+            "context-window",
+            "compaction",
+            "token",
+            "embedding",
+            "reasoning-guards",
+        ],
     ),
     (
-        "3. Inference & Engine",
+        "3. Model, Add-ons & Format",
+        "How neural weights, Engram lookup tables, and vision projectors are packaged on disk",
+        &[
+            "quantization",
+            "moe",
+            "engram",
+            "vision-mmproj",
+            "gguf",
+            "mlx",
+        ],
+    ),
+    (
+        "4. Inference & Engine",
         "Loads weights into RAM / unified memory and runs GPU math to generate tokens",
         &["inference", "runtime"],
     ),
     (
-        "4. Speed & Long-Context Accelerators",
+        "5. Speed & Long-Context Accelerators",
         "Reuses past work, trims attention cost, and drafts ahead without changing output",
         &[
             "kv-cache",
@@ -48,9 +76,11 @@ const EXAMPLE_COMMANDS: &[(&str, &str)] = &[
     ("Ripgrep + pipe", "rg -in \"TODO\" | head -n 20"),
     ("Cargo clippy", "cargo clippy --workspace --all-targets -- -D warnings"),
     ("GitHub CLI", "gh pr view 42 --json title,state"),
+    ("Entropy worktree", "entropy --worktree=fix-bug --persistent-shell --sandbox workspace"),
     ("uv / MLX", "uv pip install --upgrade mlx-lm"),
+    ("Kiwix offline", "kiwix-serve --address 127.0.0.1 --port 8888 wikipedia.zim"),
     ("find + xargs", "find . -name \"*.rs\" -print0 | xargs -0 wc -l"),
-    ("llama-server", "llama-server --model model.gguf --spec-type draft-mtp,ngram-mod --cache-type-k q8_0"),
+    ("llama-server + Engram", "llama-server --model qwen4.gguf --ple engram-Q8_0.gguf_file --lazy-mode on --cache-type-k q8_0"),
 ];
 
 impl SettingsWindow {
@@ -539,5 +569,31 @@ impl SettingsWindow {
                             })),
                     ),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn concept_map_covers_every_concept_in_catalog() {
+        let mut mapped = std::collections::HashSet::new();
+        for (_, _, ids) in MAP_LAYERS {
+            for id in *ids {
+                assert!(
+                    learn::find_concept(id).is_some(),
+                    "MAP_LAYERS references unknown concept `{id}`"
+                );
+                assert!(mapped.insert(*id), "duplicate concept `{id}` in MAP_LAYERS");
+            }
+        }
+        for concept in learn::ALL_CONCEPTS {
+            assert!(
+                mapped.contains(concept.id),
+                "concept `{}` is missing from MAP_LAYERS",
+                concept.id
+            );
+        }
     }
 }

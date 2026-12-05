@@ -1325,6 +1325,13 @@ impl ChatWindow {
             .unwrap_or_default();
         let sub_selected = active_sub
             .and_then(|pr| self.provider_selected_model.get(&pr).cloned());
+        let now_unix = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs() as i64);
+        let provider_usage_map = self.provider_usage.clone();
+        let active_sub_usage = active_sub.and_then(|pr| provider_usage_map.get(&pr).cloned());
+        let active_sub_usage_loading = active_sub
+            .is_some_and(|pr| self.provider_usage_loading.contains(&pr));
 
         let selected_id = self.selected_model.clone();
         let rows: Vec<ModelRow> = self
@@ -1389,7 +1396,22 @@ impl ChatWindow {
             }
         };
         let dot_color = if is_subscription {
-            if sub_auth_needed { p.warn } else { p.good }
+            if sub_auth_needed {
+                p.warn
+            } else if let Some(min_pct) = active_sub_usage
+                .as_ref()
+                .and_then(ProviderUsageLimits::lowest_remaining_pct)
+            {
+                if min_pct < 10.0 {
+                    p.bad
+                } else if min_pct < 25.0 {
+                    p.warn
+                } else {
+                    p.good
+                }
+            } else {
+                p.good
+            }
         } else {
             match active_row {
                 Some(r) if r.running => p.good,
@@ -1403,7 +1425,10 @@ impl ChatWindow {
             .map(|id| self.backend.app.model_reasoning(id))
             .unwrap_or_default();
         let thinking_suffix: Option<SharedString> = if is_subscription {
-            None
+            active_sub_usage
+                .as_ref()
+                .and_then(ProviderUsageLimits::compact_toolbar_summary)
+                .map(|summary| format!("· {summary}").into())
         } else {
             match current_reasoning {
                 ReasoningLevel::Default => None,
@@ -1412,6 +1437,17 @@ impl ChatWindow {
                 ReasoningLevel::Medium => Some("· Med".into()),
                 ReasoningLevel::High => Some("· High".into()),
             }
+        };
+        let trigger_tooltip: SharedString = if is_subscription {
+            match active_sub_usage
+                .as_ref()
+                .and_then(|u| u.tooltip_summary(now_unix))
+            {
+                Some(summary) => format!("{summary} — Harness & model selector (⌘⇧M)").into(),
+                None => "Harness, model & usage limits (⌘⇧M)".into(),
+            }
+        } else {
+            "Harness, model & thinking settings (⌘⇧M)".into()
         };
         let active_name_for_pop = active_row.map(|r| r.name.clone());
         let has_selected = selected_id.is_some();
@@ -1431,6 +1467,7 @@ impl ChatWindow {
                         if open {
                             this.show_context_popover = false;
                             this.show_spec_popover = false;
+                            this.refresh_enabled_provider_usage(false, cx);
                         }
                         cx.notify();
                     });
@@ -1445,7 +1482,7 @@ impl ChatWindow {
                 bg_color: p.bg,
                 border_color: p.line,
                 hover_bg: p.chip,
-                tooltip: "Harness, model & thinking settings (⌘⇧M)".into(),
+                tooltip: trigger_tooltip,
                 selected: self.show_model_popover,
             })
             .content(move |_state, _window, cx| {
@@ -1533,16 +1570,31 @@ impl ChatWindow {
                                                 .copied()
                                                 .unwrap_or(false);
                                             let selected = active_sub == Some(provider);
+                                            let pill_usage = provider_usage_map.get(&provider);
+                                            let pill_label: String = match pill_usage
+                                                .and_then(ProviderUsageLimits::lowest_remaining_pct)
+                                            {
+                                                Some(pct) => {
+                                                    format!("{} · {}%", provider.label(), pct.round() as u8)
+                                                }
+                                                None => provider.label().to_string(),
+                                            };
+                                            let pill_tooltip: String = if launchable {
+                                                match pill_usage.and_then(|u| u.tooltip_summary(now_unix)) {
+                                                    Some(summary) => {
+                                                        format!("{summary}\n{}", provider.description())
+                                                    }
+                                                    None => provider.description().to_string(),
+                                                }
+                                            } else {
+                                                provider.install_hint().to_string()
+                                            };
                                             Button::new(("pop-harness-sub", ix))
                                                 .xsmall()
                                                 .disabled(!launchable)
                                                 .when(selected, |b| b.primary())
-                                                .label(provider.label())
-                                                .tooltip(if launchable {
-                                                    provider.description()
-                                                } else {
-                                                    provider.install_hint()
-                                                })
+                                                .label(pill_label)
+                                                .tooltip(pill_tooltip)
                                                 .on_click(move |_, window, cx| {
                                                     let mut should_dismiss = false;
                                                     if let Some(v) = view_p.upgrade() {
@@ -1591,6 +1643,181 @@ impl ChatWindow {
                                 )
                             }),
                     )
+                    // External subscription usage limits card (5-hour & weekly remaining allowance)
+                    .when_some(active_sub, |col, provider| {
+                        let usage_opt = active_sub_usage.clone();
+                        let view_refresh = view_sub.clone();
+                        let loading_usage = active_sub_usage_loading;
+                        let show_card = !sub_auth_needed
+                            && (usage_opt.is_some() || loading_usage);
+                        col.when(show_card, |col| {
+                            let plan_badge = usage_opt
+                                .as_ref()
+                                .and_then(|u| u.plan_label.clone());
+                            let no_five_hour = usage_opt
+                                .as_ref()
+                                .is_some_and(|u| u.no_five_hour_limit && u.five_hour.is_none());
+                            let is_claude_ultra = plan_badge
+                                .as_deref()
+                                .is_some_and(|s| s.to_ascii_lowercase().contains("ultra"));
+                            let usage_note = usage_opt
+                                .as_ref()
+                                .and_then(|u| u.note.clone());
+
+                            let mut rows_to_render: Vec<(String, superviser_core::providers::UsageWindow)> =
+                                Vec::new();
+                            if let Some(ref u) = usage_opt {
+                                if let Some(ref h) = u.five_hour {
+                                    rows_to_render.push(("5-hour limit".into(), h.clone()));
+                                }
+                                if let Some(ref w) = u.weekly {
+                                    rows_to_render.push(("Weekly limit".into(), w.clone()));
+                                }
+                                if u.five_hour.is_none() && u.weekly.is_none() {
+                                    for extra in &u.extra_windows {
+                                        rows_to_render.push((extra.label.clone(), extra.clone()));
+                                    }
+                                }
+                            }
+
+                            col.child(
+                                v_flex()
+                                    .pb_2()
+                                    .gap_1p5()
+                                    .border_b_1()
+                                    .border_color(p.line)
+                                    .child(
+                                        h_flex()
+                                            .justify_between()
+                                            .items_center()
+                                            .gap_1p5()
+                                            .child(
+                                                h_flex()
+                                                    .gap_1p5()
+                                                    .items_center()
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                            .text_color(p.muted)
+                                                            .child("USAGE LIMITS"),
+                                                    )
+                                                    .when_some(plan_badge, |row, badge| {
+                                                        row.child(Tag::secondary().small().child(badge))
+                                                    }),
+                                            )
+                                            .child(
+                                                Button::new("pop-sub-usage-refresh")
+                                                    .ghost()
+                                                    .xsmall()
+                                                    .disabled(loading_usage)
+                                                    .label(if loading_usage { "Checking…" } else { "Refresh" })
+                                                    .on_click(move |_, _, cx| {
+                                                        if let Some(v) = view_refresh.upgrade() {
+                                                            v.update(cx, |this, cx| {
+                                                                this.refresh_provider_usage(
+                                                                    provider,
+                                                                    true,
+                                                                    cx,
+                                                                );
+                                                            });
+                                                        }
+                                                    }),
+                                            ),
+                                    )
+                                    .when(rows_to_render.is_empty() && loading_usage, |card| {
+                                        card.child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(p.muted)
+                                                .child("Checking remaining subscription limits…"),
+                                        )
+                                    })
+                                    .children(rows_to_render.into_iter().map(|(title, win)| {
+                                        let pct = win.remaining_rounded();
+                                        let ratio = (win.remaining_pct / 100.0).clamp(0.0, 1.0);
+                                        let bar_color = if pct < 10 {
+                                            p.bad
+                                        } else if pct < 25 {
+                                            p.warn
+                                        } else {
+                                            p.good
+                                        };
+                                        let reset_str = win.format_reset(now_unix);
+                                        v_flex()
+                                            .gap_1()
+                                            .child(
+                                                h_flex()
+                                                    .justify_between()
+                                                    .items_center()
+                                                    .gap_2()
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                                            .text_color(p.text)
+                                                            .child(title),
+                                                    )
+                                                    .child(
+                                                        h_flex()
+                                                            .gap_1p5()
+                                                            .items_center()
+                                                            .child(
+                                                                div()
+                                                                    .text_xs()
+                                                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                                    .text_color(bar_color)
+                                                                    .child(format!("{pct}% left")),
+                                                            )
+                                                            .when_some(reset_str, |r, txt| {
+                                                                r.child(
+                                                                    div()
+                                                                        .text_size(px(10.0))
+                                                                        .text_color(p.muted)
+                                                                        .child(format!("· {txt}")),
+                                                                )
+                                                            }),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .w_full()
+                                                    .h(px(4.0))
+                                                    .rounded_full()
+                                                    .bg(p.chip)
+                                                    .overflow_hidden()
+                                                    .child(
+                                                        div()
+                                                            .h_full()
+                                                            .rounded_full()
+                                                            .bg(bar_color)
+                                                            .w(gpui_kit::relative(ratio)),
+                                                    ),
+                                            )
+                                    }))
+                                    .when(no_five_hour, |card| {
+                                        card.child(
+                                            div()
+                                                .text_size(px(10.0))
+                                                .text_color(p.muted)
+                                                .child(if is_claude_ultra {
+                                                    "Claude Ultra has no 5-hour cap — weekly limit only."
+                                                } else {
+                                                    "No 5-hour cap on this plan — weekly limit only."
+                                                }),
+                                        )
+                                    })
+                                    .when_some(usage_note, |card, note| {
+                                        card.child(
+                                            div()
+                                                .text_size(px(10.0))
+                                                .text_color(p.muted)
+                                                .child(note),
+                                        )
+                                    }),
+                            )
+                        })
+                    })
                     // External subscription model list & login section
                     .when_some(active_sub, |col, provider| {
                         let view_login = view_sub.clone();

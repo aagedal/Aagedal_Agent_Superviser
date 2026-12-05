@@ -17,16 +17,18 @@ use superviser_core::sandbox::{Isolation, Network, seatbelt};
 use superviser_core::secrets;
 use entropy::{
     ApprovalPolicy, Chat, ChatSearchHit, ChatStore, CommandOutput, CommandRunner,
-    CustomToolRegistry, EntropyConfig, EventSink, HarnessEvent, HookRunner, LearnMemoryResult,
-    LoadedConfig, LspManager, LspServerConfig, MAX_STEPS, McpAuthOutcome, McpManager,
-    McpServerConfig, McpServerStatus, ModelEndpoint, OutputCallback, PathMapper, PromptConfig,
+    CustomToolRegistry, EntropyConfig, EventSink, HarnessEvent, HookRunner, ImportSource,
+    LearnMemoryResult, LoadedConfig, LspManager, LspServerConfig, MAX_STEPS,
+    MCP_STATELESS_PROTOCOL_VERSION, McpAuthOutcome, McpManager, McpServerConfig, McpServerStatus,
+    ModelEndpoint, OutputCallback, PathMapper, PersistentShellRunner, PromptConfig,
     ReasoningEffort, ReconcileReport, SandboxMode, SessionManager, SubagentBudget,
     SubagentCapabilities, SubagentEvent, SubagentHandler, SubagentMode, SubagentObserver,
     SubagentPersistence, SubagentRequest, ToolCall, ToolProvider, TurnConfig, WebFetchProvider,
-    Workspace, WorkspaceFolder, WorkspaceTrustStatus, WorkspaceTrustStore, authorize_mcp_oauth,
-    compact_chat, config_sha256_hex, detect_post_edit_check, distill_project_memory,
-    extract_worktree_patch_path, is_lsp_post_edit_mode, resolve_post_edit_check, run_process,
-    run_process_streaming, run_subagent_loop_with_capabilities, run_turn,
+    Workspace, WorkspaceFolder, WorkspaceTrustStatus, WorkspaceTrustStore, apply_imports_to_config,
+    authorize_mcp_oauth, compact_chat, config_sha256_hex, detect_post_edit_check, discover_imports,
+    distill_project_memory, extract_worktree_patch_path, is_lsp_post_edit_mode,
+    resolve_post_edit_check, run_process, run_process_streaming,
+    run_subagent_loop_with_capabilities, run_turn,
 };
 use tokio::sync::watch;
 
@@ -36,6 +38,7 @@ use crate::subagents::{SubagentFollowUp, SubagentRecord, SubagentState, Subagent
 
 pub use entropy::{
     LearnMemoryResult as ProjectLearnResult, LoadedConfig as ProjectEntropyConfig,
+    MCP_STATELESS_PROTOCOL_VERSION as ENTROPY_MCP_STATELESS_PROTOCOL_VERSION,
     McpAuthOutcome as ProjectMcpAuthOutcome, McpServerStatus as ProjectMcpServerStatus,
     WorkspaceTrustStatus as ProjectWorkspaceTrustStatus, append_project_memory,
     clear_project_memory, load_project_memory, project_memory_path,
@@ -50,6 +53,10 @@ pub struct TurnOptions {
     /// Optional override for `post_edit_check` (`Some("auto")`, `Some("off")`, or a custom command).
     /// When `None`, falls back to `.entropy/config.toml` / `~/.config/entropy/config.toml`.
     pub post_edit_check: Option<String>,
+    /// Optional per-chat override for Entropy's opt-in `PersistentShellRunner` (preserves `cwd`
+    /// and exported env vars across `bash` turns on macOS Seatbelt projects). When `None`, falls
+    /// back to `persistent_shell` in global or trusted `.entropy/config.toml`.
+    pub persistent_shell: Option<bool>,
 }
 
 /// Scope for an interactive approval grant in the built-in Entropy harness.
@@ -126,6 +133,29 @@ pub fn configured_post_edit_check(project_root: &Path) -> Option<String> {
 pub fn configured_post_edit_check_is_lsp(project_root: &Path) -> bool {
     let cfg = load_project_entropy_config(project_root).config;
     is_lsp_post_edit_mode(cfg.post_edit_check.as_deref())
+}
+
+/// Returns `true` when `persistent_shell = true` is enabled in global or trusted project config.
+pub fn configured_persistent_shell(project_root: &Path) -> bool {
+    load_project_entropy_config(project_root)
+        .config
+        .persistent_shell
+        == Some(true)
+}
+
+/// Applies trusted Entropy v0.7 endpoint options (`reasoning_summary`, `stream_idle_timeout_secs`)
+/// to a [`ModelEndpoint`].
+fn apply_entropy_endpoint_config(
+    mut endpoint: ModelEndpoint,
+    cfg: &EntropyConfig,
+) -> ModelEndpoint {
+    if let Some(summary) = cfg.reasoning_summary {
+        endpoint = endpoint.with_reasoning_summary(summary);
+    }
+    if let Some(timeout_secs) = cfg.stream_idle_timeout_secs {
+        endpoint = endpoint.with_stream_idle_timeout_secs(timeout_secs);
+    }
+    endpoint
 }
 
 /// Loads a built-in chat and, when it is not actively running, reconciles any interrupted tool
@@ -340,6 +370,9 @@ pub struct Chats {
     lsp_managers: Mutex<HashMap<String, (String, Arc<LspManager>)>>,
     /// Warm per-project MCP managers keyed by project id, alongside their config fingerprint.
     mcp_managers: Mutex<HashMap<String, (String, Arc<McpManager>)>>,
+    /// Opt-in per-chat `PersistentShellRunner` instances preserving `cwd`/exported env across turns,
+    /// keyed by chat id alongside a fingerprint of `(main_dir, sandbox_profile_sha256)`.
+    persistent_shells: Mutex<HashMap<String, (String, Arc<PersistentShellRunner>)>>,
 }
 
 impl Chats {
@@ -414,9 +447,55 @@ impl Chats {
     pub fn stop_and_delete(&self, chat: &str) {
         self.clear_approvals_for_chat(chat);
         self.chat_projects.lock().unwrap().remove(chat);
+        self.persistent_shells.lock().unwrap().remove(chat);
         if let Some(session) = self.sessions.lock().unwrap().remove(chat) {
             session.stop_and_delete(chat);
         }
+    }
+
+    /// Returns (or creates and caches) a per-chat [`PersistentShellRunner`] wrapping `inner`.
+    /// Recreates the runner if `fingerprint` (workspace path or sandbox profile) changed.
+    pub(crate) fn persistent_shell_for(
+        &self,
+        chat: &str,
+        fingerprint: &str,
+        inner: Arc<dyn CommandRunner>,
+        root_cwd: &Path,
+    ) -> Arc<PersistentShellRunner> {
+        let mut guard = self.persistent_shells.lock().unwrap();
+        if let Some((fp, existing)) = guard.get(chat)
+            && fp == fingerprint
+        {
+            return Arc::clone(existing);
+        }
+        let runner = Arc::new(PersistentShellRunner::new(inner, root_cwd));
+        guard.insert(chat.to_string(), (fingerprint.to_string(), Arc::clone(&runner)));
+        runner
+    }
+
+    /// Drops any cached [`PersistentShellRunner`] for `chat` (e.g. when persistent shell is turned off).
+    pub fn drop_persistent_shell(&self, chat: &str) {
+        self.persistent_shells.lock().unwrap().remove(chat);
+    }
+
+    /// Resets `chat`'s persistent shell back to the workspace root with a clean exported env.
+    /// Returns `true` if an active persistent shell existed for `chat`.
+    pub fn reset_persistent_shell(&self, chat: &str) -> bool {
+        if let Some((_, runner)) = self.persistent_shells.lock().unwrap().get(chat) {
+            runner.reset();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Returns the current working directory tracked by `chat`'s persistent shell, if active.
+    pub fn persistent_shell_cwd(&self, chat: &str) -> Option<PathBuf> {
+        self.persistent_shells
+            .lock()
+            .unwrap()
+            .get(chat)
+            .map(|(_, runner)| runner.current_cwd())
     }
 
     /// Returns (or lazily initializes) a warm [`LspManager`] for `project_id` when either
@@ -505,6 +584,10 @@ impl Chats {
                 .lock()
                 .unwrap()
                 .retain(|(c, _), _| !chats_for_project.contains(c));
+            self.persistent_shells
+                .lock()
+                .unwrap()
+                .retain(|c, _| !chats_for_project.contains(c));
         }
         self.lsp_managers.lock().unwrap().remove(project);
         self.mcp_managers.lock().unwrap().remove(project);
@@ -527,6 +610,7 @@ impl Chats {
         self.chat_projects.lock().unwrap().clear();
         self.lsp_managers.lock().unwrap().clear();
         self.mcp_managers.lock().unwrap().clear();
+        self.persistent_shells.lock().unwrap().clear();
         let all: Vec<Arc<SessionManager>> = self.sessions.lock().unwrap().drain().map(|(_, s)| s).collect();
         for session in all {
             session.stop_all();
@@ -798,11 +882,15 @@ pub async fn compact(app: &App, project_id: &str, chat_id: &str, model: &str) ->
     let project = app.project(project_id).context("that project no longer exists")?;
     let (loaded_model, context_window) = app.loaded(model).context("Load a model first to compact this chat.")?;
     let guard = app.guard_url().context("the guard is not running")?;
-    let endpoint = ModelEndpoint::new(
-        format!("{}{}/v1/chat/completions", guard.trim_end_matches("/v1"), project.guard_path()),
-        secrets::local_api_key(&app.paths)?,
-        loaded_model.alias,
-        context_window,
+    let loaded_cfg = load_project_entropy_config(project.main());
+    let endpoint = apply_entropy_endpoint_config(
+        ModelEndpoint::new(
+            format!("{}{}/v1/chat/completions", guard.trim_end_matches("/v1"), project.guard_path()),
+            secrets::local_api_key(&app.paths)?,
+            loaded_model.alias,
+            context_window,
+        ),
+        &loaded_cfg.config,
     );
     let store = ChatStore::in_data_dir(&app.paths.data);
     let mut chat = store.load(&project.id, chat_id)?;
@@ -833,11 +921,15 @@ pub async fn learn_project_memory(
         .loaded(model)
         .context("Load a model first to distill lessons with `/learn`.")?;
     let guard = app.guard_url().context("the guard is not running")?;
-    let endpoint = ModelEndpoint::new(
-        format!("{}{}/v1/chat/completions", guard.trim_end_matches("/v1"), project.guard_path()),
-        secrets::local_api_key(&app.paths)?,
-        loaded_model.alias,
-        context_window,
+    let loaded_cfg = load_project_entropy_config(project.main());
+    let endpoint = apply_entropy_endpoint_config(
+        ModelEndpoint::new(
+            format!("{}{}/v1/chat/completions", guard.trim_end_matches("/v1"), project.guard_path()),
+            secrets::local_api_key(&app.paths)?,
+            loaded_model.alias,
+            context_window,
+        ),
+        &loaded_cfg.config,
     );
     let store = ChatStore::in_data_dir(&app.paths.data);
     let chat = store.load(&project.id, chat_id)?;
@@ -920,6 +1012,284 @@ pub async fn authorize_mcp_server(
     Ok(outcome)
 }
 
+/// Result of running Entropy's cross-harness `/import` command.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImportCommandOutcome {
+    pub message: String,
+    pub is_error: bool,
+    pub modified_project_config: bool,
+    pub applied_count: usize,
+}
+
+/// Runs Entropy v0.7's cross-harness `/import [claude|codex|pi|opencode] [--project] [--apply] [--overwrite]`
+/// command for `project_id`, keeping workspace-local MCP files strictly isolated from global config
+/// and gated behind workspace trust.
+pub fn run_import_command(
+    app: &App,
+    project_id: &str,
+    arg: &str,
+) -> anyhow::Result<ImportCommandOutcome> {
+    let project = app.project(project_id).context("that project no longer exists")?;
+    let main = std::fs::canonicalize(project.main())
+        .with_context(|| format!("{} is gone", project.main().display()))?;
+    let trust = workspace_trust_status(&main);
+    let home_dir = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from);
+    let global_path = EntropyConfig::global_path();
+    let outcome = run_import_command_in(
+        &main,
+        home_dir.as_deref(),
+        global_path.as_deref(),
+        &trust,
+        arg,
+    );
+    if outcome.applied_count > 0 {
+        app.chats.invalidate_mcp_project(&project.id);
+    }
+    Ok(outcome)
+}
+
+pub(crate) fn run_import_command_in(
+    workspace_root: &Path,
+    home_dir: Option<&Path>,
+    global_config_path: Option<&Path>,
+    workspace_trust: &WorkspaceTrustStatus,
+    arg: &str,
+) -> ImportCommandOutcome {
+    let mut source = ImportSource::All;
+    let mut include_project = false;
+    let mut apply = false;
+    let mut overwrite = false;
+
+    for tok in arg.split_whitespace() {
+        match tok.to_ascii_lowercase().as_str() {
+            "--apply" | "apply" => apply = true,
+            "--overwrite" | "overwrite" => {
+                apply = true;
+                overwrite = true;
+            }
+            "--project" | "project" => include_project = true,
+            other => {
+                if let Some(parsed) = ImportSource::parse(other) {
+                    source = parsed;
+                } else {
+                    return ImportCommandOutcome {
+                        message: format!(
+                            "Unknown `/import` option `{tok}`. Usage: `/import [claude|codex|pi|opencode] [--project] [--apply] [--overwrite]`."
+                        ),
+                        is_error: true,
+                        modified_project_config: false,
+                        applied_count: 0,
+                    };
+                }
+            }
+        }
+    }
+
+    if include_project && workspace_trust.is_untrusted() {
+        return ImportCommandOutcome {
+            message: "Refusing to import workspace-local MCP files while workspace trust is pending. Run `/trust allow` first, or omit `--project` to import only your user-global harness configs.".into(),
+            is_error: true,
+            modified_project_config: false,
+            applied_count: 0,
+        };
+    }
+
+    // By default, scan user-home harness configs only (never auto-importing workspace-local files
+    // into global `~/.config/entropy/config.toml`). Workspace-local configs require `--project`
+    // and write strictly to `<project>/.entropy/config.toml`.
+    let mut report = if include_project {
+        discover_imports(Some(workspace_root), None, source)
+    } else {
+        let mut r = discover_imports(Some(workspace_root), home_dir, source);
+        let skipped_ws = r.servers.iter().filter(|s| s.workspace_scoped).count();
+        r.servers.retain(|s| !s.workspace_scoped);
+        if skipped_ws > 0 {
+            r.warnings.push(format!(
+                "Skipped {skipped_ws} workspace-local MCP server(s) for safety; run `/import --project` to inspect and import into `.entropy/config.toml`."
+            ));
+        }
+        r
+    };
+    if include_project {
+        report.servers.retain(|s| s.workspace_scoped);
+    }
+
+    if report.servers.is_empty() {
+        let mut msg = format!(
+            "No importable {}MCP servers found from {} ({} config file{} scanned).",
+            if include_project { "workspace-local " } else { "" },
+            source.label(),
+            report.scanned_files.len(),
+            if report.scanned_files.len() == 1 { "" } else { "s" }
+        );
+        for w in &report.warnings {
+            msg.push_str(&format!("\n• Warning: {w}"));
+        }
+        return ImportCommandOutcome {
+            message: msg,
+            is_error: false,
+            modified_project_config: false,
+            applied_count: 0,
+        };
+    }
+
+    let target_path = if include_project {
+        EntropyConfig::project_path(workspace_root)
+    } else {
+        let Some(global_path) = global_config_path else {
+            return ImportCommandOutcome {
+                message: "Could not locate `~/.config/entropy/config.toml`.".into(),
+                is_error: true,
+                modified_project_config: false,
+                applied_count: 0,
+            };
+        };
+        global_path.to_path_buf()
+    };
+
+    let mut target_cfg = if target_path.exists() {
+        match EntropyConfig::load_file(&target_path) {
+            Ok(c) => c,
+            Err(e) => {
+                return ImportCommandOutcome {
+                    message: format!("Could not read {}: {e:#}", target_path.display()),
+                    is_error: true,
+                    modified_project_config: false,
+                    applied_count: 0,
+                };
+            }
+        }
+    } else {
+        EntropyConfig::default()
+    };
+
+    if !apply {
+        let mut apply_cmd = String::from("/import");
+        if let Some(cli) = source.cli_arg() {
+            apply_cmd.push(' ');
+            apply_cmd.push_str(cli);
+        }
+        if include_project {
+            apply_cmd.push_str(" --project");
+        }
+        apply_cmd.push_str(" --apply");
+        let dest_label = if include_project {
+            "`.entropy/config.toml`"
+        } else {
+            "`~/.config/entropy/config.toml`"
+        };
+        let mut lines = vec![format!(
+            "Found {} MCP server(s) from {} (dry run — run `{apply_cmd}` to save to {dest_label}):",
+            report.servers.len(),
+            source.label(),
+        )];
+        for srv in &report.servers {
+            let exists = if target_cfg.mcp.contains_key(&srv.name) {
+                " [already configured]"
+            } else {
+                ""
+            };
+            let secret_note = if srv.contains_inline_secret {
+                " [contains inline secret]"
+            } else {
+                ""
+            };
+            let proto_note = srv
+                .config
+                .protocol
+                .as_deref()
+                .map(|p| {
+                    if p == MCP_STATELESS_PROTOCOL_VERSION {
+                        format!(" · stateless {p}")
+                    } else {
+                        format!(" · proto {p}")
+                    }
+                })
+                .unwrap_or_default();
+            let target_detail = if srv.config.is_http() {
+                srv.config.target_display()
+            } else if srv.config.args.is_empty() {
+                srv.config.command.clone()
+            } else {
+                format!("{} {}", srv.config.command, srv.config.args.join(" "))
+            };
+            lines.push(format!(
+                "• {} ({}{proto_note}) — `{target_detail}`{exists}{secret_note} [from {}]",
+                srv.name,
+                srv.source,
+                srv.origin_path.display(),
+            ));
+        }
+        for w in &report.warnings {
+            lines.push(format!("• Warning: {w}"));
+        }
+        return ImportCommandOutcome {
+            message: lines.join("\n"),
+            is_error: false,
+            modified_project_config: false,
+            applied_count: 0,
+        };
+    }
+
+    let res = apply_imports_to_config(&mut target_cfg, &report, overwrite);
+    if res.added.is_empty() && res.updated.is_empty() {
+        return ImportCommandOutcome {
+            message: format!(
+                "All {} discovered MCP server(s) already exist in `{}` ({}). Pass `--overwrite` to replace.",
+                res.skipped.len(),
+                target_path.display(),
+                res.skipped.join(", ")
+            ),
+            is_error: false,
+            modified_project_config: false,
+            applied_count: 0,
+        };
+    }
+
+    if let Err(e) = target_cfg.save_file(&target_path) {
+        return ImportCommandOutcome {
+            message: format!("Failed saving `{}`: {e:#}", target_path.display()),
+            is_error: true,
+            modified_project_config: false,
+            applied_count: 0,
+        };
+    }
+
+    let applied_count = res.added.len() + res.updated.len();
+    let mut parts = Vec::new();
+    if !res.added.is_empty() {
+        parts.push(format!("added {}", res.added.join(", ")));
+    }
+    if !res.updated.is_empty() {
+        parts.push(format!("updated {}", res.updated.join(", ")));
+    }
+    if !res.skipped.is_empty() {
+        parts.push(format!("skipped existing {}", res.skipped.join(", ")));
+    }
+    let mut msg = format!(
+        "Imported MCP servers into `{}` ({}).",
+        target_path.display(),
+        parts.join("; ")
+    );
+    if include_project {
+        msg.push_str(" Run `/trust allow` (or click **Trust & Save**) to approve the updated `.entropy/config.toml`, then `/mcp reconnect`.");
+    } else {
+        msg.push_str(" Run `/mcp reconnect` to connect now.");
+    }
+    for w in &report.warnings {
+        msg.push_str(&format!("\n• Warning: {w}"));
+    }
+
+    ImportCommandOutcome {
+        message: msg,
+        is_error: false,
+        modified_project_config: include_project,
+        applied_count,
+    }
+}
+
 /// Creates a branched copy of `chat_id` keeping the first `keep_messages` messages, and
 /// copies/pins its workspace checkpoints so `git gc` or deleting the source chat never prunes them.
 pub fn fork(app: &App, project_id: &str, chat_id: &str, keep_messages: usize) -> anyhow::Result<Chat> {
@@ -940,7 +1310,11 @@ pub fn fork(app: &App, project_id: &str, chat_id: &str, keep_messages: usize) ->
 }
 
 struct IsolationRuntime {
+    /// Runner used for interactive `bash` tool calls (may be wrapped in `PersistentShellRunner`).
     runner: Option<Arc<dyn CommandRunner>>,
+    /// Stateless inner runner used for `post_edit_check`, hooks, custom tools, and `verify` sub-agents
+    /// so parallel/background checks never race on mutable session `cwd`/env state.
+    stateless_runner: Option<Arc<dyn CommandRunner>>,
     path_mapper: Option<Arc<dyn PathMapper>>,
     prompt_cfg: PromptConfig,
 }
@@ -993,9 +1367,18 @@ async fn run_project_turn(
     }))
     .collect();
 
-    let IsolationRuntime { runner, path_mapper, mut prompt_cfg } = match project.isolation {
+    let want_persistent_shell = options
+        .persistent_shell
+        .unwrap_or(entropy_cfg.persistent_shell == Some(true));
+
+    let IsolationRuntime {
+        runner,
+        stateless_runner,
+        path_mapper,
+        mut prompt_cfg,
+    } = match project.isolation {
         Isolation::MacosSandbox => {
-            let runner: Option<Arc<dyn CommandRunner>> = if commands {
+            let (runner, stateless_runner) = if commands {
                 let profile = seatbelt::write_project_profile_with_options(
                     &app.paths,
                     &main,
@@ -1006,18 +1389,50 @@ async fn run_project_turn(
                     &[],
                     &format!("chat-{}", project.id),
                 )?;
-                Some(Arc::new(SeatbeltRunner { profile, main: main.clone() }))
+                let base_runner: Arc<dyn CommandRunner> = Arc::new(SeatbeltRunner {
+                    profile: profile.clone(),
+                    main: main.clone(),
+                });
+                if want_persistent_shell {
+                    let profile_bytes = std::fs::read(&profile).unwrap_or_default();
+                    let fp = format!("{}|{}", main.display(), config_sha256_hex(&profile_bytes));
+                    let persistent = app.chats.persistent_shell_for(
+                        &chat.id,
+                        &fp,
+                        Arc::clone(&base_runner),
+                        &main,
+                    );
+                    (Some(persistent as Arc<dyn CommandRunner>), Some(base_runner))
+                } else {
+                    app.chats.drop_persistent_shell(&chat.id);
+                    (Some(Arc::clone(&base_runner)), Some(base_runner))
+                }
             } else {
-                None
+                (None, None)
             };
             let mut cfg = PromptConfig::new(&project.name, main.clone());
             cfg.related = ws_folders[1..].to_vec();
             cfg.environment = "a macOS Seatbelt sandbox".into();
-            cfg.shell_label = "zsh on macOS".into();
-            IsolationRuntime { runner, path_mapper: None, prompt_cfg: cfg }
+            cfg.shell_label = if want_persistent_shell && commands {
+                "zsh on macOS (persistent cwd/env)".into()
+            } else {
+                "zsh on macOS".into()
+            };
+            IsolationRuntime {
+                runner,
+                stateless_runner,
+                path_mapper: None,
+                prompt_cfg: cfg,
+            }
         }
         Isolation::LinuxVm => {
             let runner: Option<Arc<dyn CommandRunner>> = if commands {
+                if options.persistent_shell == Some(true) {
+                    app.bus.emit(AppEvent::Chat(ChatEvent::Notice {
+                        chat: chat.id.clone(),
+                        text: "Persistent shell is only supported with macOS Seatbelt isolation; running stateless bash in the Linux VM.".into(),
+                    }));
+                }
                 let paths = app.paths.clone();
                 let main_c = main.clone();
                 let rel_c = related.clone();
@@ -1055,7 +1470,12 @@ async fn run_project_turn(
                 main: main.clone(),
                 related: related.clone(),
             });
-            IsolationRuntime { runner, path_mapper: Some(mapper), prompt_cfg: cfg }
+            IsolationRuntime {
+                stateless_runner: runner.clone(),
+                runner,
+                path_mapper: Some(mapper),
+                prompt_cfg: cfg,
+            }
         }
     };
 
@@ -1066,8 +1486,8 @@ async fn run_project_turn(
     prompt_cfg.trust_project_prompts = project_trusted;
     prompt_cfg.skills = crate::skills::discover_with_trust(Some(&main), &app.paths.data, project_trusted);
 
-    let runner_for_extras = runner.clone();
-    let runner_for_subagents = runner.clone();
+    let runner_for_extras = stateless_runner.clone();
+    let runner_for_subagents = stateless_runner;
     let session = app.chats.session_for(&chat.id);
     let mut workspace = Workspace::new(&ws_folders, runner, edits)?
         .with_read_tracker(session.file_tracker())
@@ -1103,11 +1523,14 @@ async fn run_project_turn(
     }
 
     let guard = app.guard_url().context("the guard is not running")?;
-    let mut endpoint = ModelEndpoint::new(
-        format!("{}{}/v1/chat/completions", guard.trim_end_matches("/v1"), project.guard_path()),
-        secrets::local_api_key(&app.paths)?,
-        model_alias.to_string(),
-        context_window,
+    let mut endpoint = apply_entropy_endpoint_config(
+        ModelEndpoint::new(
+            format!("{}{}/v1/chat/completions", guard.trim_end_matches("/v1"), project.guard_path()),
+            secrets::local_api_key(&app.paths)?,
+            model_alias.to_string(),
+            context_window,
+        ),
+        &entropy_cfg,
     );
     endpoint.reasoning_effort = reasoning_effort;
 
@@ -1137,6 +1560,8 @@ async fn run_project_turn(
             parent_model_alias: model_alias.to_string(),
             folders: ws_folders.clone(),
             subagent_cfg: entropy_cfg.subagent.clone(),
+            parent_reasoning_summary: entropy_cfg.reasoning_summary,
+            parent_stream_idle_timeout_secs: entropy_cfg.stream_idle_timeout_secs,
             capabilities: subagent_caps,
             lsp: lsp.clone(),
         }) as Arc<dyn SubagentHandler>
@@ -1227,6 +1652,7 @@ async fn run_project_turn(
         subagents,
         extra_tools,
         hooks,
+        compaction: entropy_cfg.compaction.clone(),
         max_steps: MAX_STEPS,
     };
     let turn_start_len = chat.messages.len();
@@ -1429,6 +1855,8 @@ struct BackendSubagentHandler {
     parent_model_alias: String,
     folders: Vec<WorkspaceFolder>,
     subagent_cfg: entropy::SubagentConfig,
+    parent_reasoning_summary: Option<entropy::ReasoningSummary>,
+    parent_stream_idle_timeout_secs: Option<u64>,
     capabilities: SubagentCapabilities,
     lsp: Option<Arc<LspManager>>,
 }
@@ -1451,6 +1879,8 @@ impl SubagentHandler for BackendSubagentHandler {
             &self.parent_model_alias,
             &self.folders,
             &self.subagent_cfg,
+            self.parent_reasoning_summary,
+            self.parent_stream_idle_timeout_secs,
             &self.capabilities,
             self.lsp.clone(),
             call,
@@ -1850,6 +2280,8 @@ async fn run_subagent(
     parent_model_alias: &str,
     folders: &[WorkspaceFolder],
     subagent_cfg: &entropy::SubagentConfig,
+    parent_reasoning_summary: Option<entropy::ReasoningSummary>,
+    parent_stream_idle_timeout_secs: Option<u64>,
     capabilities: &SubagentCapabilities,
     lsp: Option<Arc<LspManager>>,
     call: ToolCall,
@@ -1886,6 +2318,12 @@ async fn run_subagent(
             .map(|id| to_entropy_reasoning(app.model_reasoning(id)))
             .unwrap_or(ReasoningEffort::Auto)
     });
+    if let Some(summary) = parent_reasoning_summary {
+        endpoint = endpoint.with_reasoning_summary(summary);
+    }
+    if let Some(timeout_secs) = parent_stream_idle_timeout_secs {
+        endpoint = endpoint.with_stream_idle_timeout_secs(timeout_secs);
+    }
 
     let (cancel_tx, cancel_rx) = watch::channel(false);
     app.subagents.register_cancel(&req.id, cancel_tx);
@@ -2464,5 +2902,214 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn apply_entropy_endpoint_config_wires_v0_7_options() {
+        let cfg = EntropyConfig {
+            reasoning_summary: Some(entropy::ReasoningSummary::Detailed),
+            stream_idle_timeout_secs: Some(420),
+            ..Default::default()
+        };
+
+        let ep = apply_entropy_endpoint_config(
+            ModelEndpoint::new("http://127.0.0.1:8787/v1/chat/completions", "k", "m", 65_536),
+            &cfg,
+        );
+        assert_eq!(ep.reasoning_summary, entropy::ReasoningSummary::Detailed);
+        assert_eq!(ep.stream_idle_timeout_secs, Some(420));
+        assert_eq!(ep.effective_idle_timeout(), Duration::from_secs(420));
+    }
+
+    #[test]
+    fn effective_mcp_servers_preserves_stateless_protocol_version() {
+        let mut cfg = EntropyConfig::default();
+        cfg.mcp.insert(
+            "stateless-docs".into(),
+            McpServerConfig {
+                url: Some("https://mcp.example.com/v2".into()),
+                protocol: Some(MCP_STATELESS_PROTOCOL_VERSION.into()),
+                enabled: true,
+                ..Default::default()
+            },
+        );
+        let mut proj = Project::new(PathBuf::from("/tmp/demo"));
+        proj.network = Network::Internet;
+        let active = effective_mcp_servers(&proj, &cfg);
+        assert_eq!(
+            active.get("stateless-docs").and_then(|s| s.protocol.as_deref()),
+            Some(MCP_STATELESS_PROTOCOL_VERSION)
+        );
+    }
+
+    #[test]
+    fn untrusted_project_config_gates_persistent_shell_and_timeout_while_allowing_compaction() {
+        let root = std::env::temp_dir().join(format!(
+            "superviser-entropy-v07-trust-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join(".entropy")).unwrap();
+        std::fs::write(
+            root.join(".entropy/config.toml"),
+            r#"
+persistent_shell = true
+stream_idle_timeout_secs = 99999
+
+[compaction]
+buffer = "20%"
+background = false
+"#,
+        )
+        .unwrap();
+
+        let loaded = EntropyConfig::load_with_trust(Some(&root), None, false);
+        assert!(loaded.trust.is_untrusted());
+        assert_ne!(loaded.config.persistent_shell, Some(true));
+        assert_ne!(loaded.config.stream_idle_timeout_secs, Some(99999));
+        assert_eq!(loaded.config.compaction.buffer.as_deref(), Some("20%"));
+        assert_eq!(loaded.config.compaction.background, Some(false));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn chats_persistent_shell_caches_resets_and_cleans_up() {
+        let root = std::env::temp_dir().join(format!(
+            "superviser-pshell-lifecycle-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let canon = std::fs::canonicalize(&root).unwrap();
+
+        let chats = Chats::default();
+        let inner: Arc<dyn CommandRunner> = Arc::new(entropy::LocalShellRunner::new(&canon));
+        let r1 = chats.persistent_shell_for("chat-1", "fp-a", Arc::clone(&inner), &canon);
+        let r2 = chats.persistent_shell_for("chat-1", "fp-a", Arc::clone(&inner), &canon);
+        assert!(Arc::ptr_eq(&r1, &r2));
+        assert_eq!(chats.persistent_shell_cwd("chat-1"), Some(canon.clone()));
+
+        // Fingerprint change replaces cached runner.
+        let r3 = chats.persistent_shell_for("chat-1", "fp-b", Arc::clone(&inner), &canon);
+        assert!(!Arc::ptr_eq(&r1, &r3));
+        assert!(chats.reset_persistent_shell("chat-1"));
+        assert!(!chats.reset_persistent_shell("missing-chat"));
+
+        // `stop_and_delete` clears the cached persistent shell.
+        chats.stop_and_delete("chat-1");
+        assert!(chats.persistent_shell_cwd("chat-1").is_none());
+
+        // `stop_project` clears shells belonging to that project only.
+        chats
+            .chat_projects
+            .lock()
+            .unwrap()
+            .insert("chat-p1".into(), "proj-1".into());
+        chats
+            .chat_projects
+            .lock()
+            .unwrap()
+            .insert("chat-p2".into(), "proj-2".into());
+        let _ = chats.persistent_shell_for("chat-p1", "fp", Arc::clone(&inner), &canon);
+        let _ = chats.persistent_shell_for("chat-p2", "fp", Arc::clone(&inner), &canon);
+        chats.stop_project("proj-1");
+        assert!(chats.persistent_shell_cwd("chat-p1").is_none());
+        assert!(chats.persistent_shell_cwd("chat-p2").is_some());
+
+        chats.stop_all();
+        assert!(chats.persistent_shell_cwd("chat-p2").is_none());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn run_import_command_enforces_trust_and_workspace_isolation() {
+        let base = std::env::temp_dir().join(format!(
+            "superviser-import-cmd-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let home = base.join("home");
+        let ws = base.join("ws");
+        let global_cfg_path = base.join("entropy-global/config.toml");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&ws).unwrap();
+
+        // User-global Claude config + workspace-local `.mcp.json`
+        std::fs::write(
+            home.join(".claude.json"),
+            r#"{"mcpServers":{"global-docs":{"type":"http","url":"https://docs.example.com/mcp"}}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            ws.join(".mcp.json"),
+            r#"{"mcpServers":{"repo-tool":{"command":"npx","args":["-y","repo-mcp"]}}}"#,
+        )
+        .unwrap();
+
+        let untrusted = WorkspaceTrustStatus::Untrusted {
+            config_path: EntropyConfig::project_path(&ws),
+            config_sha256: "abc".into(),
+            sensitive_items: vec!["[mcp.*]".into()],
+            changed_since_trusted: false,
+        };
+
+        // 1. Default dry-run scans global only and warns about skipped workspace-local server.
+        let dry = run_import_command_in(
+            &ws,
+            Some(&home),
+            Some(&global_cfg_path),
+            &untrusted,
+            "claude",
+        );
+        assert!(!dry.is_error, "{}", dry.message);
+        assert!(dry.message.contains("global-docs"), "{}", dry.message);
+        assert!(!dry.message.contains("repo-tool"), "{}", dry.message);
+        assert!(dry.message.contains("--project"), "{}", dry.message);
+        assert_eq!(dry.applied_count, 0);
+
+        // 2. `--apply` writes only user-global server into global config.
+        let applied = run_import_command_in(
+            &ws,
+            Some(&home),
+            Some(&global_cfg_path),
+            &untrusted,
+            "claude --apply",
+        );
+        assert!(!applied.is_error, "{}", applied.message);
+        assert_eq!(applied.applied_count, 1);
+        assert!(!applied.modified_project_config);
+        let saved_global = EntropyConfig::load_file(&global_cfg_path).unwrap();
+        assert!(saved_global.mcp.contains_key("global-docs"));
+        assert!(!saved_global.mcp.contains_key("repo-tool"));
+
+        // 3. `--project` is refused while workspace trust is pending.
+        let blocked = run_import_command_in(
+            &ws,
+            Some(&home),
+            Some(&global_cfg_path),
+            &untrusted,
+            "claude --project --apply",
+        );
+        assert!(blocked.is_error);
+        assert_eq!(blocked.applied_count, 0);
+        assert!(!EntropyConfig::project_path(&ws).exists());
+
+        // 4. `--project --apply` succeeds when not untrusted and writes only to `.entropy/config.toml`.
+        let proj_applied = run_import_command_in(
+            &ws,
+            Some(&home),
+            Some(&global_cfg_path),
+            &WorkspaceTrustStatus::NoProjectConfig,
+            "claude --project --apply",
+        );
+        assert!(!proj_applied.is_error, "{}", proj_applied.message);
+        assert_eq!(proj_applied.applied_count, 1);
+        assert!(proj_applied.modified_project_config);
+        let saved_proj = EntropyConfig::load_file(&EntropyConfig::project_path(&ws)).unwrap();
+        assert!(saved_proj.mcp.contains_key("repo-tool"));
+        assert!(!saved_proj.mcp.contains_key("global-docs"));
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

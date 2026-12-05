@@ -1796,13 +1796,21 @@ impl ChatWindow {
                     .flex_shrink_0()
                     .gap_2()
                     .when(has_text, |col| {
+                        let chat_entity = cx.entity().clone();
+                        let loaded_model_name = self.loaded_explain_model().map(|(_, name)| name);
                         col.child(
                             div()
                                 .w_full()
                                 .text_sm()
                                 .child(
                                     TextView::markdown(("md-msg", block_id), text.clone())
-                                        .selectable(true),
+                                        .selectable(true)
+                                        .code_block_actions(make_code_block_actions(
+                                            block_id,
+                                            chat_entity,
+                                            p,
+                                            loaded_model_name,
+                                        )),
                                 ),
                         )
                     })
@@ -2057,7 +2065,13 @@ impl ChatWindow {
                                 .text_color(p.muted)
                                 .child(
                                     TextView::markdown(("md-compact", block_id), summary.clone())
-                                        .selectable(true),
+                                        .selectable(true)
+                                        .code_block_actions(make_code_block_actions(
+                                            block_id,
+                                            cx.entity().clone(),
+                                            p,
+                                            self.loaded_explain_model().map(|(_, name)| name),
+                                        )),
                                 ),
                         )
                     })
@@ -2822,5 +2836,454 @@ impl ChatWindow {
                         }),
                 )
             })
+    }
+}
+
+/// Returns `true` when a fenced Markdown code block language tag denotes a shell command snippet.
+fn is_shell_fence_lang(lang: Option<&str>) -> bool {
+    matches!(
+        lang.map(|s| s.trim().to_ascii_lowercase()).as_deref(),
+        Some("sh" | "bash" | "zsh" | "shell" | "console" | "shellsession" | "fish")
+    )
+}
+
+/// Extracts runnable shell command lines from a fenced shell code block:
+/// joins trailing `\` continuations, ignores blank lines and `#` comments, and strips common
+/// interactive prompt prefixes (`$ `, `% `, `❯ `).
+fn extract_shell_commands(code: &str) -> Vec<String> {
+    let mut joined_lines: Vec<String> = Vec::new();
+    let mut current = String::new();
+    for raw_line in code.lines() {
+        let trimmed_end = raw_line.trim_end();
+        if let Some(without_slash) = trimmed_end.strip_suffix('\\') {
+            if !current.is_empty() {
+                current.push(' ');
+            }
+            current.push_str(without_slash.trim());
+        } else if !current.is_empty() {
+            current.push(' ');
+            current.push_str(trimmed_end.trim());
+            joined_lines.push(std::mem::take(&mut current));
+        } else {
+            joined_lines.push(trimmed_end.to_string());
+        }
+    }
+    if !current.is_empty() {
+        joined_lines.push(current);
+    }
+
+    let mut commands = Vec::new();
+    for line in joined_lines {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let cleaned = trimmed
+            .strip_prefix("$ ")
+            .or_else(|| trimmed.strip_prefix("% "))
+            .or_else(|| trimmed.strip_prefix("❯ "))
+            .unwrap_or(trimmed)
+            .trim();
+        if !cleaned.is_empty() && !cleaned.starts_with('#') {
+            commands.push(cleaned.to_string());
+        }
+    }
+    commands
+}
+
+/// Deterministic FNV-1a key identifying a fenced code block inside a message for copy feedback.
+fn code_block_copy_key(block_id: usize, lang: Option<&str>, code: &str) -> u64 {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for byte in (block_id as u64).to_le_bytes() {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    if let Some(l) = lang {
+        for byte in l.as_bytes() {
+            hash ^= u64::from(*byte);
+            hash = hash.wrapping_mul(0x100000001b3);
+        }
+    }
+    hash ^= 0xff;
+    hash = hash.wrapping_mul(0x100000001b3);
+    for byte in code.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
+}
+
+/// Builds the top-right action strip rendered inside every fenced Markdown code block:
+/// language badge, optional interactive **Explain** popover for shell snippets, and **Copy** button.
+fn make_code_block_actions(
+    block_id: usize,
+    chat_entity: Entity<ChatWindow>,
+    p: crate::theme::Palette,
+    loaded_model_name: Option<String>,
+) -> impl Fn(&gpui_kit::base::text::CodeBlock, &mut Window, &mut App) -> gpui_kit::AnyElement
+       + Send
+       + Sync
+       + 'static {
+    move |code_block, _window, cx| {
+        let lang_owned = code_block
+            .lang()
+            .map(|l| l.trim().to_string())
+            .filter(|l| !l.is_empty());
+        let code_str = code_block.code().to_string();
+        let copy_key = code_block_copy_key(block_id, lang_owned.as_deref(), &code_str);
+        let copied = chat_entity.read(cx).copied_code_key == Some(copy_key);
+
+        let shell_cmds = if is_shell_fence_lang(lang_owned.as_deref()) {
+            extract_shell_commands(&code_str)
+        } else {
+            Vec::new()
+        };
+        let has_shell_cmds = !shell_cmds.is_empty();
+
+        let entity_for_copy = chat_entity.clone();
+        let code_for_copy = code_str.clone();
+        let copy_tip: SharedString = if copied {
+            "Copied code block".into()
+        } else {
+            "Copy code block".into()
+        };
+
+        let mut bar = h_flex().gap_1().items_center().px_1().py(px(1.0));
+
+        if let Some(lang) = lang_owned {
+            bar = bar.child(
+                div()
+                    .px_1()
+                    .text_size(px(11.0))
+                    .text_color(p.muted)
+                    .child(lang),
+            );
+        }
+
+        if has_shell_cmds {
+            let entity_for_pop = chat_entity.clone();
+            let model_label = loaded_model_name.clone();
+            let full_snippet = shell_cmds.join("\n");
+            let cache_key = format!("codeblock:{copy_key}");
+
+            bar = bar.child(
+                Popover::new(("explain-code-pop", copy_key))
+                    .anchor(Anchor::BottomRight)
+                    .arrow(true)
+                    .trigger(
+                        Button::new(("explain-code-btn", copy_key))
+                            .ghost()
+                            .xsmall()
+                            .label("Explain")
+                            .tooltip("Break down each command, subcommand, flag, and operator"),
+                    )
+                    .content(move |_, _, cx| {
+                        let model_state = entity_for_pop
+                            .read(cx)
+                            .model_explanations
+                            .get(&cache_key)
+                            .cloned();
+
+                        let parsed_lines: Vec<Vec<explain::ExplainedToken>> = shell_cmds
+                            .iter()
+                            .take(8)
+                            .map(|line| explain::parse_command(line))
+                            .collect();
+                        let total_explained: usize = parsed_lines
+                            .iter()
+                            .flat_map(|toks| toks.iter())
+                            .filter(|t| t.explanation.is_some())
+                            .count();
+                        let omitted = shell_cmds.len().saturating_sub(8);
+
+                        let entity_for_ask = entity_for_pop.clone();
+                        let cache_key_ask = cache_key.clone();
+                        let full_cmd_ask = full_snippet.clone();
+                        let ask_label = match &model_label {
+                            Some(m) => format!("Ask {m} to explain"),
+                            None => "Ask local model to explain".to_string(),
+                        };
+
+                        v_flex()
+                            .w(px(440.0))
+                            .max_h(px(380.0))
+                            .overflow_y_scrollbar()
+                            .gap_2()
+                            .child(
+                                h_flex()
+                                    .justify_between()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                            .text_color(p.text)
+                                            .child("Shell command breakdown"),
+                                    )
+                                    .child(Tag::secondary().small().child(format!(
+                                        "{total_explained} {} explained",
+                                        if total_explained == 1 { "token" } else { "tokens" }
+                                    ))),
+                            )
+                            .children(parsed_lines.into_iter().map(|tokens| {
+                                let pills = h_flex()
+                                    .flex_wrap()
+                                    .gap_1()
+                                    .p_1p5()
+                                    .rounded(px(6.0))
+                                    .bg(p.bg)
+                                    .border_1()
+                                    .border_color(p.line)
+                                    .children(tokens.iter().map(|tok| {
+                                        let (bg, col) = match tok.kind {
+                                            TokenKind::Command => (p.accent.opacity(0.16), p.accent),
+                                            TokenKind::Subcommand => (p.good.opacity(0.16), p.good),
+                                            TokenKind::Flag => {
+                                                if tok
+                                                    .explanation
+                                                    .as_ref()
+                                                    .and_then(|e| e.note.as_ref())
+                                                    .is_some()
+                                                {
+                                                    (p.warn.opacity(0.18), p.warn)
+                                                } else {
+                                                    (p.chip, p.text)
+                                                }
+                                            }
+                                            TokenKind::Operator => (p.warn.opacity(0.14), p.warn),
+                                            TokenKind::Arg => (p.panel, p.muted),
+                                        };
+                                        div()
+                                            .px_1p5()
+                                            .py(px(1.5))
+                                            .rounded(px(4.0))
+                                            .bg(bg)
+                                            .font_family("Menlo")
+                                            .text_size(px(11.0))
+                                            .font_weight(if tok.kind == TokenKind::Arg {
+                                                gpui_kit::FontWeight::NORMAL
+                                            } else {
+                                                gpui_kit::FontWeight::SEMIBOLD
+                                            })
+                                            .text_color(col)
+                                            .child(tok.text.clone())
+                                    }));
+
+                                let cards: Vec<_> = tokens
+                                    .into_iter()
+                                    .filter_map(|tok| {
+                                        let exp = tok.explanation?;
+                                        Some(
+                                            v_flex()
+                                                .px_2()
+                                                .py_1p5()
+                                                .gap_0p5()
+                                                .rounded(px(6.0))
+                                                .bg(p.bg)
+                                                .border_1()
+                                                .border_color(p.line)
+                                                .child(
+                                                    h_flex()
+                                                        .gap_1p5()
+                                                        .items_center()
+                                                        .flex_wrap()
+                                                        .child(
+                                                            div()
+                                                                .text_xs()
+                                                                .font_weight(
+                                                                    gpui_kit::FontWeight::SEMIBOLD,
+                                                                )
+                                                                .text_color(p.text)
+                                                                .child(exp.title),
+                                                        )
+                                                        .child(
+                                                            Tag::secondary()
+                                                                .small()
+                                                                .child(tok.kind.label()),
+                                                        ),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(p.muted)
+                                                        .child(exp.summary),
+                                                )
+                                                .when(!exp.details.is_empty(), |box_| {
+                                                    box_.child(
+                                                        v_flex()
+                                                            .pl_2()
+                                                            .gap_0p5()
+                                                            .border_l_2()
+                                                            .border_color(p.line)
+                                                            .children(exp.details.into_iter().map(
+                                                                |d| {
+                                                                    div()
+                                                                        .text_size(px(11.0))
+                                                                        .text_color(p.muted)
+                                                                        .child(d)
+                                                                },
+                                                            )),
+                                                    )
+                                                })
+                                                .when_some(exp.note, |box_, note| {
+                                                    box_.child(
+                                                        div()
+                                                            .text_size(px(11.0))
+                                                            .text_color(p.warn)
+                                                            .child(format!("Note: {note}")),
+                                                    )
+                                                }),
+                                        )
+                                    })
+                                    .collect();
+
+                                v_flex().gap_1().child(pills).children(cards)
+                            }))
+                            .when(omitted > 0, |col| {
+                                col.child(
+                                    div()
+                                        .text_size(px(11.0))
+                                        .text_color(p.muted)
+                                        .child(format!(
+                                            "Showing first 8 commands ({omitted} more in snippet)."
+                                        )),
+                                )
+                            })
+                            .child(
+                                v_flex()
+                                    .pt_1()
+                                    .border_t_1()
+                                    .border_color(p.line)
+                                    .gap_1p5()
+                                    .child(match model_state {
+                                        Some(ModelExplainState::Loading { model_name }) => div()
+                                            .text_xs()
+                                            .text_color(p.muted)
+                                            .child(format!("Asking {model_name}…"))
+                                            .into_any_element(),
+                                        Some(ModelExplainState::Ready { model_name, text }) => {
+                                            v_flex()
+                                                .gap_1()
+                                                .child(
+                                                    div()
+                                                        .text_size(px(10.5))
+                                                        .font_weight(
+                                                            gpui_kit::FontWeight::SEMIBOLD,
+                                                        )
+                                                        .text_color(p.muted)
+                                                        .child(format!("Explained by {model_name}")),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(p.text)
+                                                        .child(text),
+                                                )
+                                                .into_any_element()
+                                        }
+                                        Some(ModelExplainState::Error(err)) => div()
+                                            .text_xs()
+                                            .text_color(p.warn)
+                                            .child(err)
+                                            .into_any_element(),
+                                        None => Button::new(("explain-code-ask", copy_key))
+                                            .ghost()
+                                            .xsmall()
+                                            .label(ask_label)
+                                            .on_click(move |_, _, cx| {
+                                                entity_for_ask.update(cx, |this, cx| {
+                                                    this.ask_model_explain(
+                                                        cache_key_ask.clone(),
+                                                        full_cmd_ask.clone(),
+                                                        None,
+                                                        cx,
+                                                    );
+                                                });
+                                            })
+                                            .into_any_element(),
+                                    }),
+                            )
+                    }),
+            );
+        }
+
+        bar = bar.child(
+            Button::new(("copy-code-btn", copy_key))
+                .ghost()
+                .xsmall()
+                .icon(if copied {
+                    IconName::Check
+                } else {
+                    IconName::Copy
+                })
+                .label(if copied { "Copied" } else { "Copy" })
+                .tooltip(copy_tip)
+                .on_click(move |_, _, cx| {
+                    cx.write_to_clipboard(ClipboardItem::new_string(code_for_copy.clone()));
+                    entity_for_copy.update(cx, |this, cx| {
+                        this.copied_code_key = Some(copy_key);
+                        cx.notify();
+                        cx.spawn(async move |this, cx| {
+                            cx.background_executor()
+                                .timer(Duration::from_secs(2))
+                                .await;
+                            let _ = this.update(cx, |this, cx| {
+                                if this.copied_code_key == Some(copy_key) {
+                                    this.copied_code_key = None;
+                                    cx.notify();
+                                }
+                            });
+                        })
+                        .detach();
+                    });
+                }),
+        );
+
+        bar.into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod code_block_tests {
+    use super::*;
+
+    #[test]
+    fn recognizes_shell_fence_languages_case_insensitively() {
+        for lang in ["bash", "SH", "zsh", " shell ", "console", "shellsession", "fish"] {
+            assert!(is_shell_fence_lang(Some(lang)), "expected shell lang for {lang}");
+        }
+        for lang in ["rust", "python", "json", "toml", ""] {
+            assert!(!is_shell_fence_lang(Some(lang)), "unexpected shell lang for {lang}");
+        }
+        assert!(!is_shell_fence_lang(None));
+    }
+
+    #[test]
+    fn extracts_shell_commands_stripping_prompts_comments_and_continuations() {
+        let snippet = r#"
+# Build and test
+$ cargo test --workspace \
+    --all-targets
+
+% git status -sb
+"#;
+        let cmds = extract_shell_commands(snippet);
+        assert_eq!(
+            cmds,
+            vec![
+                "cargo test --workspace --all-targets".to_string(),
+                "git status -sb".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn code_block_copy_key_distinguishes_blocks_and_languages() {
+        let k1 = code_block_copy_key(1, Some("bash"), "ls -la");
+        let k2 = code_block_copy_key(2, Some("bash"), "ls -la");
+        let k3 = code_block_copy_key(1, Some("rust"), "ls -la");
+        assert_ne!(k1, k2);
+        assert_ne!(k1, k3);
     }
 }

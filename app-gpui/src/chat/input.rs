@@ -234,6 +234,14 @@ impl ChatWindow {
                 items.push(SlashMenuItem::Check);
             }
             if self.selected_project.is_some()
+                && (q.is_empty()
+                    || "shell".contains(&q)
+                    || "persistent".contains(&q)
+                    || "cwd".contains(&q))
+            {
+                items.push(SlashMenuItem::Shell);
+            }
+            if self.selected_project.is_some()
                 && (q.is_empty() || "memory".contains(&q) || "remember".contains(&q))
             {
                 items.push(SlashMenuItem::Memory);
@@ -264,6 +272,14 @@ impl ChatWindow {
                 }
                 if q.is_empty() || "mcp".contains(&q) || "oauth".contains(&q) {
                     items.push(SlashMenuItem::Mcp);
+                }
+                if q.is_empty()
+                    || "import".contains(&q)
+                    || "claude".contains(&q)
+                    || "codex".contains(&q)
+                    || "opencode".contains(&q)
+                {
+                    items.push(SlashMenuItem::Import);
                 }
             }
         }
@@ -303,6 +319,10 @@ impl ChatWindow {
                 self.toggle_post_edit_check(cx);
                 self.focus_composer(window, cx);
             }
+            SlashMenuItem::Shell => {
+                self.toggle_persistent_shell(cx);
+                self.focus_composer(window, cx);
+            }
             SlashMenuItem::Memory => {
                 self.toggle_memory_panel(window, cx);
             }
@@ -324,6 +344,10 @@ impl ChatWindow {
             }
             SlashMenuItem::Mcp => {
                 self.handle_mcp_command("status", cx);
+                self.focus_composer(window, cx);
+            }
+            SlashMenuItem::Import => {
+                self.handle_import_command("", cx);
                 self.focus_composer(window, cx);
             }
             SlashMenuItem::Compact => {
