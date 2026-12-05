@@ -461,15 +461,34 @@ async fn forward_inner(state: &Arc<AppState>, request: Request) -> Response {
     };
     // Built-in stateless Streamable HTTP MCP endpoint for offline knowledge & agent guide packs
     // (`/knowledge/mcp` or `/projects/<id>/knowledge/mcp`). Authenticated above, never forwarded.
-    let stripped_path = path_and_query.split('?').next().unwrap_or(&path_and_query);
-    if stripped_path == "/knowledge/mcp" {
+    let has_unsupported_encoding = parts.headers.get_all(header::CONTENT_ENCODING).iter().any(|v| {
+        match v.to_str() {
+            Ok(s) => !s.trim().is_empty() && !s.trim().eq_ignore_ascii_case("identity"),
+            Err(_) => true,
+        }
+    });
+    let stripped_path = path_and_query
+        .split('?')
+        .next()
+        .unwrap_or(&path_and_query)
+        .trim_end_matches('/');
+    if stripped_path.eq_ignore_ascii_case("/knowledge/mcp") {
         if let Some(mcp_hook) = &state.options.on_mcp_request {
             if parts.method == Method::DELETE {
                 tracker.set_status(StatusCode::NO_CONTENT.as_u16());
                 tracker.finish();
                 return StatusCode::NO_CONTENT.into_response();
             }
-            if parts.method == Method::GET {
+            if parts.method == Method::OPTIONS {
+                tracker.set_status(StatusCode::NO_CONTENT.as_u16());
+                tracker.finish();
+                return (
+                    StatusCode::NO_CONTENT,
+                    [(header::ALLOW, "POST, DELETE, OPTIONS")],
+                )
+                    .into_response();
+            }
+            if parts.method != Method::POST {
                 tracker.set_status(StatusCode::METHOD_NOT_ALLOWED.as_u16());
                 tracker.finish();
                 return (
@@ -478,16 +497,20 @@ async fn forward_inner(state: &Arc<AppState>, request: Request) -> Response {
                 )
                     .into_response();
             }
-            if parts.method != Method::POST {
+            if has_unsupported_encoding {
                 return fail(
                     tracker,
-                    StatusCode::METHOD_NOT_ALLOWED,
-                    "MCP endpoint accepts POST requests",
+                    StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                    "compressed request bodies are not supported by the guard",
                 );
             }
             let bytes = match axum::body::to_bytes(body, 1 << 20).await {
                 Ok(b) => b,
                 Err(e) => {
+                    let msg = e.to_string();
+                    if msg.contains("length limit") {
+                        return fail(tracker, StatusCode::PAYLOAD_TOO_LARGE, "MCP request body too large");
+                    }
                     return fail(
                         tracker,
                         StatusCode::BAD_REQUEST,
@@ -520,7 +543,7 @@ async fn forward_inner(state: &Arc<AppState>, request: Request) -> Response {
     }
     // Advertise every available (or loaded) model on `/v1/models` so harnesses can discover and
     // request any installed model on demand (and normalize aliases for servers like MLX).
-    if parts.method == Method::GET && path_and_query.split('?').next().is_some_and(|p| p.ends_with("/v1/models") || p == "/models") {
+    if parts.method == Method::GET && (stripped_path.ends_with("/v1/models") || stripped_path == "/models") {
         let available = state.available_models.read().unwrap().clone();
         let upstreams = state.upstreams.read().unwrap();
         if !available.is_empty() || upstreams.by_model.len() > 1 || upstreams.by_model.values().any(|t| t.model_override.is_some()) {
@@ -547,12 +570,6 @@ async fn forward_inner(state: &Arc<AppState>, request: Request) -> Response {
     }
     // Reject compressed or unreadable Content-Encoding request bodies so an encoded payload
     // can never fail JSON parsing and bypass the guard.
-    let has_unsupported_encoding = parts.headers.get_all(header::CONTENT_ENCODING).iter().any(|v| {
-        match v.to_str() {
-            Ok(s) => !s.trim().is_empty() && !s.trim().eq_ignore_ascii_case("identity"),
-            Err(_) => true,
-        }
-    });
     if has_unsupported_encoding {
         return fail(
             tracker,
@@ -1817,7 +1834,7 @@ mod tests {
         let sjson: Value = scoped.json().await.unwrap();
         assert_eq!(sjson["project"], "proj1");
 
-        // GET returns 405 Method Not Allowed for stateless Streamable HTTP MCP.
+        // GET returns 405 Method Not Allowed with Allow header for stateless Streamable HTTP MCP.
         let get_resp = client
             .get(format!("http://{}/knowledge/mcp", server.addr))
             .bearer_auth("secret-key")
@@ -1825,10 +1842,52 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(get_resp.status(), 405);
+        assert!(get_resp.headers().get(header::ALLOW).is_some());
+
+        // Trailing slash routes to the MCP hook rather than falling through to upstream.
+        let slash_resp = client
+            .post(format!("http://{}/projects/proj1/knowledge/mcp/", server.addr))
+            .bearer_auth("secret-key")
+            .json(&json!({"jsonrpc":"2.0","id":3,"method":"ping"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(slash_resp.status(), 200);
+
+        // Compressed Content-Encoding is rejected with 415.
+        let gzip_resp = client
+            .post(format!("http://{}/knowledge/mcp", server.addr))
+            .bearer_auth("secret-key")
+            .header(header::CONTENT_ENCODING, "gzip")
+            .body(vec![1u8, 2, 3])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(gzip_resp.status(), 415);
+
+        // Oversized MCP body is rejected with 413 Payload Too Large.
+        let big_resp = client
+            .post(format!("http://{}/knowledge/mcp", server.addr))
+            .bearer_auth("secret-key")
+            .body(vec![b'a'; (1 << 20) + 16])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(big_resp.status(), 413);
+
+        // PUT returns 405 with Allow header.
+        let put_resp = client
+            .put(format!("http://{}/knowledge/mcp", server.addr))
+            .bearer_auth("secret-key")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(put_resp.status(), 405);
+        assert!(put_resp.headers().get(header::ALLOW).is_some());
 
         assert_eq!(
             *seen.lock().unwrap(),
-            vec![None, Some("proj1".to_string())]
+            vec![None, Some("proj1".to_string()), Some("proj1".to_string())]
         );
     }
 }
