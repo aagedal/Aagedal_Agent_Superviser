@@ -484,8 +484,57 @@ fn base_section_name(header: &str) -> String {
     trimmed[..cut].to_ascii_lowercase()
 }
 
+/// Unescapes a Git double-quoted subsection name (`\"`, `\\`, or `\x` -> `x`).
+fn unescape_git_subsection(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut escaped = false;
+    for ch in raw.chars() {
+        if escaped {
+            out.push(ch);
+            escaped = false;
+        } else if ch == '\\' {
+            escaped = true;
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+/// Extracts the normalized filter subsection name from `[filter "<name>"]` (with Git backslash
+/// unescaping) or legacy `[filter.<name>]` (lowercased per Git rules).
+fn extract_filter_name(header: &str) -> Option<String> {
+    let trimmed = header.trim();
+    if !trimmed
+        .as_bytes()
+        .get(..6)
+        .is_some_and(|b| b.eq_ignore_ascii_case(b"filter"))
+    {
+        return None;
+    }
+    let rest = &trimmed[6..];
+    if let Some(dot_sub) = rest.strip_prefix('.') {
+        let sub = dot_sub.trim().to_ascii_lowercase();
+        if !sub.is_empty() && !sub.chars().any(|c| c.is_control()) {
+            return Some(sub);
+        }
+        return None;
+    }
+    if rest.as_bytes().first().is_some_and(u8::is_ascii_whitespace) {
+        let after = rest.trim();
+        if let Some(quoted) = after.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+            let name = unescape_git_subsection(quoted);
+            if !name.is_empty() && !name.chars().any(|c| c.is_control()) {
+                return Some(name);
+            }
+        }
+    }
+    None
+}
+
 /// Scans repo-local `.git/config` (and worktree/commondir configs) for `[filter "<name>"]`
-/// sections so we can neutralize their `clean`, `smudge`, and `process` commands via `GIT_CONFIG_*` overrides.
+/// and `[filter.<name>]` sections (including chained headers on one line) so we can neutralize
+/// their `clean`, `smudge`, and `process` commands via `GIT_CONFIG_*` overrides.
 fn repo_filter_names(root: &Path) -> Vec<String> {
     let Ok(cfg_paths) = repo_git_config_paths(root) else {
         return Vec::new();
@@ -496,26 +545,17 @@ fn repo_filter_names(root: &Path) -> Vec<String> {
             continue;
         };
         for raw_line in join_git_config_continuations(&text) {
-            let trimmed = raw_line.trim();
-            if let Some((header, _)) = split_section_header(trimmed) {
-                let header = header.trim();
-                if header
-                    .as_bytes()
-                    .get(..6)
-                    .is_some_and(|b| b.eq_ignore_ascii_case(b"filter"))
-                    && header
-                        .as_bytes()
-                        .get(6)
-                        .is_some_and(|b| b.is_ascii_whitespace())
+            let mut rem = raw_line.trim();
+            while rem.starts_with('[') {
+                let Some((header, rest)) = split_section_header(rem) else {
+                    break;
+                };
+                if let Some(name) = extract_filter_name(header)
+                    && !names.iter().any(|n| n == &name)
                 {
-                    let after = header[6..].trim();
-                    if let Some(quoted) = after.strip_prefix('"').and_then(|s| s.strip_suffix('"'))
-                        && !quoted.is_empty()
-                        && !names.iter().any(|n| n == quoted)
-                    {
-                        names.push(quoted.to_string());
-                    }
+                    names.push(name);
                 }
+                rem = rest.trim();
             }
         }
     }
@@ -537,8 +577,9 @@ pub(crate) fn check_repo_git_config_safe(root: &Path) -> anyhow::Result<()> {
             if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
                 continue;
             }
-            let directive = if line.starts_with('[') {
-                let Some((header, remainder)) = split_section_header(line) else {
+            let mut rem = line;
+            while rem.starts_with('[') {
+                let Some((header, remainder)) = split_section_header(rem) else {
                     bail!(
                         "Refusing to run host git: malformed section header in {}.",
                         cfg_path.display()
@@ -551,14 +592,17 @@ pub(crate) fn check_repo_git_config_safe(root: &Path) -> anyhow::Result<()> {
                         "Refusing to run host git: repo-local .git/config contains an untrusted `[{header}]` directive."
                     );
                 }
-                let rem = remainder.trim();
-                if rem.is_empty() || rem.starts_with('#') || rem.starts_with(';') {
-                    continue;
+                if section_base == "filter" && extract_filter_name(header).is_none() {
+                    bail!(
+                        "Refusing to run host git: repo-local .git/config contains an unrecognized `[{header}]` filter section."
+                    );
                 }
-                rem
-            } else {
-                line
-            };
+                rem = remainder.trim();
+            }
+            if rem.is_empty() || rem.starts_with('#') || rem.starts_with(';') {
+                continue;
+            }
+            let directive = rem;
             if let Some((k, v)) = directive.split_once('=') {
                 let key = k.trim().to_ascii_lowercase();
                 let val = v.trim().to_ascii_lowercase();
@@ -1659,11 +1703,14 @@ new file mode 100644
         std::fs::create_dir_all(dir.join(".git")).unwrap();
         std::fs::write(
             dir.join(".git/config"),
-            "[aééé]\n\tkey = val\n[branch \"café\"]\n\tremote = origin\n[filter \"inline-f\"] clean = evil\n",
+            "[aééé]\n\tkey = val\n[branch \"café\"]\n\tremote = origin\n[filter \"inline-f\"] clean = evil\n[filter.DotEvil]\n\tclean = evil\n[core] [filter \"a\\b\"] clean = evil\n",
         )
         .unwrap();
         assert!(check_repo_git_config_safe(&dir).is_ok());
-        assert_eq!(repo_filter_names(&dir), vec!["inline-f".to_string()]);
+        assert_eq!(
+            repo_filter_names(&dir),
+            vec!["inline-f".to_string(), "dotevil".to_string(), "ab".to_string()]
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1678,6 +1725,9 @@ new file mode 100644
         // 1. Inline directive right after `[section]` + extended directives + `\` line continuations.
         for bad in [
             "[core] sshCommand = /tmp/evil\n",
+            "[core] [core] sshCommand = /tmp/evil\n",
+            "[core] [gpg \"ssh\"] program = /tmp/evil\n",
+            "[core] [include] path = /tmp/evil\n",
             "[gpg \"ssh\"]\n\tprogram = /tmp/evil\n",
             "[gpg.openpgp]\n\tprogram = /tmp/evil\n",
             "[remote \"origin\"]\n\tuploadpack = /tmp/evil\n",
