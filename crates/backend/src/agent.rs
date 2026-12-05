@@ -1087,7 +1087,7 @@ pub(crate) fn run_import_command_in(
         }
     }
 
-    if include_project && workspace_trust.is_untrusted() {
+    if include_project && apply && workspace_trust.is_untrusted() {
         return ImportCommandOutcome {
             message: "Refusing to import workspace-local MCP files while workspace trust is pending. Run `/trust allow` first, or omit `--project` to import only your user-global harness configs.".into(),
             is_error: true,
@@ -1213,7 +1213,11 @@ pub(crate) fn run_import_command_in(
             } else if srv.config.args.is_empty() {
                 srv.config.command.clone()
             } else {
-                format!("{} {}", srv.config.command, srv.config.args.join(" "))
+                format!(
+                    "{} {}",
+                    srv.config.command,
+                    redact_mcp_cli_args(&srv.config.args)
+                )
             };
             lines.push(format!(
                 "• {} ({}{proto_note}) — `{target_detail}`{exists}{secret_note} [from {}]",
@@ -1221,6 +1225,12 @@ pub(crate) fn run_import_command_in(
                 srv.source,
                 srv.origin_path.display(),
             ));
+        }
+        if include_project && workspace_trust.is_untrusted() {
+            lines.push(
+                "• Note: Workspace trust is currently pending — run `/trust allow` before applying workspace-local imports."
+                    .into(),
+            );
         }
         for w in &report.warnings {
             lines.push(format!("• Warning: {w}"));
@@ -1288,6 +1298,91 @@ pub(crate) fn run_import_command_in(
         modified_project_config: include_project,
         applied_count,
     }
+}
+
+fn is_secret_flag_name(flag: &str) -> bool {
+    let lower = flag.trim_start_matches('-').to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "token"
+            | "access-token"
+            | "access_token"
+            | "auth-token"
+            | "auth_token"
+            | "bearer"
+            | "api-key"
+            | "api_key"
+            | "apikey"
+            | "secret"
+            | "client-secret"
+            | "client_secret"
+            | "password"
+            | "passwd"
+            | "pass"
+            | "auth"
+            | "authorization"
+            | "key"
+    ) || lower.ends_with("-token")
+        || lower.ends_with("_token")
+        || lower.ends_with("-key")
+        || lower.ends_with("_key")
+        || lower.ends_with("-secret")
+        || lower.ends_with("_secret")
+        || lower.ends_with("-password")
+        || lower.ends_with("_password")
+}
+
+fn looks_like_inline_secret_value(val: &str) -> bool {
+    let trimmed = val.trim();
+    const PREFIXES: &[&str] = &[
+        "sk-",
+        "ghp_",
+        "gho_",
+        "ghu_",
+        "ghs_",
+        "github_pat_",
+        "xoxb-",
+        "xoxp-",
+        "xoxa-",
+        "AIza",
+        "AKIA",
+        "ASIA",
+        "glpat-",
+        "npm_",
+        "hf_",
+    ];
+    PREFIXES.iter().any(|p| trimmed.starts_with(p))
+}
+
+fn redact_mcp_cli_args(args: &[String]) -> String {
+    let mut out = Vec::with_capacity(args.len());
+    let mut redact_next = false;
+    for arg in args {
+        if redact_next {
+            out.push("<redacted>".to_string());
+            redact_next = false;
+            continue;
+        }
+        if let Some((lhs, rhs)) = arg.split_once('=') {
+            if is_secret_flag_name(lhs) || looks_like_inline_secret_value(rhs) {
+                out.push(format!("{lhs}=<redacted>"));
+            } else {
+                out.push(arg.clone());
+            }
+            continue;
+        }
+        if arg.starts_with('-') && is_secret_flag_name(arg) {
+            out.push(arg.clone());
+            redact_next = true;
+            continue;
+        }
+        if looks_like_inline_secret_value(arg) {
+            out.push("<redacted>".to_string());
+            continue;
+        }
+        out.push(arg.clone());
+    }
+    out.join(" ")
 }
 
 /// Creates a branched copy of `chat_id` keeping the first `keep_messages` messages, and
@@ -3043,7 +3138,7 @@ background = false
         .unwrap();
         std::fs::write(
             ws.join(".mcp.json"),
-            r#"{"mcpServers":{"repo-tool":{"command":"npx","args":["-y","repo-mcp"]}}}"#,
+            r#"{"mcpServers":{"repo-tool":{"command":"npx","args":["-y","repo-mcp","--api-key","sk-secret123","--token=ghp_abc123"]}}}"#,
         )
         .unwrap();
 
@@ -3083,7 +3178,23 @@ background = false
         assert!(saved_global.mcp.contains_key("global-docs"));
         assert!(!saved_global.mcp.contains_key("repo-tool"));
 
-        // 3. `--project` is refused while workspace trust is pending.
+        // 3a. `--project` dry-run can inspect workspace-local files (redacting CLI secrets) while untrusted.
+        let proj_dry = run_import_command_in(
+            &ws,
+            Some(&home),
+            Some(&global_cfg_path),
+            &untrusted,
+            "claude --project",
+        );
+        assert!(!proj_dry.is_error, "{}", proj_dry.message);
+        assert!(proj_dry.message.contains("repo-tool"), "{}", proj_dry.message);
+        assert!(proj_dry.message.contains("--api-key <redacted>"), "{}", proj_dry.message);
+        assert!(proj_dry.message.contains("--token=<redacted>"), "{}", proj_dry.message);
+        assert!(!proj_dry.message.contains("sk-secret123"), "{}", proj_dry.message);
+        assert!(!proj_dry.message.contains("ghp_abc123"), "{}", proj_dry.message);
+        assert_eq!(proj_dry.applied_count, 0);
+
+        // 3b. `--project --apply` is refused while workspace trust is pending.
         let blocked = run_import_command_in(
             &ws,
             Some(&home),

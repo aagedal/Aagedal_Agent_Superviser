@@ -90,6 +90,7 @@ pub struct ChatWindow {
     provider_selected_model: HashMap<SubscriptionProvider, String>,
     provider_auth_needed: HashMap<SubscriptionProvider, bool>,
     provider_usage: HashMap<SubscriptionProvider, ProviderUsageLimits>,
+    provider_usage_last_failed: HashMap<SubscriptionProvider, i64>,
     provider_usage_loading: HashSet<SubscriptionProvider>,
     selected_project: Option<String>,
     filter_project: Option<String>,
@@ -133,7 +134,8 @@ pub struct ChatWindow {
     cached_post_edit_configured: Option<String>,
     cached_post_edit_detected: Option<String>,
     cached_post_edit_is_lsp: bool,
-    persistent_shell_override: Option<bool>,
+    persistent_shell_overrides: HashMap<String, bool>,
+    draft_persistent_shell_override: Option<bool>,
     cached_persistent_shell_configured: bool,
     starting_note: Option<String>,
     sessions_error: Option<String>,
@@ -482,6 +484,7 @@ impl ChatWindow {
             provider_selected_model,
             provider_auth_needed: HashMap::new(),
             provider_usage: HashMap::new(),
+            provider_usage_last_failed: HashMap::new(),
             provider_usage_loading: HashSet::new(),
             selected_project: selected_project.clone(),
             filter_project: None,
@@ -523,7 +526,8 @@ impl ChatWindow {
             cached_post_edit_configured: None,
             cached_post_edit_detected: None,
             cached_post_edit_is_lsp: false,
-            persistent_shell_override: None,
+            persistent_shell_overrides: HashMap::new(),
+            draft_persistent_shell_override: None,
             cached_persistent_shell_configured: false,
             starting_note: None,
             sessions_error: None,
@@ -801,12 +805,14 @@ impl ChatWindow {
                             {
                                 this.sessions_error = None;
                             }
+                            this.provider_usage_last_failed.remove(&provider);
                             this.refresh_provider_usage(provider, false, cx);
                             cx.notify();
                         }
                         ProviderAuthState::SignedOut => {
                             this.provider_auth_needed.insert(provider, true);
                             this.provider_usage.remove(&provider);
+                            this.provider_usage_last_failed.remove(&provider);
                             cx.notify();
                         }
                         ProviderAuthState::NotInstalled
@@ -842,7 +848,11 @@ impl ChatWindow {
         cx: &mut Context<Self>,
     ) {
         const CACHE_TTL_SECS: i64 = 60;
+        const FAILURE_BACKOFF_SECS: i64 = 300;
         if self.provider_usage_loading.contains(&provider) {
+            return;
+        }
+        if self.provider_auth_needed.get(&provider).copied().unwrap_or(false) {
             return;
         }
         if let Some(probe) = self.provider_probes.get(&provider)
@@ -858,11 +868,17 @@ impl ChatWindow {
         let now_unix = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_secs() as i64);
-        if !force
-            && let Some(existing) = self.provider_usage.get(&provider)
-            && now_unix.saturating_sub(existing.fetched_at_unix) < CACHE_TTL_SECS
-        {
-            return;
+        if !force {
+            if let Some(existing) = self.provider_usage.get(&provider)
+                && now_unix.saturating_sub(existing.fetched_at_unix) < CACHE_TTL_SECS
+            {
+                return;
+            }
+            if let Some(&failed_at) = self.provider_usage_last_failed.get(&provider)
+                && now_unix.saturating_sub(failed_at) < FAILURE_BACKOFF_SECS
+            {
+                return;
+            }
         }
 
         let plan_hint = self
@@ -879,10 +895,16 @@ impl ChatWindow {
         });
         cx.spawn(async move |this, cx| {
             let result = rx.await.ok().flatten();
+            let done_unix = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs() as i64);
             let _ = this.update(cx, |this, cx| {
                 this.provider_usage_loading.remove(&provider);
                 if let Some(limits) = result {
                     this.provider_usage.insert(provider, limits);
+                    this.provider_usage_last_failed.remove(&provider);
+                } else {
+                    this.provider_usage_last_failed.insert(provider, done_unix);
                 }
                 cx.notify();
             });
