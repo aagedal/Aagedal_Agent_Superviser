@@ -14,7 +14,7 @@ impl ChatWindow {
         }
         self.selected_project = Some(project_id);
         self.post_edit_check_override = None;
-        self.persistent_shell_override = None;
+        self.draft_persistent_shell_override = None;
         self.git_panel = None;
         self.git_notice = None;
         self.git_status = None;
@@ -62,7 +62,7 @@ impl ChatWindow {
         if self.selected_project.as_deref() != Some(project_id.as_str()) {
             self.selected_project = Some(project_id);
             self.post_edit_check_override = None;
-            self.persistent_shell_override = None;
+            self.draft_persistent_shell_override = None;
             self.git_panel = None;
             self.git_notice = None;
             self.git_status = None;
@@ -422,6 +422,8 @@ impl ChatWindow {
         self.builtin_msg_count = 0;
         self.compacting = false;
         self.copied_block = None;
+        self.copied_code_key = None;
+        self.draft_persistent_shell_override = None;
         self.usage = None;
         self.last_turn_metrics = None;
         self.session_metrics = TurnMetrics::default();
@@ -787,6 +789,8 @@ impl ChatWindow {
             self.show_chat(None, window, cx);
         }
         let app = self.backend.app.clone();
+        let chat_id_for_cleanup = chat_id.clone();
+        self.persistent_shell_overrides.remove(&chat_id_for_cleanup);
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.backend.tokio.spawn(async move {
             let res: Result<(), String> = match engine {
@@ -1028,7 +1032,7 @@ impl ChatWindow {
             let Some(skill) = matched else {
                 self.blocks.push(ChatBlock::StatusNote {
                     text: format!(
-                        "Unknown command `/{cmd_raw}`. Try `/plan`, `/check`, `/memory`, `/learn`, `/undo`, `/redo`, `/trust`, `/mcp`, `/compact`, `/fork`, `/skills`, or `/new-skill`."
+                        "Unknown command `/{cmd_raw}`. Try `/plan`, `/check`, `/shell`, `/memory`, `/learn`, `/undo`, `/redo`, `/trust`, `/mcp`, `/import`, `/compact`, `/fork`, `/skills`, or `/new-skill`."
                     ),
                     is_error: false,
                 });
@@ -1402,6 +1406,10 @@ impl ChatWindow {
                             return;
                         }
                         this.archived.remove(&(pid.clone(), target_session.clone()));
+                        if let Some(ov) = this.draft_persistent_shell_override.take() {
+                            this.persistent_shell_overrides
+                                .insert(target_session.clone(), ov);
+                        }
                         this.active_session = Some(target_session.clone());
                         this.draft_open = false;
                         this.subagents = this
@@ -2048,8 +2056,24 @@ impl ChatWindow {
             superviser_backend::agent::configured_persistent_shell(proj.main());
     }
 
+    pub(super) fn current_persistent_shell_override(&self) -> Option<bool> {
+        if let Some(sid) = self.active_session.as_deref() {
+            self.persistent_shell_overrides.get(sid).copied()
+        } else {
+            self.draft_persistent_shell_override
+        }
+    }
+
+    pub(super) fn set_current_persistent_shell_override(&mut self, value: bool) {
+        if let Some(sid) = self.active_session.clone() {
+            self.persistent_shell_overrides.insert(sid, value);
+        } else {
+            self.draft_persistent_shell_override = Some(value);
+        }
+    }
+
     pub(super) fn persistent_shell_enabled(&self) -> bool {
-        self.persistent_shell_override
+        self.current_persistent_shell_override()
             .unwrap_or(self.cached_persistent_shell_configured)
     }
 
@@ -2057,13 +2081,13 @@ impl ChatWindow {
         TurnOptions {
             plan_mode: self.plan_mode,
             post_edit_check: self.post_edit_check_override.clone(),
-            persistent_shell: self.persistent_shell_override,
+            persistent_shell: self.current_persistent_shell_override(),
         }
     }
 
     pub(super) fn toggle_persistent_shell(&mut self, cx: &mut Context<Self>) {
         let next = !self.persistent_shell_enabled();
-        self.persistent_shell_override = Some(next);
+        self.set_current_persistent_shell_override(next);
         if !next
             && let Some(sid) = self.active_session.as_deref()
         {
@@ -2094,7 +2118,7 @@ impl ChatWindow {
         match sub.as_str() {
             "" => self.toggle_persistent_shell(cx),
             "on" | "enable" | "true" | "persistent" => {
-                self.persistent_shell_override = Some(true);
+                self.set_current_persistent_shell_override(true);
                 self.blocks.push(ChatBlock::StatusNote {
                     text: "Persistent shell **enabled** for this chat (`cd` and exported env vars persist across `bash` turns on macOS Seatbelt projects).".into(),
                     is_error: false,
@@ -2103,7 +2127,7 @@ impl ChatWindow {
                 cx.notify();
             }
             "off" | "disable" | "false" | "stateless" => {
-                self.persistent_shell_override = Some(false);
+                self.set_current_persistent_shell_override(false);
                 if let Some(sid) = self.active_session.as_deref() {
                     self.backend.app.chats.drop_persistent_shell(sid);
                 }
@@ -2138,7 +2162,7 @@ impl ChatWindow {
                     .and_then(|sid| self.backend.app.chats.persistent_shell_cwd(sid))
                     .map(|p| format!(" (current cwd: `{}`)", p.display()))
                     .unwrap_or_default();
-                let source_note = match self.persistent_shell_override {
+                let source_note = match self.current_persistent_shell_override() {
                     Some(_) => "chat override",
                     None if self.cached_persistent_shell_configured => "Entropy config",
                     None => "default",

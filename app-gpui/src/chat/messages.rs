@@ -2847,6 +2847,13 @@ fn is_shell_fence_lang(lang: Option<&str>) -> bool {
     )
 }
 
+/// Returns `true` when `s` ends with an unescaped line-continuation backslash (an odd count of
+/// trailing `\` characters).
+fn has_line_continuation(s: &str) -> bool {
+    let trailing_backslashes = s.bytes().rev().take_while(|&b| b == b'\\').count();
+    trailing_backslashes % 2 == 1
+}
+
 /// Extracts runnable shell command lines from a fenced shell code block:
 /// joins trailing `\` continuations, ignores blank lines and `#` comments, and strips common
 /// interactive prompt prefixes (`$ `, `% `, `❯ `).
@@ -2855,7 +2862,14 @@ fn extract_shell_commands(code: &str) -> Vec<String> {
     let mut current = String::new();
     for raw_line in code.lines() {
         let trimmed_end = raw_line.trim_end();
-        if let Some(without_slash) = trimmed_end.strip_suffix('\\') {
+        let trimmed = trimmed_end.trim_start();
+        // Skip standalone `#` comment lines before continuation joining so a comment ending in `\`
+        // never swallows the following command line.
+        if current.is_empty() && trimmed.starts_with('#') {
+            continue;
+        }
+        if has_line_continuation(trimmed_end) {
+            let without_slash = &trimmed_end[..trimmed_end.len() - 1];
             if !current.is_empty() {
                 current.push(' ');
             }
@@ -3182,26 +3196,54 @@ fn make_code_block_actions(
                                                 )
                                                 .into_any_element()
                                         }
-                                        Some(ModelExplainState::Error(err)) => div()
-                                            .text_xs()
-                                            .text_color(p.warn)
-                                            .child(err)
-                                            .into_any_element(),
-                                        None => Button::new(("explain-code-ask", copy_key))
-                                            .ghost()
-                                            .xsmall()
-                                            .label(ask_label)
-                                            .on_click(move |_, _, cx| {
-                                                entity_for_ask.update(cx, |this, cx| {
-                                                    this.ask_model_explain(
-                                                        cache_key_ask.clone(),
-                                                        full_cmd_ask.clone(),
-                                                        None,
-                                                        cx,
-                                                    );
-                                                });
-                                            })
-                                            .into_any_element(),
+                                        Some(ModelExplainState::Error(err)) => {
+                                            let has_loaded = model_label.is_some();
+                                            v_flex()
+                                                .gap_1p5()
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(p.bad)
+                                                        .child(err),
+                                                )
+                                                .child(
+                                                    Button::new(("explain-code-retry", copy_key))
+                                                        .ghost()
+                                                        .xsmall()
+                                                        .disabled(!has_loaded)
+                                                        .label("Try again")
+                                                        .on_click(move |_, _, cx| {
+                                                            entity_for_ask.update(cx, |this, cx| {
+                                                                this.ask_model_explain(
+                                                                    cache_key_ask.clone(),
+                                                                    full_cmd_ask.clone(),
+                                                                    None,
+                                                                    cx,
+                                                                );
+                                                            });
+                                                        }),
+                                                )
+                                                .into_any_element()
+                                        }
+                                        None => {
+                                            let has_loaded = model_label.is_some();
+                                            Button::new(("explain-code-ask", copy_key))
+                                                .ghost()
+                                                .xsmall()
+                                                .disabled(!has_loaded)
+                                                .label(ask_label)
+                                                .on_click(move |_, _, cx| {
+                                                    entity_for_ask.update(cx, |this, cx| {
+                                                        this.ask_model_explain(
+                                                            cache_key_ask.clone(),
+                                                            full_cmd_ask.clone(),
+                                                            None,
+                                                            cx,
+                                                        );
+                                                    });
+                                                })
+                                                .into_any_element()
+                                        }
                                     }),
                             )
                     }),
@@ -3262,10 +3304,11 @@ mod code_block_tests {
     #[test]
     fn extracts_shell_commands_stripping_prompts_comments_and_continuations() {
         let snippet = r#"
-# Build and test
+# Build and test \
 $ cargo test --workspace \
     --all-targets
 
+echo foo \\
 % git status -sb
 "#;
         let cmds = extract_shell_commands(snippet);
@@ -3273,6 +3316,7 @@ $ cargo test --workspace \
             cmds,
             vec![
                 "cargo test --workspace --all-targets".to_string(),
+                r#"echo foo \\"#.to_string(),
                 "git status -sb".to_string(),
             ]
         );

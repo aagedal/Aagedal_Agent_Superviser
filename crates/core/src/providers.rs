@@ -213,7 +213,7 @@ impl UsageWindow {
     /// Formats a compact human-readable reset countdown (e.g. `"resets in 2h 15m"`).
     pub fn format_reset(&self, now_unix: i64) -> Option<String> {
         let secs = if let Some(at) = self.resets_at_unix {
-            let delta = at - now_unix;
+            let delta = at.saturating_sub(now_unix);
             if delta <= 0 {
                 return Some("resets soon".into());
             }
@@ -402,7 +402,7 @@ pub fn parse_rfc3339_unix(raw: &str) -> Option<i64> {
 
 fn format_claude_plan_label(raw: &str) -> Option<String> {
     let lower = raw.trim().to_ascii_lowercase();
-    if lower.is_empty() {
+    if lower.is_empty() || lower.contains('@') {
         return None;
     }
     if lower.contains("ultra") {
@@ -450,11 +450,13 @@ pub fn parse_claude_usage_json(
         .or_else(|| val.get("plan"))
         .or_else(|| val.get("plan_type"))
         .and_then(Value::as_str);
-    let combined_plan = api_plan.or(plan_hint);
+    // Ignore email addresses that `probe.detail` may fall back to when `subscriptionType` is absent.
+    let safe_hint = plan_hint.filter(|p| !p.contains('@'));
+    let combined_plan = api_plan.or(safe_hint);
     let plan_label = combined_plan.and_then(format_claude_plan_label);
     let is_ultra = combined_plan
         .is_some_and(|p| p.to_ascii_lowercase().contains("ultra"))
-        || plan_hint.is_some_and(|p| p.to_ascii_lowercase().contains("ultra"));
+        || safe_hint.is_some_and(|p| p.to_ascii_lowercase().contains("ultra"));
 
     let parse_bucket = |obj: &Value, label: &str| -> Option<UsageWindow> {
         let util = obj.get("utilization").and_then(Value::as_f64)? as f32;
@@ -543,16 +545,20 @@ pub fn parse_codex_usage_json(val: &Value, now_unix: i64) -> Option<ProviderUsag
                     .and_then(Value::as_u64)
                     .map(|m| m.saturating_mul(60))
             });
+        let resets_in_secs = w
+            .get("reset_after_seconds")
+            .and_then(Value::as_u64);
         let resets_at_unix = w
             .get("reset_at")
             .or_else(|| w.get("resets_at"))
             .and_then(|v| {
                 v.as_i64()
                     .or_else(|| v.as_str().and_then(parse_rfc3339_unix))
+            })
+            .or_else(|| {
+                resets_in_secs
+                    .map(|s| now_unix.saturating_add(i64::try_from(s).unwrap_or(i64::MAX)))
             });
-        let resets_in_secs = w
-            .get("reset_after_seconds")
-            .and_then(Value::as_u64);
         let remaining_pct = (100.0 - used as f32).clamp(0.0, 100.0);
 
         match window_secs {
@@ -626,7 +632,9 @@ pub fn parse_codex_usage_json(val: &Value, now_unix: i64) -> Option<ProviderUsag
     })
 }
 
-/// Extracts the most recent `rate_limits` snapshot from the tail of a Codex session JSONL file.
+/// Extracts the most recent active `rate_limits` snapshot from the tail of a Codex session JSONL file.
+/// Windows whose `resets_at_unix` is already in the past (`<= now_unix`) are dropped so stale logs
+/// never display already-reset quotas as active warnings.
 pub fn parse_codex_session_jsonl_usage(tail_text: &str, now_unix: i64) -> Option<ProviderUsageLimits> {
     for line in tail_text.lines().rev() {
         let trimmed = line.trim();
@@ -640,9 +648,35 @@ pub fn parse_codex_session_jsonl_usage(tail_text: &str, now_unix: i64) -> Option
             .pointer("/payload/rate_limits")
             .or_else(|| val.get("rate_limits"));
         if let Some(rl) = candidate
-            && let Some(limits) = parse_codex_usage_json(rl, now_unix)
+            && let Some(mut limits) = parse_codex_usage_json(rl, now_unix)
         {
-            return Some(limits);
+            let had_five_hour = limits.five_hour.is_some();
+            if limits
+                .five_hour
+                .as_ref()
+                .is_some_and(|w| w.resets_at_unix.is_some_and(|at| at <= now_unix))
+            {
+                limits.five_hour = None;
+            }
+            if limits
+                .weekly
+                .as_ref()
+                .is_some_and(|w| w.resets_at_unix.is_some_and(|at| at <= now_unix))
+            {
+                limits.weekly = None;
+            }
+            limits
+                .extra_windows
+                .retain(|w| !w.resets_at_unix.is_some_and(|at| at <= now_unix));
+            if had_five_hour {
+                limits.no_five_hour_limit = false;
+            }
+            if limits.has_limits() {
+                return Some(limits);
+            }
+            // The newest rate_limits record in this log has already expired; older records in the
+            // same file are strictly older, so stop scanning this file.
+            return None;
         }
     }
     None
@@ -696,6 +730,10 @@ pub fn parse_antigravity_usage_json(val: &Value, now_unix: i64) -> Option<Provid
             .unwrap_or("Quota")
             .trim()
             .to_string();
+        let resets_in_secs = bucket
+            .get("reset_in_seconds")
+            .or_else(|| bucket.get("resetInSeconds"))
+            .and_then(Value::as_u64);
         let resets_at_unix = bucket
             .get("reset_time")
             .or_else(|| bucket.get("resetTime"))
@@ -703,11 +741,11 @@ pub fn parse_antigravity_usage_json(val: &Value, now_unix: i64) -> Option<Provid
             .and_then(|v| {
                 v.as_i64()
                     .or_else(|| v.as_str().and_then(parse_rfc3339_unix))
+            })
+            .or_else(|| {
+                resets_in_secs
+                    .map(|s| now_unix.saturating_add(i64::try_from(s).unwrap_or(i64::MAX)))
             });
-        let resets_in_secs = bucket
-            .get("reset_in_seconds")
-            .or_else(|| bucket.get("resetInSeconds"))
-            .and_then(Value::as_u64);
 
         let lower = label.to_ascii_lowercase();
         let win = UsageWindow {
@@ -730,7 +768,7 @@ pub fn parse_antigravity_usage_json(val: &Value, now_unix: i64) -> Option<Provid
                 label: "Weekly".into(),
                 ..win
             });
-        } else if seen_labels.insert(lower) && extra_windows.len() < 4 {
+        } else if seen_labels.insert(lower) {
             extra_windows.push(win);
         }
     };
@@ -761,6 +799,12 @@ pub fn parse_antigravity_usage_json(val: &Value, now_unix: i64) -> Option<Provid
     }
     if let Some(wk) = data.get("seven_day").or_else(|| data.get("weekly")).filter(|v| v.is_object()) {
         collect_bucket(wk, Some("Weekly"));
+    }
+
+    if extra_windows.len() > 4 {
+        // Keep the 4 lowest-remaining buckets so constrained quotas are never truncated away.
+        extra_windows.sort_by(|a, b| a.remaining_pct.total_cmp(&b.remaining_pct));
+        extra_windows.truncate(4);
     }
 
     if five_hour.is_none() && weekly.is_none() && extra_windows.is_empty() {
@@ -805,6 +849,16 @@ fn read_claude_oauth_credentials() -> Option<(String, Option<String>)> {
         Some((token, plan))
     };
 
+    // Prefer `~/.claude/.credentials.json` when present (instant, avoids Keychain prompt).
+    if let Some(base) = directories::BaseDirs::new() {
+        let path = base.home_dir().join(".claude").join(".credentials.json");
+        if let Ok(text) = std::fs::read_to_string(path)
+            && let Some(parsed) = parse_creds(&text)
+        {
+            return Some(parsed);
+        }
+    }
+
     #[cfg(target_os = "macos")]
     {
         let mut cmd = Command::new("/usr/bin/security");
@@ -822,10 +876,7 @@ fn read_claude_oauth_credentials() -> Option<(String, Option<String>)> {
         }
     }
 
-    let base = directories::BaseDirs::new()?;
-    let path = base.home_dir().join(".claude").join(".credentials.json");
-    let text = std::fs::read_to_string(path).ok()?;
-    parse_creds(&text)
+    None
 }
 
 fn codex_home_dir() -> Option<PathBuf> {
@@ -858,38 +909,59 @@ fn read_codex_auth_tokens() -> Option<(String, Option<String>)> {
 }
 
 fn read_latest_codex_session_usage(now_unix: i64) -> Option<ProviderUsageLimits> {
-    use std::io::{Read as _, Seek as _, SeekFrom};
     let sessions_dir = codex_home_dir()?.join("sessions");
+    read_latest_codex_session_usage_in(&sessions_dir, now_unix)
+}
+
+fn read_latest_codex_session_usage_in(
+    sessions_dir: &Path,
+    now_unix: i64,
+) -> Option<ProviderUsageLimits> {
+    use std::io::{Read as _, Seek as _, SeekFrom};
     if !sessions_dir.is_dir() {
         return None;
     }
-    // Collect up to the 5 most recently modified `.jsonl` files (bounded traversal).
-    let mut stack = vec![sessions_dir];
+    // Traverse `sessions/YYYY/MM/DD` newest-first so large histories never exhaust the bounded
+    // walk on older date folders before reaching today's session logs.
+    let mut stack = vec![sessions_dir.to_path_buf()];
     let mut candidates: Vec<(std::time::SystemTime, PathBuf)> = Vec::new();
     let mut visited = 0usize;
-    while let Some(dir) = stack.pop() {
+    'walk: while let Some(dir) = stack.pop() {
         let Ok(entries) = std::fs::read_dir(&dir) else {
             continue;
         };
+        let mut subdirs: Vec<(std::ffi::OsString, PathBuf)> = Vec::new();
         for entry in entries.flatten() {
             visited += 1;
             if visited > 512 {
-                break;
+                break 'walk;
             }
             let path = entry.path();
             let Ok(meta) = entry.metadata() else {
                 continue;
             };
             if meta.is_dir() {
-                stack.push(path);
+                subdirs.push((entry.file_name(), path));
             } else if path.extension().and_then(|e| e.to_str()) == Some("jsonl") {
                 let mtime = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
                 candidates.push((mtime, path));
             }
         }
+        // Sort ascending before pushing onto the LIFO stack so lexicographically newest folders
+        // (e.g. `2026/12/05`) are popped and scanned first.
+        subdirs.sort_by(|a, b| a.0.cmp(&b.0));
+        for (_, sub) in subdirs {
+            stack.push(sub);
+        }
     }
     candidates.sort_by_key(|a| std::cmp::Reverse(a.0));
-    for (_, path) in candidates.into_iter().take(5) {
+    const MAX_LOG_AGE_SECS: i64 = 7 * 86_400;
+    for (mtime, path) in candidates.into_iter().take(5) {
+        if let Ok(dur) = mtime.duration_since(std::time::UNIX_EPOCH)
+            && now_unix.saturating_sub(dur.as_secs() as i64) > MAX_LOG_AGE_SECS
+        {
+            continue;
+        }
         let Ok(mut file) = std::fs::File::open(&path) else {
             continue;
         };
@@ -910,6 +982,18 @@ fn read_latest_codex_session_usage(now_unix: i64) -> Option<ProviderUsageLimits>
     None
 }
 
+fn usage_http_client() -> Option<&'static reqwest::Client> {
+    static CLIENT: std::sync::OnceLock<Option<reqwest::Client>> = std::sync::OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            reqwest::Client::builder()
+                .timeout(Duration::from_secs(6))
+                .build()
+                .ok()
+        })
+        .as_ref()
+}
+
 /// Fetches current subscription quota/usage limits (5-hour and weekly remaining %) for `provider`.
 ///
 /// Runs asynchronously with short timeouts and fails gracefully (`None`) when credentials or
@@ -918,7 +1002,6 @@ pub async fn fetch_usage_limits(
     provider: SubscriptionProvider,
     plan_hint: Option<String>,
 ) -> Option<ProviderUsageLimits> {
-    const USAGE_HTTP_TIMEOUT: Duration = Duration::from_secs(6);
     let now_unix = now_unix_secs();
 
     match provider {
@@ -929,10 +1012,7 @@ pub async fn fetch_usage_limits(
                 .flatten()?;
             let (token, cred_plan) = creds;
             let effective_hint = cred_plan.or(plan_hint);
-            let client = reqwest::Client::builder()
-                .timeout(USAGE_HTTP_TIMEOUT)
-                .build()
-                .ok()?;
+            let client = usage_http_client()?;
             let resp = client
                 .get("https://api.anthropic.com/api/oauth/usage")
                 .bearer_auth(&token)
@@ -954,9 +1034,7 @@ pub async fn fetch_usage_limits(
                     .await
                     .ok()
                     .flatten()
-                && let Ok(client) = reqwest::Client::builder()
-                    .timeout(USAGE_HTTP_TIMEOUT)
-                    .build()
+                && let Some(client) = usage_http_client()
             {
                 let mut req = client
                     .get("https://chatgpt.com/backend-api/wham/usage")
@@ -1888,5 +1966,90 @@ mod tests {
         assert_eq!(parsed.extra_windows[0].label, "Gemini Pro");
         assert_eq!(parsed.extra_windows[0].remaining_rounded(), 84);
         assert_eq!(parsed.compact_toolbar_summary().as_deref(), Some("84% left"));
+        // Relative reset_in_seconds is anchored to `now`, so countdown ticks down as time advances.
+        assert_eq!(parsed.extra_windows[0].resets_at_unix, Some(now + 10_800));
+        assert_eq!(
+            parsed.extra_windows[0].format_reset(now + 3_600).as_deref(),
+            Some("resets in 2h")
+        );
+
+        // When >4 buckets exist, the 4 lowest-remaining buckets are kept so constrained quotas stay visible.
+        let many_buckets: Value = serde_json::json!({
+            "buckets": [
+                { "label": "Model A", "remaining_fraction": 0.99 },
+                { "label": "Model B", "remaining_fraction": 0.95 },
+                { "label": "Model C", "remaining_fraction": 0.90 },
+                { "label": "Model D", "remaining_fraction": 0.85 },
+                { "label": "Model E", "remaining_fraction": 0.08 },
+                { "label": "Model F", "remaining_fraction": 0.20 }
+            ]
+        });
+        let many = parse_antigravity_usage_json(&many_buckets, now).unwrap();
+        assert_eq!(many.extra_windows.len(), 4);
+        assert_eq!(many.extra_windows[0].label, "Model E");
+        assert_eq!(many.lowest_remaining_pct().map(|p| p.round() as u8), Some(8));
+    }
+
+    #[test]
+    fn claude_plan_detection_ignores_email_addresses_in_hint() {
+        let now = parse_rfc3339_unix("2026-12-05T00:00:00Z").unwrap();
+        let pro_json: Value = serde_json::json!({
+            "five_hour": { "utilization": 30.0, "resets_at": "2026-12-05T03:00:00Z" },
+            "seven_day": { "utilization": 20.0, "resets_at": "2026-12-10T00:00:00Z" }
+        });
+        let parsed =
+            parse_claude_usage_json(&pro_json, Some("ultraplus.max@example.com"), now).unwrap();
+        assert!(parsed.plan_label.is_none());
+        assert!(!parsed.no_five_hour_limit);
+        assert_eq!(parsed.five_hour.as_ref().unwrap().remaining_rounded(), 70);
+        assert_eq!(parsed.weekly.as_ref().unwrap().remaining_rounded(), 80);
+    }
+
+    #[test]
+    fn codex_session_jsonl_filters_expired_windows_and_finds_newest_date_dir() {
+        let now = 1_780_000_000;
+
+        // Expired 5h window is dropped while active weekly window is preserved without claiming weekly-only plan.
+        let mixed = format!(
+            r#"{{"payload":{{"rate_limits":{{"primary":{{"used_percent":95,"window_minutes":300,"reset_at":{}}},"secondary":{{"used_percent":25,"window_minutes":10080,"reset_at":{}}}}}}}}}"#,
+            now - 60,
+            now + 86_400
+        );
+        let partial = parse_codex_session_jsonl_usage(&mixed, now).unwrap();
+        assert!(partial.five_hour.is_none());
+        assert!(!partial.no_five_hour_limit);
+        assert_eq!(partial.weekly.as_ref().unwrap().remaining_rounded(), 75);
+
+        // Fully expired record yields None rather than reporting stale warnings.
+        let expired = format!(
+            r#"{{"payload":{{"rate_limits":{{"primary":{{"used_percent":99,"window_minutes":300,"reset_at":{}}},"secondary":{{"used_percent":90,"window_minutes":10080,"reset_at":{}}}}}}}}}"#,
+            now - 3_600,
+            now - 10
+        );
+        assert!(parse_codex_session_jsonl_usage(&expired, now).is_none());
+
+        // Bounded directory walk discovers newest `YYYY/MM/DD` logs even when >512 older files exist.
+        let base = std::env::temp_dir().join(format!(
+            "superviser-codex-walk-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let old_dir = base.join("2025/01/01");
+        let new_dir = base.join("2026/12/05");
+        std::fs::create_dir_all(&old_dir).unwrap();
+        std::fs::create_dir_all(&new_dir).unwrap();
+        for i in 0..550 {
+            std::fs::write(old_dir.join(format!("old-{i:04}.jsonl")), "{}\n").unwrap();
+        }
+        let fresh_now = now_unix_secs();
+        let fresh_line = format!(
+            r#"{{"payload":{{"rate_limits":{{"primary":{{"used_percent":12,"window_minutes":300,"reset_at":{}}}}}}}}}"#,
+            fresh_now + 3_600
+        );
+        std::fs::write(new_dir.join("rollout-latest.jsonl"), format!("{fresh_line}\n")).unwrap();
+
+        let found = read_latest_codex_session_usage_in(&base, fresh_now).unwrap();
+        assert_eq!(found.five_hour.as_ref().unwrap().remaining_rounded(), 88);
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

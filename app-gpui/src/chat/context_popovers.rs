@@ -1328,10 +1328,21 @@ impl ChatWindow {
         let now_unix = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_secs() as i64);
-        let provider_usage_map = self.provider_usage.clone();
-        let active_sub_usage = active_sub.and_then(|pr| provider_usage_map.get(&pr).cloned());
+        let provider_usage_map: HashMap<SubscriptionProvider, ProviderUsageLimits> = self
+            .provider_usage
+            .iter()
+            .filter(|(pr, _)| !self.provider_auth_needed.get(pr).copied().unwrap_or(false))
+            .map(|(&pr, u)| (pr, u.clone()))
+            .collect();
+        let active_sub_usage = if sub_auth_needed {
+            None
+        } else {
+            active_sub.and_then(|pr| provider_usage_map.get(&pr).cloned())
+        };
         let active_sub_usage_loading = active_sub
             .is_some_and(|pr| self.provider_usage_loading.contains(&pr));
+        let active_sub_usage_failed = active_sub
+            .is_some_and(|pr| self.provider_usage_last_failed.contains_key(&pr));
 
         let selected_id = self.selected_model.clone();
         let rows: Vec<ModelRow> = self
@@ -1648,8 +1659,9 @@ impl ChatWindow {
                         let usage_opt = active_sub_usage.clone();
                         let view_refresh = view_sub.clone();
                         let loading_usage = active_sub_usage_loading;
+                        let failed_usage = active_sub_usage_failed;
                         let show_card = !sub_auth_needed
-                            && (usage_opt.is_some() || loading_usage);
+                            && (usage_opt.is_some() || loading_usage || failed_usage);
                         col.when(show_card, |col| {
                             let plan_badge = usage_opt
                                 .as_ref()
@@ -1733,6 +1745,19 @@ impl ChatWindow {
                                                 .child("Checking remaining subscription limits…"),
                                         )
                                     })
+                                    .when(
+                                        rows_to_render.is_empty()
+                                            && !loading_usage
+                                            && usage_note.is_none(),
+                                        |card| {
+                                            card.child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(p.muted)
+                                                    .child("Quota unavailable — click Refresh to retry."),
+                                            )
+                                        },
+                                    )
                                     .children(rows_to_render.into_iter().map(|(title, win)| {
                                         let pct = win.remaining_rounded();
                                         let ratio = (win.remaining_pct / 100.0).clamp(0.0, 1.0);

@@ -191,10 +191,16 @@ impl ChatWindow {
                     if let Some(ref err) = error {
                         if superviser_backend::acp::is_auth_required_error(err) {
                             self.provider_auth_needed.insert(provider, true);
+                            self.provider_usage.remove(&provider);
+                            self.provider_usage_last_failed.remove(&provider);
                         }
                     } else if !busy {
                         self.provider_auth_needed.insert(provider, false);
-                        self.refresh_provider_usage(provider, true, cx);
+                        // Force-refresh immediately after a turn only if usage fetching is known to
+                        // work for this provider; otherwise respect failure backoff so denied
+                        // Keychain prompts or offline endpoints aren't hammered on every turn.
+                        let force = !self.provider_usage_last_failed.contains_key(&provider);
+                        self.refresh_provider_usage(provider, force, cx);
                     }
                 }
                 if busy {
