@@ -195,6 +195,10 @@ impl SubagentTracker {
                 rec.cancellable = false;
                 rec.finished_ms.get_or_insert(rec.started_ms);
             }
+            // Any worktree patch left mid-apply across a crash must not lock out future retries.
+            if rec.patch_status.as_deref() == Some("applying") {
+                rec.patch_status = None;
+            }
             st.order.push(rec.id.clone());
             st.records.insert(rec.id.clone(), rec);
         }
@@ -221,6 +225,7 @@ impl SubagentTracker {
 
     /// Deletes persisted and in-memory sub-agent records for one deleted chat session.
     pub fn delete_session(&self, project: &str, parent_session: &str) {
+        let _io_guard = self.persist_lock.lock().unwrap();
         let mut removed_ids = Vec::new();
         {
             let mut st = self.state.lock().unwrap();
@@ -252,6 +257,7 @@ impl SubagentTracker {
 
     /// Deletes all persisted and in-memory sub-agent records for a deleted project.
     pub fn delete_project(&self, project: &str) {
+        let _io_guard = self.persist_lock.lock().unwrap();
         let mut removed_ids = Vec::new();
         {
             let mut st = self.state.lock().unwrap();

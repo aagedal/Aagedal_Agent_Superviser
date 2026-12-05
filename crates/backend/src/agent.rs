@@ -277,6 +277,25 @@ pub async fn apply_worktree_patch(
     apply_worktree_patch_with_options(app, project_id, subagent_id, false).await
 }
 
+struct PatchApplyRollbackGuard<'a> {
+    subagents: &'a crate::subagents::SubagentTracker,
+    bus: &'a EventBus,
+    subagent_id: String,
+    prev_status: Option<String>,
+    armed: bool,
+}
+
+impl Drop for PatchApplyRollbackGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            let prev = self.prev_status.clone();
+            self.subagents.update_with(&self.subagent_id, self.bus, |r| {
+                r.patch_status = prev.clone();
+            });
+        }
+    }
+}
+
 /// Validates and applies a completed `worktree` sub-agent's patch, optionally falling back to
 /// `git apply --3way` when combining parallel worktree patches.
 pub async fn apply_worktree_patch_with_options(
@@ -291,40 +310,30 @@ pub async fn apply_worktree_patch_with_options(
     let (rec, prev_status) = app
         .subagents
         .try_begin_patch_apply(project_id, subagent_id, &app.bus)?;
+    let mut rollback = PatchApplyRollbackGuard {
+        subagents: &app.subagents,
+        bus: &app.bus,
+        subagent_id: subagent_id.to_string(),
+        prev_status,
+        armed: true,
+    };
     let patch_raw = rec
         .patch_path
         .as_deref()
         .filter(|s| !s.trim().is_empty())
         .context("this sub-agent has no saved worktree patch")?;
-    let patch_path = match validate_worktree_patch_path(Path::new(patch_raw)) {
-        Ok(p) => p,
-        Err(e) => {
-            app.subagents.update_with(subagent_id, &app.bus, |r| {
-                r.patch_status = prev_status.clone();
-            });
-            return Err(e);
-        }
-    };
-    match crate::git::apply_patch_file_hardened_with_options(
+    let patch_path = validate_worktree_patch_path(Path::new(patch_raw))?;
+    let summary = crate::git::apply_patch_file_hardened_with_options(
         project.main(),
         &patch_path,
         allow_three_way,
     )
-    .await
-    {
-        Ok(summary) => {
-            app.subagents.update_with(subagent_id, &app.bus, |r| {
-                r.patch_status = Some("applied".into());
-            });
-            Ok(summary)
-        }
-        Err(e) => {
-            app.subagents.update_with(subagent_id, &app.bus, |r| {
-                r.patch_status = prev_status.clone();
-            });
-            Err(e)
-        }
-    }
+    .await?;
+    rollback.armed = false;
+    app.subagents.update_with(subagent_id, &app.bus, |r| {
+        r.patch_status = Some("applied".into());
+    });
+    Ok(summary)
 }
 
 /// Discards a completed `worktree` sub-agent's saved patch file and marks it discarded.
@@ -1756,14 +1765,30 @@ async fn run_project_turn(
     if let Some(kp) = knowledge_provider {
         let sources = kp.take_recorded_citations();
         if !sources.is_empty() {
-            let assistant_pos = chat
-                .messages
-                .iter()
-                .enumerate()
-                .skip(turn_start_len)
-                .rev()
-                .find(|(_, m)| m.get("role").and_then(Value::as_str) == Some("assistant"))
-                .map(|(idx, _)| idx);
+            let find_assistant_from = |start: usize| {
+                chat.messages
+                    .iter()
+                    .enumerate()
+                    .skip(start)
+                    .rev()
+                    .find(|(_, m)| m.get("role").and_then(Value::as_str) == Some("assistant"))
+                    .map(|(idx, _)| idx)
+            };
+            let assistant_pos = if chat.messages.len() > turn_start_len {
+                find_assistant_from(turn_start_len)
+            } else {
+                None
+            }
+            .or_else(|| {
+                // Auto-compaction shrunk `chat.messages` mid-turn; locate the assistant reply
+                // after the final user message instead of skipping past the compacted slice.
+                let last_user = chat
+                    .messages
+                    .iter()
+                    .rposition(|m| m.get("role").and_then(Value::as_str) == Some("user"))
+                    .map_or(0, |idx| idx + 1);
+                find_assistant_from(last_user)
+            });
             if let Some(msg_index) = assistant_pos {
                 let text = assistant_message_text(&chat.messages[msg_index]);
                 let valid_ids: Vec<u32> = sources.iter().map(|s| s.ref_id).collect();
