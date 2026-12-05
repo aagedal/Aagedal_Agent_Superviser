@@ -215,6 +215,11 @@ async fn download_from_mirror(
             .is_some_and(|v| v.trim().starts_with(&expected_prefix));
 
     if *have > 0 && !range_matches {
+        if response.status() == reqwest::StatusCode::PARTIAL_CONTENT {
+            bail!(
+                "mirror {url} returned unexpected Content-Range for {label} (expected prefix `{expected_prefix}`)"
+            );
+        }
         *have = 0;
     }
 
@@ -227,6 +232,11 @@ async fn download_from_mirror(
     } else {
         response.content_length().unwrap_or(0)
     };
+    let effective_limit = if expected_size > 0 {
+        expected_size
+    } else {
+        total
+    };
 
     let mut out = tokio::fs::OpenOptions::new()
         .create(true)
@@ -238,6 +248,7 @@ async fn download_from_mirror(
 
     let mut stream = response.bytes_stream();
     let mut last_chunk = tokio::time::Instant::now();
+    let mut bytes_since_space_check: u64 = 0;
     loop {
         if cancel.load(Ordering::Relaxed) {
             out.flush().await?;
@@ -257,12 +268,25 @@ async fn download_from_mirror(
         last_chunk = tokio::time::Instant::now();
         let chunk = chunk?;
         let next_have = have.saturating_add(chunk.len() as u64);
-        if expected_size > 0 && next_have > expected_size {
+        if effective_limit > 0 && next_have > effective_limit {
             out.flush().await?;
             drop(out);
             tokio::fs::remove_file(part).await.ok();
             *have = 0;
-            bail!("{label} exceeded expected size ({expected_size} bytes)");
+            bail!("{label} exceeded expected size ({effective_limit} bytes)");
+        }
+        if effective_limit == 0 {
+            bytes_since_space_check = bytes_since_space_check.saturating_add(chunk.len() as u64);
+            if bytes_since_space_check >= 32 * 1024 * 1024 {
+                bytes_since_space_check = 0;
+                if let Some(parent) = part.parent()
+                    && let Some(free) = installed::available_space(parent)
+                    && free < 256 * 1024 * 1024
+                {
+                    out.flush().await?;
+                    bail!("not enough free disk space to continue downloading {label}");
+                }
+            }
         }
         out.write_all(&chunk).await?;
         *have = next_have;

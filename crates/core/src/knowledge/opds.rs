@@ -295,6 +295,32 @@ pub struct SearchHit {
     pub local_url: String,
 }
 
+const MAX_CATALOG_XML_BYTES: usize = 8 * 1024 * 1024;
+
+/// Reads an HTTP response body into a UTF-8 string up to `max_bytes`, failing explicitly if larger.
+pub(crate) async fn read_response_text_bounded(
+    response: reqwest::Response,
+    max_bytes: usize,
+    label: &str,
+) -> anyhow::Result<String> {
+    use futures_util::StreamExt;
+    if let Some(len) = response.content_length()
+        && len > max_bytes as u64
+    {
+        bail!("{label} exceeds maximum allowed size ({max_bytes} bytes)");
+    }
+    let mut stream = response.bytes_stream();
+    let mut buf = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.with_context(|| format!("reading {label}"))?;
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            bail!("{label} exceeds maximum allowed size ({max_bytes} bytes)");
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    String::from_utf8(buf).with_context(|| format!("{label} is not valid UTF-8"))
+}
+
 /// HTTP client for Kiwix's OPDS v2 catalog API (`https://library.kiwix.org` by default).
 #[derive(Clone)]
 pub struct KiwixCatalogClient {
@@ -343,15 +369,14 @@ impl KiwixCatalogClient {
         url.query_pairs_mut()
             .append_pair("name", name)
             .append_pair("count", "20");
-        let xml = self
+        let resp = self
             .client
             .get(url)
             .send()
             .await?
             .error_for_status()
-            .with_context(|| format!("fetching Kiwix OPDS entry for {name}"))?
-            .text()
-            .await?;
+            .with_context(|| format!("fetching Kiwix OPDS entry for {name}"))?;
+        let xml = read_response_text_bounded(resp, MAX_CATALOG_XML_BYTES, "Kiwix OPDS feed").await?;
         let mut entries = parse_opds_feed(&xml)?;
         entries.retain(|e| e.name == name && e.flavour == flavour);
         entries.sort_by(|a, b| b.release_date().cmp(a.release_date()));
@@ -382,15 +407,14 @@ impl KiwixCatalogClient {
             }
             pairs.append_pair("count", &count.clamp(1, 100).to_string());
         }
-        let xml = self
+        let resp = self
             .client
             .get(url)
             .send()
             .await?
             .error_for_status()
-            .context("searching Kiwix OPDS catalog")?
-            .text()
-            .await?;
+            .context("searching Kiwix OPDS catalog")?;
+        let xml = read_response_text_bounded(resp, MAX_CATALOG_XML_BYTES, "Kiwix OPDS search feed").await?;
         parse_opds_feed(&xml)
     }
 
@@ -412,15 +436,14 @@ impl KiwixCatalogClient {
                 urls: vec![parsed.into()],
             });
         }
-        let xml = self
+        let resp = self
             .client
             .get(parsed.clone())
             .send()
             .await?
             .error_for_status()
-            .with_context(|| format!("fetching metalink {acquisition_url}"))?
-            .text()
-            .await?;
+            .with_context(|| format!("fetching metalink {acquisition_url}"))?;
+        let xml = read_response_text_bounded(resp, MAX_CATALOG_XML_BYTES, "Kiwix metalink").await?;
         let mut meta = parse_metalink4(&xml)?;
         if meta.urls.is_empty() {
             // Fall back to stripping `.meta4` from the URL path if a mirror server omitted `<url>` tags.

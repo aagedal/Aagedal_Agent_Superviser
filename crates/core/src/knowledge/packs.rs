@@ -5,8 +5,8 @@
 use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use anyhow::{Context, bail};
@@ -14,6 +14,7 @@ use flate2::read::GzDecoder;
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use url::Url;
 
 use super::download::DownloadProgress;
 use super::html::DEFAULT_MAX_CHARS;
@@ -34,6 +35,45 @@ const MAX_TOTAL_PACK_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_PACK_FILES: usize = 10_000;
 /// Maximum downloaded tarball size (64 MiB).
 const MAX_TARBALL_BYTES: u64 = 64 * 1024 * 1024;
+/// Maximum decompressed tar stream size (256 MiB).
+const MAX_DECOMPRESSED_TAR_BYTES: u64 = MAX_TOTAL_PACK_BYTES * 4;
+/// Maximum PAX or GNU long-filename metadata payload size (64 KiB).
+const MAX_TAR_METADATA_BYTES: u64 = 64 * 1024;
+
+static PACK_LOCKS: OnceLock<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> = OnceLock::new();
+static STAGING_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn pack_install_lock(key: &str) -> Arc<tokio::sync::Mutex<()>> {
+    let mut map = PACK_LOCKS
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap();
+    map.entry(key.to_string())
+        .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+        .clone()
+}
+
+struct StagingCleanup {
+    dir: Option<PathBuf>,
+}
+
+impl StagingCleanup {
+    fn new(dir: PathBuf) -> Self {
+        Self { dir: Some(dir) }
+    }
+
+    fn disarm(&mut self) {
+        self.dir = None;
+    }
+}
+
+impl Drop for StagingCleanup {
+    fn drop(&mut self) {
+        if let Some(dir) = self.dir.take() {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+}
 
 /// Formats the `book` identifier used for a guide pack in `knowledge_search` / `knowledge_read`.
 pub fn pack_book_id(key: &str) -> String {
@@ -179,9 +219,20 @@ pub fn github_http_client() -> reqwest::Client {
     reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(15))
         .timeout(Duration::from_secs(120))
+        .redirect(super::opds::ssrf_safe_redirect_policy(true, false))
         .user_agent(concat!("AgentSuperviser/", env!("CARGO_PKG_VERSION")))
         .build()
         .expect("GitHub HTTP client")
+}
+
+fn is_valid_github_segment(seg: &str) -> bool {
+    !seg.is_empty()
+        && seg != "."
+        && seg != ".."
+        && !seg.contains("..")
+        && seg
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
 }
 
 /// Resolves the latest release (or default-branch HEAD commit if the repo has no formal release)
@@ -197,12 +248,13 @@ pub async fn resolve_github_pack(
 ) -> anyhow::Result<RemoteGuidePack> {
     let repo = repo.trim().trim_matches('/');
     let parts: Vec<&str> = repo.split('/').collect();
-    if parts.len() != 2 || parts.iter().any(|p| p.is_empty() || p.contains("..")) {
+    if parts.len() != 2 || !parts.iter().all(|p| is_valid_github_segment(p)) {
         bail!("invalid GitHub repository `{repo}` (expected owner/repo)");
     }
+    let (owner, name) = (parts[0], parts[1]);
 
     // 1. Prefer the latest formal GitHub Release when published.
-    let release_url = format!("https://api.github.com/repos/{repo}/releases/latest");
+    let release_url = format!("https://api.github.com/repos/{owner}/{name}/releases/latest");
     let release_resp = http
         .get(&release_url)
         .header("Accept", "application/vnd.github+json")
@@ -220,12 +272,18 @@ pub async fn resolve_github_pack(
                 .as_str()
                 .or_else(|| json["created_at"].as_str())
                 .map(str::to_string);
-            let tarball_url = json["tarball_url"]
-                .as_str()
-                .map(str::to_string)
-                .unwrap_or_else(|| {
-                    format!("https://api.github.com/repos/{repo}/tarball/{tag}")
-                });
+            let tarball_url = match json["tarball_url"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                Some(u) => u.to_string(),
+                None => {
+                    let mut url = Url::parse("https://api.github.com/repos")?;
+                    url.path_segments_mut()
+                        .map_err(|_| anyhow::anyhow!("invalid GitHub base URL"))?
+                        .extend([owner, name, "tarball", tag]);
+                    url.into()
+                }
+            };
+            super::opds::validate_remote_url(&tarball_url, true, false)
+                .context("GitHub release tarball URL failed safety check")?;
             return Ok(RemoteGuidePack {
                 key: sanitize_key(key),
                 repo: repo.to_string(),
@@ -242,7 +300,7 @@ pub async fn resolve_github_pack(
 
     // 2. Fall back to the default branch HEAD commit so repos distributed via `main` still work
     //    and get deterministic commit-SHA version tracking for update checks.
-    let repo_meta_url = format!("https://api.github.com/repos/{repo}");
+    let repo_meta_url = format!("https://api.github.com/repos/{owner}/{name}");
     let repo_json: serde_json::Value = http
         .get(&repo_meta_url)
         .header("Accept", "application/vnd.github+json")
@@ -260,9 +318,13 @@ pub async fn resolve_github_pack(
         .filter(|s| !s.is_empty())
         .unwrap_or("main");
 
-    let commit_url = format!("https://api.github.com/repos/{repo}/commits/{branch}");
+    let mut commit_url = Url::parse("https://api.github.com/repos")?;
+    commit_url
+        .path_segments_mut()
+        .map_err(|_| anyhow::anyhow!("invalid GitHub base URL"))?
+        .extend([owner, name, "commits", branch]);
     let commit_json: serde_json::Value = http
-        .get(&commit_url)
+        .get(commit_url)
         .header("Accept", "application/vnd.github+json")
         .send()
         .await
@@ -276,14 +338,16 @@ pub async fn resolve_github_pack(
     let full_sha = commit_json["sha"]
         .as_str()
         .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .context("GitHub commit payload missing sha")?;
+        .filter(|s| (7..=64).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_hexdigit()))
+        .context("GitHub commit payload missing valid hex sha")?;
     let short_sha = &full_sha[..full_sha.len().min(12)];
     let released_at = commit_json["commit"]["committer"]["date"]
         .as_str()
         .or_else(|| commit_json["commit"]["author"]["date"].as_str())
         .map(str::to_string);
-    let tarball_url = format!("https://codeload.github.com/{repo}/tar.gz/{full_sha}");
+    let tarball_url = format!("https://codeload.github.com/{owner}/{name}/tar.gz/{full_sha}");
+    super::opds::validate_remote_url(&tarball_url, true, false)
+        .context("GitHub commit tarball URL failed safety check")?;
 
     Ok(RemoteGuidePack {
         key: sanitize_key(key),
@@ -379,13 +443,21 @@ pub async fn download_and_extract_pack(
         bail!("cancelled");
     }
 
+    let parsed_url = super::opds::validate_remote_url(&remote.tarball_url, true, false)
+        .with_context(|| format!("refusing unsafe tarball URL for {}", remote.title))?;
+    let key = sanitize_key(&remote.key);
+    let lock = pack_install_lock(&key);
+    let _guard = lock.lock().await;
+
     let response = http
-        .get(&remote.tarball_url)
+        .get(parsed_url)
         .send()
         .await
         .with_context(|| format!("downloading guide pack {}", remote.title))?
         .error_for_status()
         .with_context(|| format!("HTTP error downloading {}", remote.title))?;
+    super::opds::validate_remote_url_parsed(response.url(), true, false)
+        .with_context(|| format!("guide pack {} redirected to disallowed URL", remote.title))?;
 
     let total = response
         .content_length()
@@ -416,40 +488,32 @@ pub async fn download_and_extract_pack(
     }
 
     let sha256 = hex::encode(hasher.finalize());
-    let key = sanitize_key(&remote.key);
     let packs_root = paths.knowledge_packs_dir();
     std::fs::create_dir_all(&packs_root)
         .with_context(|| format!("creating {}", packs_root.display()))?;
 
-    let staging = packs_root.join(format!(".{key}.staging-{}", now_unix_secs()));
+    let seq = STAGING_SEQ.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let staging = packs_root.join(format!(".{key}.staging-{}-{pid}-{seq}", now_unix_secs()));
     if staging.exists() {
         let _ = std::fs::remove_dir_all(&staging);
     }
     std::fs::create_dir_all(&staging)?;
+    let mut staging_cleanup = StagingCleanup::new(staging.clone());
 
-    let extract_res = extract_markdown_tar_gz(&archive_bytes, &staging);
-    let extracted_bytes = match extract_res {
-        Ok(stats) => {
-            if stats.markdown_files == 0 {
-                let _ = std::fs::remove_dir_all(&staging);
-                bail!(
-                    "downloaded archive for `{}` contained no Markdown guides",
-                    remote.title
-                );
-            }
-            stats.total_bytes
-        }
-        Err(err) => {
-            let _ = std::fs::remove_dir_all(&staging);
-            return Err(err);
-        }
-    };
+    let stats = extract_markdown_tar_gz(&archive_bytes, &staging)?;
+    if stats.markdown_files == 0 {
+        bail!(
+            "downloaded archive for `{}` contained no Markdown guides",
+            remote.title
+        );
+    }
+    let extracted_bytes = stats.total_bytes;
 
     // Validate by indexing the staged directory before swapping into place.
     let index = GuidePackIndex::load_dir(&key, &remote.title, &staging)?;
     let guide_count = index.len();
     if guide_count == 0 {
-        let _ = std::fs::remove_dir_all(&staging);
         bail!(
             "downloaded archive for `{}` contained no usable guides",
             remote.title
@@ -457,7 +521,10 @@ pub async fn download_and_extract_pack(
     }
 
     let final_dir = packs_root.join(&key);
-    let backup_dir = packs_root.join(format!(".{key}.old-{}", now_unix_secs()));
+    let backup_dir = packs_root.join(format!(".{key}.old-{}-{pid}-{seq}", now_unix_secs()));
+    if backup_dir.exists() {
+        let _ = std::fs::remove_dir_all(&backup_dir);
+    }
     let had_existing = final_dir.exists();
     if had_existing {
         std::fs::rename(&final_dir, &backup_dir)
@@ -467,9 +534,9 @@ pub async fn download_and_extract_pack(
         if had_existing {
             let _ = std::fs::rename(&backup_dir, &final_dir);
         }
-        let _ = std::fs::remove_dir_all(&staging);
         return Err(err).with_context(|| format!("activating pack {}", final_dir.display()));
     }
+    staging_cleanup.disarm();
     if had_existing {
         let _ = std::fs::remove_dir_all(&backup_dir);
     }
@@ -500,6 +567,82 @@ pub struct ExtractStats {
     pub total_bytes: u64,
 }
 
+struct BoundedTarReader<R> {
+    inner: R,
+    remaining: u64,
+}
+
+impl<R: Read> Read for BoundedTarReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        if self.remaining == 0 {
+            let mut probe = [0u8; 1];
+            let got = self.inner.read(&mut probe)?;
+            if got > 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "decompressed tar archive exceeds maximum allowed size",
+                ));
+            }
+            return Ok(0);
+        }
+        let cap = (self.remaining as usize).min(buf.len());
+        let got = self.inner.read(&mut buf[..cap])?;
+        self.remaining -= got as u64;
+        Ok(got)
+    }
+}
+
+fn read_header_block<R: Read>(reader: &mut R, buf: &mut [u8; 512]) -> anyhow::Result<bool> {
+    let mut read_total = 0usize;
+    while read_total < buf.len() {
+        let n = reader
+            .read(&mut buf[read_total..])
+            .context("decompressing .tar.gz archive")?;
+        if n == 0 {
+            if read_total == 0 {
+                return Ok(false);
+            }
+            bail!("truncated tar header");
+        }
+        read_total += n;
+    }
+    Ok(true)
+}
+
+fn skip_exact<R: Read>(reader: &mut R, mut n: u64) -> anyhow::Result<()> {
+    let mut scratch = [0u8; 8192];
+    while n > 0 {
+        let want = (n as usize).min(scratch.len());
+        let got = reader
+            .read(&mut scratch[..want])
+            .context("decompressing .tar.gz archive")?;
+        if got == 0 {
+            bail!("truncated tar entry");
+        }
+        n -= got as u64;
+    }
+    Ok(())
+}
+
+fn read_exact_bounded<R: Read>(reader: &mut R, size: u64) -> anyhow::Result<Vec<u8>> {
+    let size_usize = usize::try_from(size).context("tar entry size exceeds usize")?;
+    let mut data = vec![0u8; size_usize];
+    let mut offset = 0usize;
+    while offset < size_usize {
+        let got = reader
+            .read(&mut data[offset..])
+            .context("decompressing .tar.gz archive")?;
+        if got == 0 {
+            bail!("truncated tar entry");
+        }
+        offset += got;
+    }
+    Ok(data)
+}
+
 /// Extracts only safe Markdown/text documentation files from a `.tar.gz` archive into `dest_dir`.
 ///
 /// Hardened for untrusted archives:
@@ -508,24 +651,19 @@ pub struct ExtractStats {
 /// - Ignores symlinks, hardlinks, devices, FIFOs, and non-doc extensions (no executables/scripts).
 /// - Rejects path traversal (`..`, absolute paths, NUL bytes) and caps file count and total size.
 pub fn extract_markdown_tar_gz(tar_gz: &[u8], dest_dir: &Path) -> anyhow::Result<ExtractStats> {
-    let decoder = GzDecoder::new(tar_gz);
-    let mut raw_tar = Vec::new();
-    decoder
-        .take(MAX_TOTAL_PACK_BYTES.saturating_mul(4))
-        .read_to_end(&mut raw_tar)
-        .context("decompressing .tar.gz archive")?;
+    let mut reader = BoundedTarReader {
+        inner: GzDecoder::new(tar_gz),
+        remaining: MAX_DECOMPRESSED_TAR_BYTES,
+    };
 
-    let mut pos = 0usize;
     let mut pax_path: Option<String> = None;
     let mut gnu_long_path: Option<String> = None;
     let mut files = 0usize;
     let mut markdown_files = 0usize;
     let mut total_bytes = 0u64;
+    let mut header = [0u8; 512];
 
-    while pos + 512 <= raw_tar.len() {
-        let header = &raw_tar[pos..pos + 512];
-        pos += 512;
-
+    while read_header_block(&mut reader, &mut header)? {
         // Two consecutive zero blocks mark end-of-archive.
         if header.iter().all(|&b| b == 0) {
             break;
@@ -534,25 +672,34 @@ pub fn extract_markdown_tar_gz(tar_gz: &[u8], dest_dir: &Path) -> anyhow::Result
         let size = parse_tar_size(&header[124..136])
             .context("invalid size field in tar header")?;
         let typeflag = header[156];
-        let padded_size = size.next_multiple_of(512);
-        if pos.saturating_add(padded_size as usize) > raw_tar.len() {
-            bail!("truncated tar entry");
-        }
-        let data = &raw_tar[pos..pos + size as usize];
-        pos += padded_size as usize;
+        let padded_size = size
+            .checked_next_multiple_of(512)
+            .context("tar entry size overflow")?;
+        let pad_bytes = padded_size - size;
 
         match typeflag {
             b'x' => {
                 // PAX extended header for the next entry.
-                pax_path = parse_pax_path(data);
+                if size > MAX_TAR_METADATA_BYTES {
+                    bail!("PAX extended header exceeds maximum allowed size");
+                }
+                let data = read_exact_bounded(&mut reader, size)?;
+                skip_exact(&mut reader, pad_bytes)?;
+                pax_path = parse_pax_path(&data);
                 continue;
             }
             b'g' => {
                 // Global PAX header (e.g. GitHub `pax_global_header` commit comment) — skip.
+                skip_exact(&mut reader, padded_size)?;
                 continue;
             }
             b'L' => {
                 // GNU long filename for the next entry.
+                if size > MAX_TAR_METADATA_BYTES {
+                    bail!("GNU longname header exceeds maximum allowed size");
+                }
+                let data = read_exact_bounded(&mut reader, size)?;
+                skip_exact(&mut reader, pad_bytes)?;
                 let end = data.iter().position(|&b| b == 0).unwrap_or(data.len());
                 gnu_long_path = Some(String::from_utf8_lossy(&data[..end]).into_owned());
                 continue;
@@ -564,22 +711,22 @@ pub fn extract_markdown_tar_gz(tar_gz: &[u8], dest_dir: &Path) -> anyhow::Result
                 // Directory, symlink, hardlink, FIFO, etc. — reset per-entry overrides and skip.
                 pax_path = None;
                 gnu_long_path = None;
+                skip_exact(&mut reader, padded_size)?;
                 continue;
             }
         }
 
-        let raw_path = pax_path
-            .take()
-            .or_else(|| gnu_long_path.take())
-            .unwrap_or_else(|| parse_ustar_path(header));
+        // Always consume both per-entry overrides so neither leaks to the following entry.
+        let pax = pax_path.take();
+        let gnu = gnu_long_path.take();
+        let raw_path = pax.or(gnu).unwrap_or_else(|| parse_ustar_path(&header));
 
         let Some(rel_path) = sanitize_tar_entry_path(&raw_path) else {
+            skip_exact(&mut reader, padded_size)?;
             continue;
         };
-        if !is_safe_pack_doc_path(&rel_path) {
-            continue;
-        }
-        if size > MAX_SINGLE_FILE_BYTES {
+        if !is_safe_pack_doc_path(&rel_path) || size > MAX_SINGLE_FILE_BYTES {
+            skip_exact(&mut reader, padded_size)?;
             continue;
         }
         if files >= MAX_PACK_FILES {
@@ -592,11 +739,14 @@ pub fn extract_markdown_tar_gz(tar_gz: &[u8], dest_dir: &Path) -> anyhow::Result
             );
         }
 
+        let data = read_exact_bounded(&mut reader, size)?;
+        skip_exact(&mut reader, pad_bytes)?;
+
         let out_path = dest_dir.join(&rel_path);
         if let Some(parent) = out_path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        std::fs::write(&out_path, data)?;
+        std::fs::write(&out_path, &data)?;
         files += 1;
         total_bytes = total_bytes.saturating_add(size);
         if is_markdown_path(&rel_path) {
@@ -613,7 +763,10 @@ pub fn extract_markdown_tar_gz(tar_gz: &[u8], dest_dir: &Path) -> anyhow::Result
 
 fn parse_tar_size(field: &[u8]) -> anyhow::Result<u64> {
     if field.first().copied() == Some(0x80) {
-        // Base-256 (GNU/POSIX big-endian) size encoding.
+        // Base-256 (GNU/POSIX big-endian) size encoding. Reject values overflowing u64.
+        if field.len() > 9 && field[1..field.len() - 8].iter().any(|&b| b != 0) {
+            bail!("tar entry size overflows u64");
+        }
         let mut val = 0u64;
         for &b in &field[1..] {
             val = (val << 8) | u64::from(b);
@@ -645,18 +798,17 @@ fn parse_ustar_path(header: &[u8]) -> String {
     }
 }
 
-fn parse_pax_path(data: &[u8]) -> Option<String> {
-    let text = std::str::from_utf8(data).ok()?;
-    let mut rest = text;
+fn parse_pax_path(mut rest: &[u8]) -> Option<String> {
     while !rest.is_empty() {
-        let space = rest.find(' ')?;
-        let len: usize = rest[..space].parse().ok()?;
-        if len == 0 || len > rest.len() {
+        let space = rest.iter().position(|&b| b == b' ')?;
+        let len: usize = std::str::from_utf8(&rest[..space]).ok()?.parse().ok()?;
+        if len <= space + 1 || len > rest.len() {
             break;
         }
         let record = &rest[space + 1..len];
-        if let Some(val) = record.strip_prefix("path=") {
-            return Some(val.trim_end_matches('\n').to_string());
+        if let Some(val) = record.strip_prefix(b"path=") {
+            let text = std::str::from_utf8(val).ok()?;
+            return Some(text.trim_end_matches('\n').to_string());
         }
         rest = &rest[len..];
     }
@@ -821,10 +973,21 @@ impl GuidePackIndex {
         };
 
         let mut guides = Vec::new();
+        let mut indexed_bytes: u64 = 0;
         for abs in chosen {
+            let Ok(meta) = std::fs::metadata(&abs) else {
+                continue;
+            };
+            if meta.len() > MAX_SINGLE_FILE_BYTES {
+                continue;
+            }
+            if indexed_bytes.saturating_add(meta.len()) > MAX_TOTAL_PACK_BYTES {
+                break;
+            }
             let Ok(content) = std::fs::read_to_string(&abs) else {
                 continue;
             };
+            indexed_bytes = indexed_bytes.saturating_add(meta.len());
             let Ok(rel) = abs.strip_prefix(root) else {
                 continue;
             };
@@ -1034,8 +1197,13 @@ impl GuidePackIndex {
         } else if let Some(abs) = self.resolve_file_path(path_or_slug) {
             let rel = abs
                 .strip_prefix(&self.root)
+                .ok()
+                .or_else(|| {
+                    let root_canon = std::fs::canonicalize(&self.root).ok()?;
+                    abs.strip_prefix(&root_canon).ok()
+                })
                 .map(path_to_forward_slashes)
-                .unwrap_or_else(|_| path_or_slug.to_string());
+                .unwrap_or_else(|| path_or_slug.to_string());
             (rel, abs, path_or_slug.to_string())
         } else {
             bail!(
@@ -1044,6 +1212,14 @@ impl GuidePackIndex {
             );
         };
 
+        let meta = std::fs::metadata(&abs_path)
+            .with_context(|| format!("inspecting guide {}", abs_path.display()))?;
+        if meta.len() > MAX_SINGLE_FILE_BYTES {
+            bail!(
+                "Guide `{rel_path}` exceeds maximum allowed file size ({} MiB).",
+                MAX_SINGLE_FILE_BYTES / (1024 * 1024)
+            );
+        }
         let raw = std::fs::read_to_string(&abs_path)
             .with_context(|| format!("reading guide {}", abs_path.display()))?;
         let (fm, body) = split_frontmatter(&raw);
@@ -1104,11 +1280,17 @@ impl GuidePackIndex {
 }
 
 fn collect_markdown_files(root: &Path, dir: &Path, out: &mut Vec<PathBuf>) -> anyhow::Result<()> {
+    if out.len() >= MAX_PACK_FILES {
+        return Ok(());
+    }
     let entries = match std::fs::read_dir(dir) {
         Ok(e) => e,
         Err(_) => return Ok(()),
     };
     for entry in entries.flatten() {
+        if out.len() >= MAX_PACK_FILES {
+            break;
+        }
         let path = entry.path();
         let Ok(ft) = entry.file_type() else {
             continue;
@@ -1131,9 +1313,6 @@ fn collect_markdown_files(root: &Path, dir: &Path, out: &mut Vec<PathBuf>) -> an
             collect_markdown_files(root, &path, out)?;
         } else if ft.is_file() && is_markdown_path(&path) {
             out.push(path);
-            if out.len() >= MAX_PACK_FILES {
-                break;
-            }
         }
     }
     Ok(())
@@ -1430,8 +1609,9 @@ fn extract_headings(body: &str) -> Vec<String> {
         if in_fence {
             continue;
         }
-        if let Some(rest) = t.strip_prefix("##") {
-            let clean = rest.trim_start_matches('#').trim();
+        let level = t.bytes().take_while(|&b| b == b'#').count();
+        if (2..=6).contains(&level) && t.as_bytes().get(level) == Some(&b' ') {
+            let clean = t[level + 1..].trim();
             if !clean.is_empty() && !out.iter().any(|h| h == clean) {
                 out.push(clean.to_string());
             }
@@ -1478,11 +1658,11 @@ fn slice_markdown_section(markdown: &str, wanted: &str) -> Option<(String, Strin
         if (1..=6).contains(&level) && t.as_bytes().get(level) == Some(&b' ') {
             let heading = t[level + 1..].trim();
             let h_lower = heading.to_ascii_lowercase();
-            if h_lower == wanted_lower || h_lower.contains(&wanted_lower) {
+            if h_lower == wanted_lower {
                 start_idx = Some((idx, level, heading.to_string()));
-                if h_lower == wanted_lower {
-                    break;
-                }
+                break;
+            } else if start_idx.is_none() && h_lower.contains(&wanted_lower) {
+                start_idx = Some((idx, level, heading.to_string()));
             }
         }
     }
@@ -1739,6 +1919,55 @@ mod tests {
         let fetch_hits = index.search("fetchPriority low", 5);
         assert!(!fetch_hits.is_empty());
         assert_eq!(fetch_hits[0].hit.path, "guides/fetch/guide.md");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tar_parser_handles_malformed_pax_overflow_and_dual_overrides_without_panicking() {
+        // PAX parser must never panic on inverted ranges or non-UTF8-boundary lengths.
+        assert_eq!(parse_pax_path(b"1 a=b\n"), None);
+        assert_eq!(parse_pax_path("5 a=\u{00e9}\n".as_bytes()), None);
+        assert_eq!(parse_pax_path(b"23 path=repo/docs/a.md\n"), Some("repo/docs/a.md".into()));
+
+        // Base-256 size with non-zero high bytes overflows u64 and must be rejected.
+        let mut overflow_field = [0u8; 12];
+        overflow_field[0] = 0x80;
+        overflow_field[1] = 0x01;
+        assert!(parse_tar_size(&overflow_field).is_err());
+
+        // u64::MAX in base-256 must fail gracefully without panicking in next_multiple_of.
+        let mut max_tar = vec![0u8; 1536];
+        max_tar[0..10].copy_from_slice(b"repo/a.md\0");
+        max_tar[124] = 0x80;
+        for b in &mut max_tar[128..136] {
+            *b = 0xff;
+        }
+        max_tar[156] = b'0';
+        let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(&max_tar).unwrap();
+        let gz = enc.finish().unwrap();
+        let dir = std::env::temp_dir().join(format!(
+            "superviser-pack-malformed-{}-{}",
+            std::process::id(),
+            now_unix_secs()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(extract_markdown_tar_gz(&gz, &dir).is_err());
+
+        // When both PAX 'x' and GNU 'L' precede one entry, GNU 'L' must NOT leak to the next entry.
+        let pax_rec = b"25 path=repo/docs/pax.md\n";
+        let archive = make_tar_gz(&[
+            ("PaxHeader", b'x', pax_rec),
+            ("././@LongLink", b'L', b"repo/docs/leaked.md\0"),
+            ("repo/ignored.md", b'0', b"# From PAX"),
+            ("repo/scripts/evil.sh", b'0', b"#!/bin/sh\necho pwn"),
+        ]);
+        let stats = extract_markdown_tar_gz(&archive, &dir).unwrap();
+        assert_eq!(stats.markdown_files, 1);
+        assert!(dir.join("docs/pax.md").is_file());
+        assert!(!dir.join("docs/leaked.md").exists());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

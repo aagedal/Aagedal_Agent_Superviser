@@ -460,13 +460,14 @@ impl KnowledgeStore {
             .filter(|s| !s.is_empty())
             .unwrap_or("local-guides");
         let base_key = sanitize_key(folder_name);
+        let key = self.unique_local_pack_key(&base_key, &canon);
         let title = title_override
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(ToString::to_string)
             .unwrap_or_else(|| folder_name.replace(['-', '_'], " "));
 
-        let index = GuidePackIndex::load_dir(&base_key, &title, &canon)?;
+        let index = GuidePackIndex::load_dir(&key, &title, &canon)?;
         if index.is_empty() {
             bail!(
                 "No Markdown (.md) guides found in {}",
@@ -474,7 +475,7 @@ impl KnowledgeStore {
             );
         }
         let pack = InstalledGuidePack {
-            key: base_key,
+            key,
             title,
             summary: format!("Local Markdown folder ({})", canon.display()),
             topic_hint: String::new(),
@@ -957,22 +958,23 @@ impl KnowledgeStore {
 
     /// Checks all installed libraries for newer releases on Kiwix OPDS and evaluates staleness
     /// against `settings.stale_after_days`. Gracefully reports [`LibraryUpdateStatus::AgingOffline`]
-    /// when a lookup fails offline for a snapshot past the configured threshold.
-    pub async fn check_updates(
-        &mut self,
+    /// Checks installed libraries against the Kiwix OPDS catalog (gracefully degrading to
+    /// [`LibraryUpdateStatus::AgingOffline`] when offline) without modifying disk state.
+    pub async fn check_libraries_updates(
+        libraries: &[InstalledLibrary],
+        settings: &KnowledgeSettings,
         client: &KiwixCatalogClient,
         now_secs: u64,
-    ) -> Vec<LibraryUpdateStatus> {
-        let settings = self.state.settings.clone();
-        let mut statuses = Vec::with_capacity(self.state.libraries.len());
+    ) -> (Vec<LibraryUpdateStatus>, bool) {
+        let mut statuses = Vec::with_capacity(libraries.len());
         let mut any_online_success = false;
 
-        for lib in &self.state.libraries {
+        for lib in libraries {
             let Some(active) = lib.active_snapshot() else {
                 continue;
             };
             let age_days = active.age_days(now_secs);
-            let past_threshold = active.is_stale(&settings, now_secs);
+            let past_threshold = active.is_stale(settings, now_secs);
 
             match client.lookup_by_name(&lib.name, &lib.flavour).await {
                 Ok(Some(latest)) => {
@@ -1020,11 +1022,46 @@ impl KnowledgeStore {
             }
         }
 
+        (statuses, any_online_success)
+    }
+
+    /// Checks every installed library against the Kiwix OPDS catalog, degrading gracefully to
+    /// [`LibraryUpdateStatus::AgingOffline`] when a lookup fails offline for a snapshot past the
+    /// configured threshold.
+    pub async fn check_updates(
+        &mut self,
+        client: &KiwixCatalogClient,
+        now_secs: u64,
+    ) -> Vec<LibraryUpdateStatus> {
+        let (statuses, any_online_success) = Self::check_libraries_updates(
+            &self.state.libraries,
+            &self.state.settings,
+            client,
+            now_secs,
+        )
+        .await;
         if any_online_success {
             self.state.last_update_check_secs = now_secs;
             let _ = self.save();
         }
         statuses
+    }
+
+    fn unique_local_pack_key(&self, base: &str, canon_path: &Path) -> String {
+        if let Some(existing) = self.state.packs.iter().find(|p| !p.managed && p.path == canon_path)
+        {
+            return existing.key.clone();
+        }
+        if !self.state.packs.iter().any(|p| p.key == base) {
+            return base.to_string();
+        }
+        for n in 2..=999 {
+            let candidate = format!("{base}-{n}");
+            if !self.state.packs.iter().any(|p| p.key == candidate) {
+                return candidate;
+            }
+        }
+        format!("{base}-{}", now_unix_secs())
     }
 
     fn unique_snapshot_id(&self, key: &str, base: &str) -> String {
