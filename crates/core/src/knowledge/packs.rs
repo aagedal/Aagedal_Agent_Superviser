@@ -534,7 +534,7 @@ pub fn extract_markdown_tar_gz(tar_gz: &[u8], dest_dir: &Path) -> anyhow::Result
         let size = parse_tar_size(&header[124..136])
             .context("invalid size field in tar header")?;
         let typeflag = header[156];
-        let padded_size = ((size + 511) / 512) * 512;
+        let padded_size = size.next_multiple_of(512);
         if pos.saturating_add(padded_size as usize) > raw_tar.len() {
             bail!("truncated tar entry");
         }
