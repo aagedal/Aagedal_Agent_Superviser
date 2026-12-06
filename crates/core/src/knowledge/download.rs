@@ -196,6 +196,17 @@ async fn download_from_mirror(
     allow_loopback: bool,
     check_disk_space: bool,
 ) -> anyhow::Result<()> {
+    // Re-sync `*have` from actual on-disk `.part` size before issuing a Range request so a
+    // partial write failure on an earlier mirror cannot desynchronize `*have` from OS EOF.
+    *have = tokio::fs::metadata(part)
+        .await
+        .map(|m| m.len())
+        .unwrap_or(0);
+    if expected_size > 0 && *have > expected_size {
+        tokio::fs::remove_file(part).await.ok();
+        *have = 0;
+    }
+
     let parsed_url = opds::validate_remote_url(url, false, allow_loopback)?;
     let started_https = parsed_url.scheme().eq_ignore_ascii_case("https");
     let mut request = client.get(parsed_url.clone());
@@ -228,21 +239,24 @@ async fn download_from_mirror(
             .and_then(|v| v.to_str().ok())
             .is_some_and(|v| v.trim().starts_with(&expected_prefix));
 
-    if *have > 0 && !range_matches {
+    let truncate_part = if *have > 0 && !range_matches {
         if response.status() == reqwest::StatusCode::PARTIAL_CONTENT {
             bail!(
                 "mirror {url} returned unexpected Content-Range for {label} (expected prefix `{expected_prefix}`)"
             );
         }
-        *have = 0;
-    }
+        true
+    } else {
+        *have == 0
+    };
+    let effective_have = if truncate_part { 0 } else { *have };
 
     let total = if expected_size > 0 {
         expected_size
     } else if range_matches {
         response
             .content_length()
-            .map_or(0, |rem| have.saturating_add(rem))
+            .map_or(0, |rem| effective_have.saturating_add(rem))
     } else {
         response.content_length().unwrap_or(0)
     };
@@ -253,7 +267,7 @@ async fn download_from_mirror(
     };
 
     if check_disk_space && expected_size == 0 && total > 0 {
-        let needed = total.saturating_sub(*have);
+        let needed = total.saturating_sub(effective_have);
         if let Some(parent) = part.parent()
             && let Some(free) = installed::available_space(parent)
             && needed > free
@@ -267,10 +281,13 @@ async fn download_from_mirror(
     let mut out = tokio::fs::OpenOptions::new()
         .create(true)
         .write(true)
-        .append(*have > 0)
-        .truncate(*have == 0)
+        .append(!truncate_part)
+        .truncate(truncate_part)
         .open(part)
         .await?;
+    if truncate_part {
+        *have = 0;
+    }
 
     let mut stream = response.bytes_stream();
     let mut last_chunk = tokio::time::Instant::now();

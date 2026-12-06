@@ -252,6 +252,19 @@ impl GuardServer {
         if unix_guard.as_ref().is_some_and(|(p, _)| p == path) {
             return Ok(());
         }
+        if let Some(parent) = path.parent() {
+            if let Ok(meta) = std::fs::symlink_metadata(parent) {
+                if meta.file_type().is_symlink() || !meta.is_dir() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "guard socket parent is not a real directory",
+                    ));
+                }
+            } else {
+                std::fs::create_dir_all(parent)?;
+                std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))?;
+            }
+        }
         // A socket left by an earlier run.
         if std::fs::symlink_metadata(path).is_ok_and(|m| std::os::unix::fs::FileTypeExt::is_socket(&m.file_type())) {
             std::fs::remove_file(path)?;

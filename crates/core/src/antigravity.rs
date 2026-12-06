@@ -105,21 +105,23 @@ fn run_probe_command(mut cmd: Command, timeout: Duration) -> AuthState {
     const MAX_CAPTURE_BYTES: u64 = 2 * 1024 * 1024;
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
-    let stdout_handle = std::thread::spawn(move || {
+    let (stdout_tx, stdout_rx) = std::sync::mpsc::channel();
+    let (stderr_tx, stderr_rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
         use std::io::Read;
         let mut buf = Vec::new();
         if let Some(pipe) = stdout_pipe {
             let _ = pipe.take(MAX_CAPTURE_BYTES).read_to_end(&mut buf);
         }
-        buf
+        let _ = stdout_tx.send(buf);
     });
-    let stderr_handle = std::thread::spawn(move || {
+    std::thread::spawn(move || {
         use std::io::Read;
         let mut buf = Vec::new();
         if let Some(pipe) = stderr_pipe {
             let _ = pipe.take(MAX_CAPTURE_BYTES).read_to_end(&mut buf);
         }
-        buf
+        let _ = stderr_tx.send(buf);
     });
 
     let deadline = Instant::now() + timeout;
@@ -144,8 +146,18 @@ fn run_probe_command(mut cmd: Command, timeout: Duration) -> AuthState {
         }
     };
 
-    let stdout_bytes = stdout_handle.join().unwrap_or_default();
-    let stderr_bytes = stderr_handle.join().unwrap_or_default();
+    let recv_bounded = |rx: std::sync::mpsc::Receiver<Vec<u8>>| -> Vec<u8> {
+        let rem = deadline.saturating_duration_since(Instant::now());
+        match rx.recv_timeout(rem) {
+            Ok(buf) => buf,
+            Err(_) => {
+                crate::runtime::kill_process_group_sync(Some(pid));
+                rx.recv_timeout(Duration::from_millis(250)).unwrap_or_default()
+            }
+        }
+    };
+    let stdout_bytes = recv_bounded(stdout_rx);
+    let stderr_bytes = recv_bounded(stderr_rx);
     let stdout = String::from_utf8_lossy(&stdout_bytes);
     let stderr = String::from_utf8_lossy(&stderr_bytes);
     classify_probe_output(status.success(), &stdout, &stderr)

@@ -966,6 +966,7 @@ where
         .args(["pip", "install", "--python"])
         .arg(py)
         .args(["--upgrade", spec])
+        .env("PATH", crate::sandbox::seatbelt::login_path())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .kill_on_drop(true)
@@ -1152,6 +1153,7 @@ where
                 on_progress(0.24, "Installing Apple MLX runtime (mlx-lm)…");
                 let install = tokio::process::Command::new(&py)
                     .args(["-m", "pip", "install", "--upgrade", spec])
+                    .env("PATH", crate::sandbox::seatbelt::login_path())
                     .kill_on_drop(true)
                     .output()
                     .await
@@ -1164,6 +1166,7 @@ where
                         );
                         let fallback = tokio::process::Command::new(&py)
                             .args(["-m", "pip", "install", "--upgrade", "mlx-lm"])
+                            .env("PATH", crate::sandbox::seatbelt::login_path())
                             .kill_on_drop(true)
                             .output()
                             .await
@@ -1215,6 +1218,7 @@ async fn run_in_place_upgrade(paths: &Paths, venv: &Path, py: &Path, spec: &str)
                 .args(["pip", "install", "--python"])
                 .arg(py)
                 .args(["--upgrade", spec])
+                .env("PATH", crate::sandbox::seatbelt::login_path())
                 .kill_on_drop(true)
                 .output()
                 .await
@@ -1232,6 +1236,7 @@ async fn run_in_place_upgrade(paths: &Paths, venv: &Path, py: &Path, spec: &str)
             // may point at a removed staging directory after `swap_dir_atomically`.
             let out = tokio::process::Command::new(py)
                 .args(["-m", "pip", "install", "--upgrade", spec])
+                .env("PATH", crate::sandbox::seatbelt::login_path())
                 .kill_on_drop(true)
                 .output()
                 .await
@@ -1669,6 +1674,11 @@ impl MlxServer {
             .spawn()
             .with_context(|| format!("starting {}", config.runtime.program.display()))?;
         let pgid = child.id();
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .context("building loopback HTTP client for MLX server")?;
         Ok(Self {
             child,
             pgid,
@@ -1679,7 +1689,7 @@ impl MlxServer {
             context: config.context,
             api_key: Some(api_key),
             _ephemeral_key_file: None,
-            client: reqwest::Client::new(),
+            client,
             log_file: config.log_file,
         })
     }

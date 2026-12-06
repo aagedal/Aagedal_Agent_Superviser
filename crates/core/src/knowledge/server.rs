@@ -233,10 +233,23 @@ impl KiwixServer {
         }
     }
 
+    fn remove_owned_pid_file(pid_path: &Path, expected_pid: Option<u32>) {
+        let Some(expected) = expected_pid else {
+            return;
+        };
+        let owned = std::fs::read_to_string(pid_path)
+            .ok()
+            .and_then(|s| s.lines().next().and_then(|l| l.trim().parse::<u32>().ok()))
+            .is_some_and(|pid| pid == expected);
+        if owned {
+            let _ = std::fs::remove_file(pid_path);
+        }
+    }
+
     pub async fn stop(&mut self) {
         runtime::stop_child_group(&mut self.child, self.pgid).await;
-        if let Some(pid_path) = &self.pid_file {
-            let _ = std::fs::remove_file(pid_path);
+        if let Some(pid_path) = self.pid_file.take() {
+            Self::remove_owned_pid_file(&pid_path, self.pgid);
         }
         self.stopped = true;
         self.pgid = None;
@@ -248,8 +261,10 @@ impl Drop for KiwixServer {
         if !self.stopped && self.child.id().is_some() {
             runtime::kill_process_group_sync(self.pgid);
         }
-        if let Some(pid_path) = &self.pid_file {
-            let _ = std::fs::remove_file(pid_path);
+        if !self.stopped
+            && let Some(pid_path) = self.pid_file.take()
+        {
+            Self::remove_owned_pid_file(&pid_path, self.pgid);
         }
     }
 }
@@ -462,7 +477,10 @@ fn validate_segment(seg: &str, label: &str) -> anyhow::Result<()> {
 
 fn sanitize_article_path(path: &str) -> anyhow::Result<String> {
     let trimmed = path.trim().trim_start_matches('/');
-    if trimmed.is_empty() || trimmed.contains('?') || trimmed.contains('\\') {
+    if trimmed.is_empty()
+        || trimmed.contains('\\')
+        || trimmed.chars().any(char::is_control)
+    {
         bail!("invalid article path: {path:?}");
     }
     let parts: Vec<&str> = trimmed.split('/').collect();
@@ -513,9 +531,10 @@ mod tests {
     fn rejects_path_traversal_in_article_paths() {
         assert_eq!(sanitize_article_path("/A/Rust").unwrap(), "A/Rust");
         assert_eq!(sanitize_article_path("index").unwrap(), "index");
+        assert_eq!(sanitize_article_path("A/What_If?").unwrap(), "A/What_If?");
         assert!(sanitize_article_path("../etc/passwd").is_err());
         assert!(sanitize_article_path("A/../B").is_err());
-        assert!(sanitize_article_path("A/B?foo=1").is_err());
+        assert!(sanitize_article_path("A/B\nC").is_err());
         assert!(sanitize_article_path("").is_err());
     }
 
@@ -529,12 +548,18 @@ mod tests {
             url,
             "http://127.0.0.1:18765/content/wiki_en/A/C++%20programming#Standard_library"
         );
-        // Round-trip a percent-encoded search link without double-encoding `%`.
+        // Round-trip a percent-encoded search link (including `?` and `#`) without double-encoding `%`.
         let (book, path) = super::opds::split_content_link("/content/wiki_en/A/Caf%C3%A9%20C%23").unwrap();
         assert_eq!(book, "wiki_en");
         assert_eq!(path, "A/Café C#");
         let roundtrip = client.article_url(&book, &path, None).unwrap();
         assert_eq!(roundtrip, "http://127.0.0.1:18765/content/wiki_en/A/Caf%C3%A9%20C%23");
+        let (qbook, qpath) = super::opds::split_content_link("/content/wiki_en/A/What_If%3F").unwrap();
+        assert_eq!(qpath, "A/What_If?");
+        assert_eq!(
+            client.article_url(&qbook, &qpath, None).unwrap(),
+            "http://127.0.0.1:18765/content/wiki_en/A/What_If%3F"
+        );
         // Percent-encoded traversal is rejected by both split_content_link and sanitize_article_path.
         assert!(super::opds::split_content_link("/content/wiki_en/A/%2e%2e/secret").is_none());
         assert!(sanitize_article_path("A/%2e%2e/secret").is_err());

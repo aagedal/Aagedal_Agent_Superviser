@@ -96,11 +96,23 @@ fn default_true() -> bool {
     true
 }
 
+fn deserialize_non_empty_folders<'de, D>(deserializer: D) -> Result<Vec<Folder>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let folders = Vec::<Folder>::deserialize(deserializer)?;
+    if folders.is_empty() {
+        return Err(serde::de::Error::custom("project folders must not be empty"));
+    }
+    Ok(folders)
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Project {
     pub id: String,
     pub name: String,
     /// The first is the main folder, where OpenCode starts; it is always writable.
+    #[serde(deserialize_with = "deserialize_non_empty_folders")]
     pub folders: Vec<Folder>,
     #[serde(default)]
     pub isolation: Isolation,
@@ -167,7 +179,7 @@ impl Project {
 
     /// The folders besides the main one.
     pub fn related(&self) -> &[Folder] {
-        &self.folders[1..]
+        self.folders.get(1..).unwrap_or(&[])
     }
 
     /// Tidies what the user typed and checks the rest: a main folder, the main one writable,
@@ -306,6 +318,12 @@ mod tests {
         assert_eq!(parsed.judge.as_override(), None);
         assert_eq!(ProjectJudge::On.as_override(), Some(true));
         assert_eq!(ProjectJudge::Off.as_override(), Some(false));
+        let empty = json!({
+            "id": "abcdef012345",
+            "name": "broken",
+            "folders": []
+        });
+        assert!(serde_json::from_value::<Project>(empty).is_err());
     }
 
     #[test]

@@ -53,10 +53,15 @@ pub fn binary() -> Option<PathBuf> {
     crate::paths::bundled_in("opencode", "opencode").or_else(|| crate::paths::find_program("opencode"))
 }
 
+/// `opencode --version`, e.g. `v2.3.0`, of `program`.
+fn version_of(program: &std::path::Path) -> Option<String> {
+    let out = std::process::Command::new(program).arg("--version").output().ok()?;
+    out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
 /// `opencode --version`, e.g. `v2.3.0`, of [`binary`].
 pub fn version() -> Option<String> {
-    let out = std::process::Command::new(binary()?).arg("--version").output().ok()?;
-    out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
+    version_of(&binary()?)
 }
 
 fn is_v2(version: Option<&str>) -> bool {
@@ -200,11 +205,14 @@ pub fn install(setup: &Setup) -> anyhow::Result<Installed> {
         }
         crate::paths::write_private(&path, updated.as_bytes())?;
     }
-    let version = version();
+    let installed = crate::paths::find_program("opencode");
+    let installed_version = installed.as_deref().and_then(version_of);
+    let version = installed_version.clone().or_else(version);
     // Only an OpenCode the user installed runs a background service; the bundled one doesn't.
-    let restarted_service = is_v2(version.as_deref())
-        && crate::paths::find_program("opencode").is_some_and(|installed| {
-            std::process::Command::new(installed).args(["service", "restart"]).output().is_ok_and(|out| out.status.success())
+    // Check the user-installed binary's own version so a bundled 1.x doesn't suppress restarting 2.x.
+    let restarted_service = is_v2(installed_version.as_deref())
+        && installed.is_some_and(|bin| {
+            std::process::Command::new(bin).args(["service", "restart"]).output().is_ok_and(|out| out.status.success())
         });
     Ok(Installed { path, backup, version, restarted_service })
 }

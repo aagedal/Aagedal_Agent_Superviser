@@ -1132,7 +1132,9 @@ impl GuidePackIndex {
                         title: g.title.clone(),
                         snippet,
                         word_count: Some(g.body_len as u64),
-                        local_url: format!("file://{}", g.abs_path.display()),
+                        local_url: reqwest::Url::from_file_path(&g.abs_path)
+                            .map(String::from)
+                            .unwrap_or_else(|()| format!("file://{}", g.abs_path.display())),
                     },
                 }
             })
@@ -1275,7 +1277,9 @@ impl GuidePackIndex {
             content,
             truncated,
             total_chars,
-            local_url: format!("file://{}", abs_path.display()),
+            local_url: reqwest::Url::from_file_path(&abs_path)
+                .map(String::from)
+                .unwrap_or_else(|()| format!("file://{}", abs_path.display())),
         })
     }
 }
