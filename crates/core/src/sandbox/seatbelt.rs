@@ -65,15 +65,19 @@ pub struct Policy {
 /// Credentials and private data under the home folder.
 const HIDDEN_IN_HOME: &[&str] = &[
     ".ssh", ".gnupg", ".aws", ".azure", ".kube", ".docker/config.json", ".netrc", ".npmrc", ".pypirc", ".git-credentials",
-    ".config/git", ".config/gh", ".config/gcloud", ".config/hub", ".terraform.d/credentials.tfrc.json",
-    ".cache/huggingface", ".huggingface/token", ".zsh_history", ".bash_history", ".python_history", ".node_repl_history",
+    ".config/git", ".config/gh", ".config/gcloud", ".config/hub", ".config/op", ".config/opencode",
+    ".terraform.d/credentials.tfrc.json", ".cargo/credentials", ".cargo/credentials.toml",
+    ".m2/settings.xml", ".gradle/gradle.properties", ".pgpass", ".my.cnf", ".gem/credentials", ".vault-token",
+    ".cache/huggingface", ".huggingface/token",
+    ".zsh_history", ".zsh_sessions", ".bash_history", ".python_history", ".node_repl_history",
     // Shell startup files often export API keys and cloud credentials.
     ".zshrc", ".zshenv", ".zprofile", ".zlogin", ".bashrc", ".bash_profile", ".bash_login", ".profile", ".config/fish",
     // Other agents' sessions and settings (including OpenCode's auth.json and session DB).
     ".claude", ".claude.json", ".codex", ".cursor", ".gemini", ".openhands", ".pi",
     ".local/share/opencode", ".local/state/opencode",
-    // Keychains, cookies, mail and messages, browser profiles.
+    // Keychains, cookies, mail and messages, browser profiles, app containers.
     "Library/Keychains", "Library/Cookies", "Library/Mail", "Library/Messages", "Library/Safari",
+    "Library/Group Containers", "Library/Application Support/Code",
     "Library/Application Support/Google/Chrome", "Library/Application Support/Firefox", "Library/Application Support/BraveSoftware",
     "Library/Application Support/Arc", "Library/Application Support/Microsoft Edge", "Library/Application Support/com.apple.TCC",
 ];
@@ -101,7 +105,6 @@ pub const COMMON_CONFIG_DIRS_IN_HOME: &[&str] = &[
 
 /// Harness config and executable directories under `$HOME` that must remain read-only.
 const WRITE_DENIED_IN_HOME: &[&str] = &[
-    ".config/opencode",
     ".config/entropy",
     ".bun/bin",
     ".deno/bin",
@@ -200,6 +203,13 @@ fn push_git_write_denies(
         write_denied_literals.push(root.join(rel));
         write_denied_regexes.push(case_insensitive_literal_regex(root, rel));
     }
+    // Also protect nested git repositories / submodules anywhere beneath this writable root.
+    let base = root.display().to_string();
+    let base = base.trim_end_matches('/');
+    write_denied_regexes.push(format!(
+        "^{}/.*/\\.[Gg][Ii][Tt]/([Cc][Oo][Nn][Ff][Ii][Gg](\\.[^/]*)?|[Cc][Oo][Mm][Mm][Oo][Nn][Dd][Ii][Rr]|[Hh][Oo][Oo][Kk][Ss]|[Mm][Oo][Dd][Uu][Ll][Ee][Ss]|[Ww][Oo][Rr][Kk][Tt][Rr][Ee][Ee][Ss]|[Ii][Nn][Ff][Oo]/[Aa][Tt][Tt][Rr][Ii][Bb][Uu][Tt][Ee][Ss])(/.*)?$",
+        escape_posix_ere(base),
+    ));
 }
 
 impl Policy {
@@ -368,13 +378,25 @@ impl Policy {
 
     /// The Seatbelt profile.
     pub fn profile(&self) -> String {
-        let path = |p: &Path| format!("\"{}\"", p.display().to_string().replace('\\', "\\\\").replace('"', "\\\""));
+        let sbpl_escape = |s: &str| {
+            let mut out = String::with_capacity(s.len());
+            for ch in s.chars() {
+                match ch {
+                    '\\' => out.push_str("\\\\"),
+                    '"' => out.push_str("\\\""),
+                    '\n' | '\r' | '\0' => {}
+                    other => out.push(other),
+                }
+            }
+            out
+        };
+        let path = |p: &Path| format!("\"{}\"", sbpl_escape(&p.display().to_string()));
         let subpaths = |ps: &[PathBuf]| ps.iter().map(|p| format!("\n  (subpath {})", path(p))).collect::<String>();
         let literals = |ps: &[PathBuf]| ps.iter().map(|p| format!("\n  (literal {})", path(p))).collect::<String>();
         let regexes = |rs: &[String]| {
             rs.iter()
                 .map(|r| {
-                    let escaped = r.replace('\\', "\\\\").replace('"', "\\\"");
+                    let escaped = sbpl_escape(r);
                     format!("\n  (regex #\"{escaped}\")")
                 })
                 .collect::<String>()
@@ -413,11 +435,17 @@ impl Policy {
             ));
         }
         let mut blocked: Vec<PathBuf> = BLOCKED_PROGRAMS.iter().map(PathBuf::from).collect();
+        for p in program_paths("container") {
+            if !blocked.contains(&p) {
+                blocked.push(p);
+            }
+        }
         blocked.extend(self.blocked.iter().cloned());
         out.push_str(&format!(
-            "\n;; Ways to start processes outside the sandbox, and the keychain CLI / Mach services.\n\
+            "\n;; Ways to start processes outside the sandbox, write host prefs, read clipboard, or reach keychain/container daemons.\n\
              (deny process-exec{blocked_lits})\n\
              (deny file-read-data{blocked_lits})\n\
+             (deny user-preference-write)\n\
              (deny job-creation)\n\
              (deny appleevent-send)\n\
              (deny mach-lookup\n\
@@ -425,6 +453,8 @@ impl Policy {
                (global-name \"com.apple.lsd.open\")\n\
                (global-name \"com.apple.lsd.mapdb\")\n\
                (global-name \"com.apple.coreservices.quarantine-resolver\")\n\
+               (global-name \"com.apple.pasteboard.1\")\n\
+               (global-name-prefix \"com.apple.container.\")\n\
                (global-name \"com.apple.SecurityServer\")\n\
                (global-name \"com.apple.securityd\")\n\
                (global-name \"com.apple.securityd.xpc\")\n\
@@ -584,16 +614,56 @@ pub fn find_binary(name: &str) -> Option<PathBuf> {
 pub fn login_path() -> String {
     static PATH: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     PATH.get_or_init(|| {
+        const FALLBACK: &str = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin";
+        const START: &str = "__AS_PATH_START__";
+        const END: &str = "__AS_PATH_END__";
         let shell = std::env::var("SHELL").ok().filter(|s| s.starts_with('/')).unwrap_or_else(|| "/bin/zsh".into());
-        let print_path = if shell.ends_with("/fish") { "string join : $PATH" } else { "printf %s \"$PATH\"" };
-        std::process::Command::new(shell)
-            .args(["-l", "-c", print_path])
+        let print_path = if shell.ends_with("/fish") {
+            format!("printf '{START}%s{END}' (string join : $PATH)")
+        } else {
+            format!("printf '{START}%s{END}' \"$PATH\"")
+        };
+        let Ok(mut child) = std::process::Command::new(shell)
+            .args(["-l", "-c", &print_path])
             .stdin(std::process::Stdio::null())
-            .output()
-            .ok()
-            .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_string())
-            .filter(|p| !p.is_empty())
-            .unwrap_or_else(|| "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin".into())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+        else {
+            return FALLBACK.into();
+        };
+        let mut stdout = child.stdout.take();
+        let reader = std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(ref mut out) = stdout {
+                let _ = std::io::Read::read_to_end(out, &mut buf);
+            }
+            buf
+        });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        let finished = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break status.success(),
+                Ok(None) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                _ => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break false;
+                }
+            }
+        };
+        let bytes = reader.join().unwrap_or_default();
+        if !finished {
+            return FALLBACK.into();
+        }
+        let text = String::from_utf8_lossy(&bytes);
+        text.split_once(START)
+            .and_then(|(_, rest)| rest.split_once(END))
+            .map(|(p, _)| p.trim().to_string())
+            .filter(|p| !p.is_empty() && !p.contains(['\n', '\r', '\0']))
+            .unwrap_or_else(|| FALLBACK.into())
     })
     .clone()
 }
@@ -752,14 +822,60 @@ impl Backend for Seatbelt {
         match request.harness {
             ExternalHarness::OpenCode => {
                 let opencode = crate::opencode::binary().ok_or_else(|| anyhow::anyhow!("OpenCode was not found; install it from opencode.ai"))?;
-                // Give OpenCode its own isolated XDG data/state dir under paths.data/sandbox so
-                // it never sees the user's real `~/.local/share/opencode/auth.json` or other projects' sessions.
+                // Give OpenCode its own isolated XDG config/data/state dir under paths.data/sandbox so
+                // it never sees the user's real `~/.config/opencode/opencode.json` (which may hold host
+                // provider API keys or MCP secrets) or `~/.local/share/opencode/auth.json`.
                 let opencode_dir = request.paths.data.join("sandbox").join(format!("opencode-{stem}"));
+                let opencode_config_root = opencode_dir.join("config");
+                let opencode_config_dir = opencode_config_root.join("opencode");
                 let opencode_data = opencode_dir.join("data");
                 let opencode_state = opencode_dir.join("state");
+                private_dir(&opencode_config_dir)?;
                 private_dir(&opencode_data)?;
                 private_dir(&opencode_state)?;
-                let profile = write_project_profile_with_options(
+                // Build a sanitized isolated OpenCode config containing our guarded provider and project rules.
+                let mut config = request.opencode.clone();
+                if let Some(model) = &request.model {
+                    let provider = if crate::opencode::global_uses_v2_keys() {
+                        serde_json::json!({
+                            "name": "Agent Superviser",
+                            "npm": "@ai-sdk/openai-compatible",
+                            "settings": { "baseURL": base_url, "apiKey": format!("{{file:{}}}", key_path.display()) },
+                            "models": {
+                                model.alias.clone(): {
+                                    "name": model.name,
+                                    "limit": { "context": model.context.max(32_768), "output": 16_384u64.min(model.context.max(32_768) / 4) }
+                                }
+                            }
+                        })
+                    } else {
+                        serde_json::json!({
+                            "name": "Agent Superviser",
+                            "npm": "@ai-sdk/openai-compatible",
+                            "options": { "baseURL": base_url, "apiKey": format!("{{file:{}}}", key_path.display()) },
+                            "models": {
+                                model.alias.clone(): {
+                                    "name": model.name,
+                                    "limit": { "context": model.context.max(32_768), "output": 16_384u64.min(model.context.max(32_768) / 4) }
+                                }
+                            }
+                        })
+                    };
+                    if crate::opencode::global_uses_v2_keys() {
+                        config["providers"] = serde_json::json!({ PROVIDER_ID: provider });
+                    } else {
+                        config["provider"] = serde_json::json!({ PROVIDER_ID: provider });
+                    }
+                    config["model"] = serde_json::json!(format!("{PROVIDER_ID}/{}", model.alias));
+                } else if crate::opencode::global_uses_v2_keys() {
+                    config["providers"] = serde_json::json!({ PROVIDER_ID: { "settings": { "baseURL": base_url } } });
+                } else {
+                    config["provider"] = serde_json::json!({ PROVIDER_ID: { "options": { "baseURL": base_url } } });
+                }
+                config["enabled_providers"] = serde_json::json!([PROVIDER_ID]);
+                let config_file = opencode_config_dir.join("opencode.json");
+                write_private(&config_file, serde_json::to_string_pretty(&config)?.as_bytes())?;
+                let profile = write_project_profile_inner(
                     request.paths,
                     request.project,
                     request.related,
@@ -767,20 +883,12 @@ impl Backend for Seatbelt {
                     request.blocked_programs,
                     request.allow_common_dirs,
                     std::slice::from_ref(&opencode_dir),
+                    &[(opencode_config_dir.as_path(), &["opencode.json"])],
                     stem,
                 )?;
-                // The project's rules, and its path on the guard: OpenCode's global config already
-                // has our provider, so only its address changes (matching its 1.x or 2.x key style).
-                // Restrict `enabled_providers` to `superviser` so sandboxed OpenCode cannot bypass the guard.
-                let mut config = request.opencode.clone();
-                if crate::opencode::global_uses_v2_keys() {
-                    config["providers"] = serde_json::json!({ PROVIDER_ID: { "settings": { "baseURL": base_url } } });
-                } else {
-                    config["provider"] = serde_json::json!({ PROVIDER_ID: { "options": { "baseURL": base_url } } });
-                }
-                config["enabled_providers"] = serde_json::json!([PROVIDER_ID]);
                 let extra_env = vec![
                     ("OPENCODE_CONFIG_CONTENT", config.to_string()),
+                    ("XDG_CONFIG_HOME", opencode_config_root.display().to_string()),
                     ("XDG_DATA_HOME", opencode_data.display().to_string()),
                     ("XDG_STATE_HOME", opencode_state.display().to_string()),
                 ];
@@ -791,7 +899,7 @@ impl Backend for Seatbelt {
                         "and can't read your SSH keys, cloud credentials, keychains, browser data or other agents' history.".into(),
                     ],
                     command: cmd,
-                    files: vec![profile],
+                    files: vec![profile, config_file],
                 })
             }
             ExternalHarness::Shell => {
@@ -1194,10 +1302,19 @@ mod tests {
         assert!(common_profile.contains("(literal \"/Users/a/code/app/.git\")"));
         assert!(common_profile.contains("\"/Users/a/.gradle/caches\""));
         assert!(!common_profile.contains("(subpath \"/Users/a/.gradle\")"));
+        assert!(common_profile.contains("(deny user-preference-write)"));
+        assert!(common_profile.contains("\"com.apple.pasteboard.1\""));
+        assert!(common_profile.contains("(global-name-prefix \"com.apple.container.\")"));
+        assert!(common_profile.contains("\"/Users/a/.zsh_sessions\""));
+        assert!(common_profile.contains("\"/Users/a/.cargo/credentials.toml\""));
         assert!(common_profile.contains("(deny job-creation)"));
         assert!(common_profile.contains("\"com.apple.secd\""));
         assert!(common_profile.contains("\"/Users/a/.local/share/opencode\""));
         assert!(deny_write_pos > allow_pos && hidden_pos > deny_write_pos);
+        // Host `~/.config/opencode` is hidden (not merely write-denied) so host API keys stay private.
+        assert!(common_profile[hidden_pos..].contains("\"/Users/a/.config/opencode\""));
+        // Nested `.git/config` under writable roots is also protected.
+        assert!(common_profile.contains("/.*/\\\\.[Gg][Ii][Tt]/"));
     }
 
     #[test]
