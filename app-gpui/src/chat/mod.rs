@@ -2523,6 +2523,7 @@ impl Render for ChatWindow {
                         let images = pending.images.clone();
                         let mid = pending.model_id.clone();
                         let unload_ids = pending.unload_ids.clone();
+                        let from_composer = pending.from_composer;
                         let names = pending.unload_names.join(" and ");
                         let verb = if pending.unload_ids.len() == 1 {
                             "uses"
@@ -2549,11 +2550,13 @@ impl Render for ChatWindow {
                                         .small()
                                         .label("Unload & send")
                                         .on_click(cx.listener(move |this, _, window, cx| {
-                                            this.composer.update(cx, |s, cx| {
-                                                s.set_value("", window, cx);
-                                            });
-                                            this.pending_images.clear();
-                                            this.attach_notice = None;
+                                            if from_composer {
+                                                this.composer.update(cx, |s, cx| {
+                                                    s.set_value("", window, cx);
+                                                });
+                                                this.pending_images.clear();
+                                                this.attach_notice = None;
+                                            }
                                             this.dispatch_send(
                                                 display_text.clone(),
                                                 prompt_text.clone(),

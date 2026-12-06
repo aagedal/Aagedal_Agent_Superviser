@@ -12,42 +12,69 @@ impl ChatWindow {
         if self.creating_session
             && matches!(event, AppEvent::Acp(_) | AppEvent::Chat(_) | AppEvent::Subagent(_))
         {
-            // Never trap completion events for already-known other sessions inside `buffered_events`
-            // (which gets cleared on cancel/switch); apply their `busy: false` cleanup immediately.
-            let known_other_done = match &event {
-                AppEvent::Chat(ChatEvent::State { chat, busy: false, .. }) => {
-                    self.working_since_by_session.contains_key(chat)
-                }
-                AppEvent::Acp(AcpEvent::State { session, busy: false, .. }) => {
-                    self.working_since_by_session.contains_key(session)
-                }
+            // Only buffer events that could belong to the brand-new session being created
+            // (whose session ID isn't assigned yet). Non-session ACP events and events for
+            // already-known background sessions must route immediately so Stop/switch/errors
+            // can never drop their permissions, approvals, subagent updates, or completions.
+            let is_known_session = |sid: &str| {
+                self.working_since_by_session.contains_key(sid)
+                    || self.sessions.iter().any(|s| s.id == sid)
+                    || self.acp_live_blocks.keys().any(|(_, s)| s == sid)
+                    || self.acp_bg_updates.keys().any(|(_, s)| s == sid)
+            };
+            let route_now = match &event {
+                AppEvent::Acp(AcpEvent::ModelsUpdated { .. } | AcpEvent::Starting { .. }) => true,
+                AppEvent::Acp(
+                    AcpEvent::Update { session, .. }
+                    | AcpEvent::Permission { session, .. }
+                    | AcpEvent::GuardBlocked { session, .. }
+                    | AcpEvent::Usage { session, .. }
+                    | AcpEvent::State { session, .. },
+                ) => is_known_session(session),
+                AppEvent::Chat(
+                    ChatEvent::Message { chat, .. }
+                    | ChatEvent::Delta { chat, .. }
+                    | ChatEvent::ToolOutput { chat, .. }
+                    | ChatEvent::Approval { chat, .. }
+                    | ChatEvent::Usage { chat, .. }
+                    | ChatEvent::Metrics { chat, .. }
+                    | ChatEvent::Notice { chat, .. }
+                    | ChatEvent::Sources { chat, .. }
+                    | ChatEvent::State { chat, .. },
+                ) => is_known_session(chat),
+                AppEvent::Subagent(ev) => is_known_session(&ev.parent_session),
                 _ => false,
             };
-            if !known_other_done {
+            if !route_now {
                 self.buffered_events.push(event);
                 return;
             }
         }
 
-        // While `show_chat` is asynchronously reading the selected session, buffer live streaming
-        // deltas / tool outputs / ACP updates for that session so they replay after snapshot load
-        // instead of being wiped by `replay_builtin_chat`.
+        // While `show_chat` is asynchronously reading the selected session, buffer live events
+        // for that session so they replay in order after the snapshot loads instead of being wiped
+        // by `replay_builtin_chat` or clobbered by stale busy-state restoration.
         if self.loading_chat_gen.is_some()
             && let Some(active_sid) = self.active_session.as_deref()
         {
             let for_loading_session = match &event {
                 AppEvent::Chat(
-                    ChatEvent::Delta { chat, .. }
+                    ChatEvent::Message { chat, .. }
+                    | ChatEvent::Delta { chat, .. }
                     | ChatEvent::ToolOutput { chat, .. }
                     | ChatEvent::Usage { chat, .. }
                     | ChatEvent::Metrics { chat, .. }
-                    | ChatEvent::Approval { chat, .. },
+                    | ChatEvent::Approval { chat, .. }
+                    | ChatEvent::Notice { chat, .. }
+                    | ChatEvent::Sources { chat, .. }
+                    | ChatEvent::State { chat, .. },
                 ) => self.engine == ChatEngine::Builtin && chat == active_sid,
                 AppEvent::Acp(
                     AcpEvent::Update { project, session, .. }
                     | AcpEvent::Permission { project, session, .. }
                     | AcpEvent::GuardBlocked { project, session, .. }
-                    | AcpEvent::Usage { project, session, .. },
+                    | AcpEvent::Usage { project, session, .. }
+                    | AcpEvent::State { project, session, .. },
                 ) => {
                     self.engine.acp_backend().is_some()
                         && self.selected_project.as_deref() == Some(project.as_str())
@@ -635,15 +662,17 @@ impl ChatWindow {
         // Auto-dispatch the next queued follow-up when the turn finished cleanly and queue isn't paused.
         if !cancelled && !had_error && !self.queue_paused && !self.queued_followups.is_empty() {
             let next = self.queued_followups.remove(0);
-            self.dispatch_send(
+            if !self.send_or_prompt_room(
                 next.display_text,
                 next.prompt_text,
                 next.images,
                 next.model_id,
-                Vec::new(),
+                false,
                 window,
                 cx,
-            );
+            ) {
+                self.queue_paused = true;
+            }
         }
     }
 
@@ -878,6 +907,7 @@ impl ChatWindow {
                     && let Some(ChatBlock::User { msg_index: slot, .. }) = self
                         .blocks
                         .iter_mut()
+                        .rev()
                         .find(|b| matches!(b, ChatBlock::User { msg_index: None, .. }))
                 {
                     *slot = Some(idx);

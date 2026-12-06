@@ -231,15 +231,17 @@ impl ChatWindow {
                                             this.queue_paused = false;
                                             if !this.queued_followups.is_empty() {
                                                 let next = this.queued_followups.remove(0);
-                                                this.dispatch_send(
+                                                if !this.send_or_prompt_room(
                                                     next.display_text,
                                                     next.prompt_text,
                                                     next.images,
                                                     next.model_id,
-                                                    Vec::new(),
+                                                    false,
                                                     window,
                                                     cx,
-                                                );
+                                                ) {
+                                                    this.queue_paused = true;
+                                                }
                                             }
                                         })),
                                 )

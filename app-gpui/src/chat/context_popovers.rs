@@ -2244,12 +2244,18 @@ impl ChatWindow {
     pub(super) fn rebuild_project_select(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let projects = self.backend.app.settings.lock_or_recover().projects.clone();
         let prev = self.selected_project.clone();
-        if self
+        let next = if self
             .selected_project
             .as_ref()
             .is_none_or(|id| !projects.iter().any(|p| &p.id == id))
         {
-            self.selected_project = projects.first().map(|p| p.id.clone());
+            projects.first().map(|p| p.id.clone())
+        } else {
+            self.selected_project.clone()
+        };
+        if next != prev {
+            self.stash_busy_acp_blocks();
+            self.selected_project = next;
         }
         if self
             .filter_project

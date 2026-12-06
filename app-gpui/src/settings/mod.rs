@@ -1071,7 +1071,7 @@ impl SettingsWindow {
     fn handle_capture_key_down(
         &mut self,
         event: &KeyDownEvent,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let key = event.keystroke.key.as_str();
@@ -1081,7 +1081,7 @@ impl SettingsWindow {
             && self.editing_project.is_some()
         {
             cx.stop_propagation();
-            self.save_editing_project(cx);
+            self.save_editing_project(window, cx);
         }
     }
 
@@ -1470,10 +1470,10 @@ impl SettingsWindow {
         let name_sub = cx.subscribe_in(
             &name_input,
             window,
-            |this, _, event: &InputEvent, _window, cx| {
+            |this, _, event: &InputEvent, window, cx| {
                 match event {
                     InputEvent::Change => cx.notify(),
-                    InputEvent::PressEnter { .. } => this.save_editing_project(cx),
+                    InputEvent::PressEnter { .. } => this.save_editing_project(window, cx),
                     _ => {}
                 }
             },
@@ -1481,27 +1481,27 @@ impl SettingsWindow {
         let hosts_sub = cx.subscribe_in(
             &hosts_input,
             window,
-            |this, _, event: &InputEvent, _window, cx| {
+            |this, _, event: &InputEvent, window, cx| {
                 if let InputEvent::PressEnter { .. } = event {
-                    this.save_editing_project(cx);
+                    this.save_editing_project(window, cx);
                 }
             },
         );
         let allowed_cmds_sub = cx.subscribe_in(
             &allowed_commands_input,
             window,
-            |this, _, event: &InputEvent, _window, cx| {
+            |this, _, event: &InputEvent, window, cx| {
                 if let InputEvent::PressEnter { .. } = event {
-                    this.save_editing_project(cx);
+                    this.save_editing_project(window, cx);
                 }
             },
         );
         let programs_sub = cx.subscribe_in(
             &programs_input,
             window,
-            |this, _, event: &InputEvent, _window, cx| {
+            |this, _, event: &InputEvent, window, cx| {
                 if let InputEvent::PressEnter { .. } = event {
-                    this.save_editing_project(cx);
+                    this.save_editing_project(window, cx);
                 }
             },
         );
@@ -1579,7 +1579,7 @@ impl SettingsWindow {
         .detach();
     }
 
-    fn save_editing_project(&mut self, cx: &mut Context<Self>) {
+    fn save_editing_project(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(editor) = self.editing_project.as_ref() else {
             return;
         };
@@ -1592,6 +1592,7 @@ impl SettingsWindow {
         match self.backend.app.save_project(project) {
             Ok(saved) => {
                 self.editing_project = None;
+                self.focus_handle.focus(window, cx);
                 let app = self.backend.app.clone();
                 self.backend.tokio.spawn(async move {
                     app.sync_judge().await;
