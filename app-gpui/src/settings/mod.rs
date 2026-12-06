@@ -231,6 +231,7 @@ pub struct SettingsWindow {
     safety_verdict_filter: SafetyFilter,
     expanded_guard_call: Option<(Option<u64>, u64)>,
     searching: bool,
+    search_gen: u64,
     suggested_format: SearchFormat,
     search_format: SearchFormat,
     search_results: Vec<SearchHit>,
@@ -461,6 +462,7 @@ impl SettingsWindow {
             safety_verdict_filter: SafetyFilter::All,
             expanded_guard_call: None,
             searching: false,
+            search_gen: 0,
             suggested_format: SearchFormat::All,
             search_format: SearchFormat::All,
             search_results: Vec::new(),
@@ -1091,14 +1093,14 @@ impl SettingsWindow {
         if self.show_shortcuts_help {
             self.show_shortcuts_help = false;
             cx.notify();
-        } else if self.confirm_delete_model.take().is_some()
+        } else if self.notice.take().is_some()
+            || self.confirm_delete_model.take().is_some()
             || self.confirm_delete_project.take().is_some()
             || self.confirm_delete_knowledge.take().is_some()
             || self.confirm_delete_pack.take().is_some()
             || self.pending_knowledge_swap.take().is_some()
             || self.pending_load.take().is_some()
             || self.editing_project.take().is_some()
-            || self.notice.take().is_some()
         {
             self.focus_handle.focus(window, cx);
             cx.notify();
@@ -1137,9 +1139,11 @@ impl SettingsWindow {
 
     fn run_hf_search(&mut self, cx: &mut Context<Self>) {
         let query = self.search_input.read(cx).value().trim().to_string();
-        if query.is_empty() || self.searching {
+        if query.is_empty() {
             return;
         }
+        self.search_gen = self.search_gen.wrapping_add(1);
+        let my_gen = self.search_gen;
         self.searching = true;
         self.search_error = None;
         cx.notify();
@@ -1148,6 +1152,9 @@ impl SettingsWindow {
         cx.spawn(async move |this, cx| {
             let result = rx.await.unwrap_or_else(|_| Err("search cancelled".into()));
             let _ = this.update(cx, |this, cx| {
+                if this.search_gen != my_gen {
+                    return;
+                }
                 this.searching = false;
                 match result {
                     Ok(hits) => this.search_results = hits,

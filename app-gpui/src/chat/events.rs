@@ -12,8 +12,21 @@ impl ChatWindow {
         if self.creating_session
             && matches!(event, AppEvent::Acp(_) | AppEvent::Chat(_) | AppEvent::Subagent(_))
         {
-            self.buffered_events.push(event);
-            return;
+            // Never trap completion events for already-known other sessions inside `buffered_events`
+            // (which gets cleared on cancel/switch); apply their `busy: false` cleanup immediately.
+            let known_other_done = match &event {
+                AppEvent::Chat(ChatEvent::State { chat, busy: false, .. }) => {
+                    self.working_since_by_session.contains_key(chat)
+                }
+                AppEvent::Acp(AcpEvent::State { session, busy: false, .. }) => {
+                    self.working_since_by_session.contains_key(session)
+                }
+                _ => false,
+            };
+            if !known_other_done {
+                self.buffered_events.push(event);
+                return;
+            }
         }
 
         match event {

@@ -1574,6 +1574,7 @@ impl ChatWindow {
         cx.notify();
 
         let origin_gen = self.chat_gen;
+        let origin_pid = pid.clone();
         let app = self.backend.app.clone();
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.backend.tokio.spawn(async move {
@@ -1595,6 +1596,7 @@ impl ChatWindow {
                 this.learning_memory = false;
                 this.refresh_project_memory();
                 let same_chat = this.chat_gen == origin_gen;
+                let same_project = this.selected_project.as_deref() == Some(origin_pid.as_str());
                 match result {
                     Ok(Ok(outcome)) => {
                         let summary = if outcome.added.is_empty() {
@@ -1632,7 +1634,7 @@ impl ChatWindow {
                             }
                             lines.join("\n")
                         };
-                        if from_panel {
+                        if from_panel && same_project {
                             this.memory_notice = Some((summary.clone(), false));
                         }
                         if same_chat && !from_panel {
@@ -1645,7 +1647,9 @@ impl ChatWindow {
                     }
                     Ok(Err(err)) => {
                         if from_panel {
-                            this.memory_notice = Some((err.clone(), true));
+                            if same_project {
+                                this.memory_notice = Some((err.clone(), true));
+                            }
                         } else if same_chat {
                             this.blocks.push(ChatBlock::StatusNote {
                                 text: format!("`/learn` failed: {err}"),
@@ -1657,7 +1661,9 @@ impl ChatWindow {
                     Err(_) => {
                         let msg = "`/learn` task failed unexpectedly.".to_string();
                         if from_panel {
-                            this.memory_notice = Some((msg, true));
+                            if same_project {
+                                this.memory_notice = Some((msg, true));
+                            }
                         } else if same_chat {
                             this.blocks.push(ChatBlock::StatusNote {
                                 text: msg,

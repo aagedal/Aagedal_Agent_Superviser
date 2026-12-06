@@ -387,6 +387,15 @@ impl ChatWindow {
                     }
                 }
                 this.sessions_error = active_engine_error;
+                let pre_turn_sid = this
+                    .sending_pre_turn
+                    .then(|| this.active_session.clone())
+                    .flatten();
+                this.working_since_by_session.retain(|sid, _| {
+                    busy_map.contains_key(sid) || pre_turn_sid.as_deref() == Some(sid.as_str())
+                });
+                this.working_phase_by_session
+                    .retain(|sid, _| this.working_since_by_session.contains_key(sid));
                 for (sid, since) in busy_map {
                     this.working_since_by_session.entry(sid).or_insert(since);
                 }
@@ -823,10 +832,21 @@ impl ChatWindow {
             };
             let _ = tx.send(res);
         });
+        let origin_gen = self.chat_gen;
         cx.spawn(async move |this, cx| {
-            let _ = rx.await;
+            let res = rx.await;
             let _ = this.update(cx, |this, cx| {
+                if let Ok(Err(err)) = res {
+                    this.sessions_error = Some(format!("Couldn't delete chat: {err}"));
+                    if this.chat_gen == origin_gen {
+                        this.blocks.push(ChatBlock::StatusNote {
+                            text: format!("Couldn't delete chat: {err}"),
+                            is_error: true,
+                        });
+                    }
+                }
                 this.refresh_sessions(cx);
+                cx.notify();
             });
         })
         .detach();
@@ -1214,9 +1234,14 @@ impl ChatWindow {
         let engine = self.engine;
         let pid_task = pid.clone();
         let turn_options = self.current_turn_options();
+        let send_cancelled_task = send_cancelled.clone();
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.backend.tokio.spawn(async move {
+            let is_cancelled = || send_cancelled_task.load(std::sync::atomic::Ordering::Acquire);
             let res: Result<String, String> = async {
+                if is_cancelled() {
+                    return Err("Stopped.".into());
+                }
                 // 1. For local engines, wait if already loading or load (unloading LRU models if confirmed).
                 if !engine.is_subscription() {
                     let mut waited = false;
@@ -1225,8 +1250,14 @@ impl ChatWindow {
                         .iter()
                         .any(|m| m.id == model_id && matches!(m.state, LoadState::Loading { .. }))
                     {
+                        if is_cancelled() {
+                            return Err("Stopped.".into());
+                        }
                         waited = true;
                         tokio::time::sleep(Duration::from_millis(300)).await;
+                    }
+                    if is_cancelled() {
+                        return Err("Stopped.".into());
                     }
                     let is_loaded = app.loaded(&model_id).is_some();
                     if waited && !is_loaded {
@@ -1242,12 +1273,22 @@ impl ChatWindow {
                     }
                     if !is_loaded {
                         for old in unload_first {
+                            if is_cancelled() {
+                                return Err("Stopped.".into());
+                            }
                             app.unload_model(Some(&old)).await;
+                        }
+                        if is_cancelled() {
+                            return Err("Stopped.".into());
                         }
                         app.load_model(&model_id)
                             .await
                             .map_err(|e| format!("{e:#}"))?;
                     }
+                }
+
+                if is_cancelled() {
+                    return Err("Stopped.".into());
                 }
 
                 // 2. Unarchive if sending to an archived chat.
@@ -1270,10 +1311,16 @@ impl ChatWindow {
                             )
                             .await
                             .map_err(|e| format!("{e:#}"))?;
+                        if is_cancelled() {
+                            return Err("Stopped.".into());
+                        }
                         let sid = match start_session {
                             Some(s) => s,
                             None => eng.new_session().await.map_err(|e| format!("{e:#}"))?,
                         };
+                        if is_cancelled() {
+                            return Err("Stopped.".into());
+                        }
                         let include_paths = app.settings.lock_or_recover().include_image_paths;
                         let path_note = include_paths
                             .then(|| attachments::format_image_paths_note(&raw_images, Some(&proj)))
@@ -1295,6 +1342,9 @@ impl ChatWindow {
                             .ok_or_else(|| "Load the chat's model first.".to_string())?;
                         app.touch(&installed_model.id);
                         app.sync_upstreams().await;
+                        if is_cancelled() {
+                            return Err("Stopped.".into());
+                        }
                         let proj = app
                             .project(&pid_task)
                             .ok_or_else(|| "that project no longer exists".to_string())?;
@@ -1303,10 +1353,16 @@ impl ChatWindow {
                             .get(&app, &proj)
                             .await
                             .map_err(|e| format!("{e:#}"))?;
+                        if is_cancelled() {
+                            return Err("Stopped.".into());
+                        }
                         let sid = match start_session {
                             Some(s) => s,
                             None => eng.new_session().await.map_err(|e| format!("{e:#}"))?,
                         };
+                        if is_cancelled() {
+                            return Err("Stopped.".into());
+                        }
                         let include_paths = app.settings.lock_or_recover().include_image_paths;
                         let path_note = include_paths
                             .then(|| attachments::format_image_paths_note(&raw_images, Some(&proj)))
@@ -1322,16 +1378,21 @@ impl ChatWindow {
                         .map_err(|e| format!("{e:#}"))?;
                         sid
                     }
-                    ChatEngine::Builtin => superviser_backend::agent::send_with_options(
-                        app.clone(),
-                        &pid_task,
-                        start_session.as_deref(),
-                        &effective_prompt,
-                        &raw_images,
-                        &model_id,
-                        turn_options,
-                    )
-                    .map_err(|e| format!("{e:#}"))?,
+                    ChatEngine::Builtin => {
+                        if is_cancelled() {
+                            return Err("Stopped.".into());
+                        }
+                        superviser_backend::agent::send_with_options(
+                            app.clone(),
+                            &pid_task,
+                            start_session.as_deref(),
+                            &effective_prompt,
+                            &raw_images,
+                            &model_id,
+                            turn_options,
+                        )
+                        .map_err(|e| format!("{e:#}"))?
+                    }
                 };
                 if !model_id.is_empty() {
                     let _ = app.set_chat_model(&pid_task, &target_session, Some(model_id));
@@ -1386,13 +1447,16 @@ impl ChatWindow {
                                 this.cancel_remote(engine, &pid, &target_session);
                                 this.working_since_by_session.remove(&target_session);
                                 this.working_phase_by_session.remove(&target_session);
-                            } else {
+                            } else if this.is_backend_session_busy(engine, &target_session) {
                                 this.working_since_by_session
                                     .entry(target_session.clone())
                                     .or_insert(started_at);
                                 this.working_phase_by_session
                                     .entry(target_session)
                                     .or_insert(WorkingPhase::ReadingPrompt);
+                            } else {
+                                this.working_since_by_session.remove(&target_session);
+                                this.working_phase_by_session.remove(&target_session);
                             }
                             cx.notify();
                         }
@@ -1445,14 +1509,22 @@ impl ChatWindow {
                             .app
                             .subagents
                             .for_session(&pid, &target_session);
-                        this.working_since_by_session
-                            .entry(target_session.clone())
-                            .or_insert(started_at);
-                        if this.working_phase == WorkingPhase::StartingAgent {
-                            this.working_phase = WorkingPhase::ReadingPrompt;
+                        let still_busy = this.is_backend_session_busy(engine, &target_session);
+                        if still_busy {
+                            this.working_since_by_session
+                                .entry(target_session.clone())
+                                .or_insert(started_at);
+                            if this.working_phase == WorkingPhase::StartingAgent {
+                                this.working_phase = WorkingPhase::ReadingPrompt;
+                            }
+                            this.working_phase_by_session
+                                .insert(target_session.clone(), this.working_phase);
+                        } else {
+                            this.working_since_by_session.remove(&target_session);
+                            this.working_phase_by_session.remove(&target_session);
+                            this.busy = false;
+                            this.working_since = None;
                         }
-                        this.working_phase_by_session
-                            .insert(target_session, this.working_phase);
                         let buffered = std::mem::take(&mut this.buffered_events);
                         for ev in buffered {
                             this.handle_app_event(ev, window, cx);
@@ -1743,6 +1815,15 @@ impl ChatWindow {
                     is_error: true,
                 });
                 cx.notify();
+            }
+        }
+    }
+
+    fn is_backend_session_busy(&self, engine: ChatEngine, sid: &str) -> bool {
+        match engine {
+            ChatEngine::Builtin => self.backend.app.chats.busy(sid),
+            ChatEngine::OpenCode | ChatEngine::Subscription(_) => {
+                self.backend.app.engines.all_busy().contains_key(sid)
             }
         }
     }
