@@ -292,7 +292,7 @@ impl Conversations {
             }
         };
         let final_path = self.dir.join(Self::file_name(id));
-        tokio::task::block_in_place(|| {
+        let commit = || -> anyhow::Result<Option<Saved>> {
             let disk_bytes = std::fs::metadata(&temp).map(|m| m.len()).unwrap_or(0);
             let bytes = if saved.bytes > 0 { saved.bytes } else { disk_bytes };
             // Hold `self.lock` across limit check, atomic rename + meta write, and post-commit
@@ -308,7 +308,14 @@ impl Conversations {
             Self::write_meta(&self.meta_path(id), &meta)?;
             self.prune_locked(Some(id), limit);
             Ok(Some(Saved { tokens: saved.tokens, bytes }))
-        })
+        };
+        if tokio::runtime::Handle::try_current()
+            .is_ok_and(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread)
+        {
+            tokio::task::block_in_place(commit)
+        } else {
+            commit()
+        }
     }
 
     /// Loads `id`'s conversation into `server` if one was saved with `key`; returns its tokens.
