@@ -25,9 +25,22 @@ const COMMAND_KEYS: &[&str] = &[
     "keystrokes", "textinput", "shell", "exec", "run", "program", "executable", "args", "argv",
 ];
 
+fn normalize_key(key: &str) -> String {
+    key.chars()
+        .filter(|c| *c != '_' && *c != '-')
+        .map(|c| c.to_ascii_lowercase())
+        .collect()
+}
+
 fn key_is_command(key: &str) -> bool {
-    let norm: String = key.chars().filter(|c| *c != '_' && *c != '-').map(|c| c.to_ascii_lowercase()).collect();
-    COMMAND_KEYS.contains(&norm.as_str())
+    COMMAND_KEYS.contains(&normalize_key(key).as_str())
+}
+
+/// Keys whose JSON string-array value holds independent shell command strings (e.g. OpenAI
+/// Responses API `shell_call`'s `action.commands: ["ls -la", "curl ..."]`), rather than a single
+/// `argv` token list.
+pub(crate) fn key_is_command_list(key: &str) -> bool {
+    normalize_key(key) == "commands"
 }
 
 pub(crate) fn shell_quote_word(word: &str) -> String {
@@ -106,18 +119,18 @@ pub(crate) fn indirect_exec_subtext(command: &shell::Command) -> Vec<String> {
         "xargs" => {
             // Find the first non-flag operand in xargs and reconstruct the full remaining command
             // so `xargs sh -c 'ssh host'` or `xargs env ssh` is inspected in full.
+            // Note: GNU `--max-lines`, `--eof`, `--replace`, `-l`, `-e` take only an optional
+            // *attached* argument (`--replace=STR` / `-l2`) and NEVER consume the next argv token,
+            // while macOS/BSD `-R <replacements>` and `-S <replsize>` do consume the next token.
             const XARGS_LONG_VALUE_FLAGS: &[&str] = &[
                 "--max-args",
-                "--max-lines",
                 "--max-procs",
                 "--max-chars",
                 "--delimiter",
-                "--eof",
                 "--arg-file",
-                "--replace",
                 "--process-slot-var",
             ];
-            const XARGS_SHORT_VALUE_CHARS: &[char] = &['I', 'L', 'n', 'P', 's', 'd', 'E', 'a', 'J', 'e', 'l'];
+            const XARGS_SHORT_VALUE_CHARS: &[char] = &['I', 'L', 'n', 'P', 's', 'd', 'E', 'a', 'J', 'R', 'S'];
             let mut skip_next = false;
             for (idx, arg) in argv.iter().enumerate().skip(1) {
                 if skip_next {
@@ -358,13 +371,19 @@ fn collect_command_texts(value: &Value, out: &mut Vec<String>, blocked: &[String
                         Value::String(s) => out.push(s.clone()),
                         Value::Array(words) => {
                             let strs: Vec<&str> = words.iter().filter_map(Value::as_str).collect();
-                            if let Some(first) = strs.first() {
-                                let base = first.rsplit('/').next().unwrap_or(first);
-                                if blocked.iter().any(|p| p.eq_ignore_ascii_case(base)) {
-                                    return Err(format!("`{base}` is blocked for project {project_name}"));
+                            if key_is_command_list(k) {
+                                // Plural `"commands": ["ls -la", "ssh host"]` holds independent
+                                // shell command strings, not a single argv array.
+                                out.extend(strs.into_iter().map(str::to_string));
+                            } else {
+                                if let Some(first) = strs.first() {
+                                    let base = first.rsplit('/').next().unwrap_or(first);
+                                    if blocked.iter().any(|p| p.eq_ignore_ascii_case(base)) {
+                                        return Err(format!("`{base}` is blocked for project {project_name}"));
+                                    }
                                 }
+                                out.push(strs.into_iter().map(shell_quote_word).collect::<Vec<_>>().join(" "));
                             }
-                            out.push(strs.into_iter().map(shell_quote_word).collect::<Vec<_>>().join(" "));
                         }
                         other => collect_command_texts(other, out, blocked, project_name)?,
                     }
@@ -540,6 +559,17 @@ mod tests {
         assert!(check("rsync --rsh='ssh host' /etc/hosts localhost:/tmp/").is_some());
         assert!(check("git -c core.sshCommand='ssh host' clone git@github.com:org/repo").is_some());
         assert!(check("git clone --upload-pack='ssh host' git@github.com:org/repo").is_some());
+        // macOS/BSD xargs -R/-S value flags and GNU optional-arg flags (-l, -e, --replace, --max-lines, --eof).
+        assert!(check("echo host | xargs -I{} -R 2 ssh {}").is_some());
+        assert!(check("echo host | xargs -I{} -S 512 ssh {}").is_some());
+        assert!(check("echo host | xargs -l ssh").is_some());
+        assert!(check("echo host | xargs -e ssh").is_some());
+        assert!(check("echo host | xargs --replace ssh").is_some());
+        assert!(check("echo host | xargs --max-lines ssh").is_some());
+        assert!(check("echo host | xargs --eof ssh").is_some());
+        // Responses API `shell_call` plural `"commands"` array holds independent command strings.
+        assert!(rules().check("shell_call", r#"{"commands": ["ssh host uptime"]}"#).is_some());
+        assert!(rules().check("shell_call", r#"{"commands": ["ls -la", "ssh host uptime"]}"#).is_some());
     }
 
     #[test]
