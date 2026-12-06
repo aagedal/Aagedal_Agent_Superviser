@@ -435,17 +435,11 @@ impl Hub {
                 request = request.header(reqwest::header::RANGE, format!("bytes={have}-"));
             }
             let response = request.send().await?.error_for_status()?;
-            let expected_range_prefix = format!("bytes {have}-");
-            let range_matches = response.status() == reqwest::StatusCode::PARTIAL_CONTENT
-                && response
-                    .headers()
-                    .get(reqwest::header::CONTENT_RANGE)
-                    .and_then(|v| v.to_str().ok())
-                    .is_some_and(|v| v.trim().starts_with(&expected_range_prefix));
-            if have > 0 && !range_matches {
-                // The server ignored the range or returned an unexpected offset: start over.
-                have = 0;
-            }
+            let content_range = response
+                .headers()
+                .get(reqwest::header::CONTENT_RANGE)
+                .and_then(|v| v.to_str().ok());
+            have = validate_download_response(have, response.status(), content_range)?;
             let mut out = tokio::fs::OpenOptions::new()
                 .create(true)
                 .write(true)
@@ -639,6 +633,39 @@ fn group_quants(entries: Vec<TreeEntry>) -> Vec<QuantGroup> {
     groups
 }
 
+/// Validates the HTTP status and `Content-Range` for a fresh or resumed download, returning the
+/// starting byte offset to write at. Never truncates or writes a mismatched `206 Partial Content`
+/// body at byte 0.
+fn validate_download_response(
+    have: u64,
+    status: reqwest::StatusCode,
+    content_range: Option<&str>,
+) -> anyhow::Result<u64> {
+    if have == 0 {
+        if status == reqwest::StatusCode::OK {
+            return Ok(0);
+        }
+        bail!("unexpected HTTP status {status} for full download");
+    }
+    if status == reqwest::StatusCode::PARTIAL_CONTENT {
+        let expected_prefix = format!("bytes {have}-");
+        let range_matches = content_range
+            .is_some_and(|v| v.trim().starts_with(&expected_prefix));
+        if range_matches {
+            return Ok(have);
+        }
+        bail!(
+            "server returned 206 Partial Content with unexpected Content-Range {:?} (expected prefix {expected_prefix:?})",
+            content_range
+        );
+    }
+    if status == reqwest::StatusCode::OK {
+        // Server ignored `Range` and returned the full body starting at byte 0: restart cleanly.
+        return Ok(0);
+    }
+    bail!("unexpected HTTP status {status} while resuming download");
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -771,5 +798,28 @@ mod tests {
         assert_eq!(std::fs::metadata(&dest).unwrap().len(), 0);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn validate_download_response_rejects_mismatched_partial_content() {
+        use reqwest::StatusCode;
+
+        // Fresh download requires 200 OK.
+        assert_eq!(validate_download_response(0, StatusCode::OK, None).unwrap(), 0);
+        assert!(validate_download_response(0, StatusCode::PARTIAL_CONTENT, Some("bytes 0-9/10")).is_err());
+
+        // Resume with matching 206 continues from `have`.
+        assert_eq!(
+            validate_download_response(200, StatusCode::PARTIAL_CONTENT, Some("bytes 200-999/1000")).unwrap(),
+            200
+        );
+        // Resume when server ignores Range and sends 200 OK restarts cleanly from 0.
+        assert_eq!(validate_download_response(200, StatusCode::OK, None).unwrap(), 0);
+        // Resume with mismatched or missing Content-Range on 206 MUST fail instead of truncating to 0.
+        assert!(
+            validate_download_response(200, StatusCode::PARTIAL_CONTENT, Some("bytes 500-999/1000")).is_err()
+        );
+        assert!(validate_download_response(200, StatusCode::PARTIAL_CONTENT, None).is_err());
+        assert!(validate_download_response(200, StatusCode::NO_CONTENT, None).is_err());
     }
 }

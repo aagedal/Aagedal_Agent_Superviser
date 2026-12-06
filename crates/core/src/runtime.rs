@@ -127,9 +127,65 @@ pub struct CompanionDraft {
 
 /// Searches the main model's directory (and its immediate parent if the model lives in a
 /// subfolder like `Q4_K_M/` or `Mainline_Support/`) for a companion MTP / DSpark / DFlash /
+enum CompanionScope {
+    /// Dedicated per-model directory (e.g. app-managed `models/<repo>/`, HF snapshot, LM Studio repo).
+    DedicatedDir,
+    /// Shared flat directory (e.g. `llama.cpp/` cache) where `llama-server -hf` prefixes every file
+    /// from the same repo with `OWNER_REPO_`.
+    SharedFlatWithPrefix(String),
+    /// Shared flat directory where `entry_path` has no recognizable `OWNER_REPO_` prefix; never
+    /// attach arbitrary sibling files from unrelated models.
+    SharedFlatUnscoped,
+}
+
+fn companion_scope(dir: &Path, entry_path: &Path) -> CompanionScope {
+    let dir_name = dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if dir_name != "llama.cpp" {
+        return CompanionScope::DedicatedDir;
+    }
+    let entry_name = entry_path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    let mut parts = entry_name.splitn(3, '_');
+    if let (Some(owner), Some(repo), Some(rest)) = (parts.next(), parts.next(), parts.next())
+        && !owner.is_empty()
+        && !repo.is_empty()
+        && !rest.is_empty()
+    {
+        return CompanionScope::SharedFlatWithPrefix(format!(
+            "{}_{}_",
+            owner.to_ascii_lowercase(),
+            repo.to_ascii_lowercase()
+        ));
+    }
+    CompanionScope::SharedFlatUnscoped
+}
+
+fn strip_companion_scope<'a>(scope: &CompanionScope, filename: &'a str) -> Option<&'a str> {
+    match scope {
+        CompanionScope::DedicatedDir => Some(filename),
+        CompanionScope::SharedFlatWithPrefix(prefix) => {
+            let lower = filename.to_ascii_lowercase();
+            if lower.starts_with(prefix) {
+                Some(&filename[prefix.len()..])
+            } else {
+                None
+            }
+        }
+        CompanionScope::SharedFlatUnscoped => None,
+    }
+}
+
+/// Searches the main model's directory (and its immediate parent if the model lives in a
+/// subfolder like `Q4_K_M/` or `Mainline_Support/`) for a companion DSpark, MTP, DFlash, or
 /// Eagle-3 draft GGUF.
 pub fn find_companion_draft(entry_path: &Path) -> Option<CompanionDraft> {
     let entry_canon = std::fs::canonicalize(entry_path).unwrap_or_else(|_| entry_path.to_path_buf());
+    let main_arch = gguf::read_file(entry_path)
+        .ok()
+        .map(|info| info.arch.to_ascii_lowercase());
     let mut dirs: Vec<PathBuf> = Vec::new();
     if let Some(dir) = entry_path.parent() {
         dirs.push(dir.to_path_buf());
@@ -151,6 +207,10 @@ pub fn find_companion_draft(entry_path: &Path) -> Option<CompanionDraft> {
 
     let mut found: Vec<CompanionDraft> = Vec::new();
     for dir in dirs {
+        let scope = companion_scope(&dir, entry_path);
+        if matches!(scope, CompanionScope::SharedFlatUnscoped) {
+            continue;
+        }
         let Ok(entries) = std::fs::read_dir(&dir) else { continue };
         for entry in entries.flatten() {
             let path = entry.path();
@@ -165,11 +225,24 @@ pub fn find_companion_draft(entry_path: &Path) -> Option<CompanionDraft> {
                 continue;
             }
             let filename = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-            if quant::is_auxiliary(filename) || !quant::is_entry_file(filename) {
+            let Some(scoped_name) = strip_companion_scope(&scope, filename) else {
+                continue;
+            };
+            if quant::is_auxiliary(scoped_name) || !quant::is_entry_file(scoped_name) {
                 continue;
             }
             let Ok(info) = gguf::read_file(&path) else { continue };
-            let Some(kind) = info.draft_kind(filename) else { continue };
+            let Some(kind) = info.draft_kind(scoped_name) else { continue };
+            if kind == DraftKind::Mtp
+                && let Some(ref main_arch) = main_arch
+            {
+                let draft_arch = info.arch.to_ascii_lowercase();
+                let compatible = draft_arch == *main_arch
+                    || draft_arch == format!("{main_arch}-assistant");
+                if !compatible {
+                    continue;
+                }
+            }
             let size = std::fs::metadata(&path).map_or(0, |m| m.len());
             found.push(CompanionDraft { kind, path, size });
         }
@@ -249,6 +322,10 @@ pub fn find_companion_mmproj(entry_path: &Path) -> Option<PathBuf> {
 
     let mut found: Vec<(u8, u64, PathBuf)> = Vec::new();
     for dir in dirs {
+        let scope = companion_scope(&dir, entry_path);
+        if matches!(scope, CompanionScope::SharedFlatUnscoped) {
+            continue;
+        }
         let Ok(entries) = std::fs::read_dir(&dir) else { continue };
         for entry in entries.flatten() {
             let path = entry.path();
@@ -262,11 +339,11 @@ pub fn find_companion_mmproj(entry_path: &Path) -> Option<PathBuf> {
             if canon == entry_canon {
                 continue;
             }
-            let filename = path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("")
-                .to_ascii_lowercase();
+            let raw_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            let Some(scoped_name) = strip_companion_scope(&scope, raw_name) else {
+                continue;
+            };
+            let filename = scoped_name.to_ascii_lowercase();
             if !filename.starts_with("mmproj") {
                 continue;
             }
@@ -325,6 +402,17 @@ pub fn find_companion_engram(entry_path: &Path) -> Option<CompanionEngram> {
 
     let mut found: Vec<(u8, u64, CompanionEngram)> = Vec::new();
     for (dir, in_engram_dir) in dirs {
+        let scope = if in_engram_dir {
+            match dir.parent().map(|p| companion_scope(p, entry_path)) {
+                Some(CompanionScope::DedicatedDir) | None => CompanionScope::DedicatedDir,
+                Some(other) => other,
+            }
+        } else {
+            companion_scope(&dir, entry_path)
+        };
+        if matches!(scope, CompanionScope::SharedFlatUnscoped) {
+            continue;
+        }
         let Ok(entries) = std::fs::read_dir(&dir) else { continue };
         for entry in entries.flatten() {
             let path = entry.path();
@@ -342,7 +430,10 @@ pub fn find_companion_engram(entry_path: &Path) -> Option<CompanionEngram> {
             if canon == entry_canon {
                 continue;
             }
-            let filename = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            let raw_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            let Some(filename) = strip_companion_scope(&scope, raw_name) else {
+                continue;
+            };
             let lower = filename.to_ascii_lowercase();
             // Never pick up the model's own numbered shard (`-00002-of-00002.gguf`) as an override.
             if quant::shard(filename).is_some() {
@@ -1464,6 +1555,21 @@ mod tests {
         std::fs::write(&f16, b"mmproj-f16").unwrap();
         std::fs::write(&bf16, b"mmproj-bf16").unwrap();
         assert_eq!(find_companion_mmproj(&main_path), Some(bf16));
+
+        // Shared flat `llama.cpp/` cache only attaches companions matching OWNER_REPO_ prefix.
+        let flat = dir.join("llama.cpp");
+        std::fs::create_dir_all(&flat).unwrap();
+        let qwen = flat.join("unsloth_Qwen3.5-9B-GGUF_Qwen3.5-9B-Q8_0.gguf");
+        let other_mmproj = flat.join("mmproj-BF16.gguf");
+        let other_repo_mmproj = flat.join("unsloth_Gemma-4-GGUF_mmproj-BF16.gguf");
+        std::fs::write(&qwen, b"gguf").unwrap();
+        std::fs::write(&other_mmproj, b"mmproj").unwrap();
+        std::fs::write(&other_repo_mmproj, b"mmproj").unwrap();
+        assert_eq!(find_companion_mmproj(&qwen), None);
+
+        let matching_mmproj = flat.join("unsloth_Qwen3.5-9B-GGUF_mmproj-F16.gguf");
+        std::fs::write(&matching_mmproj, b"mmproj").unwrap();
+        assert_eq!(find_companion_mmproj(&qwen), Some(matching_mmproj));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -268,8 +268,24 @@ fn gguf_groups(dir: &Path, depth: usize, source: Source, discovery: &mut Discove
 
 fn is_mlx_dir(dir: &Path) -> bool {
     let Ok(entries) = std::fs::read_dir(dir) else { return false };
-    let names: Vec<String> = entries.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
-    names.iter().any(|n| n == "config.json") && names.iter().any(|n| n.ends_with(".safetensors"))
+    let mut has_config = false;
+    let mut has_weights = false;
+    for entry in entries.flatten() {
+        // `is_file` follows symlinks (the Hugging Face cache) and is false when one dangles.
+        if !entry.path().is_file() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name == "config.json" {
+            has_config = true;
+        } else if name.to_ascii_lowercase().ends_with(".safetensors") {
+            has_weights = true;
+        }
+        if has_config && has_weights {
+            return true;
+        }
+    }
+    false
 }
 
 fn looks_mlx(name: &str) -> bool {
@@ -686,5 +702,15 @@ mod tests {
         assert_eq!(m.alias, "qwen3-8b-4bit-mlx");
         assert_eq!(m.entry_path().unwrap(), omlx.0.join("Qwen3-8B-4bit"));
         assert!(reasons(&found).iter().any(|r| r.contains("below 4-bit")), "{:?}", reasons(&found));
+
+        // Dangling HF cache symlinks in a broken snapshot must not satisfy `is_mlx_dir`.
+        #[cfg(unix)]
+        {
+            let broken = omlx.0.join("broken-snapshot");
+            std::fs::create_dir_all(&broken).unwrap();
+            std::os::unix::fs::symlink("/nonexistent/config.json", broken.join("config.json")).unwrap();
+            std::os::unix::fs::symlink("/nonexistent/model.safetensors", broken.join("model.safetensors")).unwrap();
+            assert!(!is_mlx_dir(&broken));
+        }
     }
 }
