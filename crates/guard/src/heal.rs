@@ -643,16 +643,17 @@ fn wrapped_call(c: &mut Cursor, tools: &Tools, at_end: bool) -> Result<Healed, S
     c.tag(WRAPPER)?;
     c.skip_space();
     let call = if c.rest().starts_with('{') {
-        match json_call(c, tools) {
+        match try_json_call(c, tools) {
             Ok(call) => call,
-            Err(Stop::No) => {
+            Err(JsonCallError::Syntax) => {
                 // Retry with lenient JSON repair (trailing commas / minor unclosed brace) if the
                 // closing `</tool_call>` tag is already present in this block.
                 let body = c.until(WRAPPER_END)?;
                 let value = parse_json_lenient(body.trim(), true).ok_or(Stop::No)?;
                 return parse_json_call_value(&value, tools);
             }
-            Err(stop) => return Err(stop),
+            Err(JsonCallError::More) => return Err(Stop::More),
+            Err(JsonCallError::NotCall) => return Err(Stop::No),
         }
     } else {
         function_call(c, tools)?
@@ -676,9 +677,9 @@ fn inkling_call(c: &mut Cursor, tools: &Tools, at_end: bool) -> Result<Healed, S
     if !c.rest().starts_with('{') {
         return Err(Stop::No);
     }
-    let call = match json_call(c, tools) {
+    let call = match try_json_call(c, tools) {
         Ok(call) => call,
-        Err(Stop::No) => {
+        Err(JsonCallError::Syntax) => {
             if let Some(end_idx) = c.rest().find(INKLING_CALL_END) {
                 let body = &c.rest()[..end_idx];
                 let value = parse_json_lenient(body.trim(), true).ok_or(Stop::No)?;
@@ -687,7 +688,8 @@ fn inkling_call(c: &mut Cursor, tools: &Tools, at_end: bool) -> Result<Healed, S
             }
             return Err(Stop::No);
         }
-        Err(stop) => return Err(stop),
+        Err(JsonCallError::More) => return Err(Stop::More),
+        Err(JsonCallError::NotCall) => return Err(Stop::No),
     };
     let saved = c.pos;
     c.skip_space();
@@ -737,16 +739,32 @@ fn parse_json_call_value(value: &Value, tools: &Tools) -> Result<Healed, Stop> {
     Ok(Healed { name: name.to_string(), arguments: compact_json(&arguments) })
 }
 
+enum JsonCallError {
+    More,
+    Syntax,
+    NotCall,
+}
+
 /// `{"name": ..., "arguments": ...}`; some models say `parameters`.
-fn json_call(c: &mut Cursor, tools: &Tools) -> Result<Healed, Stop> {
+/// Only advances `c.pos` once the parsed JSON object is validated as a declared tool call.
+fn try_json_call(c: &mut Cursor, tools: &Tools) -> Result<Healed, JsonCallError> {
     let mut values = serde_json::Deserializer::from_str(c.rest()).into_iter::<Value>();
     let value = match values.next() {
         Some(Ok(value)) => value,
-        Some(Err(e)) if e.is_eof() => return Err(Stop::More),
-        _ => return Err(Stop::No),
+        Some(Err(e)) if e.is_eof() => return Err(JsonCallError::More),
+        _ => return Err(JsonCallError::Syntax),
     };
+    let call = parse_json_call_value(&value, tools).map_err(|_| JsonCallError::NotCall)?;
     c.pos += values.byte_offset();
-    parse_json_call_value(&value, tools)
+    Ok(call)
+}
+
+fn json_call(c: &mut Cursor, tools: &Tools) -> Result<Healed, Stop> {
+    match try_json_call(c, tools) {
+        Ok(call) => Ok(call),
+        Err(JsonCallError::More) => Err(Stop::More),
+        Err(JsonCallError::Syntax | JsonCallError::NotCall) => Err(Stop::No),
+    }
 }
 
 /// `<function=NAME><parameter=P>value</parameter>...</function>`.
@@ -1167,5 +1185,17 @@ mod tests {
         assert_eq!(tools.coerce_arguments("bash", Value::String(r#"{"command": bad}"#.into()), true), None);
         assert_eq!(tools.coerce_arguments("bash", Value::String(r#"[unclosed"#.into()), true), None);
         assert_eq!(tools.coerce_arguments("bash", Value::String(r#""unclosed"#.into()), true), None);
+
+        // Non-call JSON after `<tool_call>` must NOT stall streaming or swallow following JSON.
+        let mut healer = TextHealer::default();
+        let (out1, calls1) = healer.feed("<tool_call>{\"example\": 1} prose continues", &tools);
+        assert!(calls1.is_empty());
+        assert_eq!(out1, "<tool_call>{\"example\": 1} prose continues");
+        let (rest2, calls2) = heal_text(
+            "<tool_call>{\"example\": 1} {\"name\":\"bash\",\"arguments\":{\"command\":\"ls\"}}</tool_call>",
+            &tools,
+        );
+        assert!(calls2.is_empty());
+        assert!(rest2.contains("{\"example\": 1}"));
     }
 }
