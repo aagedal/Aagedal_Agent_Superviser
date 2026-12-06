@@ -693,7 +693,7 @@ fn inkling_call(c: &mut Cursor, tools: &Tools, at_end: bool) -> Result<Healed, S
     c.skip_space();
     match c.tag(INKLING_CALL_END) {
         Ok(()) => {}
-        Err(Stop::More) if !at_end && !c.rest().is_empty() => return Err(Stop::More),
+        Err(Stop::More) if !at_end => return Err(Stop::More),
         Err(_) => c.pos = saved,
     }
     Ok(call)
@@ -1046,6 +1046,26 @@ mod tests {
         let (rest2, calls2) = heal_text(inkling_no_end, &tools);
         assert_eq!(rest2, "Go ");
         assert_eq!(calls2, [call("bash", json!({"command": "pwd"}))]);
+
+        // Inkling 2 streamed with `}` and `<|content_invoke_tool_json_end|>` in separate chunks
+        // must consume the end marker rather than leaking it into assistant text.
+        let mut ink_healer = TextHealer::default();
+        let mut ink_out = String::new();
+        let mut ink_calls = Vec::new();
+        for chunk in [
+            "Running.\n<|content_invoke_tool_json|>{\"name\":\"bash\",\"arguments\":{\"command\":\"ls\"}}",
+            "<|content_invoke_tool_json_end|>",
+            " done",
+        ] {
+            let (t, c) = ink_healer.feed(chunk, &tools);
+            ink_out.push_str(&t);
+            ink_calls.extend(c);
+        }
+        let (tail, more) = ink_healer.finish(&tools);
+        ink_out.push_str(&tail);
+        ink_calls.extend(more);
+        assert_eq!(ink_out, "Running.\n done");
+        assert_eq!(ink_calls, [call("bash", json!({"command": "ls"}))]);
 
         // Mistral / Devstral `[TOOL_CALLS][...]` multi-call array, streamed in small chunks.
         let mistral = "Checking.[TOOL_CALLS][{\"name\":\"bash\",\"arguments\":{\"command\":\"ls\"}},{\"name\":\"edit\",\"arguments\":{\"replace_all\":true}}] ok";
