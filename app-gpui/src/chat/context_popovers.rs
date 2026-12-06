@@ -2260,10 +2260,19 @@ impl ChatWindow {
             self.refresh_sidebar_search(cx);
         }
         if self.selected_project != prev {
+            self.post_edit_check_override = None;
+            self.draft_persistent_shell_override = None;
             self.git_panel = None;
             self.git_notice = None;
             self.git_status = None;
+            self.show_diff_drawer = false;
+            self.diff_report = None;
+            self.refresh_workspace_trust();
             self.refresh_skills();
+            self.refresh_post_edit_check();
+            self.refresh_persistent_shell();
+            self.refresh_project_memory();
+            self.refresh_workspace_files(cx);
             self.show_chat(None, window, cx);
             self.refresh_sessions(cx);
             self.refresh_git(true, cx);
