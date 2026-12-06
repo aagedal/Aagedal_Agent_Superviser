@@ -664,7 +664,6 @@ fn append_git_readonly_overlays(
     for (rel, is_dir) in [
         (".git/config", false),
         (".git/config.worktree", false),
-        (".git/commondir", false),
         (".git/hooks", true),
         (".git/modules", true),
         (".git/worktrees", true),
@@ -687,6 +686,31 @@ fn append_git_readonly_overlays(
             "--mount".into(),
             format!("type=bind,source={},target={vm_root}/{rel},readonly", source.display()),
         ]);
+    }
+
+    // Protect `.git/commondir` read-only ONLY when it already exists. Never bind-mount a 0-byte
+    // placeholder over a missing `.git/commondir`: Git unconditionally fails with
+    // `fatal: failed to read .git/commondir` on any 0-byte commondir file, and creating the
+    // mountpoint target inside the writable `.git/` directory would corrupt the host repository.
+    let commondir = host_root.join(".git/commondir");
+    match std::fs::symlink_metadata(&commondir) {
+        Ok(m) if m.file_type().is_symlink() => {
+            anyhow::bail!(
+                "refusing to mount {}: .git/commondir is a symlink",
+                host_root.display()
+            );
+        }
+        Ok(_) => {
+            options.extend([
+                "--mount".into(),
+                format!(
+                    "type=bind,source={},target={vm_root}/.git/commondir,readonly",
+                    commondir.display()
+                ),
+            ]);
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e).with_context(|| format!("inspecting {}", commondir.display())),
     }
 
     // Protect `.git/info/attributes`. If `.git/info` itself does not exist, bind-mount an empty
@@ -839,13 +863,25 @@ mod tests {
         assert!(info_mount_pos < attrs_mount_pos, "{joined}");
         assert!(joined.contains("target=/workspace/.git/config,readonly"), "{joined}");
         assert!(joined.contains("target=/workspace/.git/config.worktree,readonly"), "{joined}");
-        assert!(joined.contains("target=/workspace/.git/commondir,readonly"), "{joined}");
+        // Missing `.git/commondir` must NOT get a 0-byte placeholder (which breaks `git`).
+        assert!(!joined.contains("target=/workspace/.git/commondir"), "{joined}");
         assert!(joined.contains("target=/workspace/.git/hooks,readonly"), "{joined}");
         assert!(joined.contains("target=/workspace/.git/modules,readonly"), "{joined}");
         assert!(joined.contains("target=/workspace/.git/worktrees,readonly"), "{joined}");
         assert!(joined.contains("target=/workspace/.git/info/attributes,readonly"), "{joined}");
         // Missing `.git/config.worktree` and `.git/info/attributes` use host-side ro-empty placeholder file.
         assert!(vm_dir.join("ro-empty/file").is_file());
+
+        // When `.git/commondir` actually exists, it IS overlaid read-only.
+        std::fs::write(repo.join(".git/commondir"), "../..\n").unwrap();
+        let mut with_cd_opts = Vec::new();
+        append_git_readonly_overlays(&mut with_cd_opts, &repo, "/workspace", &vm_dir).unwrap();
+        let with_cd_joined = with_cd_opts.join(" ");
+        assert!(
+            with_cd_joined.contains("target=/workspace/.git/commondir,readonly"),
+            "{with_cd_joined}"
+        );
+        std::fs::remove_file(repo.join(".git/commondir")).unwrap();
 
         // Repo with minimal `.git` (no hooks/modules/info/config.worktree yet) gets placeholders for all.
         let minimal = root.join("minimal");
@@ -855,7 +891,7 @@ mod tests {
         let min_joined = min_opts.join(" ");
         assert!(min_joined.contains("target=/workspace/.git/config,readonly"), "{min_joined}");
         assert!(min_joined.contains("target=/workspace/.git/config.worktree,readonly"), "{min_joined}");
-        assert!(min_joined.contains("target=/workspace/.git/commondir,readonly"), "{min_joined}");
+        assert!(!min_joined.contains("target=/workspace/.git/commondir"), "{min_joined}");
         assert!(min_joined.contains("target=/workspace/.git/hooks,readonly"), "{min_joined}");
         assert!(min_joined.contains("target=/workspace/.git/modules,readonly"), "{min_joined}");
         assert!(min_joined.contains("target=/workspace/.git/worktrees,readonly"), "{min_joined}");

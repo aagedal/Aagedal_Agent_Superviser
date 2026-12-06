@@ -1702,12 +1702,12 @@ pub fn login_script(provider: SubscriptionProvider, binary: &Path) -> String {
              echo 'Signing in to Claude Code (Claude Pro / Max / Ultra subscription)...'\n\
              echo\n\
              {quoted} auth login\n\
-             status=$?\n\
+             rc=$?\n\
              echo\n\
-             if [ $status -eq 0 ]; then\n\
+             if [ \"$rc\" -eq 0 ]; then\n\
                echo 'Signed in. You can close this window and return to Agent Superviser.'\n\
              else\n\
-               echo \"Sign-in exited with code $status.\"\n\
+               echo \"Sign-in exited with code $rc.\"\n\
              fi\n"
         ),
         SubscriptionProvider::Codex => format!(
@@ -1717,12 +1717,12 @@ pub fn login_script(provider: SubscriptionProvider, binary: &Path) -> String {
              echo 'Signing in to Codex (ChatGPT Plus / Pro subscription)...'\n\
              echo\n\
              {quoted} login\n\
-             status=$?\n\
+             rc=$?\n\
              echo\n\
-             if [ $status -eq 0 ]; then\n\
+             if [ \"$rc\" -eq 0 ]; then\n\
                echo 'Signed in. You can close this window and return to Agent Superviser.'\n\
              else\n\
-               echo \"Sign-in exited with code $status.\"\n\
+               echo \"Sign-in exited with code $rc.\"\n\
              fi\n"
         ),
         SubscriptionProvider::OpenCodeGo => format!(
@@ -1733,12 +1733,12 @@ pub fn login_script(provider: SubscriptionProvider, binary: &Path) -> String {
              echo 'Select OpenCode Go (opencode-go) when prompted.'\n\
              echo\n\
              {quoted} auth login\n\
-             status=$?\n\
+             rc=$?\n\
              echo\n\
-             if [ $status -eq 0 ]; then\n\
+             if [ \"$rc\" -eq 0 ]; then\n\
                echo 'Signed in. You can close this window and return to Agent Superviser.'\n\
              else\n\
-               echo \"Sign-in exited with code $status.\"\n\
+               echo \"Sign-in exited with code $rc.\"\n\
              fi\n"
         ),
     }
@@ -2141,5 +2141,34 @@ mod tests {
         assert_eq!(parse_rfc3339_unix("-9223372036854775808-01-01T00:00:00Z"), None);
         assert_eq!(parse_rfc3339_unix("0000-01-01T00:00:00Z"), None);
         assert_eq!(parse_rfc3339_unix("1970-01-01T00:00:00Z"), Some(0));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn provider_login_scripts_run_cleanly_under_zsh_without_readonly_status_error() {
+        let dir = std::env::temp_dir().join(format!("superviser-prov-zsh-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let fake = dir.join("fake-cli");
+        std::fs::write(&fake, "#!/bin/sh\nexit 0\n").unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        for &provider in SubscriptionProvider::ALL {
+            let script = login_script(provider, &fake);
+            assert!(!script.contains("status=$?"), "{provider:?} assigns zsh read-only `status`");
+            let out = Command::new("/bin/zsh")
+                .args(["-f", "-c", &script])
+                .output()
+                .expect("run /bin/zsh");
+            assert!(
+                out.status.success(),
+                "{provider:?} login script failed under zsh: stdout={} stderr={}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr),
+            );
+            assert!(String::from_utf8_lossy(&out.stdout).contains("Signed in."));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

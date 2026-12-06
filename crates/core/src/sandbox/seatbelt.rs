@@ -42,6 +42,9 @@ pub struct Policy {
     pub write_denied_regexes: Vec<String>,
     /// Neither readable nor writable.
     pub hidden: Vec<PathBuf>,
+    /// Case-insensitive POSIX ERE path regexes denying both reads and writes (e.g. for fallback
+    /// `guard.sock` paths inside writable `/private/tmp` or `$TMPDIR` on case-insensitive APFS).
+    pub hidden_regexes: Vec<String>,
     /// Readable even inside a hidden folder (the key OpenCode sends the guard).
     pub readable: Vec<PathBuf>,
     /// Isolated per-project harness config/state dirs carved out after `hidden` (so a harness
@@ -216,18 +219,10 @@ impl Policy {
         // Under Library/Caches, which tools may write: saved conversations hold other
         // projects' chats, and one planted there would be read as a model's context.
         policy.hidden.push(real(&paths.cache));
-        // Protect the VM Unix socket even if it fell back into `$TMPDIR`: both file access and
+        // Protect the VM Unix socket even if it fell back into `$TMPDIR` or `/tmp/as-<uid>/`:
+        // both file access (including parent fallback dir and case-insensitive APFS variants) and
         // `connect(2)` (which Seatbelt governs via `network-outbound (remote unix-socket ...)`).
-        let raw_socket = paths.guard_socket();
-        let socket = real(&raw_socket);
-        if !policy.hidden.contains(&socket) {
-            policy.hidden.push(socket.clone());
-        }
-        for s in [raw_socket, socket] {
-            if !policy.blocked_sockets.contains(&s) {
-                policy.blocked_sockets.push(s);
-            }
-        }
+        policy.protect_guard_socket(&paths.guard_socket(), &paths.data);
         policy.readable.push(real(&paths.local_api_key()));
         Ok(policy)
     }
@@ -274,11 +269,56 @@ impl Policy {
             write_denied_literals,
             write_denied_regexes,
             hidden: HIDDEN_IN_HOME.iter().map(|p| real(&home.join(p))).collect(),
+            hidden_regexes: Vec::new(),
             readable: Vec::new(),
             writable_after_hidden: Vec::new(),
             blocked: Vec::new(),
             blocked_sockets: Vec::new(),
             network,
+        }
+    }
+
+    /// Hides and blocks `raw_socket` (plus its dedicated `/private/tmp/as-<uid>` fallback parent
+    /// directory and case-insensitive APFS variants) so sandboxed processes cannot rename the
+    /// directory or spoof/connect to the guard's VM Unix socket.
+    fn protect_guard_socket(&mut self, raw_socket: &Path, data_dir: &Path) {
+        let socket = real(raw_socket);
+        let real_data = real(data_dir);
+        if !self.hidden.contains(&socket) {
+            self.hidden.push(socket.clone());
+        }
+        for s in [raw_socket.to_path_buf(), socket.clone()] {
+            if !self.blocked_sockets.contains(&s) {
+                self.blocked_sockets.push(s);
+            }
+        }
+        if socket.starts_with(&real_data) {
+            return;
+        }
+        if let Some(parent) = socket.parent() {
+            // Dedicated `/private/tmp/as-<uid>` fallback directory: hide the directory itself so
+            // `mv /private/tmp/as-<uid> ...` cannot move the socket out of the deny rule, and
+            // block case-variant names on APFS.
+            if parent != Path::new("/private/tmp")
+                && parent != self.temp_root
+                && parent.parent() == Some(Path::new("/private/tmp"))
+            {
+                let parent_buf = parent.to_path_buf();
+                if !self.hidden.contains(&parent_buf) {
+                    self.hidden.push(parent_buf);
+                }
+                if let Some(dir_name) = parent.file_name().and_then(|n| n.to_str()) {
+                    let re = case_insensitive_subpath_regex(Path::new("/private/tmp"), dir_name);
+                    if !self.hidden_regexes.contains(&re) {
+                        self.hidden_regexes.push(re);
+                    }
+                }
+            } else if let Some(sock_name) = socket.file_name().and_then(|n| n.to_str()) {
+                let re = case_insensitive_subpath_regex(parent, sock_name);
+                if !self.hidden_regexes.contains(&re) {
+                    self.hidden_regexes.push(re);
+                }
+            }
         }
     }
 
@@ -328,7 +368,11 @@ impl Policy {
                 regexes(&self.write_denied_regexes),
             ));
         }
-        out.push_str(&format!("\n;; Credentials, other agents' sessions and private data: unreadable and unwritable.\n(deny file-read* file-write*{})\n", subpaths(&self.hidden)));
+        out.push_str(&format!(
+            "\n;; Credentials, other agents' sessions and private data: unreadable and unwritable.\n(deny file-read* file-write*{}{})\n",
+            subpaths(&self.hidden),
+            regexes(&self.hidden_regexes),
+        ));
         if !self.readable.is_empty() {
             out.push_str(&format!("(allow file-read*{})\n", literals(&self.readable)));
         }
@@ -1135,5 +1179,43 @@ mod tests {
         assert!(after_sandbox.contains("export ANTHROPIC_API_KEY=\"$GUARD_KEY\" ANTHROPIC_AUTH_TOKEN=\"$GUARD_KEY\""));
         assert!(after_sandbox.contains("unset GUARD_KEY"));
         assert!(after_sandbox.contains("exec '\\''/usr/local/bin/claude'\\'' '\\''--model'\\'' '\\''qwen3-27b'\\''"));
+    }
+
+    #[test]
+    fn protect_guard_socket_hides_tmp_fallback_parent_and_case_variants() {
+        let mut policy = Policy::for_home(
+            Path::new("/Users/a/code/app"),
+            Path::new("/Users/a"),
+            Path::new("/private/var/folders/xx/T"),
+            Network::LocalOnly,
+        );
+        policy.protect_guard_socket(
+            Path::new("/tmp/as-501/as-deadbeef1234.sock"),
+            Path::new("/Users/a/very/long/app/data"),
+        );
+        let profile = policy.profile();
+        assert!(profile.contains("(subpath \"/private/tmp/as-501\")"), "{profile}");
+        assert!(profile.contains("(regex #\"^/private/tmp/[Aa][Ss]-501(/.*)?$\")"), "{profile}");
+        assert!(
+            profile.contains("(remote unix-socket (path-literal \"/private/tmp/as-501/as-deadbeef1234.sock\"))"),
+            "{profile}"
+        );
+
+        let mut tmpdir_policy = Policy::for_home(
+            Path::new("/Users/a/code/app"),
+            Path::new("/Users/a"),
+            Path::new("/private/var/folders/xx/T"),
+            Network::LocalOnly,
+        );
+        tmpdir_policy.protect_guard_socket(
+            Path::new("/private/var/folders/xx/T/as-deadbeef1234.sock"),
+            Path::new("/Users/a/very/long/app/data"),
+        );
+        let tmpdir_profile = tmpdir_policy.profile();
+        assert!(!tmpdir_profile.contains("(deny file-read* file-write*\n  (subpath \"/private/var/folders/xx/T\")"));
+        assert!(
+            tmpdir_profile.contains("^/private/var/folders/xx/T/[Aa][Ss]-"),
+            "{tmpdir_profile}"
+        );
     }
 }
