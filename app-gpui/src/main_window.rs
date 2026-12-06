@@ -126,9 +126,20 @@ impl MainWindow {
         let mode = backend.app.mode();
         let settings_overlay_open = mode == AppMode::Chat && open_settings_overlay;
 
-        let chat = cx.new(|cx| ChatWindow::new(backend.clone(), initial_project, window, cx));
-        let settings =
-            cx.new(|cx| SettingsWindow::new(backend.clone(), initial_settings_tab, window, cx));
+        let chat_visible = mode == AppMode::Chat;
+        let settings_visible = mode == AppMode::Server || settings_overlay_open;
+        let chat = cx.new(|cx| {
+            ChatWindow::new(backend.clone(), initial_project, chat_visible, window, cx)
+        });
+        let settings = cx.new(|cx| {
+            SettingsWindow::new(
+                backend.clone(),
+                initial_settings_tab,
+                settings_visible,
+                window,
+                cx,
+            )
+        });
 
         if mode == AppMode::Chat && !settings_overlay_open {
             chat.update(cx, |view, cx| view.focus_composer(window, cx));
@@ -199,8 +210,14 @@ impl MainWindow {
                             if let AppEvent::Mode(mode) = event {
                                 if mode == AppMode::Server {
                                     this.settings_overlay_open = false;
+                                    this.settings.update(cx, |view, cx| {
+                                        view.ensure_initialized(cx);
+                                    });
                                 } else {
                                     this.show_server_model_popover = false;
+                                    this.chat.update(cx, |view, cx| {
+                                        view.ensure_initialized(cx);
+                                    });
                                 }
                                 this.copied_url = false;
                             }
@@ -239,6 +256,7 @@ impl MainWindow {
     ) {
         self.settings_overlay_open = false;
         self.chat.update(cx, |view, cx| {
+            view.ensure_initialized(cx);
             if let Some(pid) = project_id {
                 view.select_project(pid, window, cx);
             } else {
@@ -256,6 +274,7 @@ impl MainWindow {
     ) {
         self.settings_overlay_open = false;
         self.chat.update(cx, |view, cx| {
+            view.ensure_initialized(cx);
             view.use_subscription(provider, window, cx);
         });
         cx.notify();
@@ -284,10 +303,13 @@ impl MainWindow {
             self.settings_overlay_open = true;
         }
         self.settings.update(cx, |view, cx| {
+            let initialized_now = view.ensure_initialized(cx);
             if let Some(t) = tab {
                 view.set_tab(t, cx);
             }
-            view.refresh_subscription_providers(cx);
+            if !initialized_now {
+                view.refresh_subscription_providers(cx);
+            }
             view.focus(window, cx);
         });
         cx.notify();
@@ -304,7 +326,9 @@ impl MainWindow {
         } else {
             self.settings_overlay_open = true;
             self.settings.update(cx, |view, cx| {
-                view.refresh_subscription_providers(cx);
+                if !view.ensure_initialized(cx) {
+                    view.refresh_subscription_providers(cx);
+                }
                 view.focus(window, cx);
             });
             cx.notify();
@@ -316,8 +340,10 @@ impl MainWindow {
             return;
         }
         self.settings_overlay_open = false;
-        self.chat
-            .update(cx, |view, cx| view.focus_composer(window, cx));
+        self.chat.update(cx, |view, cx| {
+            view.ensure_initialized(cx);
+            view.focus_composer(window, cx);
+        });
         cx.notify();
     }
 
@@ -357,11 +383,16 @@ impl MainWindow {
         });
         match mode {
             AppMode::Chat => {
-                self.chat
-                    .update(cx, |view, cx| view.focus_composer(window, cx));
+                self.chat.update(cx, |view, cx| {
+                    view.ensure_initialized(cx);
+                    view.focus_composer(window, cx);
+                });
             }
             AppMode::Server => {
-                self.settings.update(cx, |view, cx| view.focus(window, cx));
+                self.settings.update(cx, |view, cx| {
+                    view.ensure_initialized(cx);
+                    view.focus(window, cx);
+                });
             }
         }
         cx.notify();

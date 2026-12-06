@@ -580,6 +580,7 @@ impl ChatWindow {
     pub(super) fn clear_file_caches(&self) {
         self.mentioned_files_cache.borrow_mut().clear();
         self.project_file_cache.borrow_mut().clear();
+        *self.context_breakdown_cache.borrow_mut() = None;
     }
 
     pub(super) fn cached_project_file(&self, pid: &str, path: &str) -> Option<files::FileInfo> {

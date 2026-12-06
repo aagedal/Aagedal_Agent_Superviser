@@ -954,12 +954,7 @@ impl SettingsWindow {
                                             .small()
                                             .label("Delete")
                                             .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.confirm_delete_model = None;
-                                                if let Err(e) = this.backend.app.delete_model(&mid_d) {
-                                                    this.set_notice(format!("{e:#}"), true, cx);
-                                                } else {
-                                                    cx.notify();
-                                                }
+                                                this.delete_model_async(mid_d.clone(), cx);
                                             })),
                                     )
                                     .child(
@@ -1199,14 +1194,7 @@ impl SettingsWindow {
                                                         .small()
                                                         .label("Confirm clear")
                                                         .on_click(cx.listener(|this, _, _, cx| {
-                                                            this.confirm_clear_convs = false;
-                                                            this.backend.app.conversations.clear();
-                                                            this.refresh_local_storage_info(cx);
-                                                            this.set_notice(
-                                                                "Cleared saved model conversations.",
-                                                                false,
-                                                                cx,
-                                                            );
+                                                            this.clear_conversations_async(cx);
                                                         })),
                                                 )
                                                 .child(
@@ -1710,13 +1698,7 @@ impl SettingsWindow {
                                 .small()
                                 .label("Clear")
                                 .on_click(cx.listener(|this, _, _, cx| {
-                                    match secrets::set_hf_token(None) {
-                                        Ok(()) => {
-                                            this.connect_info.hf_token_set = false;
-                                            this.set_notice("Removed Hugging Face token.", false, cx);
-                                        }
-                                        Err(e) => this.set_notice(format!("{e:#}"), true, cx),
-                                    }
+                                    this.clear_hf_token(cx);
                                 })),
                         )
                     }),

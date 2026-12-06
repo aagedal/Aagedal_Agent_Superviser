@@ -234,6 +234,7 @@ pub struct ChatWindow {
     // Turn checkpoints, Rewind menu, and inverse /undo /redo state
     checkpoints: HashSet<usize>,
     can_redo: bool,
+    checkpoint_busy: bool,
     rewind_menu_msg: Option<usize>,
     // Deterministic offline knowledge citations recorded per assistant turn
     citations_by_msg: HashMap<usize, superviser_backend::TurnCitations>,
@@ -261,9 +262,11 @@ pub struct ChatWindow {
     show_shortcuts_help: bool,
     // Streaming UI coalesce flag (prevents per-token full-window re-renders)
     stream_notify_pending: bool,
-    // Render-time caches for filesystem `stat` lookups (cleared on turn end / session switch)
+    initial_probes_started: bool,
+    // Render-time caches for filesystem `stat` lookups and context breakdown (cleared on turn end / session switch)
     mentioned_files_cache: std::cell::RefCell<MentionedFilesCache>,
     project_file_cache: std::cell::RefCell<ProjectFileCache>,
+    context_breakdown_cache: std::cell::RefCell<Option<(ContextBreakdownKey, ContextBreakdown)>>,
     _composer_sub: Subscription,
     _keystroke_sub: Subscription,
 }
@@ -278,6 +281,7 @@ impl ChatWindow {
     pub fn new(
         backend: Arc<Backend>,
         initial_project: Option<String>,
+        eager_init: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -677,6 +681,7 @@ impl ChatWindow {
             queue_paused: false,
             checkpoints: HashSet::new(),
             can_redo: false,
+            checkpoint_busy: false,
             rewind_menu_msg: None,
             citations_by_msg: HashMap::new(),
             expanded_citation: None,
@@ -698,24 +703,38 @@ impl ChatWindow {
             expanded_cli_groups: HashSet::new(),
             show_shortcuts_help: false,
             stream_notify_pending: false,
+            initial_probes_started: false,
             mentioned_files_cache: std::cell::RefCell::new(HashMap::new()),
             project_file_cache: std::cell::RefCell::new(HashMap::new()),
+            context_breakdown_cache: std::cell::RefCell::new(None),
             _composer_sub: composer_sub,
             _keystroke_sub: keystroke_sub,
         };
 
-        this.refresh_workspace_trust();
-        this.refresh_skills();
-        this.refresh_post_edit_check();
-        this.refresh_persistent_shell();
-        this.refresh_project_memory();
-        this.probe_subscription_providers(cx);
-        if selected_project.is_some() {
-            this.refresh_workspace_files(cx);
-            this.refresh_sessions(cx);
-            this.refresh_git(true, cx);
+        if eager_init {
+            this.ensure_initialized(cx);
         }
         this
+    }
+
+    /// Runs initial workspace, provider, session, and Git probes once when the Chat view first
+    /// becomes active, avoiding unnecessary startup work while launching in Server Mode.
+    pub fn ensure_initialized(&mut self, cx: &mut Context<Self>) {
+        if self.initial_probes_started {
+            return;
+        }
+        self.initial_probes_started = true;
+        self.refresh_workspace_trust();
+        self.refresh_skills();
+        self.refresh_post_edit_check();
+        self.refresh_persistent_shell();
+        self.refresh_project_memory();
+        self.probe_subscription_providers(cx);
+        if self.selected_project.is_some() {
+            self.refresh_workspace_files(cx);
+            self.refresh_sessions(cx);
+            self.refresh_git(true, cx);
+        }
     }
 
     pub(super) fn probe_subscription_providers(&mut self, cx: &mut Context<Self>) {

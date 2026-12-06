@@ -232,16 +232,13 @@ impl ChatWindow {
     }
 
     pub(super) fn context_breakdown(&self) -> Option<ContextBreakdown> {
+        use std::hash::{Hash, Hasher};
+
         let size = self.selected_context_window()?;
         if size == 0 {
             return None;
         }
         let model_name = self.selected_model_name();
-        let mut input_tokens = 0u64;
-        let mut image_tokens = 0u64;
-        let mut image_count = 0usize;
-        let mut output_tokens = 0u64;
-        let mut thinking_tokens = 0u64;
 
         // Only count blocks from the latest compaction checkpoint onward so the breakdown
         // reflects what is currently inside the model's context window.
@@ -250,6 +247,58 @@ impl ChatWindow {
             .iter()
             .rposition(|b| matches!(b, ChatBlock::Compaction { .. }))
             .unwrap_or(0);
+
+        // Build an allocation-free integer fingerprint so hover/scroll/resize frames hit cache
+        // instead of re-serializing `tc.raw["rawInput"]` JSON across the entire chat.
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        start.hash(&mut hasher);
+        for block in &self.blocks[start..] {
+            match block {
+                ChatBlock::Compaction { summary, .. } => {
+                    0u8.hash(&mut hasher);
+                    summary.len().hash(&mut hasher);
+                }
+                ChatBlock::User { text, images, .. } => {
+                    1u8.hash(&mut hasher);
+                    text.len().hash(&mut hasher);
+                    images.len().hash(&mut hasher);
+                }
+                ChatBlock::Thinking { text, .. } => {
+                    2u8.hash(&mut hasher);
+                    text.len().hash(&mut hasher);
+                }
+                ChatBlock::Assistant { raw_text, .. } => {
+                    3u8.hash(&mut hasher);
+                    raw_text.len().hash(&mut hasher);
+                }
+                ChatBlock::ToolCall(tc) => {
+                    4u8.hash(&mut hasher);
+                    tc.call_id.len().hash(&mut hasher);
+                    tc.status.len().hash(&mut hasher);
+                    tc.output.as_ref().map_or(0usize, String::len).hash(&mut hasher);
+                }
+                ChatBlock::StatusNote { .. } => {}
+            }
+        }
+        let key = ContextBreakdownKey {
+            chat_gen: self.chat_gen,
+            blocks_len: self.blocks.len(),
+            blocks_fingerprint: hasher.finish(),
+            usage: self.usage,
+            size,
+            model_name: model_name.clone(),
+        };
+        if let Some((cached_key, cached_bd)) = self.context_breakdown_cache.borrow().as_ref()
+            && *cached_key == key
+        {
+            return Some(cached_bd.clone());
+        }
+
+        let mut input_tokens = 0u64;
+        let mut image_tokens = 0u64;
+        let mut image_count = 0usize;
+        let mut output_tokens = 0u64;
+        let mut thinking_tokens = 0u64;
 
         for block in &self.blocks[start..] {
             match block {
@@ -336,7 +385,7 @@ impl ChatWindow {
             ),
         };
 
-        Some(ContextBreakdown {
+        let bd = ContextBreakdown {
             used,
             size,
             input_tokens,
@@ -351,7 +400,9 @@ impl ChatWindow {
             session_cached_tokens,
             session_turns,
             estimated,
-        })
+        };
+        *self.context_breakdown_cache.borrow_mut() = Some((key, bd.clone()));
+        Some(bd)
     }
 
     pub(super) fn render_context_popover(

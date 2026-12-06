@@ -244,6 +244,7 @@ pub struct SettingsWindow {
     conv_summary: superviser_core::conversations::Summary,
     last_progress_notify: Instant,
     progress_notify_pending: bool,
+    initial_probes_started: bool,
     checking_hf: HashSet<String>,
     checked_hf: HashMap<String, Result<(CatalogModel, Option<Fit>), String>>,
     expanded_addons_model: Option<String>,
@@ -301,6 +302,7 @@ impl SettingsWindow {
     pub fn new(
         backend: Arc<Backend>,
         initial_tab: SettingsTab,
+        eager_init: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -415,11 +417,13 @@ impl SettingsWindow {
                         this.on_mode_changed(mode, cx);
                     }
                     AppEvent::Status(_) | AppEvent::Discovery => {
-                        this.refresh_local_storage_info(cx);
-                        if this.connect_info.api_key.is_empty()
-                            || this.connect_info.api_key.starts_with('(')
-                        {
-                            this.refresh_connect_info(cx);
+                        if this.initial_probes_started {
+                            this.refresh_local_storage_info(cx);
+                            if this.connect_info.api_key.is_empty()
+                                || this.connect_info.api_key.starts_with('(')
+                            {
+                                this.refresh_connect_info(cx);
+                            }
                         }
                         cx.notify();
                     }
@@ -471,6 +475,7 @@ impl SettingsWindow {
             conv_summary: superviser_core::conversations::Summary { count: 0, bytes: 0, limit: 0 },
             last_progress_notify: Instant::now(),
             progress_notify_pending: false,
+            initial_probes_started: false,
             checking_hf: HashSet::new(),
             checked_hf: HashMap::new(),
             expanded_addons_model: None,
@@ -520,18 +525,31 @@ impl SettingsWindow {
             kiwix_info: None,
             _subscriptions: vec![sub, hf_sub, safety_sub, learn_cmd_sub, knowledge_sub],
         };
-        this.refresh_connect_info(cx);
-        this.refresh_local_storage_info(cx);
-        this.refresh_subscription_providers(cx);
-        this.ensure_live_stats_ticker(cx);
-        if this.backend.app.knowledge.settings().auto_check_updates
-            && (!this.backend.app.knowledge.libraries().is_empty()
-                || !this.backend.app.knowledge.packs().is_empty())
-        {
-            this.knowledge_auto_checked = true;
-            this.run_knowledge_update_check(true, cx);
+        if eager_init {
+            this.ensure_initialized(cx);
         }
         this
+    }
+
+    /// Runs initial Connect, storage, subscription-provider, and knowledge probes once when
+    /// Settings is first shown. Returns `true` on the first initialization call.
+    pub fn ensure_initialized(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.initial_probes_started {
+            return false;
+        }
+        self.initial_probes_started = true;
+        self.refresh_connect_info(cx);
+        self.refresh_local_storage_info(cx);
+        self.refresh_subscription_providers(cx);
+        self.ensure_live_stats_ticker(cx);
+        if self.backend.app.knowledge.settings().auto_check_updates
+            && (!self.backend.app.knowledge.libraries().is_empty()
+                || !self.backend.app.knowledge.packs().is_empty())
+        {
+            self.knowledge_auto_checked = true;
+            self.run_knowledge_update_check(true, cx);
+        }
+        true
     }
 
     /// Trailing-edge coalesced repaint for high-frequency `Download`/`LoadProgress`/`ProxyStats`
@@ -678,7 +696,9 @@ impl SettingsWindow {
     pub fn open_subscriptions_tab(&mut self, cx: &mut Context<Self>) {
         self.active_tab = SettingsTab::Models;
         self.model_filter = 2;
-        self.refresh_subscription_providers(cx);
+        if !self.ensure_initialized(cx) {
+            self.refresh_subscription_providers(cx);
+        }
         cx.notify();
     }
 
@@ -954,7 +974,9 @@ impl SettingsWindow {
         if mode == AppMode::Server {
             self.editing_project = None;
             self.confirm_delete_project = None;
-            self.refresh_connect_info(cx);
+            if !self.ensure_initialized(cx) {
+                self.refresh_connect_info(cx);
+            }
         }
         cx.notify();
     }
@@ -968,6 +990,7 @@ impl SettingsWindow {
         if self.backend.app.mode() != AppMode::Chat {
             return;
         }
+        self.ensure_initialized(cx);
         self.active_tab = SettingsTab::Projects;
         if let Some(proj) = self.backend.app.project(project_id) {
             self.start_editing_project(proj, window, cx);
@@ -976,21 +999,141 @@ impl SettingsWindow {
         }
     }
 
+    pub(super) fn delete_model_async(&mut self, model_id: String, cx: &mut Context<Self>) {
+        self.confirm_delete_model = None;
+        cx.notify();
+        let app = self.backend.app.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.backend.tokio.spawn(async move {
+            let res = tokio::task::spawn_blocking(move || {
+                app.delete_model(&model_id).map_err(|e| format!("{e:#}"))
+            })
+            .await
+            .unwrap_or_else(|e| Err(format!("Model delete task failed: {e}")));
+            let _ = tx.send(res);
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(res) = rx.await {
+                let _ = this.update(cx, |this, cx| match res {
+                    Ok(()) => {
+                        this.refresh_local_storage_info(cx);
+                        cx.notify();
+                    }
+                    Err(e) => this.set_notice(e, true, cx),
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub(super) fn clear_conversations_async(&mut self, cx: &mut Context<Self>) {
+        self.confirm_clear_convs = false;
+        cx.notify();
+        let app = self.backend.app.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.backend.tokio.spawn(async move {
+            let _ = tokio::task::spawn_blocking(move || {
+                app.conversations.clear();
+            })
+            .await;
+            let _ = tx.send(());
+        });
+        cx.spawn(async move |this, cx| {
+            if rx.await.is_ok() {
+                let _ = this.update(cx, |this, cx| {
+                    this.refresh_local_storage_info(cx);
+                    this.set_notice("Cleared saved model conversations.", false, cx);
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub(super) fn regenerate_api_key_async(&mut self, cx: &mut Context<Self>) {
+        self.confirm_regen_key = false;
+        self.connection_probe = None;
+        cx.notify();
+        let app = self.backend.app.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.backend.tokio.spawn(async move {
+            let res = tokio::task::spawn_blocking(move || {
+                app.regenerate_api_key().map_err(|e| format!("{e:#}"))
+            })
+            .await
+            .unwrap_or_else(|e| Err(format!("API key regeneration task failed: {e}")));
+            let _ = tx.send(res);
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(res) = rx.await {
+                let _ = this.update(cx, |this, cx| match res {
+                    Ok(new_key) => {
+                        this.connect_info.api_key = new_key;
+                        this.set_notice(
+                            "Generated a new local API key. OpenCode updates automatically; re-run Auto-setup for Pi, Codex CLI, or Claude Code if configured.",
+                            false,
+                            cx,
+                        );
+                    }
+                    Err(e) => this.set_notice(e, true, cx),
+                });
+            }
+        })
+        .detach();
+    }
+
     fn save_hf_token(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let val = self.hf_token_input.read(cx).value().trim().to_string();
         if val.is_empty() {
             return;
         }
-        match secrets::set_hf_token(Some(&val)) {
-            Ok(()) => {
-                self.hf_token_input.update(cx, |s, cx| {
-                    s.set_value("", window, cx);
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.backend.tokio.spawn(async move {
+            let res = tokio::task::spawn_blocking(move || {
+                secrets::set_hf_token(Some(&val)).map_err(|e| format!("{e:#}"))
+            })
+            .await
+            .unwrap_or_else(|e| Err(format!("Keychain task failed: {e}")));
+            let _ = tx.send(res);
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            if let Ok(res) = rx.await {
+                let _ = this.update_in(cx, |this, window, cx| match res {
+                    Ok(()) => {
+                        this.hf_token_input.update(cx, |s, cx| {
+                            s.set_value("", window, cx);
+                        });
+                        this.connect_info.hf_token_set = true;
+                        this.set_notice("Saved Hugging Face token to Keychain.", false, cx);
+                    }
+                    Err(e) => this.set_notice(e, true, cx),
                 });
-                self.connect_info.hf_token_set = true;
-                self.set_notice("Saved Hugging Face token to Keychain.", false, cx);
             }
-            Err(e) => self.set_notice(format!("{e:#}"), true, cx),
-        }
+        })
+        .detach();
+    }
+
+    pub(super) fn clear_hf_token(&mut self, cx: &mut Context<Self>) {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.backend.tokio.spawn(async move {
+            let res = tokio::task::spawn_blocking(|| {
+                secrets::set_hf_token(None).map_err(|e| format!("{e:#}"))
+            })
+            .await
+            .unwrap_or_else(|e| Err(format!("Keychain task failed: {e}")));
+            let _ = tx.send(res);
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(res) = rx.await {
+                let _ = this.update(cx, |this, cx| match res {
+                    Ok(()) => {
+                        this.connect_info.hf_token_set = false;
+                        this.set_notice("Removed Hugging Face token.", false, cx);
+                    }
+                    Err(e) => this.set_notice(e, true, cx),
+                });
+            }
+        })
+        .detach();
     }
 
     fn is_text_input_focused(&self, window: &Window, cx: &App) -> bool {
@@ -2113,12 +2256,7 @@ impl SettingsWindow {
                                 .label("Delete")
                                 .tooltip(format!("Delete {lname} from disk"))
                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.confirm_delete_model = None;
-                                    if let Err(e) = this.backend.app.delete_model(&lid_del) {
-                                        this.set_notice(format!("{e:#}"), true, cx);
-                                    } else {
-                                        cx.notify();
-                                    }
+                                    this.delete_model_async(lid_del.clone(), cx);
                                 })),
                         )
                         .child(
