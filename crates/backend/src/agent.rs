@@ -1996,6 +1996,37 @@ struct LinuxVmRunner {
     vm: Arc<ShellVm>,
 }
 
+/// Ensures an ephemeral `ShellVm` container is stopped if the command is cancelled, times out, or
+/// the future is dropped before normal exit (killing `container run` alone leaves the VM alive).
+struct ShellVmStopGuard {
+    vm: Arc<ShellVm>,
+    name: String,
+    active: bool,
+}
+
+impl ShellVmStopGuard {
+    fn new(vm: Arc<ShellVm>, name: String) -> Self {
+        Self { vm, name, active: true }
+    }
+
+    fn disarm(&mut self) {
+        self.active = false;
+    }
+}
+
+impl Drop for ShellVmStopGuard {
+    fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
+        let vm = self.vm.clone();
+        let name = std::mem::take(&mut self.name);
+        let _ = std::thread::Builder::new()
+            .name("shell-vm-stop".into())
+            .spawn(move || vm.stop_instance(&name));
+    }
+}
+
 impl CommandRunner for LinuxVmRunner {
     fn shell_description(&self) -> &str {
         "bash in Linux VM"
@@ -2007,8 +2038,16 @@ impl CommandRunner for LinuxVmRunner {
         timeout: Duration,
         cancel: watch::Receiver<bool>,
     ) -> Pin<Box<dyn Future<Output = Result<CommandOutput, String>> + Send + '_>> {
-        let cmd = self.vm.shell_command(command);
-        Box::pin(run_process(cmd, timeout, cancel))
+        let vm = self.vm.clone();
+        let (name, cmd) = vm.named_shell_command(command);
+        Box::pin(async move {
+            let mut guard = ShellVmStopGuard::new(vm, name);
+            let res = run_process(cmd, timeout, cancel).await;
+            if res.is_ok() {
+                guard.disarm();
+            }
+            res
+        })
     }
 
     fn run_streaming(
@@ -2018,8 +2057,16 @@ impl CommandRunner for LinuxVmRunner {
         cancel: watch::Receiver<bool>,
         on_output: Option<OutputCallback>,
     ) -> Pin<Box<dyn Future<Output = Result<CommandOutput, String>> + Send + '_>> {
-        let cmd = self.vm.shell_command(command);
-        Box::pin(run_process_streaming(cmd, timeout, cancel, on_output))
+        let vm = self.vm.clone();
+        let (name, cmd) = vm.named_shell_command(command);
+        Box::pin(async move {
+            let mut guard = ShellVmStopGuard::new(vm, name);
+            let res = run_process_streaming(cmd, timeout, cancel, on_output).await;
+            if res.is_ok() {
+                guard.disarm();
+            }
+            res
+        })
     }
 }
 

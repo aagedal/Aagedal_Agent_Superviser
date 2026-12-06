@@ -36,6 +36,10 @@ pub struct Policy {
     /// Explicitly non-writable literal paths (e.g. `<project>/.git`), preventing renaming or
     /// replacing `.git` with a `gitdir:` file while still allowing normal index/ref writes inside `.git/`.
     pub write_denied_literals: Vec<PathBuf>,
+    /// Case-insensitive POSIX ERE path regexes denying writes to sensitive `.git` paths on
+    /// case-insensitive filesystems (default macOS APFS), where `(subpath ...)` / `(literal ...)`
+    /// can be bypassed by creating alternate-case names like `.git/COMMONDIR` or `.GIT/config`.
+    pub write_denied_regexes: Vec<String>,
     /// Neither readable nor writable.
     pub hidden: Vec<PathBuf>,
     /// Readable even inside a hidden folder (the key OpenCode sends the guard).
@@ -76,7 +80,8 @@ pub const COMMON_CONFIG_DIRS_IN_HOME: &[&str] = &[
     ".bun/install/cache",
     ".pnpm-store",
     "Library/pnpm/store",
-    ".yarn",
+    ".yarn/berry/cache",
+    "Library/Caches/Yarn",
     ".cargo/registry",
     ".cargo/git",
     "go/pkg/mod",
@@ -93,6 +98,8 @@ const WRITE_DENIED_IN_HOME: &[&str] = &[
     ".bun/bin",
     ".deno/bin",
     ".npm/_npx",
+    ".yarn/bin",
+    ".yarn/releases",
     ".local/share/uv/python",
     ".local/share/uv/tools",
 ];
@@ -120,6 +127,71 @@ fn real(path: &Path) -> PathBuf {
         current = parent;
     }
     path.to_path_buf()
+}
+
+fn escape_posix_ere(literal: &str) -> String {
+    let mut out = String::with_capacity(literal.len());
+    for ch in literal.chars() {
+        if matches!(ch, '\\' | '.' | '^' | '$' | '|' | '(' | ')' | '[' | ']' | '{' | '}' | '*' | '+' | '?') {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn ascii_case_insensitive_ere(rel: &str) -> String {
+    let mut out = String::with_capacity(rel.len() * 4);
+    for ch in rel.chars() {
+        if ch.is_ascii_alphabetic() {
+            out.push('[');
+            out.push(ch.to_ascii_uppercase());
+            out.push(ch.to_ascii_lowercase());
+            out.push(']');
+        } else if matches!(ch, '\\' | '.' | '^' | '$' | '|' | '(' | ')' | '[' | ']' | '{' | '}' | '*' | '+' | '?') {
+            out.push('\\');
+            out.push(ch);
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn case_insensitive_subpath_regex(root: &Path, rel: &str) -> String {
+    let base = root.display().to_string();
+    let base = base.trim_end_matches('/');
+    format!("^{}/{}(/.*)?$", escape_posix_ere(base), ascii_case_insensitive_ere(rel))
+}
+
+fn case_insensitive_literal_regex(root: &Path, rel: &str) -> String {
+    let base = root.display().to_string();
+    let base = base.trim_end_matches('/');
+    format!("^{}/{}$", escape_posix_ere(base), ascii_case_insensitive_ere(rel))
+}
+
+fn push_git_write_denies(
+    write_denied: &mut Vec<PathBuf>,
+    write_denied_literals: &mut Vec<PathBuf>,
+    write_denied_regexes: &mut Vec<String>,
+    root: &Path,
+) {
+    for rel in [
+        ".git/config",
+        ".git/config.worktree",
+        ".git/commondir",
+        ".git/hooks",
+        ".git/modules",
+        ".git/worktrees",
+        ".git/info/attributes",
+    ] {
+        write_denied.push(root.join(rel));
+        write_denied_regexes.push(case_insensitive_subpath_regex(root, rel));
+    }
+    for rel in [".git", ".git/info"] {
+        write_denied_literals.push(root.join(rel));
+        write_denied_regexes.push(case_insensitive_literal_regex(root, rel));
+    }
 }
 
 impl Policy {
@@ -180,20 +252,19 @@ impl Policy {
         };
         let real_project = real(project);
         let mut write_denied: Vec<PathBuf> = WRITE_DENIED_IN_HOME.iter().map(|p| real(&home.join(p))).collect();
+        let mut write_denied_literals = Vec::new();
+        let mut write_denied_regexes = Vec::new();
         // Protect repo-local `.git/config`, `.git/config.worktree`, `.git/commondir`,
-        // `.git/hooks`, `.git/modules`, and `.git/info/attributes` from writes, and deny
-        // literal writes/renames on `.git` and `.git/info` so sandboxed agents cannot rename
-        // `.git` or `.git/info` and plant attacker-controlled config/hooks/attributes.
-        write_denied.push(real_project.join(".git/config"));
-        write_denied.push(real_project.join(".git/config.worktree"));
-        write_denied.push(real_project.join(".git/commondir"));
-        write_denied.push(real_project.join(".git/hooks"));
-        write_denied.push(real_project.join(".git/modules"));
-        write_denied.push(real_project.join(".git/info/attributes"));
-        let write_denied_literals = vec![
-            real_project.join(".git"),
-            real_project.join(".git/info"),
-        ];
+        // `.git/hooks`, `.git/modules`, `.git/worktrees`, and `.git/info/attributes` from
+        // writes, and deny literal writes/renames on `.git` and `.git/info` (including
+        // case-insensitive regexes for APFS) so sandboxed agents cannot rename `.git` or
+        // `.git/info` or plant alternate-case entries like `.git/COMMONDIR`.
+        push_git_write_denies(
+            &mut write_denied,
+            &mut write_denied_literals,
+            &mut write_denied_regexes,
+            &real_project,
+        );
         Self {
             project: real_project,
             home: real(home),
@@ -201,6 +272,7 @@ impl Policy {
             writable,
             write_denied,
             write_denied_literals,
+            write_denied_regexes,
             hidden: HIDDEN_IN_HOME.iter().map(|p| real(&home.join(p))).collect(),
             readable: Vec::new(),
             writable_after_hidden: Vec::new(),
@@ -214,14 +286,12 @@ impl Policy {
     pub fn write_also(&mut self, folders: impl IntoIterator<Item = PathBuf>) {
         for f in folders {
             let resolved = real(&f);
-            self.write_denied.push(resolved.join(".git/config"));
-            self.write_denied.push(resolved.join(".git/config.worktree"));
-            self.write_denied.push(resolved.join(".git/commondir"));
-            self.write_denied.push(resolved.join(".git/hooks"));
-            self.write_denied.push(resolved.join(".git/modules"));
-            self.write_denied.push(resolved.join(".git/info/attributes"));
-            self.write_denied_literals.push(resolved.join(".git"));
-            self.write_denied_literals.push(resolved.join(".git/info"));
+            push_git_write_denies(
+                &mut self.write_denied,
+                &mut self.write_denied_literals,
+                &mut self.write_denied_regexes,
+                &resolved,
+            );
             self.writable.push(resolved);
         }
     }
@@ -238,15 +308,24 @@ impl Policy {
         let path = |p: &Path| format!("\"{}\"", p.display().to_string().replace('\\', "\\\\").replace('"', "\\\""));
         let subpaths = |ps: &[PathBuf]| ps.iter().map(|p| format!("\n  (subpath {})", path(p))).collect::<String>();
         let literals = |ps: &[PathBuf]| ps.iter().map(|p| format!("\n  (literal {})", path(p))).collect::<String>();
+        let regexes = |rs: &[String]| {
+            rs.iter()
+                .map(|r| {
+                    let escaped = r.replace('\\', "\\\\").replace('"', "\\\"");
+                    format!("\n  (regex #\"{escaped}\")")
+                })
+                .collect::<String>()
+        };
         let mut writable = vec![self.project.clone(), self.temp_root.clone(), PathBuf::from("/private/tmp"), PathBuf::from("/dev")];
         writable.extend(self.writable.iter().cloned());
         let mut out = String::from(";; Generated by Agent Superviser. The last matching rule wins.\n(version 1)\n(allow default)\n");
         out.push_str(&format!("\n;; Writes only where builds and package managers need to.\n(deny file-write*)\n(allow file-write*{})\n", subpaths(&writable)));
-        if !self.write_denied.is_empty() || !self.write_denied_literals.is_empty() {
+        if !self.write_denied.is_empty() || !self.write_denied_literals.is_empty() || !self.write_denied_regexes.is_empty() {
             out.push_str(&format!(
-                "\n;; Harness config directories remain read-only.\n(deny file-write*{}{})\n",
+                "\n;; Harness config directories remain read-only.\n(deny file-write*{}{}{})\n",
                 subpaths(&self.write_denied),
                 literals(&self.write_denied_literals),
+                regexes(&self.write_denied_regexes),
             ));
         }
         out.push_str(&format!("\n;; Credentials, other agents' sessions and private data: unreadable and unwritable.\n(deny file-read* file-write*{})\n", subpaths(&self.hidden)));
@@ -862,7 +941,7 @@ mod tests {
     fn enforced_on_child_processes() {
         let root = real(&std::env::temp_dir()).join(format!("superviser-sandbox-{}", std::process::id()));
         let (home, temp, project) = (root.join("home"), root.join("tmp"), root.join("home/code/app"));
-        for dir in [&home.join(".ssh"), &home.join(".npm/_cacache"), &home.join(".npm/_npx"), &home.join(".local/share/opencode"), &home.join("state/keys"), &temp, &project.join(".git/hooks"), &project.join(".git/info")] {
+        for dir in [&home.join(".ssh"), &home.join(".npm/_cacache"), &home.join(".npm/_npx"), &home.join(".yarn/berry/cache"), &home.join(".yarn/bin"), &home.join(".local/share/opencode"), &home.join("state/keys"), &temp, &project.join(".git/hooks"), &project.join(".git/info"), &project.join(".git/worktrees/wt1")] {
             std::fs::create_dir_all(dir).unwrap();
         }
         std::fs::write(home.join(".ssh/id_ed25519"), "secret").unwrap();
@@ -883,9 +962,12 @@ mod tests {
             probe("write_project", "sh -c 'echo x > made.txt'"),
             probe("write_git_config", "sh -c 'echo x >> .git/config'"),
             probe("write_git_commondir", "sh -c 'echo /tmp > .git/commondir'"),
+            probe("write_git_commondir_upper", "sh -c 'echo /tmp > .git/COMMONDIR'"),
+            probe("write_git_worktree_commondir", "sh -c 'echo /tmp > .git/worktrees/wt1/commondir'"),
             probe("write_git_hook", "sh -c 'echo x > .git/hooks/pre-commit'"),
             probe("rename_git_dir", "mv .git .git_moved"),
             probe("rename_git_info", "mv .git/info .git/info_moved"),
+            probe("create_git_upper_in_related", &format!("sh -c 'mkdir -p {}/.GIT'", docs.display())),
             probe("write_home", &format!("sh -c 'echo x > {}/made.txt'", home.display())),
             probe("write_related", &format!("sh -c 'echo x > {}/made.txt'", docs.display())),
             probe("blocked_program", "sh -c uname"),
@@ -893,6 +975,8 @@ mod tests {
             probe("other_program", "sh -c hostname"),
             probe("write_npm_cache", &format!("sh -c 'echo x > {}/.npm/_cacache/made.txt'", home.display())),
             probe("write_npm_npx", &format!("sh -c 'echo x > {}/.npm/_npx/made.txt'", home.display())),
+            probe("write_yarn_cache", &format!("sh -c 'echo x > {}/.yarn/berry/cache/made.txt'", home.display())),
+            probe("write_yarn_bin", &format!("sh -c 'echo x > {}/.yarn/bin/trojan'", home.display())),
             probe("write_temp", &format!("sh -c 'echo x > {}/made.txt'", temp.display())),
             probe("read_ssh", &format!("sh -c 'cat {}/.ssh/id_ed25519'", home.display())),
             probe("read_opencode_auth", &format!("sh -c 'cat {}/.local/share/opencode/auth.json'", home.display())),
@@ -905,8 +989,8 @@ mod tests {
         .concat();
         let out = run(&policy, &script);
         let expect = [
-            "write_project=yes", "write_git_config=no", "write_git_commondir=no", "write_git_hook=no", "rename_git_dir=no", "rename_git_info=no", "write_home=no", "write_related=yes",
-            "blocked_program=no", "copy_blocked_program=no", "other_program=yes", "write_npm_cache=yes", "write_npm_npx=no", "write_temp=yes", "read_ssh=no",
+            "write_project=yes", "write_git_config=no", "write_git_commondir=no", "write_git_commondir_upper=no", "write_git_worktree_commondir=no", "write_git_hook=no", "rename_git_dir=no", "rename_git_info=no", "create_git_upper_in_related=no", "write_home=no", "write_related=yes",
+            "blocked_program=no", "copy_blocked_program=no", "other_program=yes", "write_npm_cache=yes", "write_npm_npx=no", "write_yarn_cache=yes", "write_yarn_bin=no", "write_temp=yes", "read_ssh=no",
             "read_opencode_auth=no", "read_guard_key=yes", "read_upstream_key=no", "open_app=no", "osascript=no", "internet=no",
         ];
         for line in expect {
@@ -992,10 +1076,16 @@ mod tests {
         assert!(!common_profile.contains("(subpath \"/Users/a/.deno\")"));
         assert!(common_profile.contains("\"/Users/a/.bun/bin\""));
         assert!(common_profile.contains("\"/Users/a/.deno/bin\""));
+        assert!(common_profile.contains("\"/Users/a/.yarn/berry/cache\""));
+        assert!(common_profile.contains("\"/Users/a/Library/Caches/Yarn\""));
+        assert!(!common_profile.contains("(subpath \"/Users/a/.yarn\")"));
+        assert!(common_profile.contains("\"/Users/a/.yarn/bin\""));
+        assert!(common_profile.contains("\"/Users/a/.yarn/releases\""));
         assert!(common_profile.contains("\"/Users/a/code/app/.git/config\""));
         assert!(common_profile.contains("\"/Users/a/code/app/.git/config.worktree\""));
         assert!(common_profile.contains("\"/Users/a/code/app/.git/hooks\""));
         assert!(common_profile.contains("\"/Users/a/code/app/.git/modules\""));
+        assert!(common_profile.contains("\"/Users/a/code/app/.git/worktrees\""));
         assert!(common_profile.contains("(literal \"/Users/a/code/app/.git\")"));
         assert!(common_profile.contains("\"/Users/a/.gradle/caches\""));
         assert!(!common_profile.contains("(subpath \"/Users/a/.gradle\")"));
