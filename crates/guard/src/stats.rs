@@ -197,8 +197,17 @@ pub fn has_delta_token(event: &Value) -> bool {
             "content_block_delta"
                 | "response.output_text.delta"
                 | "response.function_call_arguments.delta"
+                | "response.reasoning_text.delta"
+                | "response.reasoning_summary_text.delta"
         )
     )
+}
+
+fn truncate_label(s: &str, max_chars: usize) -> String {
+    match s.char_indices().nth(max_chars) {
+        Some((idx, _)) => s[..idx].to_string(),
+        None => s.to_string(),
+    }
 }
 
 /// Identifies a human-friendly client/harness label from incoming HTTP headers.
@@ -501,7 +510,7 @@ impl ProxyStats {
     }
 
     pub fn set_unix_socket(&self, path: Option<PathBuf>) {
-        self.inner.lock().unwrap().unix_socket = path;
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).unix_socket = path;
         self.notify();
     }
 
@@ -513,10 +522,11 @@ impl ProxyStats {
     ) -> RequestTracker {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (client, user_agent) = identify_client(headers);
+        let endpoint = truncate_label(&endpoint, 256);
         let protocol = ApiProtocol::from_path(&endpoint);
         let started_at = Instant::now();
         {
-            let mut inner = self.inner.lock().unwrap();
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             inner.active.push(ActiveEntry {
                 id,
                 client: client.clone(),
@@ -555,7 +565,7 @@ impl ProxyStats {
     }
 
     pub fn snapshot(&self) -> ProxyStatsSnapshot {
-        let inner = self.inner.lock().unwrap();
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let now = Instant::now();
 
         let active_requests = inner
@@ -632,7 +642,7 @@ impl ProxyStats {
 
     pub fn reset(&self) {
         {
-            let mut inner = self.inner.lock().unwrap();
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             inner.total_requests = 0;
             inner.model_requests = 0;
             inner.succeeded_requests = 0;
@@ -692,9 +702,10 @@ pub struct RequestTracker {
 
 impl RequestTracker {
     pub fn set_endpoint(&mut self, endpoint: String) {
+        let endpoint = truncate_label(&endpoint, 256);
         self.protocol = ApiProtocol::from_path(&endpoint);
         self.endpoint = endpoint.clone();
-        let mut inner = self.stats.inner.lock().unwrap();
+        let mut inner = self.stats.inner.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(entry) = inner.active.iter_mut().find(|e| e.id == self.id) {
             entry.endpoint = endpoint;
             entry.protocol = self.protocol;
@@ -702,16 +713,18 @@ impl RequestTracker {
     }
 
     pub fn set_model(&mut self, model: Option<String>) {
+        let model = model.map(|m| truncate_label(&m, 256));
         self.model = model.clone();
-        let mut inner = self.stats.inner.lock().unwrap();
+        let mut inner = self.stats.inner.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(entry) = inner.active.iter_mut().find(|e| e.id == self.id) {
             entry.model = model;
         }
     }
 
     pub fn set_project(&mut self, project: Option<String>) {
+        let project = project.map(|p| truncate_label(&p, 256));
         self.project = project.clone();
-        let mut inner = self.stats.inner.lock().unwrap();
+        let mut inner = self.stats.inner.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(entry) = inner.active.iter_mut().find(|e| e.id == self.id) {
             entry.project = project;
         }
@@ -719,7 +732,7 @@ impl RequestTracker {
 
     pub fn set_streaming(&mut self, streaming: bool) {
         self.streaming = streaming;
-        let mut inner = self.stats.inner.lock().unwrap();
+        let mut inner = self.stats.inner.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(entry) = inner.active.iter_mut().find(|e| e.id == self.id) {
             entry.streaming = streaming;
         }
@@ -805,7 +818,7 @@ impl RequestTracker {
         let is_error = !is_success && !self.is_unauthorized;
 
         {
-            let mut inner = self.stats.inner.lock().unwrap();
+            let mut inner = self.stats.inner.lock().unwrap_or_else(|e| e.into_inner());
             inner.active.retain(|e| e.id != self.id);
             inner.total_requests = inner.total_requests.saturating_add(1);
             if self.is_model_request {
@@ -851,13 +864,7 @@ impl RequestTracker {
             const MAX_TRACKED_CLIENTS: usize = 128;
             const MAX_TRACKED_MODELS: usize = 128;
             const MAX_FIELD_CHARS: usize = 256;
-            let trunc = |s: &str| -> String {
-                if s.chars().count() > MAX_FIELD_CHARS {
-                    s.chars().take(MAX_FIELD_CHARS).collect()
-                } else {
-                    s.to_string()
-                }
-            };
+            let trunc = |s: &str| truncate_label(s, MAX_FIELD_CHARS);
             let client_key = trunc(&self.client);
             // Allow bounded client tracking (including showing misconfigured 401 clients in the UI),
             // while never letting unauthenticated 401 floods grow the map or evict authenticated clients.
@@ -964,7 +971,7 @@ impl RequestTracker {
                 tok_per_sec,
                 bytes_in: self.bytes_in,
                 bytes_out: self.bytes_out,
-                error: self.error.clone(),
+                error: self.error.as_deref().map(|e| truncate_label(e, 512)),
             });
             inner.recent.truncate(MAX_RECENT_REQUESTS);
         }

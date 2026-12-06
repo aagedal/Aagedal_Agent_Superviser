@@ -67,7 +67,8 @@ pub struct RepetitionDetector {
     tail: String,
     line_buf: String,
     recent_lines: VecDeque<String>,
-    in_code_fence: bool,
+    /// Active Markdown code fence delimiter (`b'\`'` or `b'~'`) and opening length (`>= 3`).
+    code_fence: Option<(u8, usize)>,
     chars_since_tail_check: usize,
     triggered: Option<RepetitionHit>,
 }
@@ -75,6 +76,10 @@ pub struct RepetitionDetector {
 impl RepetitionDetector {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    fn in_code_fence(&self) -> bool {
+        self.code_fence.is_some()
     }
 
     /// Returns the latched hit if this detector has already tripped.
@@ -113,7 +118,10 @@ impl RepetitionDetector {
             }
         }
 
-        if saw_newline || self.chars_since_tail_check >= TAIL_CHECK_STRIDE {
+        const MIN_NEWLINE_TAIL_STRIDE: usize = 32;
+        if (saw_newline && self.chars_since_tail_check >= MIN_NEWLINE_TAIL_STRIDE)
+            || self.chars_since_tail_check >= TAIL_CHECK_STRIDE
+        {
             self.chars_since_tail_check = 0;
             if let Some(hit) = self.check_tail_period() {
                 self.triggered = Some(hit.clone());
@@ -127,13 +135,33 @@ impl RepetitionDetector {
     fn finish_line(&mut self) -> Option<RepetitionHit> {
         let raw = std::mem::take(&mut self.line_buf);
         let trimmed = raw.trim();
-        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
-            self.in_code_fence = !self.in_code_fence;
-            return None;
+        let fence_char = trimmed.as_bytes().first().copied().filter(|&b| b == b'`' || b == b'~');
+        if let Some(ch) = fence_char {
+            let run_len = trimmed.bytes().take_while(|&b| b == ch).count();
+            if run_len >= 3 {
+                let rest = &trimmed[run_len..];
+                match self.code_fence {
+                    None => {
+                        // Ignore inline code spans like ```inline``` on a single line (backtick fence
+                        // info strings cannot contain backticks per CommonMark).
+                        if ch != b'`' || !rest.contains('`') {
+                            self.code_fence = Some((ch, run_len));
+                            return None;
+                        }
+                    }
+                    Some((open_ch, open_len)) => {
+                        if ch == open_ch && run_len >= open_len && rest.trim().is_empty() {
+                            self.code_fence = None;
+                            return None;
+                        }
+                    }
+                }
+            }
         }
 
+        let in_code_fence = self.in_code_fence();
         let norm = normalize_whitespace(trimmed);
-        let min_len = if self.in_code_fence { MIN_CODE_LINE_CHARS } else { MIN_LINE_CHARS };
+        let min_len = if in_code_fence { MIN_CODE_LINE_CHARS } else { MIN_LINE_CHARS };
         if norm.chars().count() < min_len || is_exempt_line(&norm) {
             return None;
         }
@@ -151,7 +179,7 @@ impl RepetitionDetector {
             .rev()
             .take_while(|line| *line == last)
             .count();
-        let line_threshold = if self.in_code_fence { 10 } else { 6 };
+        let line_threshold = if in_code_fence { 10 } else { 6 };
         if consecutive >= line_threshold {
             return Some(RepetitionHit {
                 kind: RepetitionKind::RepeatedLine,
@@ -162,7 +190,7 @@ impl RepetitionDetector {
 
         // 2. Multi-line cycle check (period 2..=4 lines).
         let n = self.recent_lines.len();
-        let min_cycles = if self.in_code_fence { 6 } else { 4 };
+        let min_cycles = if in_code_fence { 6 } else { 4 };
         for period in 2..=4 {
             let needed = period * min_cycles;
             if n < needed {
@@ -194,8 +222,9 @@ impl RepetitionDetector {
     }
 
     fn check_tail_period(&self) -> Option<RepetitionHit> {
+        let in_code_fence = self.in_code_fence();
         // Fast byte lower bound before allocating char buffer.
-        let min_bytes = if self.in_code_fence { 480 } else { 180 };
+        let min_bytes = if in_code_fence { 480 } else { 180 };
         if self.tail.len() < min_bytes {
             return None;
         }
@@ -203,14 +232,14 @@ impl RepetitionDetector {
         let start = tail_start_for_chars(&self.tail, TAIL_SCAN_CHARS);
         let chars: Vec<char> = self.tail[start..].chars().collect();
         let n = chars.len();
-        let min_chars_floor = if self.in_code_fence { 480 } else { 140 };
+        let min_chars_floor = if in_code_fence { 480 } else { 140 };
         if n < min_chars_floor {
             return None;
         }
 
         let last_ch = chars[n - 1];
         for period in MIN_TAIL_PERIOD..=MAX_TAIL_PERIOD {
-            let repeats = if self.in_code_fence {
+            let base_repeats = if in_code_fence {
                 if period < 60 { 10 } else { 8 }
             } else if period < 32 {
                 8
@@ -219,8 +248,7 @@ impl RepetitionDetector {
             } else {
                 4
             };
-            let span = period * repeats;
-            if span > n {
+            if period * base_repeats > n {
                 continue;
             }
             // Fast 2-point pre-filter rejects almost all non-periods in O(1).
@@ -229,8 +257,20 @@ impl RepetitionDetector {
             }
 
             let unit = &chars[n - period..n];
+            let min_span: usize = if in_code_fence {
+                560
+            } else if is_non_ascii_dense(unit) {
+                140
+            } else {
+                240
+            };
+            let required_repeats = base_repeats.max(min_span.div_ceil(period));
+            if period * required_repeats > n {
+                continue;
+            }
+
             let mut all_match = true;
-            for r in 1..repeats {
+            for r in 1..required_repeats {
                 let slice = &chars[n - (r + 1) * period..n - r * period];
                 if slice != unit {
                     all_match = false;
@@ -240,22 +280,12 @@ impl RepetitionDetector {
             if !all_match {
                 continue;
             }
-            let min_span = if self.in_code_fence {
-                560
-            } else if is_non_ascii_dense(unit) {
-                140
-            } else {
-                240
-            };
-            if span < min_span {
-                continue;
-            }
             if !is_substantive_unit(unit) {
                 continue;
             }
 
             // Count any additional repeats already present in the tail for accurate reporting.
-            let mut total_repeats = repeats;
+            let mut total_repeats = required_repeats;
             while (total_repeats + 1) * period <= n {
                 let next_slice = &chars[n - (total_repeats + 1) * period..n - total_repeats * period];
                 if next_slice == unit {
@@ -525,5 +555,24 @@ mod tests {
             }
         }
         assert!(hit.is_some(), "should catch CJK repetition loop without UTF-8 panics");
+    }
+
+    #[test]
+    fn catches_short_period_tail_loop_and_ignores_inline_backticks() {
+        let mut det = RepetitionDetector::new();
+        // Single-line inline code span must not toggle `in_code_fence`.
+        assert!(det.feed("Use ```inline``` syntax.\n").is_none());
+        assert!(!det.in_code_fence());
+        // 20-char period (16..30 range) repeating past min_span (240 chars) must trigger.
+        let unit = "wait let me rethink ";
+        assert_eq!(unit.chars().count(), 20);
+        let mut hit = None;
+        for _ in 0..16 {
+            if let Some(h) = det.feed(unit) {
+                hit = Some(h);
+                break;
+            }
+        }
+        assert!(hit.is_some(), "expected 20-char repeating tail loop to trigger");
     }
 }

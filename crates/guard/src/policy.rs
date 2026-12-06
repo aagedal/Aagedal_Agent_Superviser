@@ -11,6 +11,7 @@ use serde_json::Value;
 pub const DEFAULT_ALLOWED_HOSTS: &[&str] = &[
     "localhost",
     "127.0.0.1",
+    "::1",
     "github.com",
     "githubusercontent.com",
     "pypi.org",
@@ -28,7 +29,14 @@ const RESERVED_HOSTS: &[&str] = &["example.com", "example.net", "example.org"];
 // else (a CSV row, a log line in a fixture, a docstring) is data the call writes.
 static NETWORK: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"(?i)\b(?:curl|wget|nc|ncat|netcat|telnet|ssh|scp|sftp|rsync|ftp|dig|nslookup|socat|xh)\s|\bopenssl\s+s_client\b|\bgit\s+(?:-\S+\s+(?:\S+\s+)?)*(?:clone|fetch|pull|push|ls-remote)\b|\bpip3?\s+install\b|/dev/(?:tcp|udp)/|\brequests\.(?:get|post|put|patch|delete|head|options|request|Session)\b|\burlopen\(|\burllib\.request\b|\bhttpx\.|\baiohttp\.|\bhttp\.client\b|\bsocket\.(?:socket|create_connection)\b|\bfetch\(|\bhttps?\.(?:get|request)\(",
+        r"(?i)\b(?:curl|wget|nc|ncat|netcat|telnet|ssh|scp|sftp|rsync|ftp|lftp|aria2c|dig|nslookup|socat|xh|https?)\s|\bopenssl\s+s_client\b|\bgit\s+(?:-\S+\s+(?:\S+\s+)?)*(?:clone|fetch|pull|push|ls-remote)\b|\bpip3?\s+install\b|/dev/(?:tcp|udp)/|\brequests\.(?:get|post|put|patch|delete|head|options|request|Session)\b|\burlopen\(|\burllib(?:\.request|3)\b|\bhttpx\.|\baiohttp\.|\bhttp\.client\b|\bsocket\.(?:socket|create_connection)\b|\bfetch\(|\baxios\.|\bnet\.connect\(|\bhttps?\.(?:get|request)\(",
+    )
+    .unwrap()
+});
+// Language-level network APIs that commonly bind an IP/host variable on a separate line.
+static SCRIPT_NETWORK_API: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)\brequests\.(?:get|post|put|patch|delete|head|options|request|Session)\b|\burlopen\(|\burllib(?:\.request|3)\b|\bhttpx\.|\baiohttp\.|\bhttp\.client\b|\bsocket\.(?:socket|create_connection)\b|\bfetch\(|\baxios\.|\bnet\.connect\(|\bhttps?\.(?:get|request)\(",
     )
     .unwrap()
 });
@@ -1235,7 +1243,7 @@ pub struct Policy {
 fn strip_media_payloads(value: &mut Value) {
     match value {
         Value::String(s) => {
-            if s.starts_with("data:image/") && s.contains(";base64,") {
+            if s.starts_with("data:") && s.contains(";base64,") {
                 *s = String::new();
             }
         }
@@ -1247,13 +1255,21 @@ fn strip_media_payloads(value: &mut Value) {
         Value::Object(map) => {
             if matches!(
                 map.get("type").and_then(Value::as_str),
-                Some("image" | "image_url" | "input_image")
+                Some("image" | "image_url" | "input_image" | "document" | "input_file" | "audio" | "input_audio")
             ) {
                 if let Some(Value::String(data)) = map.get_mut("data") {
                     data.clear();
                 }
+                if let Some(Value::String(data)) = map.get_mut("file_data") {
+                    data.clear();
+                }
                 if let Some(Value::Object(source)) = map.get_mut("source")
                     && let Some(Value::String(data)) = source.get_mut("data")
+                {
+                    data.clear();
+                }
+                if let Some(Value::Object(audio)) = map.get_mut("input_audio")
+                    && let Some(Value::String(data)) = audio.get_mut("data")
                 {
                     data.clear();
                 }
@@ -1356,7 +1372,7 @@ impl Policy {
         for (text_piece, script) in all_texts.iter().zip(scripts.iter()) {
             hosts.extend(extract_url_hosts(text_piece));
             hosts.extend(extract_dev_net_hosts(text_piece, script));
-            let reaching = if network_tool {
+            let reaching = if network_tool || SCRIPT_NETWORK_API.is_match(text_piece) {
                 text_piece.clone()
             } else {
                 text_piece

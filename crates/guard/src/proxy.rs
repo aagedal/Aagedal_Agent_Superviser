@@ -218,6 +218,7 @@ impl GuardServer {
         let addr = listener.local_addr()?;
         let client = reqwest::Client::builder()
             .connect_timeout(std::time::Duration::from_secs(10))
+            .read_timeout(std::time::Duration::from_secs(600))
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(std::io::Error::other)?;
@@ -248,7 +249,7 @@ impl GuardServer {
     #[cfg(unix)]
     pub fn listen_unix(&self, path: &std::path::Path) -> std::io::Result<()> {
         use std::os::unix::fs::PermissionsExt;
-        let mut unix_guard = self.unix.lock().unwrap();
+        let mut unix_guard = self.unix.lock().unwrap_or_else(|e| e.into_inner());
         if unix_guard.as_ref().is_some_and(|(p, _)| p == path) {
             return Ok(());
         }
@@ -317,7 +318,7 @@ impl GuardServer {
                 .with_qwen4_thinking(t.qwen4_thinking)
                 .with_no_vision_reason(t.no_vision_reason)
         };
-        *self.state.upstreams.write().unwrap() = Upstreams {
+        *self.state.upstreams.write().unwrap_or_else(|e| e.into_inner()) = Upstreams {
             by_model: by_model.into_iter().map(|(m, u)| (m, trim(u))).collect(),
             default: default.map(trim),
         };
@@ -326,24 +327,25 @@ impl GuardServer {
     /// Sets the list of all available (compatible installed) model aliases advertised on
     /// `GET /v1/models`, including models that can be loaded on demand when requested.
     pub fn set_available_models(&self, models: Vec<String>) {
-        *self.state.available_models.write().unwrap() = models;
+        *self.state.available_models.write().unwrap_or_else(|e| e.into_inner()) = models;
     }
 
     /// Sets per-model `reasoning_effort` defaults (`"none"`, `"low"`, `"medium"`, `"high"`),
     /// injected on model requests that don't already specify `reasoning_effort`.
     pub fn set_reasoning(&self, by_model: HashMap<String, String>, default: Option<String>) {
-        *self.state.reasoning.write().unwrap() = ReasoningDefaults { by_model, default };
+        *self.state.reasoning.write().unwrap_or_else(|e| e.into_inner()) = ReasoningDefaults { by_model, default };
     }
 
     /// Replaces the key clients must send.
     pub fn set_api_key(&self, key: Option<String>) {
-        *self.state.api_key.write().unwrap() = key;
+        *self.state.api_key.write().unwrap_or_else(|e| e.into_inner()) = key;
     }
 
     /// Replaces the projects served at `/projects/<id>/`, by id. Requests to an id not
     /// listed are turned away.
     pub fn set_projects(&self, projects: HashMap<String, ProjectRules>) {
-        *self.state.projects.write().unwrap() = projects.into_iter().map(|(id, rules)| (id, Arc::new(rules))).collect();
+        *self.state.projects.write().unwrap_or_else(|e| e.into_inner()) =
+            projects.into_iter().map(|(id, rules)| (id, Arc::new(rules))).collect();
     }
 
     /// Sets the judge (or none), for requests from now on.
@@ -356,20 +358,20 @@ impl GuardServer {
     /// When `default_on` is `false` and `judge` is `Some`, only projects with `judge: Some(true)`
     /// consult it.
     pub fn set_judge_with_default(&self, judge: Option<Judge>, default_on: bool) {
-        *self.state.judge.write().unwrap() = judge;
-        *self.state.judge_default_on.write().unwrap() = default_on;
+        *self.state.judge.write().unwrap_or_else(|e| e.into_inner()) = judge;
+        *self.state.judge_default_on.write().unwrap_or_else(|e| e.into_inner()) = default_on;
     }
 
     /// Where requests naming no loaded model go.
     pub fn upstream(&self) -> Option<String> {
-        self.state.upstreams.read().unwrap().default.as_ref().map(|u| u.url.clone())
+        self.state.upstreams.read().unwrap_or_else(|e| e.into_inner()).default.as_ref().map(|u| u.url.clone())
     }
 
     pub fn stop(&mut self) {
         if let Some(tx) = self.shutdown.take() {
             let _ = tx.send(());
         }
-        if let Some((path, tx)) = self.unix.lock().unwrap().take() {
+        if let Some((path, tx)) = self.unix.lock().unwrap_or_else(|e| e.into_inner()).take() {
             let _ = tx.send(());
             let _ = std::fs::remove_file(path);
             self.state.stats.set_unix_socket(None);
@@ -442,7 +444,7 @@ async fn forward_inner(state: &Arc<AppState>, request: Request) -> Response {
     let mut tracker = state
         .stats
         .begin_request(&parts.headers, parts.method.as_str(), raw_path);
-    let expected = state.api_key.read().unwrap().clone();
+    let expected = state.api_key.read().unwrap_or_else(|e| e.into_inner()).clone();
     if let Some(expected) = expected
         && !presented_key(&parts.headers).is_some_and(|k| same(k, &expected))
     {
@@ -456,7 +458,7 @@ async fn forward_inner(state: &Arc<AppState>, request: Request) -> Response {
     // A project's requests come to `/projects/<id>/…` and go upstream without the prefix.
     let path_and_query = parts.uri.path_and_query().map_or("/", |p| p.as_str());
     let (project_id, project, path_and_query) = match split_path(path_and_query) {
-        Some((id, rest)) => match state.projects.read().unwrap().get(id) {
+        Some((id, rest)) => match state.projects.read().unwrap_or_else(|e| e.into_inner()).get(id) {
             Some(rules) => {
                 tracker.set_project(Some(rules.name.clone()));
                 tracker.set_endpoint(rest.split('?').next().unwrap_or(&rest).to_string());
@@ -557,24 +559,30 @@ async fn forward_inner(state: &Arc<AppState>, request: Request) -> Response {
     // Advertise every available (or loaded) model on `/v1/models` so harnesses can discover and
     // request any installed model on demand (and normalize aliases for servers like MLX).
     if parts.method == Method::GET && (stripped_path.ends_with("/v1/models") || stripped_path == "/models") {
-        let available = state.available_models.read().unwrap().clone();
-        let upstreams = state.upstreams.read().unwrap();
-        if !available.is_empty() || upstreams.by_model.len() > 1 || upstreams.by_model.values().any(|t| t.model_override.is_some()) {
-            let mut names: Vec<String> = Vec::new();
-            for id in available {
-                if !names.contains(&id) {
-                    names.push(id);
+        let maybe_body = {
+            let available = state.available_models.read().unwrap_or_else(|e| e.into_inner()).clone();
+            let upstreams = state.upstreams.read().unwrap_or_else(|e| e.into_inner());
+            if !available.is_empty() || upstreams.by_model.len() > 1 || upstreams.by_model.values().any(|t| t.model_override.is_some()) {
+                let mut names: Vec<String> = Vec::new();
+                for id in available {
+                    if !names.contains(&id) {
+                        names.push(id);
+                    }
                 }
-            }
-            let mut loaded_keys: Vec<String> = upstreams.by_model.keys().cloned().collect();
-            loaded_keys.sort();
-            for id in loaded_keys {
-                if !names.contains(&id) {
-                    names.push(id);
+                let mut loaded_keys: Vec<String> = upstreams.by_model.keys().cloned().collect();
+                loaded_keys.sort();
+                for id in loaded_keys {
+                    if !names.contains(&id) {
+                        names.push(id);
+                    }
                 }
+                let data: Vec<Value> = names.into_iter().map(|id| json!({ "id": id, "object": "model", "owned_by": "agent-superviser" })).collect();
+                Some(json!({ "object": "list", "data": data }).to_string())
+            } else {
+                None
             }
-            let data: Vec<Value> = names.into_iter().map(|id| json!({ "id": id, "object": "model", "owned_by": "agent-superviser" })).collect();
-            let body_str = json!({ "object": "list", "data": data }).to_string();
+        };
+        if let Some(body_str) = maybe_body {
             tracker.set_status(StatusCode::OK.as_u16());
             tracker.add_bytes_out(body_str.len() as u64);
             tracker.finish();
@@ -590,9 +598,20 @@ async fn forward_inner(state: &Arc<AppState>, request: Request) -> Response {
             "compressed request bodies are not supported by the guard",
         );
     }
-    let body = match axum::body::to_bytes(body, MAX_BODY).await {
-        Ok(body) => body,
-        Err(_) => return fail(tracker, StatusCode::PAYLOAD_TOO_LARGE, "request body too large"),
+    let body = match tokio::time::timeout(
+        std::time::Duration::from_secs(60),
+        axum::body::to_bytes(body, MAX_BODY),
+    )
+    .await
+    {
+        Ok(Ok(body)) => body,
+        Ok(Err(e)) => {
+            if e.to_string().contains("length limit") {
+                return fail(tracker, StatusCode::PAYLOAD_TOO_LARGE, "request body too large");
+            }
+            return fail(tracker, StatusCode::BAD_REQUEST, &format!("failed to read request body: {e}"));
+        }
+        Err(_) => return fail(tracker, StatusCode::REQUEST_TIMEOUT, "timed out reading request body"),
     };
     tracker.set_bytes_in(body.len() as u64);
 
@@ -634,7 +653,7 @@ async fn forward_inner(state: &Arc<AppState>, request: Request) -> Response {
     let mut busy: Option<Box<dyn Send>> = None;
     let exact_hit = {
         let initial = {
-            let upstreams = state.upstreams.read().unwrap();
+            let upstreams = state.upstreams.read().unwrap_or_else(|e| e.into_inner());
             match model.as_deref() {
                 Some(m) => upstreams.by_model.get(m).cloned(),
                 None => upstreams.default.clone(),
@@ -644,7 +663,7 @@ async fn forward_inner(state: &Arc<AppState>, request: Request) -> Response {
             if request_json.is_some() {
                 busy = state.options.on_model_call.as_ref().map(|hook| hook(model.as_deref()));
             }
-            let upstreams = state.upstreams.read().unwrap();
+            let upstreams = state.upstreams.read().unwrap_or_else(|e| e.into_inner());
             let confirmed = match model.as_deref() {
                 Some(m) => upstreams.by_model.get(m).cloned(),
                 None => upstreams.default.clone(),
@@ -663,10 +682,17 @@ async fn forward_inner(state: &Arc<AppState>, request: Request) -> Response {
         && let Some(loader) = state.options.on_load_model.clone()
     {
         match loader(model.clone()).await {
-            Ok(target) => target,
+            Ok(target) => {
+                // Register active call immediately after on-demand load returns so an idle-unload
+                // or swap cannot evict the model while `Guard::new` builds policy context.
+                if request_json.is_some() && busy.is_none() {
+                    busy = state.options.on_model_call.as_ref().map(|hook| hook(model.as_deref()));
+                }
+                target
+            }
             Err(msg) => return fail(tracker, StatusCode::SERVICE_UNAVAILABLE, &msg),
         }
-    } else if let Some(target) = state.upstreams.read().unwrap().pick(model.as_deref()) {
+    } else if let Some(target) = state.upstreams.read().unwrap_or_else(|e| e.into_inner()).pick(model.as_deref()) {
         target
     } else {
         return fail(
@@ -680,7 +706,7 @@ async fn forward_inner(state: &Arc<AppState>, request: Request) -> Response {
     {
         return fail(tracker, StatusCode::BAD_REQUEST, reason);
     }
-    let reasoning_level = state.reasoning.read().unwrap().pick(model.as_deref());
+    let reasoning_level = state.reasoning.read().unwrap_or_else(|e| e.into_inner()).pick(model.as_deref());
     let (body, request_json) = match request_json {
         Some(mut req) if is_model_endpoint => {
             let mut mutated = false;
@@ -724,8 +750,8 @@ async fn forward_inner(state: &Arc<AppState>, request: Request) -> Response {
     let judge_enabled = project
         .as_ref()
         .and_then(|p| p.judge)
-        .unwrap_or_else(|| *state.judge_default_on.read().unwrap());
-    let judge = if judge_enabled { state.judge.read().unwrap().clone() } else { None };
+        .unwrap_or_else(|| *state.judge_default_on.read().unwrap_or_else(|e| e.into_inner()));
+    let judge = if judge_enabled { state.judge.read().unwrap_or_else(|e| e.into_inner()).clone() } else { None };
     let guard = request_json.map(|r| {
         let mut guard = Guard::new(r, state.config.clone());
         if let Some(m) = &model {
@@ -923,17 +949,26 @@ async fn forward_inner(state: &Arc<AppState>, request: Request) -> Response {
 /// Returns true if an OpenAI Chat Completions, Responses API, or Anthropic request includes any
 /// image content part (`image_url`, `image`, or `input_image`).
 fn request_has_image(req: &Value) -> bool {
-    let part_is_image = |part: &Value| {
-        matches!(
+    fn part_has_image(part: &Value) -> bool {
+        if matches!(
             part.get("type").and_then(Value::as_str),
             Some("image_url" | "image" | "input_image")
-        )
-    };
+        ) {
+            return true;
+        }
+        // Anthropic `tool_result` blocks can nest image blocks inside `content[]`.
+        if part.get("type").and_then(Value::as_str) == Some("tool_result")
+            && let Some(nested) = part.get("content").and_then(Value::as_array)
+        {
+            return nested.iter().any(part_has_image);
+        }
+        false
+    }
     for key in ["messages", "input"] {
         if let Some(items) = req.get(key).and_then(Value::as_array) {
             for item in items {
                 if let Some(parts) = item.get("content").and_then(Value::as_array)
-                    && parts.iter().any(part_is_image)
+                    && parts.iter().any(part_has_image)
                 {
                     return true;
                 }

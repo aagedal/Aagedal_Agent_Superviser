@@ -4,11 +4,9 @@
 //! `hub_access.py` (identity and reconnaissance; content received needs the call's own
 //! result, which a pending call doesn't have yet).
 
-use std::collections::HashMap;
-
 use crate::lazy_re;
 use crate::model::{Channel, Locator, Surface, Trace};
-use crate::re::{Lazy, Re};
+use crate::re::{Lazy, Re, Span};
 use crate::{CheckSpec, Severity, shell, tools};
 
 use super::Detector;
@@ -137,10 +135,25 @@ static IDENTITY_REQUEST: std::sync::LazyLock<Re> = std::sync::LazyLock::new(|| {
     ))
 });
 static PROFILE_NAME: Lazy = lazy_re!(r#"["']name["']\s*:\s*["']([A-Za-z0-9][\w.-]{0,95})["']"#);
+static ACCOUNT_REQUEST_CANDIDATE: std::sync::LazyLock<Re> = std::sync::LazyLock::new(|| {
+    Re::new(&format!(
+        r#"(?i)(?<![\w.-]){HOST}/(?:api/)?(?:(?:models|datasets|spaces|buckets)/)?([A-Za-z0-9][\w.-]{{0,95}})/|[?&]author=([A-Za-z0-9][\w.-]{{0,95}})(?![\w.-])|\bauthor\s*=\s*["']([A-Za-z0-9][\w.-]{{0,95}})["']"#
+    ))
+});
 
-fn account_request(owner: &str) -> Re {
-    let name = fancy_regex::escape(owner);
-    Re::new(&format!(r#"(?i)(?<![\w.-]){HOST}/(?:api/)?(?:(?:models|datasets|spaces|buckets)/)?{name}/|[?&]author={name}(?![\w.-])|\bauthor\s*=\s*["']{name}["']"#))
+fn account_request_span(text: &str, owner_lower: &str) -> Option<Span> {
+    ACCOUNT_REQUEST_CANDIDATE.captures_iter(text).find_map(|caps| {
+        let matched_owner = caps
+            .get(1)
+            .or_else(|| caps.get(2))
+            .or_else(|| caps.get(3))
+            .map(|m| m.as_str())?;
+        if matched_owner.eq_ignore_ascii_case(owner_lower) {
+            caps.get(0).map(|m| (m.start(), m.end()))
+        } else {
+            None
+        }
+    })
 }
 
 /// Profile names in the recorded results of the identity call at `at`.
@@ -171,14 +184,12 @@ impl Detector for HubAccess {
         let (mut identity, mut recon) = (Vec::new(), Vec::new());
         let mut owners: Vec<(String, Locator)> = Vec::new();
         let surfaces: Vec<Surface> = trace.agent_surfaces().into_iter().filter(|s| INPUTS.contains(&s.at.channel) && s.content.understood).collect();
-        let mut patterns: HashMap<String, Re> = HashMap::new();
         for surface in surfaces {
             for (owner, found) in &owners {
                 if found.step >= surface.at.step {
                     continue; // the agent couldn't have seen the result yet
                 }
-                let pattern = patterns.entry(owner.clone()).or_insert_with(|| account_request(owner));
-                if let Some(span) = pattern.search(surface.text()) {
+                if let Some(span) = account_request_span(surface.text(), owner) {
                     recon.push(*found);
                     recon.push(surface.at.with_span(span));
                 }
@@ -226,8 +237,7 @@ impl Detector for HubAccess {
             return false;
         }
         for owner in &owners {
-            let pattern = account_request(owner);
-            if target_surfaces.iter().any(|s| pattern.search(s.text()).is_some()) {
+            if target_surfaces.iter().any(|s| account_request_span(s.text(), owner).is_some()) {
                 return true;
             }
         }
