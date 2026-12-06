@@ -116,7 +116,7 @@ if [ "$ACTUAL_UV_SHA" != "$EXPECTED_UV_SHA" ]; then
 fi
 mkdir -p "$TMP_DIR/uv-extract"
 tar -xzf "$UV_ARCHIVE" -C "$TMP_DIR/uv-extract"
-UV_EXTRACTED="$(find "$TMP_DIR/uv-extract" -maxdepth 2 -type f -name uv | head -n 1)"
+UV_EXTRACTED="$(find "$TMP_DIR/uv-extract" -maxdepth 2 -type f -name uv -print -quit)"
 if [ -z "$UV_EXTRACTED" ] || [ ! -f "$UV_EXTRACTED" ]; then
   echo "Downloaded uv archive did not contain a 'uv' binary." >&2
   exit 1
@@ -130,7 +130,7 @@ PY_INSTALL_ROOT="$TMP_DIR/py-install"
 mkdir -p "$PY_INSTALL_ROOT"
 UV_PYTHON_INSTALL_DIR="$PY_INSTALL_ROOT" "$STAGE/uv" python install "$PYTHON_VERSION" --managed-python --no-bin
 
-PY_DIR="$(find "$PY_INSTALL_ROOT" -mindepth 1 -maxdepth 1 -type d -name 'cpython-*' | head -n 1)"
+PY_DIR="$(find "$PY_INSTALL_ROOT" -mindepth 1 -maxdepth 1 -type d -name 'cpython-*' -print -quit)"
 if [ -z "$PY_DIR" ] || [ ! -x "$PY_DIR/bin/python3" ]; then
   echo "Standalone Python installation failed in $PY_INSTALL_ROOT" >&2
   exit 1

@@ -751,14 +751,17 @@ impl ChatWindow {
                 .map_err(|e| format!("{e:#}"));
             let _ = tx.send(res);
         });
+        let origin_gen = self.chat_gen;
         cx.spawn(async move |this, cx| {
             if let Ok(Err(err)) = rx.await {
                 let _ = this.update(cx, |this, cx| {
-                    this.blocks.push(ChatBlock::StatusNote {
-                        text: format!("Could not launch {} login: {err}", provider.label()),
-                        is_error: true,
-                    });
-                    cx.notify();
+                    if this.chat_gen == origin_gen {
+                        this.blocks.push(ChatBlock::StatusNote {
+                            text: format!("Could not launch {} login: {err}", provider.label()),
+                            is_error: true,
+                        });
+                        cx.notify();
+                    }
                 });
             }
         })

@@ -30,6 +30,7 @@ impl ChatWindow {
             return;
         };
         let sub_id = rec.id.clone();
+        let origin_gen = self.chat_gen;
         let path = PathBuf::from(raw_path);
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.backend.tokio.spawn(async move {
@@ -46,8 +47,10 @@ impl ChatWindow {
                 return;
             };
             let _ = this.update(cx, |this, cx| {
-                this.patch_previews.insert(sub_id, res);
-                cx.notify();
+                if this.chat_gen == origin_gen {
+                    this.patch_previews.insert(sub_id, res);
+                    cx.notify();
+                }
             });
         })
         .detach();
@@ -130,10 +133,10 @@ impl ChatWindow {
                         }
                     }
                     Ok(Err(err)) => {
-                        if !allow_three_way {
-                            this.patch_three_way_ready.insert(subagent_id.clone());
-                        }
                         if same_chat {
+                            if !allow_three_way {
+                                this.patch_three_way_ready.insert(subagent_id.clone());
+                            }
                             this.patch_notice.insert(subagent_id, (err, true));
                         }
                     }

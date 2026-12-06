@@ -115,25 +115,33 @@ with tempfile.TemporaryDirectory(prefix="superviser-kiwix-") as tmp:
         sys.exit(f"Expected binary not found in archive: {member}")
 
     source_dir = os.path.dirname(program)
-    if os.path.exists(dest):
-        shutil.rmtree(dest)
-    os.makedirs(dest, exist_ok=True)
+    staged = tempfile.mkdtemp(prefix=f".{folder}.stage-", dir=binaries_dir)
+    try:
+        out_bin = os.path.join(staged, "kiwix-serve")
+        shutil.copy2(program, out_bin)
+        os.chmod(out_bin, os.stat(out_bin).st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
 
-    out_bin = os.path.join(dest, "kiwix-serve")
-    shutil.copy2(program, out_bin)
-    os.chmod(out_bin, os.stat(out_bin).st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+        for entry in os.listdir(source_dir):
+            if entry.endswith(".dylib") or entry.upper().startswith("LICENSE") or entry.upper().startswith("COPYING"):
+                src = os.path.join(source_dir, entry)
+                if os.path.isfile(src):
+                    shutil.copy2(src, os.path.join(staged, entry))
 
-    for entry in os.listdir(source_dir):
-        if entry.endswith(".dylib") or entry.upper().startswith("LICENSE") or entry.upper().startswith("COPYING"):
-            src = os.path.join(source_dir, entry)
-            if os.path.isfile(src):
-                shutil.copy2(src, os.path.join(dest, entry))
+        if version:
+            with open(os.path.join(staged, "VERSION"), "w", encoding="utf-8") as f:
+                f.write(version + "\n")
 
-    if version:
-        with open(version_file, "w", encoding="utf-8") as f:
-            f.write(version + "\n")
-    with open(marker, "w", encoding="utf-8") as f:
-        f.write(expected_sha + "\n")
+        if os.path.exists(marker):
+            os.remove(marker)
+        if os.path.exists(dest):
+            shutil.rmtree(dest)
+        os.replace(staged, dest)
+        staged = None
+        with open(marker, "w", encoding="utf-8") as f:
+            f.write(expected_sha + "\n")
+    finally:
+        if staged and os.path.exists(staged):
+            shutil.rmtree(staged, ignore_errors=True)
 
     print(f"Installed kiwix-serve {version} into {dest}")
 PY

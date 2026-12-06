@@ -377,8 +377,6 @@ fn tokenize(input: &str) -> Vec<RawToken> {
                 i += 1 + next_len;
             } else if b.is_ascii_whitespace()
                 || matches!(b, b'|' | b';' | b'>' | b'<' | b'&')
-                || bytes[i..].starts_with(b"2>&1")
-                || bytes[i..].starts_with(b"2>")
             {
                 break;
             } else {

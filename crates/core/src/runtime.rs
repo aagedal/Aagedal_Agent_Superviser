@@ -958,6 +958,11 @@ impl LlamaServer {
             .spawn()
             .with_context(|| format!("starting {}", config.binary.display()))?;
         let pgid = child.id();
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .context("building loopback HTTP client for llama-server")?;
         Ok(Self {
             child,
             pgid,
@@ -967,7 +972,7 @@ impl LlamaServer {
             context: config.context,
             api_key: Some(api_key),
             _ephemeral_key_file: None,
-            client: reqwest::Client::new(),
+            client,
             log_file: config.log_file,
         })
     }

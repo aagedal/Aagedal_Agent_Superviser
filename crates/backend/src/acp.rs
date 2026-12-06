@@ -1243,11 +1243,23 @@ impl Engine {
                 if self.backend.is_subscription()
                     && let Some(app) = self.app.as_ref().and_then(Weak::upgrade)
                 {
+                    // Capture `turn_gen` synchronously before spawning so a concurrent `cancel()`
+                    // cannot race ahead of the spawned task and bump `session_gens` first.
+                    let session = params["sessionId"].as_str().unwrap_or("");
+                    let turn_gen = self
+                        .session_gens
+                        .lock()
+                        .unwrap()
+                        .get(session)
+                        .copied()
+                        .unwrap_or(0);
                     let engine = self.clone();
                     let bus = bus.clone();
                     // Run guard/scanner/judge asynchronously so the stdout reader never stalls.
                     tokio::spawn(async move {
-                        engine.supervise_permission(&app, &bus, id, params).await;
+                        engine
+                            .supervise_permission(&app, &bus, id, params, turn_gen)
+                            .await;
                     });
                     return;
                 }
@@ -1272,9 +1284,35 @@ impl Engine {
     }
 
     fn prompt_user_permission(&self, bus: &EventBus, id: Value, params: &Value) {
+        let _ = self.prompt_user_permission_checked(bus, id, params, None);
+    }
+
+    /// Inserts the permission request into `self.asks` and emits `AcpEvent::Permission`.
+    /// When `expected_gen` is `Some`, checks generation + busy state under `session_gens -> asks`
+    /// lock order (matching `cancel`) so a cancelled turn can never emit a ghost prompt.
+    fn prompt_user_permission_checked(
+        &self,
+        bus: &EventBus,
+        id: Value,
+        params: &Value,
+        expected_gen: Option<u64>,
+    ) -> bool {
         let request = format!("{}-{}", self.project, id);
         let session = params["sessionId"].as_str().unwrap_or("").to_string();
-        self.asks.lock().unwrap().insert(request.clone(), (id, session.clone()));
+        if let Some(want_gen) = expected_gen {
+            let gens = self.session_gens.lock().unwrap();
+            let current = gens.get(&session).copied().unwrap_or(0);
+            if !self.alive.load(Ordering::SeqCst)
+                || current != want_gen
+                || !self.busy.lock().unwrap().contains_key(&session)
+            {
+                return false;
+            }
+            self.asks.lock().unwrap().insert(request.clone(), (id, session.clone()));
+            drop(gens);
+        } else {
+            self.asks.lock().unwrap().insert(request.clone(), (id, session.clone()));
+        }
         bus.emit(AppEvent::Acp(AcpEvent::Permission {
             project: self.project.clone(),
             session,
@@ -1282,6 +1320,7 @@ impl Engine {
             tool_call: params["toolCall"].clone(),
             options: params["options"].clone(),
         }));
+        true
     }
 
     /// Model 2 protocol-level supervision for external subscription harnesses (Antigravity):
@@ -1312,15 +1351,15 @@ impl Engine {
         current_gen == expected_gen && self.busy.lock().unwrap().contains_key(session)
     }
 
-    async fn supervise_permission(&self, app: &Arc<App>, bus: &EventBus, id: Value, params: Value) {
+    async fn supervise_permission(
+        &self,
+        app: &Arc<App>,
+        bus: &EventBus,
+        id: Value,
+        params: Value,
+        turn_gen: u64,
+    ) {
         let session = params["sessionId"].as_str().unwrap_or("").to_string();
-        let turn_gen = self
-            .session_gens
-            .lock()
-            .unwrap()
-            .get(&session)
-            .copied()
-            .unwrap_or(0);
         let tool_call = &params["toolCall"];
         let options = &params["options"];
         let tool_call_id = tool_call["toolCallId"].as_str().unwrap_or("").to_string();
@@ -1432,6 +1471,16 @@ impl Engine {
                 }));
             }
             ApprovalDecision::Allow => {
+                if !self.is_session_turn_current(&session, turn_gen) {
+                    let _ = self
+                        .send(json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": { "outcome": { "outcome": "cancelled" } }
+                        }))
+                        .await;
+                    return;
+                }
                 if let Some(opt_id) = pick_allow_option(options) {
                     let _ = self
                         .send(json!({
@@ -1440,12 +1489,26 @@ impl Engine {
                             "result": { "outcome": { "outcome": "selected", "optionId": opt_id } }
                         }))
                         .await;
-                } else {
-                    self.prompt_user_permission(bus, id, &params);
+                } else if !self.prompt_user_permission_checked(bus, id.clone(), &params, Some(turn_gen)) {
+                    let _ = self
+                        .send(json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": { "outcome": { "outcome": "cancelled" } }
+                        }))
+                        .await;
                 }
             }
             ApprovalDecision::Ask => {
-                self.prompt_user_permission(bus, id, &params);
+                if !self.prompt_user_permission_checked(bus, id.clone(), &params, Some(turn_gen)) {
+                    let _ = self
+                        .send(json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": { "outcome": { "outcome": "cancelled" } }
+                        }))
+                        .await;
+                }
             }
         }
     }
@@ -1754,8 +1817,12 @@ impl Engine {
 
     /// Asks the ACP server to stop the session's prompt; it ends with stop reason `cancelled`.
     pub async fn cancel(&self, session: &str) -> anyhow::Result<()> {
-        self.bump_session_gen(session);
         let open: Vec<Value> = {
+            // Hold `session_gens -> asks` together so `prompt_user_permission_checked` cannot
+            // slip a new ask into `self.asks` after `cancel` drains it.
+            let mut gens = self.session_gens.lock().unwrap();
+            let entry = gens.entry(session.to_string()).or_insert(0);
+            *entry = entry.wrapping_add(1);
             let mut asks = self.asks.lock().unwrap();
             let keys: Vec<String> = asks
                 .iter()
@@ -2102,6 +2169,24 @@ fn normalize_allowed_root(path: &Path) -> PathBuf {
     std::fs::canonicalize(path).unwrap_or_else(|_| lexical_normalize(path))
 }
 
+fn has_file_uri_prefix(s: &str) -> bool {
+    s.get(..7).is_some_and(|p| p.eq_ignore_ascii_case("file://"))
+}
+
+/// Parses a `file://` URI into an absolute filesystem path, handling empty authority (`file:///...`)
+/// and `file://localhost/...`, and failing closed (`None`) on any other authority or relative form.
+fn parse_file_uri_path(s: &str) -> Option<String> {
+    let rest = s.get(7..)?;
+    let decoded = percent_decode(rest);
+    if decoded.starts_with('/') {
+        return Some(decoded);
+    }
+    if decoded.get(..10).is_some_and(|p| p.eq_ignore_ascii_case("localhost/")) {
+        return Some(decoded[9..].to_string());
+    }
+    None
+}
+
 /// Resolves `raw` relative to `base_dir` (expanding `~` / `$HOME` / `file://` and canonicalizing
 /// every existing prefix / symlink step-by-step while handling non-existent leaf paths).
 /// Returns `None` if the path cannot be safely resolved (e.g. `~otheruser`, unknown env var,
@@ -2111,8 +2196,8 @@ fn resolve_path_for_containment(raw: &str, base_dir: &Path) -> Option<PathBuf> {
     if trimmed.is_empty() {
         return Some(base_dir.to_path_buf());
     }
-    let decoded = if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("file://") {
-        percent_decode(&trimmed[7..])
+    let decoded = if has_file_uri_prefix(trimmed) {
+        parse_file_uri_path(trimmed)?
     } else {
         trimmed.to_string()
     };
@@ -2246,12 +2331,17 @@ fn has_parent_dir_segment(tok: &str) -> bool {
         || tok.contains("/../")
 }
 
-fn shell_token_escapes_project(tok: &str, base_dir: &Path, allowed_roots: &[PathBuf]) -> bool {
+fn shell_token_escapes_project_depth(
+    tok: &str,
+    base_dir: &Path,
+    allowed_roots: &[PathBuf],
+    depth: usize,
+) -> bool {
     let trimmed = tok.trim();
     if trimmed.is_empty() || trimmed == "/dev/null" || is_url_like(trimmed) {
         return false;
     }
-    if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("file://") {
+    if has_file_uri_prefix(trimmed) {
         return !path_stays_within_roots(trimmed, base_dir, allowed_roots);
     }
     // Fail closed on `$` expansions (e.g. `$'...'`, `$"..."`, `${HOME:-}`, `$VAR`), except
@@ -2282,26 +2372,63 @@ fn shell_token_escapes_project(tok: &str, base_dir: &Path, allowed_roots: &[Path
     if has_parent_dir_segment(trimmed) {
         return !path_stays_within_roots(trimmed, base_dir, allowed_roots);
     }
-    // Short flags with attached path arguments (e.g. `rg -f/etc/passwd`, `rg -if/etc/passwd`,
-    // `file -f../secret`, `cat -f~/secret`).
-    if trimmed.starts_with('-') && !trimmed.starts_with("--") && !trimmed.contains('=') && trimmed.len() > 2 {
-        let attached = &trimmed[2..];
-        if attached.starts_with('/')
-            || attached.starts_with('~')
-            || attached.contains('~')
-            || has_parent_dir_segment(attached)
-            || (attached.len() >= 7 && attached[..7].eq_ignore_ascii_case("file://"))
-        {
-            return !path_stays_within_roots(attached, base_dir, allowed_roots);
+    // Quoted/embedded commands or scripts (e.g. `sh -c "cat /etc/passwd"`,
+    // `bash -c 'cat ~/.ssh/id_rsa'`, `python3 -c 'open("/etc/passwd")'`): if a token contains
+    // whitespace or code/quote delimiters alongside path characters and does not resolve to an
+    // existing in-project path, inspect its inner tokens recursively instead of treating the whole
+    // payload as a relative filename.
+    let has_path_marker = trimmed.contains('/') || trimmed.contains('~') || trimmed.contains("..");
+    let has_embedded_delims = trimmed.chars().any(|c| {
+        c.is_whitespace() || matches!(c, '\'' | '"' | '(' | ')' | '[' | ']' | ',' | ';' | '|' | '&')
+    });
+    if has_path_marker && has_embedded_delims {
+        let as_rel = base_dir.join(trimmed);
+        if std::fs::symlink_metadata(&as_rel).is_ok() {
+            return !path_stays_within_roots(trimmed, base_dir, allowed_roots);
         }
-        if attached.contains('/') && !attached.contains("://") {
-            // Check whether `-X<relpath>` resolves to an existing in-project file/dir;
-            // otherwise fail closed so clustered flags like `-if/etc/passwd` cannot bypass.
-            let candidate = base_dir.join(attached);
-            if std::fs::symlink_metadata(&candidate).is_ok() {
+        if depth >= 3 {
+            return true;
+        }
+        if shell_command_escapes_project_depth(trimmed, base_dir, allowed_roots, depth + 1) {
+            return true;
+        }
+        for piece in trimmed.split(|c: char| {
+            c.is_whitespace() || matches!(c, '\'' | '"' | '(' | ')' | '[' | ']' | ',' | ';' | '|' | '&')
+        }) {
+            let p = piece.trim();
+            if p.is_empty() || p == trimmed {
+                continue;
+            }
+            if shell_token_escapes_project_depth(p, base_dir, allowed_roots, depth + 1) {
+                return true;
+            }
+        }
+    }
+    // Short flags with attached path arguments (e.g. `rg -f/etc/passwd`, `rg -if/etc/passwd`,
+    // `file -f../secret`, `cat -f~/secret`). Use char iteration so non-ASCII short flags never panic.
+    if trimmed.starts_with('-') && !trimmed.starts_with("--") && !trimmed.contains('=') {
+        let mut chars = trimmed.chars();
+        let _ = chars.next(); // '-'
+        let _ = chars.next(); // short option char
+        let attached = chars.as_str();
+        if !attached.is_empty() {
+            if attached.starts_with('/')
+                || attached.starts_with('~')
+                || attached.contains('~')
+                || has_parent_dir_segment(attached)
+                || has_file_uri_prefix(attached)
+            {
                 return !path_stays_within_roots(attached, base_dir, allowed_roots);
             }
-            return true;
+            if attached.contains('/') && !attached.contains("://") {
+                // Check whether `-X<relpath>` resolves to an existing in-project file/dir;
+                // otherwise fail closed so clustered flags like `-if/etc/passwd` cannot bypass.
+                let candidate = base_dir.join(attached);
+                if std::fs::symlink_metadata(&candidate).is_ok() {
+                    return !path_stays_within_roots(attached, base_dir, allowed_roots);
+                }
+                return true;
+            }
         }
     }
     if !trimmed.starts_with('-') && trimmed.contains('/') && !trimmed.contains("://") {
@@ -2317,6 +2444,15 @@ fn shell_token_escapes_project(tok: &str, base_dir: &Path, allowed_roots: &[Path
 }
 
 fn shell_command_escapes_project(cmd: &str, base_dir: &Path, allowed_roots: &[PathBuf]) -> bool {
+    shell_command_escapes_project_depth(cmd, base_dir, allowed_roots, 0)
+}
+
+fn shell_command_escapes_project_depth(
+    cmd: &str,
+    base_dir: &Path,
+    allowed_roots: &[PathBuf],
+    depth: usize,
+) -> bool {
     for segment in extract_shell_segments(cmd) {
         // Bare `cd`/`pushd` switches cwd to `$HOME`, and `cd -` switches to `$OLDPWD`.
         if let Some(first) = segment.first()
@@ -2337,11 +2473,11 @@ fn shell_command_escapes_project(cmd: &str, base_dir: &Path, allowed_roots: &[Pa
             }
         }
         for tok in &segment {
-            if shell_token_escapes_project(tok, base_dir, allowed_roots) {
+            if shell_token_escapes_project_depth(tok, base_dir, allowed_roots, depth) {
                 return true;
             }
             if let Some((_, rhs)) = tok.split_once('=')
-                && shell_token_escapes_project(rhs, base_dir, allowed_roots)
+                && shell_token_escapes_project_depth(rhs, base_dir, allowed_roots, depth)
             {
                 return true;
             }
@@ -2394,13 +2530,19 @@ fn external_tool_call_escapes_project(project: &Project, tool_name: &str, args_j
         }
     }
 
-    if matches!(tool_name, "bash" | "shell")
-        && let Some(cmd) = parsed
+    if matches!(tool_name, "bash" | "shell") {
+        let Some(cmd) = parsed
             .as_object()
             .and_then(|obj| obj.get("command").and_then(Value::as_str))
-        && shell_command_escapes_project(cmd, &base_dir, &allowed_roots)
-    {
-        return true;
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            // Fail closed when a shell execution call omits or uses a non-string `command`.
+            return true;
+        };
+        if shell_command_escapes_project(cmd, &base_dir, &allowed_roots) {
+            return true;
+        }
     }
 
     false
@@ -3432,5 +3574,64 @@ mod tests {
             ),
             ApprovalDecision::Deny { .. }
         ));
+    }
+
+    #[test]
+    fn containment_handles_multibyte_utf8_quoted_commands_missing_command_and_file_localhost() {
+        let root = std::env::temp_dir().join(format!("superviser-acp-contain-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let canonical = std::fs::canonicalize(&root).unwrap();
+        let project = Project::new(canonical.clone());
+
+        // Multibyte UTF-8 paths and short flags must never panic on byte-boundary slicing.
+        assert!(!external_tool_call_escapes_project(&project, "read", r#"{"path":"日本語.txt"}"#));
+        assert!(!external_tool_call_escapes_project(&project, "bash", r#"{"command":"echo 日本語のテスト"}"#));
+        assert!(!external_tool_call_escapes_project(&project, "bash", r#"{"command":"grep -é pattern"}"#));
+        assert!(!external_tool_call_escapes_project(&project, "bash", r#"{"command":"grep -f日本語.txt"}"#));
+
+        // Quoted / embedded shell commands referencing paths outside the project escape containment.
+        assert!(external_tool_call_escapes_project(
+            &project,
+            "bash",
+            r#"{"command":"sh -c \"cat /etc/passwd\""}"#
+        ));
+        assert!(external_tool_call_escapes_project(
+            &project,
+            "bash",
+            r#"{"command":"bash -c 'cat ~/.ssh/id_rsa'"}"#
+        ));
+        assert!(external_tool_call_escapes_project(
+            &project,
+            "bash",
+            r#"{"command":"python3 -c 'print(open(\"/etc/passwd\").read())'"}"#
+        ));
+        // Benign quoted text with spaces stays inside.
+        assert!(!external_tool_call_escapes_project(
+            &project,
+            "bash",
+            r#"{"command":"echo \"hello world\""}"#
+        ));
+
+        // Missing or non-string `command` on bash/shell fails closed.
+        assert!(external_tool_call_escapes_project(&project, "bash", r#"{"exec":"cat /etc/passwd"}"#));
+        assert!(external_tool_call_escapes_project(&project, "shell", r#"{"command":{"script":"id"}}"#));
+        assert!(external_tool_call_escapes_project(&project, "bash", r#"{"command":"   "}"#));
+
+        // `file://localhost/...` authority resolves as absolute path rather than relative `localhost/...`.
+        assert!(external_tool_call_escapes_project(
+            &project,
+            "read",
+            r#"{"uri":"file://localhost/etc/passwd"}"#
+        ));
+        assert!(external_tool_call_escapes_project(
+            &project,
+            "read",
+            r#"{"uri":"file://evil.host/etc/passwd"}"#
+        ));
+        let inside_uri = format!(r#"{{"uri":"file://localhost{}/ok.txt"}}"#, canonical.display());
+        assert!(!external_tool_call_escapes_project(&project, "read", &inside_uri));
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

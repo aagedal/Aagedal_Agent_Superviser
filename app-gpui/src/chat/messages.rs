@@ -2593,16 +2593,19 @@ impl ChatWindow {
         section: Option<String>,
         cx: &mut Context<Self>,
     ) {
+        let origin_gen = self.chat_gen;
         let rx = self.backend.open_knowledge_article(book, path, section);
         cx.spawn(async move |this, cx| {
             if let Ok(Err(err)) = rx.await {
                 let _ = this.update(cx, |this, cx| {
-                    this.blocks.push(ChatBlock::StatusNote {
-                        text: format!("Couldn't open offline article: {err}"),
-                        is_error: true,
-                    });
-                    this.scroll_if_following();
-                    cx.notify();
+                    if this.chat_gen == origin_gen {
+                        this.blocks.push(ChatBlock::StatusNote {
+                            text: format!("Couldn't open offline article: {err}"),
+                            is_error: true,
+                        });
+                        this.scroll_if_following();
+                        cx.notify();
+                    }
                 });
             }
         })
@@ -2905,10 +2908,15 @@ fn extract_shell_commands(code: &str) -> Vec<String> {
     commands
 }
 
-/// Deterministic FNV-1a key identifying a fenced code block inside a message for copy feedback.
-fn code_block_copy_key(block_id: usize, lang: Option<&str>, code: &str) -> u64 {
+/// Deterministic FNV-1a key identifying a fenced code block inside a message for copy feedback
+/// and unique GPUI element IDs (including per-message `ordinal` so identical code blocks never collide).
+fn code_block_copy_key(block_id: usize, ordinal: usize, lang: Option<&str>, code: &str) -> u64 {
     let mut hash: u64 = 0xcbf29ce484222325;
     for byte in (block_id as u64).to_le_bytes() {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    for byte in (ordinal as u64).to_le_bytes() {
         hash ^= u64::from(byte);
         hash = hash.wrapping_mul(0x100000001b3);
     }
@@ -2938,13 +2946,15 @@ fn make_code_block_actions(
        + Send
        + Sync
        + 'static {
+    let block_ordinal = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     move |code_block, _window, cx| {
+        let ordinal = block_ordinal.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let lang_owned = code_block
             .lang()
             .map(|l| l.trim().to_string())
             .filter(|l| !l.is_empty());
         let code_str = code_block.code().to_string();
-        let copy_key = code_block_copy_key(block_id, lang_owned.as_deref(), &code_str);
+        let copy_key = code_block_copy_key(block_id, ordinal, lang_owned.as_deref(), &code_str);
         let copied = chat_entity.read(cx).copied_code_key == Some(copy_key);
 
         let shell_cmds = if is_shell_fence_lang(lang_owned.as_deref()) {
@@ -3324,9 +3334,11 @@ echo foo \\
 
     #[test]
     fn code_block_copy_key_distinguishes_blocks_and_languages() {
-        let k1 = code_block_copy_key(1, Some("bash"), "ls -la");
-        let k2 = code_block_copy_key(2, Some("bash"), "ls -la");
-        let k3 = code_block_copy_key(1, Some("rust"), "ls -la");
+        let k1 = code_block_copy_key(1, 0, Some("bash"), "ls -la");
+        let k1_dup = code_block_copy_key(1, 1, Some("bash"), "ls -la");
+        let k2 = code_block_copy_key(2, 0, Some("bash"), "ls -la");
+        let k3 = code_block_copy_key(1, 0, Some("rust"), "ls -la");
+        assert_ne!(k1, k1_dup);
         assert_ne!(k1, k2);
         assert_ne!(k1, k3);
     }

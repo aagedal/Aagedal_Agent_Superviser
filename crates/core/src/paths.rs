@@ -49,21 +49,40 @@ impl Paths {
     pub fn upstream_api_key(&self) -> PathBuf {
         self.data.join("keys").join("upstream-api-key")
     }
-    /// The guard's Unix socket for Linux VMs. Socket paths are short (about 100 bytes), so a
-    /// long home folder falls back to the per-user temporary folder.
+    /// The guard's Unix socket for Linux VMs. Socket paths are short (macOS `sun_path` max is
+    /// 103 bytes), so a long home folder falls back to a short hashed socket name inside a
+    /// per-user temporary folder (never directly inside world-writable `/tmp`).
     pub fn guard_socket(&self) -> PathBuf {
         let preferred = self.data.join("guard.sock");
         if preferred.as_os_str().len() <= 100 {
             return preferred;
         }
-        let user: String = std::env::var("USER")
-            .unwrap_or_default()
-            .chars()
-            .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
-            .take(32)
-            .collect();
-        let user = if user.is_empty() || user == "." || user == ".." { "user" } else { &user };
-        std::env::temp_dir().join(format!("agent-superviser-{user}.sock"))
+        use sha2::{Digest, Sha256};
+        let digest = Sha256::digest(self.data.as_os_str().as_encoded_bytes());
+        let tag = hex::encode(&digest[..6]);
+        let name = format!("as-{tag}.sock");
+        let tmp = std::env::temp_dir();
+        let is_world_tmp = tmp == Path::new("/tmp") || tmp == Path::new("/private/tmp");
+        if !is_world_tmp {
+            let candidate = tmp.join(&name);
+            if candidate.as_os_str().len() <= 100 {
+                return candidate;
+            }
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            // Short per-user subdirectory under /tmp (created 0o700 when binding).
+            let uid = directories::BaseDirs::new()
+                .and_then(|d| std::fs::metadata(d.home_dir()).ok())
+                .map(|m| m.uid().to_string())
+                .unwrap_or_else(|| tag[..8].to_string());
+            PathBuf::from(format!("/tmp/as-{uid}")).join(name)
+        }
+        #[cfg(not(unix))]
+        {
+            tmp.join(name)
+        }
     }
 
     /// Process ids of the model servers running, so a later run can stop them if this one dies.

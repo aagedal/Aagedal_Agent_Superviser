@@ -70,7 +70,10 @@ impl Locations {
         // LM Studio can move its home; `~/.lmstudio-home-pointer` holds the path.
         let lms_home = std::fs::read_to_string(home.join(".lmstudio-home-pointer"))
             .ok()
-            .map(|p| PathBuf::from(p.trim()))
+            .and_then(|p| {
+                let trimmed = p.trim();
+                (!trimmed.is_empty()).then(|| PathBuf::from(trimmed))
+            })
             .unwrap_or_else(|| home.join(".lmstudio"));
         let lms_custom = read_json(&lms_home.join("settings.json"))
             .and_then(|s| s.get("downloadsFolder").and_then(|v| v.as_str()).map(PathBuf::from));

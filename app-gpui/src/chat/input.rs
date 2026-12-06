@@ -832,7 +832,6 @@ impl ChatWindow {
             .read(cx)
             .focus_handle(cx)
             .is_focused(window)
-            || !self.sidebar_search.read(cx).value().trim().is_empty()
         {
             self.sidebar_search
                 .update(cx, |s, cx| s.set_value("", window, cx));
@@ -888,6 +887,11 @@ impl ChatWindow {
             self.focus_composer(window, cx);
             cx.notify();
         } else if self.attach_notice.take().is_some() {
+            cx.notify();
+        } else if !self.sidebar_search.read(cx).value().trim().is_empty() {
+            self.sidebar_search
+                .update(cx, |s, cx| s.set_value("", window, cx));
+            self.focus_composer(window, cx);
             cx.notify();
         } else if self.active_skill.is_some() && self.composer.read(cx).value().trim().is_empty() {
             self.active_skill = None;

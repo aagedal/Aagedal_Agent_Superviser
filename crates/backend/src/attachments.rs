@@ -124,15 +124,15 @@ impl ImageAttachment {
         if approx_bytes > MAX_IMAGE_BYTES + 64 {
             return None;
         }
-        let decoded_len = BASE64.decode(trimmed).ok()?.len();
-        if decoded_len > MAX_IMAGE_BYTES {
+        let decoded = BASE64.decode(trimmed).ok()?;
+        if decoded.is_empty() || decoded.len() > MAX_IMAGE_BYTES {
             return None;
         }
         Some(Self {
             name,
             mime_type: mime.to_string(),
             data_base64: trimmed.to_string(),
-            size_bytes: decoded_len,
+            size_bytes: decoded.len(),
             source_path: None,
         })
     }
@@ -146,9 +146,21 @@ impl ImageAttachment {
         if trimmed.is_empty() {
             bail!("{} has no image data", self.name);
         }
-        let approx_bytes = (trimmed.len() * 3) / 4;
+        let approx_bytes = trimmed.len().saturating_mul(3) / 4;
         if approx_bytes > MAX_IMAGE_BYTES + 64 {
             bail!("{} exceeds the {} MB limit", self.name, MAX_IMAGE_BYTES / (1024 * 1024));
+        }
+        let decoded = BASE64
+            .decode(trimmed)
+            .with_context(|| format!("{} has invalid base64 image data", self.name))?;
+        if decoded.is_empty() {
+            bail!("{} has no image data", self.name);
+        }
+        if decoded.len() > MAX_IMAGE_BYTES {
+            bail!("{} exceeds the {} MB limit", self.name, MAX_IMAGE_BYTES / (1024 * 1024));
+        }
+        if detect_mime_from_bytes(&decoded).is_none() {
+            bail!("{} does not contain a supported image format", self.name);
         }
         Ok(())
     }
@@ -227,7 +239,8 @@ pub fn format_image_paths_note(
             Some(proj) if proj.isolation == Isolation::LinuxVm => {
                 let main = std::fs::canonicalize(proj.main())
                     .unwrap_or_else(|_| proj.main().to_path_buf());
-                let p = Path::new(raw_path);
+                let p = std::fs::canonicalize(raw_path)
+                    .unwrap_or_else(|_| std::path::PathBuf::from(raw_path));
                 if let Ok(rel) = p.strip_prefix(&main) {
                     format!("/workspace/{}", rel.display())
                 } else {
@@ -553,5 +566,26 @@ mod tests {
 
         let devstral_hd = estimate_image_tokens(Some((1920, 1080)), Some("Devstral Small 2 24B"));
         assert!((64..=1_024).contains(&devstral_hd), "devstral_hd={devstral_hd}");
+    }
+
+    #[test]
+    fn validate_rejects_invalid_base64_empty_and_non_image_bytes() {
+        let invalid_b64 = ImageAttachment {
+            name: "bad.png".into(),
+            mime_type: "image/png".into(),
+            data_base64: "====".into(),
+            size_bytes: 0,
+            source_path: None,
+        };
+        assert!(invalid_b64.validate().is_err());
+        let non_image = ImageAttachment {
+            name: "txt.png".into(),
+            mime_type: "image/png".into(),
+            data_base64: BASE64.encode(b"not an image"),
+            size_bytes: 12,
+            source_path: None,
+        };
+        assert!(non_image.validate().is_err());
+        assert!(ImageAttachment::from_data_url("empty.png".into(), "data:image/png;base64,").is_none());
     }
 }

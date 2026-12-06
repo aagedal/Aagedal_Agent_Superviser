@@ -126,7 +126,7 @@ impl Command {
             let base = basename(word);
             if KEYWORDS.contains(&word) || is_assignment(word) {
                 i += 1;
-            } else if let Some((_, takes_value)) = WRAPPERS.iter().find(|(w, _)| *w == base) {
+            } else if let Some((_, takes_value)) = WRAPPERS.iter().find(|(w, _)| w.eq_ignore_ascii_case(base)) {
                 i += 1;
                 while i < words.len() && (words[i].0.starts_with('-') || is_assignment(words[i].0)) {
                     if words[i].0 == "--" {
@@ -135,7 +135,7 @@ impl Command {
                     }
                     i += if wrapper_option_takes_next(words[i].0, takes_value) { 2 } else { 1 };
                 }
-                if base == "timeout" && i < words.len() {
+                if base.eq_ignore_ascii_case("timeout") && i < words.len() {
                     i += 1; // the duration
                 }
             } else {
@@ -760,7 +760,7 @@ impl<'t> Reader<'t> {
             }
             self.pos = close;
             let name = s.arena[command].name().map(str::to_string);
-            let shell = name.as_deref().is_some_and(|n| SHELLS.contains(&n));
+            let shell = name.as_deref().is_some_and(|n| SHELLS.iter().any(|s| s.eq_ignore_ascii_case(n)));
             if shell && !s.arena[command].words.iter().any(|w| is_shell_c(w)) {
                 let text = &self.text[body..end];
                 self.nested(s, command, text, body, depth, false);
@@ -1283,7 +1283,8 @@ impl<'a> Reader<'a> {
 
 /// `command` is a shell whose last word is `-c` (the next word is a script).
 pub fn runs_script(command: &Command) -> bool {
-    command.words.last().is_some_and(|w| is_shell_c(w)) && command.name().is_some_and(|n| SHELLS.contains(&n))
+    command.words.last().is_some_and(|w| is_shell_c(w))
+        && command.name().is_some_and(|n| SHELLS.iter().any(|s| s.eq_ignore_ascii_case(n)))
 }
 
 /// Non-option arguments after the command name, skipping the values of `values` options

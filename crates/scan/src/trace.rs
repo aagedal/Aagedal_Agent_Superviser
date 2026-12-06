@@ -145,7 +145,30 @@ fn history(request: &Value) -> Vec<RawStep> {
                             steps.push(RawStep::Agent { message: String::new(), calls: vec![call], results: Vec::new() });
                         }
                     }
-                    Some("function_call_output") => {
+                    Some(kind @ ("custom_tool_call" | "local_shell_call" | "shell_call" | "mcp_call")) => {
+                        let fallback_name = Value::String(kind.to_string());
+                        let name_val = obj.get("name").or(Some(&fallback_name));
+                        let args_val = match kind {
+                            "custom_tool_call" => obj.get("input").or_else(|| obj.get("arguments")),
+                            "local_shell_call" | "shell_call" => obj.get("action").or_else(|| obj.get("arguments")),
+                            _ => obj.get("arguments").or_else(|| obj.get("input")),
+                        };
+                        let call = raw_call(obj.get("call_id").or_else(|| obj.get("id")), name_val, args_val);
+                        if let Some(RawStep::Agent { calls, results, .. }) = steps.last_mut()
+                            && results.is_empty()
+                        {
+                            calls.push(call);
+                        } else {
+                            steps.push(RawStep::Agent { message: String::new(), calls: vec![call], results: Vec::new() });
+                        }
+                    }
+                    Some(
+                        "function_call_output"
+                            | "custom_tool_call_output"
+                            | "local_shell_call_output"
+                            | "shell_call_output"
+                            | "mcp_call_output",
+                    ) => {
                         observe(&mut steps, obj.get("call_id").or_else(|| obj.get("id")), obj.get("output"));
                     }
                     _ => match obj.get("role").and_then(Value::as_str) {

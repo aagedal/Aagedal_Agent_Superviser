@@ -644,6 +644,14 @@ pub fn parse_codex_usage_json(val: &Value, now_unix: i64) -> Option<ProviderUsag
 /// Windows whose `resets_at_unix` is already in the past (`<= now_unix`) are dropped so stale logs
 /// never display already-reset quotas as active warnings.
 pub fn parse_codex_session_jsonl_usage(tail_text: &str, now_unix: i64) -> Option<ProviderUsageLimits> {
+    parse_codex_session_jsonl_usage_with_anchor(tail_text, now_unix, None)
+}
+
+fn parse_codex_session_jsonl_usage_with_anchor(
+    tail_text: &str,
+    now_unix: i64,
+    fallback_anchor_unix: Option<i64>,
+) -> Option<ProviderUsageLimits> {
     for line in tail_text.lines().rev() {
         let trimmed = line.trim();
         if !trimmed.contains("rate_limits") {
@@ -655,27 +663,57 @@ pub fn parse_codex_session_jsonl_usage(tail_text: &str, now_unix: i64) -> Option
         let candidate = val
             .pointer("/payload/rate_limits")
             .or_else(|| val.get("rate_limits"));
-        if let Some(rl) = candidate
-            && let Some(mut limits) = parse_codex_usage_json(rl, now_unix)
-        {
+        if let Some(rl) = candidate {
+            let record_ts = val
+                .get("timestamp")
+                .or_else(|| val.pointer("/payload/timestamp"))
+                .and_then(|v| v.as_i64().or_else(|| v.as_str().and_then(parse_rfc3339_unix)))
+                .or(fallback_anchor_unix);
+            // Anchor relative `reset_after_seconds` to the record's own timestamp (or file mtime)
+            // rather than `now_unix`, so stale historical logs never appear perpetually fresh.
+            let anchor = record_ts.unwrap_or(0);
+            let Some(mut limits) = parse_codex_usage_json(rl, anchor) else {
+                continue;
+            };
+            limits.fetched_at_unix = now_unix;
+            let drop_if_stale = |w: &mut Option<UsageWindow>| {
+                if let Some(win) = w.as_mut() {
+                    if record_ts.is_none() && win.resets_in_secs.is_some() && win.resets_at_unix == win.resets_in_secs.map(|s| i64::try_from(s).unwrap_or(i64::MAX)) {
+                        // Relative-only window with no known timestamp cannot be verified as still active.
+                        *w = None;
+                        return;
+                    }
+                    if let Some(at) = win.resets_at_unix {
+                        if at <= now_unix {
+                            *w = None;
+                            return;
+                        }
+                        if win.resets_in_secs.is_some() {
+                            win.resets_in_secs = Some((at - now_unix) as u64);
+                        }
+                    }
+                }
+            };
             let had_five_hour = limits.five_hour.is_some();
-            if limits
-                .five_hour
-                .as_ref()
-                .is_some_and(|w| w.resets_at_unix.is_some_and(|at| at <= now_unix))
-            {
-                limits.five_hour = None;
-            }
-            if limits
-                .weekly
-                .as_ref()
-                .is_some_and(|w| w.resets_at_unix.is_some_and(|at| at <= now_unix))
-            {
-                limits.weekly = None;
-            }
-            limits
-                .extra_windows
-                .retain(|w| !w.resets_at_unix.is_some_and(|at| at <= now_unix));
+            drop_if_stale(&mut limits.five_hour);
+            drop_if_stale(&mut limits.weekly);
+            limits.extra_windows.retain_mut(|win| {
+                if record_ts.is_none()
+                    && win.resets_in_secs.is_some()
+                    && win.resets_at_unix == win.resets_in_secs.map(|s| i64::try_from(s).unwrap_or(i64::MAX))
+                {
+                    return false;
+                }
+                if let Some(at) = win.resets_at_unix {
+                    if at <= now_unix {
+                        return false;
+                    }
+                    if win.resets_in_secs.is_some() {
+                        win.resets_in_secs = Some((at - now_unix) as u64);
+                    }
+                }
+                true
+            });
             if had_five_hour {
                 limits.no_five_hour_limit = false;
             }
@@ -973,7 +1011,12 @@ fn read_latest_codex_session_usage_in(
         let Ok(mut file) = std::fs::File::open(&path) else {
             continue;
         };
-        let len = file.metadata().map(|m| m.len()).unwrap_or(0);
+        let meta = file.metadata().ok();
+        let len = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+        let mtime_unix = meta
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .and_then(|d| i64::try_from(d.as_secs()).ok());
         const TAIL_BYTES: u64 = 128 * 1024;
         if len > TAIL_BYTES {
             let _ = file.seek(SeekFrom::End(-(TAIL_BYTES as i64)));
@@ -983,7 +1026,7 @@ fn read_latest_codex_session_usage_in(
             continue;
         }
         let text = String::from_utf8_lossy(&buf);
-        if let Some(limits) = parse_codex_session_jsonl_usage(&text, now_unix) {
+        if let Some(limits) = parse_codex_session_jsonl_usage_with_anchor(&text, now_unix, mtime_unix) {
             return Some(limits);
         }
     }
@@ -1285,19 +1328,21 @@ fn run_with_timeout(mut cmd: Command, timeout: Duration) -> Option<std::process:
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
     // Drain stdout/stderr concurrently so a child writing >64 KiB never deadlocks on a full pipe.
-    let stdout_handle = std::thread::spawn(move || {
+    let (stdout_tx, stdout_rx) = std::sync::mpsc::channel();
+    let (stderr_tx, stderr_rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
         let mut buf = Vec::new();
         if let Some(pipe) = stdout_pipe {
             let _ = pipe.take(MAX_CAPTURE_BYTES).read_to_end(&mut buf);
         }
-        buf
+        let _ = stdout_tx.send(buf);
     });
-    let stderr_handle = std::thread::spawn(move || {
+    std::thread::spawn(move || {
         let mut buf = Vec::new();
         if let Some(pipe) = stderr_pipe {
             let _ = pipe.take(MAX_CAPTURE_BYTES).read_to_end(&mut buf);
         }
-        buf
+        let _ = stderr_tx.send(buf);
     });
 
     let deadline = Instant::now() + timeout;
@@ -1321,8 +1366,20 @@ fn run_with_timeout(mut cmd: Command, timeout: Duration) -> Option<std::process:
             }
         }
     };
-    let stdout = stdout_handle.join().unwrap_or_default();
-    let stderr = stderr_handle.join().unwrap_or_default();
+    // Guard against a background grandchild inheriting stdout/stderr after the direct child exits:
+    // wait up to the remaining deadline, then terminate the process group if pipes stay open.
+    let recv_bounded = |rx: std::sync::mpsc::Receiver<Vec<u8>>| -> Vec<u8> {
+        let rem = deadline.saturating_duration_since(Instant::now());
+        match rx.recv_timeout(rem) {
+            Ok(buf) => buf,
+            Err(_) => {
+                crate::runtime::kill_process_group_sync(Some(pid));
+                rx.recv_timeout(Duration::from_millis(250)).unwrap_or_default()
+            }
+        }
+    };
+    let stdout = recv_bounded(stdout_rx);
+    let stderr = recv_bounded(stderr_rx);
     Some(std::process::Output { status, stdout, stderr })
 }
 
@@ -2035,6 +2092,23 @@ mod tests {
             now - 10
         );
         assert!(parse_codex_session_jsonl_usage(&expired, now).is_none());
+
+        // Relative-only `reset_after_seconds` in a historical log expires relative to record timestamp
+        // (or is dropped when no timestamp is present), never pinned perpetually in the future.
+        let stale_relative_with_ts = format!(
+            r#"{{"timestamp":{},"payload":{{"rate_limits":{{"primary":{{"used_percent":95,"window_minutes":300,"reset_after_seconds":120}}}}}}}}"#,
+            now - 600
+        );
+        assert!(parse_codex_session_jsonl_usage(&stale_relative_with_ts, now).is_none());
+        let active_relative_with_ts = format!(
+            r#"{{"timestamp":{},"payload":{{"rate_limits":{{"primary":{{"used_percent":40,"window_minutes":300,"reset_after_seconds":600}}}}}}}}"#,
+            now - 120
+        );
+        let active = parse_codex_session_jsonl_usage(&active_relative_with_ts, now).unwrap();
+        assert_eq!(active.five_hour.as_ref().unwrap().resets_at_unix, Some(now + 480));
+        assert_eq!(active.five_hour.as_ref().unwrap().resets_in_secs, Some(480));
+        let timeless_relative = r#"{"payload":{"rate_limits":{"primary":{"used_percent":95,"window_minutes":300,"reset_after_seconds":120}}}}"#;
+        assert!(parse_codex_session_jsonl_usage(timeless_relative, now).is_none());
 
         // Bounded directory walk discovers newest `YYYY/MM/DD` logs even when >512 older files exist.
         let base = std::env::temp_dir().join(format!(

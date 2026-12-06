@@ -30,7 +30,7 @@ fn key_is_command(key: &str) -> bool {
     COMMAND_KEYS.contains(&norm.as_str())
 }
 
-fn shell_quote_word(word: &str) -> String {
+pub(crate) fn shell_quote_word(word: &str) -> String {
     if word.is_empty() {
         return "''".into();
     }
@@ -65,7 +65,7 @@ fn contains_word_ci(text: &str, needle: &str) -> bool {
 /// Checks whether a parsed command indirectly invokes another command via constructs that
 /// `shell::parse` does not expand into child `Command` nodes (`env -S`, `eval`, `xargs`,
 /// `find -exec`, `sh -c -- ...`, `sh <<< ...`, or piping into a shell).
-fn indirect_exec_subtext(command: &shell::Command) -> Vec<String> {
+pub(crate) fn indirect_exec_subtext(command: &shell::Command) -> Vec<String> {
     let mut out = Vec::new();
     let words = &command.words;
     // Check `env -S "..."`, `env -S"..."`, clustered `env -iS "..."` / `env -iS"..."`,
@@ -106,6 +106,18 @@ fn indirect_exec_subtext(command: &shell::Command) -> Vec<String> {
         "xargs" => {
             // Find the first non-flag operand in xargs and reconstruct the full remaining command
             // so `xargs sh -c 'ssh host'` or `xargs env ssh` is inspected in full.
+            const XARGS_LONG_VALUE_FLAGS: &[&str] = &[
+                "--max-args",
+                "--max-lines",
+                "--max-procs",
+                "--max-chars",
+                "--delimiter",
+                "--eof",
+                "--arg-file",
+                "--replace",
+                "--process-slot-var",
+            ];
+            const XARGS_SHORT_VALUE_CHARS: &[char] = &['I', 'L', 'n', 'P', 's', 'd', 'E', 'a', 'J', 'e', 'l'];
             let mut skip_next = false;
             for (idx, arg) in argv.iter().enumerate().skip(1) {
                 if skip_next {
@@ -118,11 +130,21 @@ fn indirect_exec_subtext(command: &shell::Command) -> Vec<String> {
                     }
                     break;
                 }
-                if matches!(*arg, "-I" | "-L" | "-n" | "-P" | "-s" | "-d" | "-E" | "-a" | "-J") {
-                    skip_next = true;
+                if arg.starts_with("--") {
+                    if !arg.contains('=') && XARGS_LONG_VALUE_FLAGS.contains(arg) {
+                        skip_next = true;
+                    }
                     continue;
                 }
-                if arg.starts_with('-') {
+                if let Some(cluster) = arg.strip_prefix('-').filter(|s| !s.is_empty()) {
+                    for (pos, ch) in cluster.char_indices() {
+                        if XARGS_SHORT_VALUE_CHARS.contains(&ch) {
+                            if pos + ch.len_utf8() == cluster.len() {
+                                skip_next = true;
+                            }
+                            break;
+                        }
+                    }
                     continue;
                 }
                 out.push(argv[idx..].iter().map(|w| shell_quote_word(w)).collect::<Vec<_>>().join(" "));
@@ -146,20 +168,39 @@ fn indirect_exec_subtext(command: &shell::Command) -> Vec<String> {
             }
         }
         "sh" | "bash" | "zsh" | "dash" | "ksh" | "ash" => {
-            // Handle `bash -c -- 'cmd'` or `sh -c -e 'cmd'` where flags after `-c` prevented nested parsing
+            // Handle `bash -c -- 'cmd'`, `bash -c -o errexit 'cmd'`, or `sh -c -e 'cmd'` where
+            // flags after `-c` prevented nested parsing.
             let mut saw_c = false;
             let mut saw_dd = false;
+            let mut skip_next = false;
             for arg in argv.iter().skip(1) {
+                if skip_next {
+                    skip_next = false;
+                    continue;
+                }
                 if !saw_dd && *arg == "--" {
                     saw_dd = true;
                     continue;
                 }
-                if saw_c && (saw_dd || !arg.starts_with('-')) {
+                if !saw_dd && (arg.starts_with('-') || arg.starts_with('+')) && arg.len() > 1 {
+                    if matches!(*arg, "-o" | "+o" | "-O" | "+O") {
+                        skip_next = true;
+                        continue;
+                    }
+                    if !arg.starts_with("--") && arg.starts_with('-') {
+                        let cluster = &arg[1..];
+                        if cluster.contains('c') {
+                            saw_c = true;
+                        }
+                        if cluster.ends_with(['o', 'O']) {
+                            skip_next = true;
+                        }
+                    }
+                    continue;
+                }
+                if saw_c {
                     out.push((*arg).to_string());
                     break;
-                }
-                if !saw_dd && arg.starts_with('-') && arg[1..].contains('c') {
-                    saw_c = true;
                 }
             }
         }
@@ -168,9 +209,41 @@ fn indirect_exec_subtext(command: &shell::Command) -> Vec<String> {
     out
 }
 
+fn key_is_program(key: &str) -> bool {
+    let norm: String = key.chars().filter(|c| *c != '_' && *c != '-').map(|c| c.to_ascii_lowercase()).collect();
+    matches!(norm.as_str(), "executable" | "program" | "command" | "cmd" | "shell" | "exec" | "run")
+}
+
+fn key_is_args(key: &str) -> bool {
+    let norm: String = key.chars().filter(|c| *c != '_' && *c != '-').map(|c| c.to_ascii_lowercase()).collect();
+    matches!(norm.as_str(), "args" | "argv" | "arguments")
+}
+
+pub(crate) fn combine_program_and_args(map: &serde_json::Map<String, Value>) -> Option<String> {
+    let prog = map
+        .iter()
+        .find_map(|(k, v)| (key_is_program(k)).then(|| v.as_str()).flatten())?;
+    let args_val = map.iter().find_map(|(k, v)| key_is_args(k).then_some(v))?;
+    match args_val {
+        Value::Array(words) => {
+            let strs: Vec<&str> = words.iter().filter_map(Value::as_str).collect();
+            if strs.is_empty() {
+                return None;
+            }
+            let joined = strs.into_iter().map(shell_quote_word).collect::<Vec<_>>().join(" ");
+            Some(format!("{} {joined}", shell_quote_word(prog)))
+        }
+        Value::String(s) if !s.trim().is_empty() => Some(format!("{} {s}", shell_quote_word(prog))),
+        _ => None,
+    }
+}
+
 fn collect_command_texts(value: &Value, out: &mut Vec<String>, blocked: &[String], project_name: &str) -> Result<(), String> {
     match value {
         Value::Object(map) => {
+            if let Some(combined) = combine_program_and_args(map) {
+                out.push(combined);
+            }
             for (k, v) in map {
                 if key_is_command(k) {
                     match v {
@@ -250,7 +323,7 @@ impl ProjectRules {
                 }
                 let prog_lower = program.to_ascii_lowercase();
                 if matches!(prog_lower.as_str(), "sh" | "bash" | "zsh" | "dash" | "ksh" | "ash")
-                    && (text.contains("<<<") || text.contains('|'))
+                    && (text.contains("<<") || text.contains('|'))
                 {
                     has_pipe_to_shell = true;
                 }
@@ -343,6 +416,16 @@ mod tests {
         assert!(check("env -iu FOO ssh host").is_some());
         assert!(check("env -iS 'ssh host'").is_some());
         assert!(check("env -iS'ssh host'").is_some());
+        // Split program + args, uppercase wrappers/heredocs, xargs long/clustered options, bash -c -o.
+        assert!(rules().check("run", r#"{"executable": "sh", "args": ["-c", "ssh host"]}"#).is_some());
+        assert!(rules().check("run", r#"{"executable": "env", "args": ["-i", "ssh", "host"]}"#).is_some());
+        assert!(rules().check("run", r#"{"program": "xargs", "args": ["-n", "1", "ssh"]}"#).is_some());
+        assert!(check("BASH <<EOF\nssh host\nEOF").is_some());
+        assert!(check("ENV ssh host").is_some());
+        assert!(check("SUDO ssh host").is_some());
+        assert!(check("echo host | xargs --max-args 1 ssh").is_some());
+        assert!(check("echo host | xargs -0n 1 ssh").is_some());
+        assert!(check("bash -c -o errexit 'ssh host'").is_some());
     }
 
     #[test]

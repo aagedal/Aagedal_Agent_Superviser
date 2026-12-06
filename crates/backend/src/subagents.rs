@@ -180,6 +180,13 @@ impl SubagentTracker {
         if self.state.lock().unwrap().hydrated.contains(&key) {
             return;
         }
+        // Hold `persist_lock` across disk read + state insertion (matching the `persist_lock -> state`
+        // lock order of `delete_session`/`delete_project`) so a concurrent deletion cannot be
+        // resurrected by an in-flight read.
+        let _io_guard = self.persist_lock.lock().unwrap();
+        if self.state.lock().unwrap().hydrated.contains(&key) {
+            return;
+        }
         let saved: Vec<SubagentRecord> = self
             .session_file(project, parent_session)
             .and_then(|path| std::fs::read_to_string(&path).ok())
@@ -320,6 +327,7 @@ impl SubagentTracker {
         bus: &EventBus,
         mutate: impl FnOnce(&mut SubagentRecord),
     ) -> Option<SubagentRecord> {
+        self.hydrate_session(project, parent_session);
         let key = (project.to_string(), parent_session.to_string(), id.to_string());
         let updated = {
             let mut st = self.state.lock().unwrap();
@@ -342,6 +350,7 @@ impl SubagentTracker {
         id: &str,
         bus: &EventBus,
     ) -> anyhow::Result<(SubagentRecord, Option<String>)> {
+        self.hydrate_session(project_id, parent_session);
         let key = (project_id.to_string(), parent_session.to_string(), id.to_string());
         let (updated, prev_status) = {
             let mut st = self.state.lock().unwrap();
@@ -388,6 +397,7 @@ impl SubagentTracker {
         id: &str,
         bus: &EventBus,
     ) -> anyhow::Result<Option<String>> {
+        self.hydrate_session(project_id, parent_session);
         let key = (project_id.to_string(), parent_session.to_string(), id.to_string());
         let (updated, patch_path) = {
             let mut st = self.state.lock().unwrap();
@@ -398,6 +408,12 @@ impl SubagentTracker {
             anyhow::ensure!(
                 rec.mode.as_deref() == Some("worktree"),
                 "only worktree sub-agents have patches to discard"
+            );
+            anyhow::ensure!(
+                rec.patch_path
+                    .as_deref()
+                    .is_some_and(|s| !s.trim().is_empty()),
+                "this sub-agent has no saved worktree patch"
             );
             match rec.patch_status.as_deref() {
                 Some("applying") => {
@@ -523,6 +539,7 @@ impl SubagentTracker {
     }
 
     pub fn get_scoped(&self, project: &str, parent_session: &str, id: &str) -> Option<SubagentRecord> {
+        self.hydrate_session(project, parent_session);
         let key = (project.to_string(), parent_session.to_string(), id.to_string());
         self.state.lock().unwrap().records.get(&key).cloned()
     }

@@ -18,6 +18,7 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::Context;
 use serde::Deserialize;
@@ -271,6 +272,10 @@ pub enum Use {
 
 /// Names of the chat's VMs start with this.
 const CHAT_PREFIX: &str = "superviser-chat-";
+/// Names of ephemeral built-in harness bash VMs start with this.
+const EPHEMERAL_SHELL_PREFIX: &str = "superviser-bash-";
+
+static EPHEMERAL_SHELL_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// The OpenCode provider settings for a VM: the guard through the relay, and the key file
 /// mounted with OpenCode's config.
@@ -476,15 +481,29 @@ impl ShellVm {
         Ok(())
     }
 
-    /// Builds a `Command` executing `shell_cmd` via `/bin/bash -lc` inside a fresh ephemeral VM.
-    pub fn shell_command(&self, shell_cmd: &str) -> Command {
+    /// Builds a uniquely named `Command` executing `shell_cmd` via `/bin/bash -lc` inside a fresh
+    /// ephemeral VM, returning `(vm_name, command)` so callers can explicitly `stop_instance` on
+    /// timeout or cancellation (killing `container run` alone leaves the VM running).
+    pub fn named_shell_command(&self, shell_cmd: &str) -> (String, Command) {
+        let seq = EPHEMERAL_SHELL_SEQ.fetch_add(1, Ordering::Relaxed);
+        let name = format!("{EPHEMERAL_SHELL_PREFIX}{}-{seq}", std::process::id());
         let mut command = Command::new(&self.container);
         command
-            .arg("run")
+            .args(["run", "--name", &name])
             .args(&self.options)
             .arg(&self.image)
             .args(["/bin/bash", "-lc", shell_cmd]);
-        command
+        (name, command)
+    }
+
+    /// Builds a `Command` executing `shell_cmd` via `/bin/bash -lc` inside a fresh ephemeral VM.
+    pub fn shell_command(&self, shell_cmd: &str) -> Command {
+        self.named_shell_command(shell_cmd).1
+    }
+
+    /// Stops an ephemeral VM instance started by [`Self::named_shell_command`].
+    pub fn stop_instance(&self, name: &str) {
+        stop(&self.container, name);
     }
 }
 
@@ -493,12 +512,16 @@ pub fn stop(container: &Path, name: &str) {
     let _ = Command::new(container).args(["stop", "--time", "2", name]).output();
 }
 
-/// Stops chat VMs an earlier run of the app left (it was killed, or crashed).
+/// Stops chat and ephemeral bash VMs an earlier run of the app left (it was killed, or crashed).
 pub fn stop_chat_leftovers() {
     let Some(container) = crate::paths::find_program("container") else { return };
     let Ok(listed) = run(&container, &["list", "--quiet"]) else { return };
-    for name in listed.lines().map(str::trim).filter(|n| n.starts_with(CHAT_PREFIX)) {
-        tracing::info!("stopping a chat VM left from an earlier run ({name})");
+    for name in listed
+        .lines()
+        .map(str::trim)
+        .filter(|n| n.starts_with(CHAT_PREFIX) || n.starts_with(EPHEMERAL_SHELL_PREFIX))
+    {
+        tracing::info!("stopping a VM left from an earlier run ({name})");
         stop(&container, name);
     }
 }
@@ -641,8 +664,10 @@ fn append_git_readonly_overlays(
     for (rel, is_dir) in [
         (".git/config", false),
         (".git/config.worktree", false),
+        (".git/commondir", false),
         (".git/hooks", true),
         (".git/modules", true),
+        (".git/worktrees", true),
     ] {
         let candidate = host_root.join(rel);
         let source = match std::fs::symlink_metadata(&candidate) {
@@ -814,8 +839,10 @@ mod tests {
         assert!(info_mount_pos < attrs_mount_pos, "{joined}");
         assert!(joined.contains("target=/workspace/.git/config,readonly"), "{joined}");
         assert!(joined.contains("target=/workspace/.git/config.worktree,readonly"), "{joined}");
+        assert!(joined.contains("target=/workspace/.git/commondir,readonly"), "{joined}");
         assert!(joined.contains("target=/workspace/.git/hooks,readonly"), "{joined}");
         assert!(joined.contains("target=/workspace/.git/modules,readonly"), "{joined}");
+        assert!(joined.contains("target=/workspace/.git/worktrees,readonly"), "{joined}");
         assert!(joined.contains("target=/workspace/.git/info/attributes,readonly"), "{joined}");
         // Missing `.git/config.worktree` and `.git/info/attributes` use host-side ro-empty placeholder file.
         assert!(vm_dir.join("ro-empty/file").is_file());
@@ -828,8 +855,10 @@ mod tests {
         let min_joined = min_opts.join(" ");
         assert!(min_joined.contains("target=/workspace/.git/config,readonly"), "{min_joined}");
         assert!(min_joined.contains("target=/workspace/.git/config.worktree,readonly"), "{min_joined}");
+        assert!(min_joined.contains("target=/workspace/.git/commondir,readonly"), "{min_joined}");
         assert!(min_joined.contains("target=/workspace/.git/hooks,readonly"), "{min_joined}");
         assert!(min_joined.contains("target=/workspace/.git/modules,readonly"), "{min_joined}");
+        assert!(min_joined.contains("target=/workspace/.git/worktrees,readonly"), "{min_joined}");
         assert!(min_joined.contains("target=/workspace/.git/info,readonly"), "{min_joined}");
         assert!(vm_dir.join("ro-empty/dir").is_dir());
 

@@ -515,10 +515,7 @@ impl CheckpointStore {
             return Ok(None);
         }
         let tmp_index = TempIndexGuard::new("diff");
-        let _ = git_cmd(project_root)
-            .env("GIT_INDEX_FILE", tmp_index.path())
-            .args(["read-tree", "HEAD"])
-            .output();
+        seed_temp_index(project_root, tmp_index.path());
         let add = git_cmd(project_root)
             .env("GIT_INDEX_FILE", tmp_index.path())
             .args(["add", "-A"])
@@ -660,18 +657,44 @@ fn is_git_repo(root: &Path) -> bool {
     }
 }
 
+/// Seeds `tmp_index` from the repo's real Git index when present so force-staged gitignored
+/// files (`git add -f`) remain tracked in checkpoints and are never deleted on restore.
+/// Falls back to `git read-tree HEAD` when no index file exists yet.
+fn seed_temp_index(root: &Path, tmp_index: &Path) {
+    let copied = git_cmd(root)
+        .args(["rev-parse", "--git-path", "index"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| {
+            let raw = String::from_utf8_lossy(&o.stdout).trim().to_string();
+            if raw.is_empty() {
+                return None;
+            }
+            let p = PathBuf::from(&raw);
+            let full = if p.is_absolute() { p } else { root.join(p) };
+            let meta = std::fs::symlink_metadata(&full).ok()?;
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return None;
+            }
+            std::fs::copy(&full, tmp_index).ok()
+        })
+        .is_some();
+    if !copied {
+        let _ = git_cmd(root)
+            .env("GIT_INDEX_FILE", tmp_index)
+            .args(["read-tree", "HEAD"])
+            .output();
+    }
+}
+
 /// Captures tracked + untracked (non-ignored) files into a Git tree SHA using a temporary index.
 fn snapshot_git_tree(root: &Path) -> anyhow::Result<Option<String>> {
     if !is_git_repo(root) {
         return Ok(None);
     }
     let tmp_index = TempIndexGuard::new("index");
-
-    // Seed temporary index from HEAD if it exists (ignores failure on unborn branches).
-    let _ = git_cmd(root)
-        .env("GIT_INDEX_FILE", tmp_index.path())
-        .args(["read-tree", "HEAD"])
-        .output();
+    seed_temp_index(root, tmp_index.path());
 
     // Stage all working-tree changes & untracked non-ignored files into the temp index only.
     let add = git_cmd(root)

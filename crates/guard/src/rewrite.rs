@@ -325,6 +325,10 @@ pub struct StreamGuard {
     anthropic_active_block: Option<Value>,
     /// Maximum buffered bytes per held streaming tool call before failing closed.
     max_buffer_bytes: usize,
+    /// Set when an Anthropic held block overflowed and was forcibly dropped (even in log-only mode).
+    overflowed_anthropic: bool,
+    /// OpenAI choice indices where a held tool call overflowed and was forcibly dropped.
+    overflowed_choices: Vec<i64>,
 }
 
 impl StreamGuard {
@@ -351,6 +355,8 @@ impl StreamGuard {
             reasoning_detectors: Vec::new(),
             anthropic_active_block: None,
             max_buffer_bytes: MAX_STREAM_BUFFER_BYTES,
+            overflowed_anthropic: false,
+            overflowed_choices: Vec::new(),
         }
     }
 
@@ -487,11 +493,13 @@ impl StreamGuard {
     }
 
     fn should_swap_reason(&self) -> bool {
-        self.guard.blocking() && !self.guard.flagged.is_empty() && !self.kept_tool
+        ((self.guard.blocking() && !self.guard.flagged.is_empty()) || self.overflowed_anthropic) && !self.kept_tool
     }
 
     fn should_swap_choice_reason(&self, choice_index: i64) -> bool {
-        self.guard.blocking() && self.flagged_choices.contains(&choice_index) && !self.kept_choices.contains(&choice_index)
+        ((self.guard.blocking() && self.flagged_choices.contains(&choice_index))
+            || self.overflowed_choices.contains(&choice_index))
+            && !self.kept_choices.contains(&choice_index)
     }
 
     /// `None` forwards the event unchanged.
@@ -989,6 +997,7 @@ impl StreamGuard {
             let blocked = crate::guard::Blocked { name: held.name, reason: OVERFLOW_REASON.into() };
             let notice = blocked.notice();
             self.guard.flagged.push(blocked);
+            self.overflowed_anthropic = true;
             return vec![
                 Item::Event(json!({"type": "content_block_start", "index": held.index, "content_block": {"type": "text", "text": ""}})),
                 Item::Event(json!({"type": "content_block_delta", "index": held.index, "delta": {"type": "text_delta", "text": notice}})),
@@ -1161,6 +1170,9 @@ impl StreamGuard {
                 self.guard.flagged.push(blocked);
                 if !self.flagged_choices.contains(&choice_index) {
                     self.flagged_choices.push(choice_index);
+                }
+                if !self.overflowed_choices.contains(&choice_index) {
+                    self.overflowed_choices.push(choice_index);
                 }
                 notices.push(notice);
                 continue;

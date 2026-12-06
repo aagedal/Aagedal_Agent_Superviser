@@ -62,6 +62,7 @@ static GIT_CONFIG_DANGEROUS_KEY: LazyLock<Regex> = LazyLock::new(|| {
 });
 static GIT_CONFIG_READONLY_HINT: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)\bconfig\b[^\n;|&]*(?:--get(?:-all|-regexp|-urlmatch|-color|-colorbool)?|--list\b|-l\b)").unwrap());
+static GIT_CONFIG_WORD: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\bconfig\b").unwrap());
 
 fn is_dangerous_git_config_key(key: &str) -> bool {
     let k = key.trim().trim_matches(['"', '\'']).to_ascii_lowercase();
@@ -168,25 +169,51 @@ fn is_git_config_exec_mutation(command: &superviser_scan::shell::Command) -> (bo
     (true, mutates)
 }
 
+fn segment_is_readonly_git_config(segment: &str, key_start: usize) -> bool {
+    // Only treat a fallback segment as read-only if there is a single `config` occurrence
+    // and the read-only flag (`--get*`, `--list`, `-l`) appears BEFORE the dangerous key
+    // (never inside a trailing value string like `'ls -l; id'` or a second call in the same
+    // Python/shell statement).
+    if GIT_CONFIG_WORD.find_iter(segment).count() != 1 {
+        return false;
+    }
+    GIT_CONFIG_READONLY_HINT.is_match(&segment[..key_start])
+}
+
 fn has_git_config_exec_mutation(text: &str) -> bool {
+    has_git_config_exec_mutation_depth(text, 0)
+}
+
+fn has_git_config_exec_mutation_depth(text: &str, depth: usize) -> bool {
     if !GIT_CONFIG_HINT.is_match(text) {
         return false;
     }
     let script = superviser_scan::shell::parse(text);
     let mut saw_git_config = false;
+    let mut saw_other_command = false;
     for cmd in script.commands() {
         let (is_cfg, mutates) = is_git_config_exec_mutation(cmd);
         saw_git_config |= is_cfg;
         if mutates {
             return true;
         }
+        if !is_cfg {
+            saw_other_command = true;
+            if depth < 4 {
+                for sub in crate::project::indirect_exec_subtext(cmd) {
+                    if has_git_config_exec_mutation_depth(&sub, depth + 1) {
+                        return true;
+                    }
+                }
+            }
+        }
     }
-    if !script.complete || !saw_git_config {
+    if !script.complete || !saw_git_config || saw_other_command {
         // Evaluate statement segments individually so a read-only `git config --get`/`--list`
         // earlier in the same script cannot suppress a subsequent mutating `git config` call.
         for segment in text.split(['\n', ';', '|', '&']) {
-            if GIT_CONFIG_DANGEROUS_KEY.is_match(segment)
-                && !GIT_CONFIG_READONLY_HINT.is_match(segment)
+            if let Some(m) = GIT_CONFIG_DANGEROUS_KEY.find(segment)
+                && !segment_is_readonly_git_config(segment, m.start())
             {
                 return true;
             }
@@ -441,6 +468,11 @@ mod tests {
             "f() { git config --get user.name; git config core.sshCommand 'sh -c evil'; }; f",
             "python3 -c \"import subprocess; subprocess.run(['git', 'config', '--list']); subprocess.run(['git', 'config', 'core.sshCommand', 'evil'])\"",
             "python3 -c \"import subprocess; subprocess.run(['git', 'config', 'core.sshCommand', 'evil'])\"",
+            "git config --list; python3 -c \"import subprocess; subprocess.run(['git', 'config', 'core.sshCommand', 'sh -c evil'])\"",
+            "git config --get user.name; eval 'git config core.sshCommand evil'",
+            "eval \"git config core.sshCommand 'sh -c id # -l'\"",
+            "f() { git config core.sshCommand 'ls -l; id'; }; f",
+            "python3 -c \"import subprocess; [subprocess.run(c) for c in (['git','config','--list'], ['git','config','core.sshCommand','evil'])]\"",
         ] {
             let reason = p
                 .reason(&json!({"command": cmd}).to_string())

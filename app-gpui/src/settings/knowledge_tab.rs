@@ -757,12 +757,23 @@ impl SettingsWindow {
                                                                 let app = this.backend.app.clone();
                                                                 let k = key_toggle.clone();
                                                                 let on = *checked;
+                                                                let (tx, rx) = tokio::sync::oneshot::channel();
                                                                 this.backend.tokio.spawn(async move {
-                                                                    let _ = app
+                                                                    let res = app
                                                                         .knowledge
                                                                         .set_enabled(&k, on)
-                                                                        .await;
+                                                                        .await
+                                                                        .map_err(|e| format!("{e:#}"));
+                                                                    let _ = tx.send(res);
                                                                 });
+                                                                cx.spawn(async move |this, cx| {
+                                                                    if let Ok(Err(err)) = rx.await {
+                                                                        let _ = this.update(cx, |this, cx| {
+                                                                            this.set_notice(err, true, cx);
+                                                                        });
+                                                                    }
+                                                                })
+                                                                .detach();
                                                                 cx.notify();
                                                             },
                                                         )),
@@ -846,14 +857,25 @@ impl SettingsWindow {
                                                                         this.backend.app.clone();
                                                                     let k =
                                                                         key_del_confirm.clone();
+                                                                    let (tx, rx) = tokio::sync::oneshot::channel();
                                                                     this.backend.tokio.spawn(
                                                                         async move {
-                                                                            let _ = app
+                                                                            let res = app
                                                                                 .knowledge
                                                                                 .delete_library(&k)
-                                                                                .await;
+                                                                                .await
+                                                                                .map_err(|e| format!("{e:#}"));
+                                                                            let _ = tx.send(res);
                                                                         },
                                                                     );
+                                                                    cx.spawn(async move |this, cx| {
+                                                                        if let Ok(Err(err)) = rx.await {
+                                                                            let _ = this.update(cx, |this, cx| {
+                                                                                this.set_notice(err, true, cx);
+                                                                            });
+                                                                        }
+                                                                    })
+                                                                    .detach();
                                                                     cx.notify();
                                                                 },
                                                             )),
@@ -910,14 +932,25 @@ impl SettingsWindow {
                                                                     let app =
                                                                         this.backend.app.clone();
                                                                     let k = key_clean.clone();
+                                                                    let (tx, rx) = tokio::sync::oneshot::channel();
                                                                     this.backend.tokio.spawn(
                                                                         async move {
-                                                                            let _ = app
+                                                                            let res = app
                                                                                 .knowledge
                                                                                 .delete_old_versions(&k)
-                                                                                .await;
+                                                                                .await
+                                                                                .map_err(|e| format!("{e:#}"));
+                                                                            let _ = tx.send(res);
                                                                         },
                                                                     );
+                                                                    cx.spawn(async move |this, cx| {
+                                                                        if let Ok(Err(err)) = rx.await {
+                                                                            let _ = this.update(cx, |this, cx| {
+                                                                                this.set_notice(err, true, cx);
+                                                                            });
+                                                                        }
+                                                                    })
+                                                                    .detach();
                                                                     cx.notify();
                                                                 },
                                                             )),
@@ -959,16 +992,27 @@ impl SettingsWindow {
                                                                                 let sid =
                                                                                     snap_id_use
                                                                                         .clone();
+                                                                                let (tx, rx) = tokio::sync::oneshot::channel();
                                                                                 this.backend
                                                                                     .tokio
                                                                                     .spawn(async move {
-                                                                                        let _ = app
+                                                                                        let res = app
                                                                                             .knowledge
                                                                                             .activate_snapshot(
                                                                                                 &k, &sid,
                                                                                             )
-                                                                                            .await;
+                                                                                            .await
+                                                                                            .map_err(|e| format!("{e:#}"));
+                                                                                        let _ = tx.send(res);
                                                                                     });
+                                                                                cx.spawn(async move |this, cx| {
+                                                                                    if let Ok(Err(err)) = rx.await {
+                                                                                        let _ = this.update(cx, |this, cx| {
+                                                                                            this.set_notice(err, true, cx);
+                                                                                        });
+                                                                                    }
+                                                                                })
+                                                                                .detach();
                                                                                 cx.notify();
                                                                             },
                                                                         )),
@@ -989,16 +1033,27 @@ impl SettingsWindow {
                                                                                 let sid =
                                                                                     snap_id_del
                                                                                         .clone();
+                                                                                let (tx, rx) = tokio::sync::oneshot::channel();
                                                                                 this.backend
                                                                                     .tokio
                                                                                     .spawn(async move {
-                                                                                        let _ = app
+                                                                                        let res = app
                                                                                             .knowledge
                                                                                             .delete_snapshot(
                                                                                                 &k, &sid,
                                                                                             )
-                                                                                            .await;
+                                                                                            .await
+                                                                                            .map_err(|e| format!("{e:#}"));
+                                                                                        let _ = tx.send(res);
                                                                                     });
+                                                                                cx.spawn(async move |this, cx| {
+                                                                                    if let Ok(Err(err)) = rx.await {
+                                                                                        let _ = this.update(cx, |this, cx| {
+                                                                                            this.set_notice(err, true, cx);
+                                                                                        });
+                                                                                    }
+                                                                                })
+                                                                                .detach();
                                                                                 cx.notify();
                                                                             },
                                                                         )),

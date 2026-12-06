@@ -115,49 +115,56 @@ with tempfile.TemporaryDirectory(prefix="superviser-llama-") as tmp:
         sys.exit(f"Expected binary not found in archive: {member}")
 
     source_dir = os.path.dirname(program)
-    if os.path.exists(dest):
-        shutil.rmtree(dest)
-    os.makedirs(dest, exist_ok=True)
+    staged = tempfile.mkdtemp(prefix=f".{folder}.stage-", dir=binaries_dir)
+    try:
+        queue = [os.path.basename(program)]
+        copied = set()
+        while queue:
+            name = queue.pop()
+            if name in copied:
+                continue
+            copied.add(name)
+            src_file = os.path.join(source_dir, name)
+            dst_file = os.path.join(staged, name)
+            if not os.path.exists(src_file):
+                sys.exit(f"Missing linked library in archive: {src_file}")
+            shutil.copy2(src_file, dst_file, follow_symlinks=True)
 
-    queue = [os.path.basename(program)]
-    copied = set()
-    while queue:
-        name = queue.pop()
-        if name in copied:
-            continue
-        copied.add(name)
-        src_file = os.path.join(source_dir, name)
-        dst_file = os.path.join(dest, name)
-        if not os.path.exists(src_file):
-            sys.exit(f"Missing linked library in archive: {src_file}")
-        shutil.copy2(src_file, dst_file, follow_symlinks=True)
+            out = subprocess.run(
+                ["otool", "-L", src_file],
+                check=True,
+                capture_output=True,
+                text=True,
+            ).stdout
+            for line in out.splitlines():
+                stripped = line.strip()
+                if stripped.startswith("@rpath/"):
+                    dep = stripped[len("@rpath/"):].split(" ", 1)[0]
+                    if dep not in copied:
+                        queue.append(dep)
 
-        out = subprocess.run(
-            ["otool", "-L", src_file],
-            check=True,
-            capture_output=True,
-            text=True,
-        ).stdout
-        for line in out.splitlines():
-            stripped = line.strip()
-            if stripped.startswith("@rpath/"):
-                dep = stripped[len("@rpath/"):].split(" ", 1)[0]
-                if dep not in copied:
-                    queue.append(dep)
+        llama_dst = os.path.join(staged, os.path.basename(program))
+        os.chmod(llama_dst, os.stat(llama_dst).st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
 
-    llama_dst = os.path.join(dest, os.path.basename(program))
-    os.chmod(llama_dst, os.stat(llama_dst).st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+        license_src = os.path.join(source_dir, "LICENSE")
+        if os.path.isfile(license_src):
+            shutil.copy2(license_src, os.path.join(staged, "LICENSE"), follow_symlinks=True)
 
-    license_src = os.path.join(source_dir, "LICENSE")
-    if os.path.isfile(license_src):
-        shutil.copy2(license_src, os.path.join(dest, "LICENSE"), follow_symlinks=True)
+        if version:
+            with open(os.path.join(staged, "VERSION"), "w", encoding="utf-8") as f:
+                f.write(version + "\n")
 
-    if version:
-        with open(version_file, "w", encoding="utf-8") as f:
-            f.write(version + "\n")
-
-    with open(marker, "w", encoding="utf-8") as f:
-        f.write(expected_sha + "\n")
+        if os.path.exists(marker):
+            os.remove(marker)
+        if os.path.exists(dest):
+            shutil.rmtree(dest)
+        os.replace(staged, dest)
+        staged = None
+        with open(marker, "w", encoding="utf-8") as f:
+            f.write(expected_sha + "\n")
+    finally:
+        if staged and os.path.exists(staged):
+            shutil.rmtree(staged, ignore_errors=True)
 
 print(f"Bundled {len(copied)} llama.cpp binaries/libraries ({version}) into {dest}")
 PY
