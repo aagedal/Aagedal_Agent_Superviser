@@ -269,12 +269,10 @@ pub async fn ask_model_to_explain(
         "chat_template_kwargs": { "enable_thinking": false }
     });
 
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(60))
-        .user_agent("AgentSuperviser/internal")
-        .build()?;
-    let response = client
+    let response = app
+        .local_http_client()
         .post(&url)
+        .timeout(std::time::Duration::from_secs(60))
         .bearer_auth(&api_key)
         .json(&body)
         .send()

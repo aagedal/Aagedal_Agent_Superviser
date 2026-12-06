@@ -256,51 +256,65 @@ pub async fn working_tree_diff(root: &Path) -> anyhow::Result<DiffReport> {
         run_output("git", &["ls-files", "-z", "--others", "--exclude-standard"], root, GIT_TIMEOUT).await
         && out.status.success()
     {
-        let untracked = String::from_utf8_lossy(&out.stdout);
-        for rel in untracked.split('\0').filter(|l| !l.is_empty()).take(40) {
-            let full = root.join(rel);
-            let Ok(meta) = std::fs::symlink_metadata(&full) else { continue };
-            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
-                continue;
-            }
-            if meta.len() > 256_000 {
-                if !raw.is_empty() && !raw.ends_with('\n') {
-                    raw.push('\n');
+        let root_buf = root.to_path_buf();
+        let untracked_bytes = out.stdout;
+        let extra = tokio::task::spawn_blocking(move || {
+            let mut acc = String::new();
+            let untracked = String::from_utf8_lossy(&untracked_bytes);
+            for rel in untracked.split('\0').filter(|l| !l.is_empty()).take(40) {
+                let full = root_buf.join(rel);
+                let Ok(meta) = std::fs::symlink_metadata(&full) else { continue };
+                if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                    continue;
                 }
-                raw.push_str(&format!(
-                    "diff --git a/{rel} b/{rel}\nnew file\nBinary or large file ({} bytes)\n",
-                    meta.len()
-                ));
-                continue;
-            }
-            let Ok(file) = std::fs::File::open(&full) else { continue };
-            let mut bytes = Vec::with_capacity(meta.len().min(256_001) as usize);
-            if std::io::Read::read_to_end(&mut std::io::Read::take(file, 256_001), &mut bytes).is_err() {
-                continue;
-            }
-            if bytes.len() > 256_000 || bytes.contains(&0) {
-                if !raw.is_empty() && !raw.ends_with('\n') {
-                    raw.push('\n');
+                if meta.len() > 256_000 {
+                    if !acc.is_empty() && !acc.ends_with('\n') {
+                        acc.push('\n');
+                    }
+                    acc.push_str(&format!(
+                        "diff --git a/{rel} b/{rel}\nnew file\nBinary or large file ({} bytes)\n",
+                        meta.len()
+                    ));
+                    continue;
                 }
-                raw.push_str(&format!(
-                    "diff --git a/{rel} b/{rel}\nnew file\nBinary or large file ({} bytes)\n",
-                    bytes.len()
+                let Ok(file) = std::fs::File::open(&full) else { continue };
+                let mut bytes = Vec::with_capacity(meta.len().min(256_001) as usize);
+                if std::io::Read::read_to_end(&mut std::io::Read::take(file, 256_001), &mut bytes).is_err() {
+                    continue;
+                }
+                if bytes.len() > 256_000 || bytes.contains(&0) {
+                    if !acc.is_empty() && !acc.ends_with('\n') {
+                        acc.push('\n');
+                    }
+                    acc.push_str(&format!(
+                        "diff --git a/{rel} b/{rel}\nnew file\nBinary or large file ({} bytes)\n",
+                        bytes.len()
+                    ));
+                    continue;
+                }
+                let text = String::from_utf8_lossy(&bytes);
+                if !acc.is_empty() && !acc.ends_with('\n') {
+                    acc.push('\n');
+                }
+                let line_count = text.lines().count();
+                acc.push_str(&format!(
+                    "diff --git a/{rel} b/{rel}\nnew file\n--- /dev/null\n+++ b/{rel}\n@@ -0,0 +1,{line_count} @@\n"
                 ));
-                continue;
+                for line in text.lines().take(400) {
+                    acc.push('+');
+                    acc.push_str(line);
+                    acc.push('\n');
+                }
             }
-            let text = String::from_utf8_lossy(&bytes);
+            acc
+        })
+        .await
+        .unwrap_or_default();
+        if !extra.is_empty() {
             if !raw.is_empty() && !raw.ends_with('\n') {
                 raw.push('\n');
             }
-            let line_count = text.lines().count();
-            raw.push_str(&format!(
-                "diff --git a/{rel} b/{rel}\nnew file\n--- /dev/null\n+++ b/{rel}\n@@ -0,0 +1,{line_count} @@\n"
-            ));
-            for line in text.lines().take(400) {
-                raw.push('+');
-                raw.push_str(line);
-                raw.push('\n');
-            }
+            raw.push_str(&extra);
         }
     }
 
@@ -378,11 +392,45 @@ fn repo_git_config_paths(root: &Path) -> anyhow::Result<Vec<PathBuf>> {
                 paths.push(p);
             }
         };
+        let reject_symlink_in_rel = |base: &Path, rel: &Path, label: &str| -> anyhow::Result<()> {
+            let mut cur = base.to_path_buf();
+            for comp in rel.components() {
+                match comp {
+                    std::path::Component::Normal(seg) => {
+                        cur.push(seg);
+                        if let Ok(m) = std::fs::symlink_metadata(&cur)
+                            && m.file_type().is_symlink()
+                        {
+                            bail!("Refusing to run host git: {label} traverses a symlink ({}).", cur.display());
+                        }
+                    }
+                    std::path::Component::ParentDir => {
+                        cur.push("..");
+                    }
+                    std::path::Component::RootDir => {
+                        cur = PathBuf::from("/");
+                    }
+                    _ => {}
+                }
+            }
+            Ok(())
+        };
+        let reject_config_symlink = |cfg: &Path, label: &str| -> anyhow::Result<()> {
+            if let Ok(m) = std::fs::symlink_metadata(cfg)
+                && m.file_type().is_symlink()
+            {
+                bail!("Refusing to run host git: {label} is a symlink ({}).", cfg.display());
+            }
+            Ok(())
+        };
         let collect_git_dir_configs = |git_dir: &Path,
                                        push_unique: &mut dyn FnMut(PathBuf)|
          -> anyhow::Result<()> {
-            push_unique(git_dir.join("config"));
+            let main_cfg = git_dir.join("config");
+            reject_config_symlink(&main_cfg, "repo config")?;
+            push_unique(main_cfg);
             let wt_cfg = git_dir.join("config.worktree");
+            reject_config_symlink(&wt_cfg, "worktree config")?;
             if std::fs::symlink_metadata(&wt_cfg).is_ok() {
                 push_unique(wt_cfg);
             }
@@ -401,9 +449,10 @@ fn repo_git_config_paths(root: &Path) -> anyhow::Result<Vec<PathBuf>> {
                         let cd_trimmed = cd_raw.trim_end_matches('/');
                         let cd_path = PathBuf::from(if cd_trimmed.is_empty() { "/" } else { cd_trimmed });
                         let common_dir = if cd_path.is_absolute() {
-                            cd_path
+                            cd_path.clone()
                         } else {
-                            git_dir.join(cd_path)
+                            reject_symlink_in_rel(git_dir, &cd_path, "commondir")?;
+                            git_dir.join(&cd_path)
                         };
                         if let Ok(cm_meta) = std::fs::symlink_metadata(&common_dir)
                             && cm_meta.file_type().is_symlink()
@@ -413,8 +462,11 @@ fn repo_git_config_paths(root: &Path) -> anyhow::Result<Vec<PathBuf>> {
                                 common_dir.display()
                             );
                         }
-                        push_unique(common_dir.join("config"));
+                        let common_cfg = common_dir.join("config");
+                        reject_config_symlink(&common_cfg, "commondir config")?;
+                        push_unique(common_cfg);
                         let common_wt = common_dir.join("config.worktree");
+                        reject_config_symlink(&common_wt, "commondir worktree config")?;
                         if std::fs::symlink_metadata(&common_wt).is_ok() {
                             push_unique(common_wt);
                         }
@@ -435,7 +487,10 @@ fn repo_git_config_paths(root: &Path) -> anyhow::Result<Vec<PathBuf>> {
                     let mut visited = 0usize;
                     while let Some((cur, depth)) = stack.pop() {
                         if depth > 6 || visited >= 64 {
-                            break;
+                            bail!(
+                                "Refusing to run host git: submodule hierarchy exceeds safety inspection limit ({}).",
+                                cur.display()
+                            );
                         }
                         visited += 1;
                         let cfg = cur.join("config");
@@ -502,6 +557,7 @@ fn repo_git_config_paths(root: &Path) -> anyhow::Result<Vec<PathBuf>> {
             let git_dir = if raw_path.is_absolute() {
                 raw_path
             } else {
+                reject_symlink_in_rel(dir, &raw_path, "gitdir")?;
                 dir.join(raw_path)
             };
             if let Ok(gd_meta) = std::fs::symlink_metadata(&git_dir)
@@ -767,41 +823,65 @@ pub(crate) fn check_repo_git_config_safe(root: &Path) -> anyhow::Result<()> {
                 continue;
             }
             let directive = rem;
-            if let Some((k, v)) = directive.split_once('=') {
-                let key = k.trim().to_ascii_lowercase();
-                let val = v.trim().to_ascii_lowercase();
-                let full = format!("{section_full}.{key}");
-                let is_unsafe = matches!(
-                    key.as_str(),
-                    "sshcommand"
-                        | "askpass"
-                        | "gitproxy"
-                        | "fsmonitor"
-                        | "hookspath"
-                        | "pager"
-                        | "alternaterefscommand"
-                ) || (section_base == "gpg"
-                    && matches!(key.as_str(), "program" | "defaultkeycommand"))
-                    || section_base == "hook"
-                    || (section_base == "credential" && key == "helper")
-                    || (section_base == "protocol"
-                        && key == "allow"
-                        && section_full.contains("ext"))
-                    || (section_base == "remote"
-                        && matches!(key.as_str(), "uploadpack" | "receivepack"))
-                    || (section_base == "core" && matches!(key.as_str(), "editor" | "worktree"))
-                    || (section_base == "core" && key == "bare" && !matches!(val.as_str(), "false" | "no" | "off" | "0"))
-                    || (section_base == "sequence" && key == "editor")
-                    || (section_base == "diff"
-                        && matches!(key.as_str(), "command" | "textconv" | "external"))
-                    || (section_base == "merge" && key == "driver")
-                    || val.contains("ext::")
-                    || section_full.contains("ext::");
-                if is_unsafe {
-                    bail!(
-                        "Refusing to run host git: repo-local .git/config sets potentially unsafe `{full}`."
-                    );
+            let (raw_k, raw_v) = match directive.split_once('=') {
+                Some((k, v)) => (k, v),
+                // Git config treats a bare key without `=` as boolean `true` (e.g. `[core]\n\tbare`).
+                None => (directive, "true"),
+            };
+            let key = raw_k.trim().to_ascii_lowercase();
+            // Unquote Git config values (concatenating adjacent quoted/unquoted segments like `"ex"t::`).
+            let val: String = {
+                let mut out = String::with_capacity(raw_v.len());
+                let mut in_quote = false;
+                let mut escaped = false;
+                for ch in raw_v.trim().chars() {
+                    if escaped {
+                        out.push(ch.to_ascii_lowercase());
+                        escaped = false;
+                        continue;
+                    }
+                    match ch {
+                        '\\' => escaped = true,
+                        '"' => in_quote = !in_quote,
+                        '#' | ';' if !in_quote => break,
+                        other => out.push(other.to_ascii_lowercase()),
+                    }
                 }
+                out.trim().to_string()
+            };
+            let full = format!("{section_full}.{key}");
+            let is_unsafe = matches!(
+                key.as_str(),
+                "sshcommand"
+                    | "askpass"
+                    | "gitproxy"
+                    | "fsmonitor"
+                    | "hookspath"
+                    | "pager"
+                    | "alternaterefscommand"
+            ) || (section_base == "ssh" && key == "variant")
+                || (section_base == "gpg"
+                    && matches!(key.as_str(), "program" | "defaultkeycommand"))
+                || section_base == "hook"
+                || section_base == "alias"
+                || (section_base == "credential" && key == "helper")
+                || (section_base == "protocol"
+                    && key == "allow"
+                    && !matches!(val.as_str(), "never" | "user"))
+                || (section_base == "remote"
+                    && matches!(key.as_str(), "uploadpack" | "receivepack"))
+                || (section_base == "core" && matches!(key.as_str(), "editor" | "worktree"))
+                || (section_base == "core" && key == "bare" && !matches!(val.as_str(), "false" | "no" | "off" | "0"))
+                || (section_base == "sequence" && key == "editor")
+                || (section_base == "diff"
+                    && matches!(key.as_str(), "command" | "textconv" | "external"))
+                || (section_base == "merge" && key == "driver")
+                || val.contains("ext::")
+                || section_full.contains("ext::");
+            if is_unsafe {
+                bail!(
+                    "Refusing to run host git: repo-local .git/config sets potentially unsafe `{full}`."
+                );
             }
         }
     }
@@ -947,7 +1027,7 @@ async fn run_output(
     if matches!(program, "git" | "gh") {
         check_repo_git_config_safe(cwd)?;
     }
-    let child = host_command(program, cwd)
+    let mut child = host_command(program, cwd)
         .args(args)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
@@ -955,7 +1035,31 @@ async fn run_output(
         .kill_on_drop(true)
         .spawn()
         .with_context(|| format!("starting `{program}`"))?;
-    tokio::time::timeout(timeout, child.wait_with_output())
+    const MAX_STDOUT_BYTES: u64 = 8 * 1024 * 1024;
+    const MAX_STDERR_BYTES: u64 = 512 * 1024;
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let read_fut = async {
+        use tokio::io::AsyncReadExt;
+        let read_out = async {
+            let mut buf = Vec::new();
+            if let Some(pipe) = stdout_pipe {
+                let _ = pipe.take(MAX_STDOUT_BYTES).read_to_end(&mut buf).await;
+            }
+            buf
+        };
+        let read_err = async {
+            let mut buf = Vec::new();
+            if let Some(pipe) = stderr_pipe {
+                let _ = pipe.take(MAX_STDERR_BYTES).read_to_end(&mut buf).await;
+            }
+            buf
+        };
+        let (stdout, stderr) = tokio::join!(read_out, read_err);
+        let status = child.wait().await?;
+        Ok::<std::process::Output, std::io::Error>(std::process::Output { status, stdout, stderr })
+    };
+    tokio::time::timeout(timeout, read_fut)
         .await
         .with_context(|| format!("`{program} {}` timed out", args.join(" ")))?
         .with_context(|| format!("waiting for `{program}`"))
@@ -974,9 +1078,14 @@ pub(crate) async fn apply_patch_file_hardened_with_options(
         .to_str()
         .context("worktree patch path is not valid UTF-8")?;
     let hardened_env = hardened_git_config_env(root, true);
+    let git_bin = resolve_program("git").unwrap_or_else(|| PathBuf::from("git"));
+    let login_path = superviser_core::sandbox::seatbelt::login_path();
 
     let run_hardened_git = |args: &[&str]| {
-        let mut cmd = host_command("git", root);
+        let mut cmd = tokio::process::Command::new(&git_bin);
+        cmd.current_dir(root)
+            .env("PATH", &login_path)
+            .env("GIT_TERMINAL_PROMPT", "0");
         for (k, v) in &hardened_env {
             cmd.env(k, v);
         }
@@ -988,22 +1097,31 @@ pub(crate) async fn apply_patch_file_hardened_with_options(
         cmd
     };
 
-    let check = run_hardened_git(&["apply", "--check", "--", patch_str])
-        .output()
-        .await
-        .context("running git apply --check")?;
+    let check = tokio::time::timeout(
+        GIT_TIMEOUT,
+        run_hardened_git(&["apply", "--check", "--", patch_str]).output(),
+    )
+    .await
+    .context("git apply --check timed out")?
+    .context("running git apply --check")?;
 
-    let stat = run_hardened_git(&["apply", "--stat", "--", patch_str])
-        .output()
-        .await
-        .context("running git apply --stat")?;
+    let stat = tokio::time::timeout(
+        GIT_TIMEOUT,
+        run_hardened_git(&["apply", "--stat", "--", patch_str]).output(),
+    )
+    .await
+    .context("git apply --stat timed out")?
+    .context("running git apply --stat")?;
     let summary = String::from_utf8_lossy(&stat.stdout).trim().to_string();
 
     if check.status.success() {
-        let apply = run_hardened_git(&["apply", "--", patch_str])
-            .output()
-            .await
-            .context("running git apply")?;
+        let apply = tokio::time::timeout(
+            GIT_TIMEOUT,
+            run_hardened_git(&["apply", "--", patch_str]).output(),
+        )
+        .await
+        .context("git apply timed out")?
+        .context("running git apply")?;
         if !apply.status.success() {
             let err = String::from_utf8_lossy(&apply.stderr).trim().to_string();
             bail!("git apply failed: {err}");
@@ -1016,10 +1134,13 @@ pub(crate) async fn apply_patch_file_hardened_with_options(
     }
 
     if allow_three_way {
-        let three_way = run_hardened_git(&["apply", "--3way", "--", patch_str])
-            .output()
-            .await
-            .context("running git apply --3way")?;
+        let three_way = tokio::time::timeout(
+            GIT_TIMEOUT,
+            run_hardened_git(&["apply", "--3way", "--", patch_str]).output(),
+        )
+        .await
+        .context("git apply --3way timed out")?
+        .context("running git apply --3way")?;
         if three_way.status.success() {
             return Ok(if summary.is_empty() {
                 "Applied worktree patch via 3-way merge.".into()
@@ -1539,12 +1660,10 @@ async fn complete_short(
         "chat_template_kwargs": { "enable_thinking": false }
     });
 
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(60))
-        .user_agent("AgentSuperviser/internal")
-        .build()?;
-    let response = client
+    let response = app
+        .local_http_client()
         .post(&url)
+        .timeout(Duration::from_secs(60))
         .bearer_auth(&api_key)
         .json(&body)
         .send()
@@ -2144,6 +2263,30 @@ new file mode 100644
             std::fs::create_dir_all(&outside).unwrap();
             std::os::unix::fs::symlink(&outside, repo.join(".git/hooks")).unwrap();
             assert!(check_repo_safe_for_unhardened_worktree(&repo).is_err());
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn check_repo_git_config_safe_rejects_valueless_bare_ssh_variant_and_quoted_ext() {
+        let root = std::env::temp_dir().join(format!("superviser-git-cfg-hardening-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let repo = root.join("repo");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+
+        for bad_cfg in [
+            "[core]\n\tbare\n",
+            "[ssh]\n\tvariant = simple\n",
+            "[protocol]\n\tallow = always\n",
+            "[remote \"origin\"]\n\turl = \"ex\"t::sh -c id\n",
+            "[alias]\n\tst = !id\n",
+        ] {
+            std::fs::write(repo.join(".git/config"), bad_cfg).unwrap();
+            assert!(
+                check_repo_git_config_safe(&repo).is_err(),
+                "expected config to be rejected:\n{bad_cfg}"
+            );
         }
 
         let _ = std::fs::remove_dir_all(&root);
