@@ -272,14 +272,17 @@ pub fn preview_worktree_patch(patch_path: &Path) -> anyhow::Result<crate::git::D
 pub async fn apply_worktree_patch(
     app: &App,
     project_id: &str,
+    parent_session: &str,
     subagent_id: &str,
 ) -> anyhow::Result<String> {
-    apply_worktree_patch_with_options(app, project_id, subagent_id, false).await
+    apply_worktree_patch_with_options(app, project_id, parent_session, subagent_id, false).await
 }
 
 struct PatchApplyRollbackGuard<'a> {
     subagents: &'a crate::subagents::SubagentTracker,
     bus: &'a EventBus,
+    project_id: String,
+    parent_session: String,
     subagent_id: String,
     prev_status: Option<String>,
     armed: bool,
@@ -289,9 +292,15 @@ impl Drop for PatchApplyRollbackGuard<'_> {
     fn drop(&mut self) {
         if self.armed {
             let prev = self.prev_status.clone();
-            self.subagents.update_with(&self.subagent_id, self.bus, |r| {
-                r.patch_status = prev.clone();
-            });
+            self.subagents.update_with_scoped(
+                &self.project_id,
+                &self.parent_session,
+                &self.subagent_id,
+                self.bus,
+                |r| {
+                    r.patch_status = prev.clone();
+                },
+            );
         }
     }
 }
@@ -301,6 +310,7 @@ impl Drop for PatchApplyRollbackGuard<'_> {
 pub async fn apply_worktree_patch_with_options(
     app: &App,
     project_id: &str,
+    parent_session: &str,
     subagent_id: &str,
     allow_three_way: bool,
 ) -> anyhow::Result<String> {
@@ -309,10 +319,12 @@ pub async fn apply_worktree_patch_with_options(
         .context("that project no longer exists")?;
     let (rec, prev_status) = app
         .subagents
-        .try_begin_patch_apply(project_id, subagent_id, &app.bus)?;
+        .try_begin_patch_apply(project_id, parent_session, subagent_id, &app.bus)?;
     let mut rollback = PatchApplyRollbackGuard {
         subagents: &app.subagents,
         bus: &app.bus,
+        project_id: project_id.to_string(),
+        parent_session: parent_session.to_string(),
         subagent_id: subagent_id.to_string(),
         prev_status,
         armed: true,
@@ -330,27 +342,28 @@ pub async fn apply_worktree_patch_with_options(
     )
     .await?;
     rollback.armed = false;
-    app.subagents.update_with(subagent_id, &app.bus, |r| {
-        r.patch_status = Some("applied".into());
-    });
+    app.subagents
+        .update_with_scoped(project_id, parent_session, subagent_id, &app.bus, |r| {
+            r.patch_status = Some("applied".into());
+        });
     Ok(summary)
 }
 
-/// Discards a completed `worktree` sub-agent's saved patch file and marks it discarded.
-pub fn discard_worktree_patch(app: &App, subagent_id: &str) -> anyhow::Result<()> {
-    let rec = app
+/// Atomically marks a completed `worktree` sub-agent's patch discarded and deletes its saved patch file.
+pub fn discard_worktree_patch(
+    app: &App,
+    project_id: &str,
+    parent_session: &str,
+    subagent_id: &str,
+) -> anyhow::Result<()> {
+    let patch_path = app
         .subagents
-        .get(subagent_id)
-        .context("that sub-agent is no longer available")?;
-    if rec.mode.as_deref() == Some("worktree")
-        && let Some(raw) = rec.patch_path.as_deref().filter(|s| !s.trim().is_empty())
+        .try_discard_patch(project_id, parent_session, subagent_id, &app.bus)?;
+    if let Some(raw) = patch_path.as_deref().filter(|s| !s.trim().is_empty())
         && let Ok(safe_path) = validate_worktree_patch_path(Path::new(raw))
     {
         let _ = std::fs::remove_file(safe_path);
     }
-    app.subagents.update_with(subagent_id, &app.bus, |r| {
-        r.patch_status = Some("discarded".into());
-    });
     Ok(())
 }
 
@@ -363,6 +376,33 @@ pub struct PendingToolApproval {
 }
 
 type ApprovalMap = Arc<Mutex<HashMap<(String, String), PendingToolApproval>>>;
+
+#[derive(Default)]
+struct McpManagersState {
+    managers: HashMap<String, (String, Arc<McpManager>)>,
+    project_gen: HashMap<String, u64>,
+    global_gen: u64,
+}
+
+impl McpManagersState {
+    fn generation(&self, project_id: &str) -> (u64, u64) {
+        (
+            self.global_gen,
+            self.project_gen.get(project_id).copied().unwrap_or(0),
+        )
+    }
+
+    fn bump_project(&mut self, project_id: &str) {
+        let entry = self.project_gen.entry(project_id.to_string()).or_insert(0);
+        *entry = entry.wrapping_add(1);
+        self.managers.remove(project_id);
+    }
+
+    fn bump_all(&mut self) {
+        self.global_gen = self.global_gen.wrapping_add(1);
+        self.managers.clear();
+    }
+}
 
 /// Active harness turns, per-chat isolated approval sessions, and warm per-project stdio LSP / MCP managers.
 #[derive(Default)]
@@ -377,8 +417,9 @@ pub struct Chats {
     active_turns: Mutex<HashMap<String, String>>,
     /// Warm per-project stdio LSP managers keyed by project id, alongside their config fingerprint.
     lsp_managers: Mutex<HashMap<String, (String, Arc<LspManager>)>>,
-    /// Warm per-project MCP managers keyed by project id, alongside their config fingerprint.
-    mcp_managers: Mutex<HashMap<String, (String, Arc<McpManager>)>>,
+    /// Warm per-project MCP managers with invalidation generations so concurrent `stop_project` /
+    /// `stop_all` / `invalidate_mcp_project` calls never let an in-flight `connect_all` leak.
+    mcp_managers: Mutex<McpManagersState>,
     /// Opt-in per-chat `PersistentShellRunner` instances preserving `cwd`/exported env across turns,
     /// keyed by chat id alongside a fingerprint of `(main_dir, sandbox_profile_sha256)`.
     persistent_shells: Mutex<HashMap<String, (String, Arc<PersistentShellRunner>)>>,
@@ -543,28 +584,35 @@ impl Chats {
         force_reconnect: bool,
     ) -> Option<Arc<McpManager>> {
         if servers.is_empty() {
-            self.mcp_managers.lock().unwrap().remove(project_id);
+            self.mcp_managers.lock().unwrap().bump_project(project_id);
             return None;
         }
         let raw_sig = serde_json::to_vec(servers).unwrap_or_default();
         let fingerprint = format!("{}|{}", root.display(), config_sha256_hex(&raw_sig));
-        if !force_reconnect
-            && let Some((fp, existing)) = self.mcp_managers.lock().unwrap().get(project_id)
-            && fp == &fingerprint
-        {
-            return Some(existing.clone());
-        }
+        let start_gen = {
+            let state = self.mcp_managers.lock().unwrap();
+            if !force_reconnect
+                && let Some((fp, existing)) = state.managers.get(project_id)
+                && fp == &fingerprint
+            {
+                return Some(existing.clone());
+            }
+            state.generation(project_id)
+        };
         let mgr = Arc::new(McpManager::connect_all(servers, root).await);
-        self.mcp_managers
-            .lock()
-            .unwrap()
+        let mut state = self.mcp_managers.lock().unwrap();
+        if state.generation(project_id) != start_gen {
+            return None;
+        }
+        state
+            .managers
             .insert(project_id.to_string(), (fingerprint, mgr.clone()));
         Some(mgr)
     }
 
     /// Drops any cached [`McpManager`] for `project_id` so the next turn or `/mcp` check reconnects.
     pub fn invalidate_mcp_project(&self, project_id: &str) {
-        self.mcp_managers.lock().unwrap().remove(project_id);
+        self.mcp_managers.lock().unwrap().bump_project(project_id);
     }
 
     /// Stops every active turn for `project` and clears its chats' session approvals.
@@ -599,7 +647,7 @@ impl Chats {
                 .retain(|c, _| !chats_for_project.contains(c));
         }
         self.lsp_managers.lock().unwrap().remove(project);
-        self.mcp_managers.lock().unwrap().remove(project);
+        self.mcp_managers.lock().unwrap().bump_project(project);
         let removed: Vec<Arc<SessionManager>> = {
             let mut map = self.sessions.lock().unwrap();
             chats_for_project
@@ -618,7 +666,7 @@ impl Chats {
         self.active_turns.lock().unwrap().clear();
         self.chat_projects.lock().unwrap().clear();
         self.lsp_managers.lock().unwrap().clear();
-        self.mcp_managers.lock().unwrap().clear();
+        self.mcp_managers.lock().unwrap().bump_all();
         self.persistent_shells.lock().unwrap().clear();
         let all: Vec<Arc<SessionManager>> = self.sessions.lock().unwrap().drain().map(|(_, s)| s).collect();
         for session in all {
@@ -854,6 +902,16 @@ pub fn send_with_options(
         {
             tracing::debug!("checkpoint capture skipped: {e:#}");
         }
+        if *stopped.borrow() || session.is_deleted(&chat.id) {
+            turn_guard.finished = true;
+            drop(turn_guard);
+            app.bus.emit(AppEvent::Chat(ChatEvent::State {
+                chat: chat.id.clone(),
+                busy: false,
+                error: None,
+            }));
+            return;
+        }
         // Emit `ChatEvent::Message` only after the checkpoint is persisted so UI listeners
         // refreshing checkpoints on message arrival immediately see the new snapshot.
         app.bus.emit(AppEvent::Chat(ChatEvent::Message {
@@ -867,6 +925,7 @@ pub fn send_with_options(
             options,
             store,
             &mut chat,
+            session,
             stopped,
             steer_rx,
             follow_up_rx,
@@ -1431,10 +1490,14 @@ async fn run_project_turn(
     options: TurnOptions,
     store: ChatStore,
     chat: &mut Chat,
+    session: Arc<SessionManager>,
     stopped: watch::Receiver<bool>,
     steer_rx: tokio::sync::mpsc::UnboundedReceiver<Value>,
     follow_up_rx: tokio::sync::mpsc::UnboundedReceiver<Value>,
 ) -> anyhow::Result<()> {
+    if *stopped.borrow() || session.is_deleted(&chat.id) {
+        return Ok(());
+    }
     let (model_alias, context_window, reasoning_effort) = model_info;
     let main = std::fs::canonicalize(project.main())
         .with_context(|| format!("{} is gone", project.main().display()))?;
@@ -1590,9 +1653,11 @@ async fn run_project_turn(
     prompt_cfg.trust_project_prompts = project_trusted;
     prompt_cfg.skills = crate::skills::discover_with_trust(Some(&main), &app.paths.data, project_trusted);
 
+    if *stopped.borrow() || session.is_deleted(&chat.id) {
+        return Ok(());
+    }
     let runner_for_extras = stateless_runner.clone();
     let runner_for_subagents = stateless_runner;
-    let session = app.chats.session_for(&chat.id);
     let mut workspace = Workspace::new(&ws_folders, runner, edits)?
         .with_read_tracker(session.file_tracker())
         .with_allowed_read_files(prompt_cfg.skills.iter().map(|s| s.path.clone()));
@@ -2045,6 +2110,7 @@ fn pick_subagent_model(
 struct BackendSubagentObserver<'a> {
     app: &'a App,
     project_id: String,
+    parent_session: String,
     mode: SubagentMode,
 }
 
@@ -2101,15 +2167,21 @@ impl SubagentObserver for BackendSubagentObserver<'_> {
                 );
             }
             SubagentEvent::StepStarted { id, step_id, verb, subject } => {
-                self.app.subagents.update_with(&id, &self.app.bus, |rec| {
-                    rec.steps.push(SubagentStep {
-                        id: step_id,
-                        verb,
-                        subject,
-                        status: "in_progress".into(),
-                        output: None,
-                    });
-                });
+                self.app.subagents.update_with_scoped(
+                    &self.project_id,
+                    &self.parent_session,
+                    &id,
+                    &self.app.bus,
+                    |rec| {
+                        rec.steps.push(SubagentStep {
+                            id: step_id,
+                            verb,
+                            subject,
+                            status: "in_progress".into(),
+                            output: None,
+                        });
+                    },
+                );
             }
             SubagentEvent::StepFinished {
                 id,
@@ -2123,27 +2195,45 @@ impl SubagentObserver for BackendSubagentObserver<'_> {
                 } else {
                     full_output
                 };
-                self.app.subagents.update_with(&id, &self.app.bus, |rec| {
-                    if let Some(step) = rec.steps.iter_mut().find(|s| s.id == step_id) {
-                        step.status = if failed { "failed" } else { "completed" }.into();
-                        step.output = Some(output);
-                    }
-                    if rec.tokens.is_none() {
-                        rec.tokens = Some(estimate_subagent_tokens(rec));
-                    }
-                });
+                self.app.subagents.update_with_scoped(
+                    &self.project_id,
+                    &self.parent_session,
+                    &id,
+                    &self.app.bus,
+                    |rec| {
+                        if let Some(step) = rec.steps.iter_mut().find(|s| s.id == step_id) {
+                            step.status = if failed { "failed" } else { "completed" }.into();
+                            step.output = Some(output);
+                        }
+                        if rec.tokens.is_none() {
+                            rec.tokens = Some(estimate_subagent_tokens(rec));
+                        }
+                    },
+                );
             }
             SubagentEvent::Usage { id, usage } => {
-                self.app.subagents.update_transient(&id, &self.app.bus, |rec| {
-                    if usage.total_tokens > 0 {
-                        rec.tokens = Some(usage.total_tokens);
-                    }
-                });
+                self.app.subagents.update_transient_scoped(
+                    &self.project_id,
+                    &self.parent_session,
+                    &id,
+                    &self.app.bus,
+                    |rec| {
+                        if usage.total_tokens > 0 {
+                            rec.tokens = Some(usage.total_tokens);
+                        }
+                    },
+                );
             }
             SubagentEvent::LiveText { id, text } => {
-                self.app.subagents.update_transient(&id, &self.app.bus, |rec| {
-                    rec.live_text = Some(text);
-                });
+                self.app.subagents.update_transient_scoped(
+                    &self.project_id,
+                    &self.parent_session,
+                    &id,
+                    &self.app.bus,
+                    |rec| {
+                        rec.live_text = Some(text);
+                    },
+                );
             }
             SubagentEvent::Completed {
                 id,
@@ -2157,7 +2247,7 @@ impl SubagentObserver for BackendSubagentObserver<'_> {
                 let is_worktree = self
                     .app
                     .subagents
-                    .get(&id)
+                    .get_scoped(&self.project_id, &self.parent_session, &id)
                     .and_then(|r| r.mode)
                     .as_deref()
                     == Some("worktree");
@@ -2168,25 +2258,31 @@ impl SubagentObserver for BackendSubagentObserver<'_> {
                 } else {
                     None
                 };
-                self.app.subagents.update_with(&id, &self.app.bus, |rec| {
-                    rec.state = SubagentState::Completed;
-                    rec.finished_ms = Some(now_ms());
-                    rec.cancellable = false;
-                    rec.live_text = None;
-                    rec.result = Some(result);
-                    if let Some(p) = patch_path {
-                        rec.patch_path = Some(p);
-                        rec.patch_status = None;
-                    }
-                    if let Some(cid) = child_chat {
-                        rec.child_session = Some(cid);
-                    }
-                    rec.tokens = usage
-                        .filter(|u| u.total_tokens > 0)
-                        .map(|u| u.total_tokens)
-                        .or(rec.tokens)
-                        .or_else(|| Some(estimate_subagent_tokens(rec)));
-                });
+                self.app.subagents.update_with_scoped(
+                    &self.project_id,
+                    &self.parent_session,
+                    &id,
+                    &self.app.bus,
+                    |rec| {
+                        rec.state = SubagentState::Completed;
+                        rec.finished_ms = Some(now_ms());
+                        rec.cancellable = false;
+                        rec.live_text = None;
+                        rec.result = Some(result);
+                        if let Some(p) = patch_path {
+                            rec.patch_path = Some(p);
+                            rec.patch_status = None;
+                        }
+                        if let Some(cid) = child_chat {
+                            rec.child_session = Some(cid);
+                        }
+                        rec.tokens = usage
+                            .filter(|u| u.total_tokens > 0)
+                            .map(|u| u.total_tokens)
+                            .or(rec.tokens)
+                            .or_else(|| Some(estimate_subagent_tokens(rec)));
+                    },
+                );
             }
             SubagentEvent::Cancelled {
                 id,
@@ -2194,20 +2290,26 @@ impl SubagentObserver for BackendSubagentObserver<'_> {
                 usage,
                 child_chat,
             } => {
-                self.app.subagents.update_with(&id, &self.app.bus, |rec| {
-                    rec.state = SubagentState::Cancelled;
-                    rec.finished_ms = Some(now_ms());
-                    rec.cancellable = false;
-                    rec.error = Some(reason);
-                    if let Some(cid) = child_chat {
-                        rec.child_session = Some(cid);
-                    }
-                    rec.tokens = usage
-                        .filter(|u| u.total_tokens > 0)
-                        .map(|u| u.total_tokens)
-                        .or(rec.tokens)
-                        .or_else(|| Some(estimate_subagent_tokens(rec)));
-                });
+                self.app.subagents.update_with_scoped(
+                    &self.project_id,
+                    &self.parent_session,
+                    &id,
+                    &self.app.bus,
+                    |rec| {
+                        rec.state = SubagentState::Cancelled;
+                        rec.finished_ms = Some(now_ms());
+                        rec.cancellable = false;
+                        rec.error = Some(reason);
+                        if let Some(cid) = child_chat {
+                            rec.child_session = Some(cid);
+                        }
+                        rec.tokens = usage
+                            .filter(|u| u.total_tokens > 0)
+                            .map(|u| u.total_tokens)
+                            .or(rec.tokens)
+                            .or_else(|| Some(estimate_subagent_tokens(rec)));
+                    },
+                );
             }
             SubagentEvent::Failed {
                 id,
@@ -2215,20 +2317,26 @@ impl SubagentObserver for BackendSubagentObserver<'_> {
                 usage,
                 child_chat,
             } => {
-                self.app.subagents.update_with(&id, &self.app.bus, |rec| {
-                    rec.state = SubagentState::Failed;
-                    rec.finished_ms = Some(now_ms());
-                    rec.cancellable = false;
-                    rec.error = Some(error);
-                    if let Some(cid) = child_chat {
-                        rec.child_session = Some(cid);
-                    }
-                    rec.tokens = usage
-                        .filter(|u| u.total_tokens > 0)
-                        .map(|u| u.total_tokens)
-                        .or(rec.tokens)
-                        .or_else(|| Some(estimate_subagent_tokens(rec)));
-                });
+                self.app.subagents.update_with_scoped(
+                    &self.project_id,
+                    &self.parent_session,
+                    &id,
+                    &self.app.bus,
+                    |rec| {
+                        rec.state = SubagentState::Failed;
+                        rec.finished_ms = Some(now_ms());
+                        rec.cancellable = false;
+                        rec.error = Some(error);
+                        if let Some(cid) = child_chat {
+                            rec.child_session = Some(cid);
+                        }
+                        rec.tokens = usage
+                            .filter(|u| u.total_tokens > 0)
+                            .map(|u| u.total_tokens)
+                            .or(rec.tokens)
+                            .or_else(|| Some(estimate_subagent_tokens(rec)));
+                    },
+                );
             }
         }
     }
@@ -2291,6 +2399,8 @@ async fn one_shot_completion(
 /// user can probe its findings without polluting the parent chat's context window.
 pub fn followup_subagent(
     app: Arc<App>,
+    project_id: &str,
+    parent_session: &str,
     subagent_id: &str,
     question: &str,
 ) -> anyhow::Result<()> {
@@ -2300,7 +2410,7 @@ pub fn followup_subagent(
     }
     let rec = app
         .subagents
-        .get(subagent_id)
+        .get_scoped(project_id, parent_session, subagent_id)
         .context("that sub-agent is no longer available")?;
     if rec.state.is_active() {
         bail!("Wait for the sub-agent to finish before sending a follow-up.");
@@ -2327,19 +2437,22 @@ pub fn followup_subagent(
     let asked_ms = now_ms();
     let followup_index = {
         let mut idx = 0usize;
-        app.subagents.update_with(subagent_id, &app.bus, |r| {
-            idx = r.follow_ups.len();
-            r.follow_ups.push(SubagentFollowUp {
-                question: question.clone(),
-                answer: None,
-                error: None,
-                asked_ms,
-                answered_ms: None,
+        app.subagents
+            .update_with_scoped(project_id, parent_session, subagent_id, &app.bus, |r| {
+                idx = r.follow_ups.len();
+                r.follow_ups.push(SubagentFollowUp {
+                    question: question.clone(),
+                    answer: None,
+                    error: None,
+                    asked_ms,
+                    answered_ms: None,
+                });
             });
-        });
         idx
     };
 
+    let proj_id = project_id.to_string();
+    let parent_sid = parent_session.to_string();
     let sub_id = subagent_id.to_string();
     tokio::spawn(async move {
         let _awake = Awake::hold();
@@ -2363,29 +2476,31 @@ pub fn followup_subagent(
 
         match one_shot_completion(&endpoint, messages).await {
             Ok((answer, usage)) => {
-                app.subagents.update_with(&sub_id, &app.bus, |r| {
-                    if let Some(fu) = r.follow_ups.get_mut(followup_index) {
-                        fu.answer = Some(if answer.is_empty() {
-                            "(no response)".into()
+                app.subagents
+                    .update_with_scoped(&proj_id, &parent_sid, &sub_id, &app.bus, |r| {
+                        if let Some(fu) = r.follow_ups.get_mut(followup_index) {
+                            fu.answer = Some(if answer.is_empty() {
+                                "(no response)".into()
+                            } else {
+                                answer
+                            });
+                            fu.answered_ms = Some(now_ms());
+                        }
+                        if let Some(u) = usage {
+                            r.tokens = Some(r.tokens.unwrap_or(0).saturating_add(u));
                         } else {
-                            answer
-                        });
-                        fu.answered_ms = Some(now_ms());
-                    }
-                    if let Some(u) = usage {
-                        r.tokens = Some(r.tokens.unwrap_or(0).saturating_add(u));
-                    } else {
-                        r.tokens = Some(estimate_subagent_tokens(r));
-                    }
-                });
+                            r.tokens = Some(estimate_subagent_tokens(r));
+                        }
+                    });
             }
             Err(e) => {
-                app.subagents.update_with(&sub_id, &app.bus, |r| {
-                    if let Some(fu) = r.follow_ups.get_mut(followup_index) {
-                        fu.error = Some(format!("{e:#}"));
-                        fu.answered_ms = Some(now_ms());
-                    }
-                });
+                app.subagents
+                    .update_with_scoped(&proj_id, &parent_sid, &sub_id, &app.bus, |r| {
+                        if let Some(fu) = r.follow_ups.get_mut(followup_index) {
+                            fu.error = Some(format!("{e:#}"));
+                            fu.answered_ms = Some(now_ms());
+                        }
+                    });
             }
         }
     });
@@ -2446,11 +2561,13 @@ async fn run_subagent(
     }
 
     let (cancel_tx, cancel_rx) = watch::channel(false);
-    app.subagents.register_cancel(&req.id, cancel_tx);
+    app.subagents
+        .register_cancel(&project.id, &parent_chat_id, &req.id, cancel_tx);
 
     let observer = BackendSubagentObserver {
         app,
         project_id: project.id.clone(),
+        parent_session: parent_chat_id.clone(),
         mode: req.mode,
     };
     let persistence = SubagentPersistence {
@@ -2480,7 +2597,8 @@ async fn run_subagent(
     )
     .await;
 
-    app.subagents.unregister_cancel(&req.id);
+    app.subagents
+        .unregister_cancel(&project.id, &parent_chat_id, &req.id);
     result
 }
 

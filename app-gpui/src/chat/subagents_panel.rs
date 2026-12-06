@@ -79,6 +79,15 @@ impl ChatWindow {
         let Some(pid) = self.selected_project.clone() else {
             return;
         };
+        let Some(parent_session) = self
+            .subagents
+            .iter()
+            .find(|s| s.id == subagent_id)
+            .map(|r| r.parent_session.clone())
+            .or_else(|| self.active_session.clone())
+        else {
+            return;
+        };
         self.patch_busy.insert(subagent_id.clone());
         self.patch_notice.remove(&subagent_id);
         cx.notify();
@@ -91,6 +100,7 @@ impl ChatWindow {
             let res = superviser_backend::agent::apply_worktree_patch_with_options(
                 &app,
                 &pid,
+                &parent_session,
                 &sid_task,
                 allow_three_way,
             )
@@ -144,7 +154,24 @@ impl ChatWindow {
         if self.patch_busy.contains(&subagent_id) {
             return;
         }
-        match superviser_backend::agent::discard_worktree_patch(&self.backend.app, &subagent_id) {
+        let Some(pid) = self.selected_project.clone() else {
+            return;
+        };
+        let Some(parent_session) = self
+            .subagents
+            .iter()
+            .find(|s| s.id == subagent_id)
+            .map(|r| r.parent_session.clone())
+            .or_else(|| self.active_session.clone())
+        else {
+            return;
+        };
+        match superviser_backend::agent::discard_worktree_patch(
+            &self.backend.app,
+            &pid,
+            &parent_session,
+            &subagent_id,
+        ) {
             Ok(()) => {
                 self.patch_previews.remove(&subagent_id);
                 self.expanded_patch_preview.remove(&subagent_id);
@@ -253,9 +280,27 @@ impl ChatWindow {
         if question.is_empty() {
             return;
         }
+        let Some(pid) = self.selected_project.clone() else {
+            return;
+        };
+        let Some(parent_session) = self
+            .subagents
+            .iter()
+            .find(|s| s.id == sub_id)
+            .map(|r| r.parent_session.clone())
+            .or_else(|| self.active_session.clone())
+        else {
+            return;
+        };
         let app = self.backend.app.clone();
         let _guard = self.backend.tokio.enter();
-        match superviser_backend::agent::followup_subagent(app, &sub_id, &question) {
+        match superviser_backend::agent::followup_subagent(
+            app,
+            &pid,
+            &parent_session,
+            &sub_id,
+            &question,
+        ) {
             Ok(()) => {
                 self.subagent_followup_error = None;
                 self.subagent_followup_input
@@ -269,8 +314,20 @@ impl ChatWindow {
     }
 
     pub(super) fn cancel_subagent(&mut self, id: String, cx: &mut Context<Self>) {
+        let Some(pid) = self.selected_project.clone() else {
+            return;
+        };
+        let Some(parent_session) = self
+            .subagents
+            .iter()
+            .find(|s| s.id == id)
+            .map(|r| r.parent_session.clone())
+            .or_else(|| self.active_session.clone())
+        else {
+            return;
+        };
         let app = self.backend.app.clone();
-        app.subagents.cancel(&id, &app.bus);
+        app.subagents.cancel_scoped(&pid, &parent_session, &id, &app.bus);
         cx.notify();
     }
 
