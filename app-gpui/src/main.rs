@@ -311,6 +311,7 @@ fn main() {
                 tray,
                 main_window: None,
                 setup: None,
+                icon_refresh_gen: 0,
             });
 
             // Closing the last window hides the Dock icon while keeping the menu bar app alive.
@@ -334,9 +335,15 @@ fn main() {
             })
             .detach();
 
-            // Refresh the macOS tray menu whenever backend state changes.
+            // Refresh the macOS tray menu whenever backend state changes (coalescing rapid ProxyStats).
             let mut event_rx = backend.app.bus.subscribe();
+            let tray_app = backend.app.clone();
+            let tray_tokio = backend.tokio.handle().clone();
             cx.spawn(async move |cx| {
+                let mut last_stats_refresh = std::time::Instant::now()
+                    .checked_sub(std::time::Duration::from_secs(2))
+                    .unwrap_or_else(std::time::Instant::now);
+                let mut stats_refresh_pending = false;
                 while let Some(event) = event_rx.recv().await {
                     if let AppEvent::Mode(mode) = event {
                         cx.update(|cx| {
@@ -356,8 +363,36 @@ fn main() {
                             matches!(ev.verdict, Verdict::Blocked | Verdict::Flagged)
                         }
                         AppEvent::Download(dl) => dl.finished || dl.error.is_some(),
+                        AppEvent::ProxyStats => {
+                            if tray_app.mode() == AppMode::Server {
+                                if last_stats_refresh.elapsed() >= std::time::Duration::from_millis(1500) {
+                                    last_stats_refresh = std::time::Instant::now();
+                                    stats_refresh_pending = false;
+                                    true
+                                } else {
+                                    if !stats_refresh_pending {
+                                        stats_refresh_pending = true;
+                                        let (tx, delayed_rx) = tokio::sync::oneshot::channel();
+                                        tray_tokio.spawn(async move {
+                                            tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+                                            let _ = tx.send(());
+                                        });
+                                        cx.spawn(async move |cx| {
+                                            if delayed_rx.await.is_ok() {
+                                                cx.update(|cx| {
+                                                    cx.global::<AppGlobals>().refresh_tray();
+                                                });
+                                            }
+                                        })
+                                        .detach();
+                                    }
+                                    false
+                                }
+                            } else {
+                                false
+                            }
+                        }
                         AppEvent::LoadProgress { .. }
-                        | AppEvent::ProxyStats
                         | AppEvent::Providers
                         | AppEvent::Reasoning
                         | AppEvent::Acp(_)
@@ -396,7 +431,14 @@ fn main() {
                                     let unload = match backend.app.room_for(&model_id) {
                                         Ok(room) => room.unload,
                                         Err(e) => {
+                                            let msg = format!("Cannot load model: {e:#}");
                                             tracing::warn!("cannot load {model_id}: {e:#}");
+                                            crate::windows::open_settings_with_notice(
+                                                crate::settings::SettingsTab::Models,
+                                                msg,
+                                                true,
+                                                cx,
+                                            );
                                             return;
                                         }
                                     };

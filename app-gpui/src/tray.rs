@@ -253,7 +253,7 @@ fn build_menu(app: &App) -> Result<Menu> {
             let code_sub = Submenu::with_id_and_items(
                 "code",
                 "Code in a Project",
-                cfg!(target_os = "macos"),
+                true,
                 &proj_refs,
             )?;
             let chat_item = MenuItem::with_id("chat", "Open Chat…", true, None);

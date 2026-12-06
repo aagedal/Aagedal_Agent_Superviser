@@ -731,10 +731,7 @@ impl SettingsWindow {
                                                         "Managed by {source_label} — reveal in Finder to remove"
                                                     ))
                                                     .on_click(move |_, _, _| {
-                                                        let _ = std::process::Command::new("/usr/bin/open")
-                                                            .arg("-R")
-                                                            .arg(&reveal_path)
-                                                            .spawn();
+                                                        crate::windows::reveal_in_file_manager(&reveal_path);
                                                     }),
                                             )
                                         }),

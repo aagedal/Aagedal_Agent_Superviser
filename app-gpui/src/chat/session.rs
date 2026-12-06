@@ -1313,6 +1313,21 @@ impl ChatWindow {
         true
     }
 
+    pub(super) fn restore_pending_send_if_queued(&mut self, pending: PendingSend) {
+        if !pending.from_composer {
+            self.queued_followups.insert(
+                0,
+                QueuedFollowup {
+                    display_text: pending.display_text,
+                    prompt_text: pending.prompt_text,
+                    images: pending.images,
+                    model_id: pending.model_id,
+                },
+            );
+            self.queue_paused = true;
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn dispatch_send(
         &mut self,
@@ -1338,6 +1353,9 @@ impl ChatWindow {
         self.last_dispatch_gen = my_send;
         let send_cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
         self.active_send_cancel = Some(send_cancelled.clone());
+        self.active_send_loading_model = (!self.engine.is_subscription()
+            && self.backend.app.loaded(&model_id).is_none())
+        .then(|| model_id.clone());
         let my_chat = self.chat_gen;
         let start_session = self.active_session.clone();
         let start_session_for_cb = start_session.clone();
@@ -1347,11 +1365,10 @@ impl ChatWindow {
             None => prompt_text.clone(),
         };
 
-        // Optimistic user bubble (for OpenCode, ACP also replays user_message_chunk on load,
-        // while during prompt OpenCode doesn't echo our user text until replay).
-        let user_block_idx = self.blocks.len();
+        // Optimistic user bubble keyed by a unique synthetic id so rollback never relies on a stale Vec index.
+        let optimistic_key = format!("__optimistic_send_{my_send}");
         self.blocks.push(ChatBlock::User {
-            key: None,
+            key: Some(optimistic_key.clone()),
             text: display_text.clone(),
             images: images.clone(),
             msg_index: None,
@@ -1719,13 +1736,14 @@ impl ChatWindow {
                         for ev in drained {
                             this.handle_app_event(ev, window, cx);
                         }
-                        // Remove optimistic user bubble and restore unsent text & handoff.
+                        // Remove optimistic user bubble by unique key and restore unsent text & handoff.
+                        this.active_send_loading_model = None;
                         if handoff_prefix.is_some() && this.pending_handoff.is_none() {
                             this.pending_handoff = handoff_prefix;
                         }
-                        if user_block_idx < this.blocks.len() {
-                            this.blocks.remove(user_block_idx);
-                        }
+                        this.blocks.retain(|b| {
+                            !matches!(b, ChatBlock::User { key: Some(k), .. } if k == &optimistic_key)
+                        });
                         if this.composer.read(cx).value().trim().is_empty() && !display_text.is_empty() {
                             this.composer.update(cx, |s, cx| {
                                 s.set_value(display_text.clone(), window, cx)
@@ -1766,9 +1784,10 @@ impl ChatWindow {
             return;
         };
         let my_chat = self.chat_gen;
-        let user_block_idx = self.blocks.len();
+        self.send_gen += 1;
+        let optimistic_key = format!("__optimistic_steer_{}", self.send_gen);
         self.blocks.push(ChatBlock::User {
-            key: None,
+            key: Some(optimistic_key.clone()),
             text: display_text.clone(),
             images: images.clone(),
             msg_index: None,
@@ -1804,9 +1823,9 @@ impl ChatWindow {
                     return;
                 }
                 if let Err(err) = result {
-                    if user_block_idx < this.blocks.len() {
-                        this.blocks.remove(user_block_idx);
-                    }
+                    this.blocks.retain(|b| {
+                        !matches!(b, ChatBlock::User { key: Some(k), .. } if k == &optimistic_key)
+                    });
                     if this.composer.read(cx).value().trim().is_empty() && !display_text.is_empty()
                     {
                         this.composer.update(cx, |s, cx| {
@@ -1999,6 +2018,7 @@ impl ChatWindow {
         if let Some(flag) = self.active_send_cancel.take() {
             flag.store(true, std::sync::atomic::Ordering::Release);
         }
+        let pre_turn_loading = self.active_send_loading_model.take();
         self.buffered_events.clear();
         if !self.queued_followups.is_empty() {
             self.queue_paused = true;
@@ -2007,6 +2027,18 @@ impl ChatWindow {
         let active = self.selected_project.clone().zip(self.active_session.clone());
         if let Some((pid, sid)) = active.as_ref() {
             self.cancel_remote(self.engine, pid, sid);
+        }
+        if was_pre_turn
+            && let Some(model_id) = pre_turn_loading
+            && self
+                .backend
+                .app
+                .models()
+                .iter()
+                .any(|m| m.id == model_id && matches!(m.state, LoadState::Loading { .. }))
+        {
+            // Abort the in-flight local model load we initiated for this pre-turn send.
+            self.backend.spawn_unload_model(Some(model_id));
         }
         if was_pre_turn || active.is_none() {
             // Cancelled before the backend turn started (e.g. while loading model or creating session).
@@ -2068,9 +2100,19 @@ impl ChatWindow {
         let Some(pending) = self.pending_harness_switch.take() else {
             return;
         };
+        // Preserve in-flight ACP transcript blocks before detaching so returning to the original
+        // thread later still shows its live turn (matching `switch_engine`).
+        if self.engine.acp_backend().is_some()
+            && self.busy
+            && let (Some(pid), Some(sid)) = (self.selected_project.clone(), self.active_session.clone())
+        {
+            self.acp_live_blocks
+                .insert((pid, sid), self.blocks.clone());
+        }
         let handoff = build_harness_handoff_context(pending.from.short_label(), &self.blocks);
         self.chat_gen += 1;
         self.active_send_cancel = None;
+        self.active_send_loading_model = None;
         self.loading_chat_gen = None;
         self.loading_chat_events.clear();
         self.compacting = false;

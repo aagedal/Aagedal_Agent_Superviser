@@ -77,7 +77,7 @@ mod workspace;
 use helpers::*;
 use types::*;
 
-type MentionedFilesCache = HashMap<(String, usize, usize), Vec<(String, files::FileInfo)>>;
+type MentionedFilesCache = HashMap<(String, usize, usize, u64), Vec<(String, files::FileInfo)>>;
 type ProjectFileCache = HashMap<(String, String), Option<files::FileInfo>>;
 
 pub struct ChatWindow {
@@ -178,6 +178,8 @@ pub struct ChatWindow {
     /// Per-dispatch cancellation flag for the currently viewed chat's pre-turn send so sending
     /// or stopping in another chat never aborts an earlier chat's in-flight dispatch.
     active_send_cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
+    /// Model ID whose pre-turn `load_model` was triggered by the active send (so Stop can abort it).
+    active_send_loading_model: Option<String>,
     next_block_id: usize,
     model_explanations: HashMap<String, ModelExplainState>,
     skills: Vec<Skill>,
@@ -429,8 +431,9 @@ impl ChatWindow {
                         let items = this.slash_menu_items(&query);
                         if !items.is_empty() {
                             let idx = this.slash_selected.min(items.len() - 1);
-                            let chosen = items.into_iter().nth(idx).unwrap();
-                            this.activate_slash_item(chosen, window, cx);
+                            if let Some(chosen) = items.into_iter().nth(idx) {
+                                this.activate_slash_item(chosen, window, cx);
+                            }
                             return;
                         }
                     }
@@ -625,6 +628,7 @@ impl ChatWindow {
             send_gen: 0,
             last_dispatch_gen: 0,
             active_send_cancel: None,
+            active_send_loading_model: None,
             next_block_id: 1,
             model_explanations: HashMap::new(),
             skills: Vec::new(),
@@ -2573,17 +2577,20 @@ impl Render for ChatWindow {
                                         .small()
                                         .label("Cancel")
                                         .on_click(cx.listener(|this, _, _, cx| {
-                                            this.pending_send = None;
+                                            if let Some(pending) = this.pending_send.take() {
+                                                this.restore_pending_send_if_queued(pending);
+                                            }
                                             cx.notify();
                                         })),
                                 ),
                         )
                     })
-                    .when(is_long_chat, |col| {
-                        let pct = (usage_ratio.unwrap_or(0.0) * 100.0).round() as u64;
-                        let pid = self.selected_project.clone().unwrap_or_default();
-                        let sid = self.active_session.clone().unwrap();
-                        let can_compact = self.engine == ChatEngine::Builtin && selected_is_running;
+                    .when_some(
+                        is_long_chat.then(|| self.active_session.clone()).flatten(),
+                        |col, sid| {
+                            let pct = (usage_ratio.unwrap_or(0.0) * 100.0).round() as u64;
+                            let pid = self.selected_project.clone().unwrap_or_default();
+                            let can_compact = self.engine == ChatEngine::Builtin && selected_is_running;
                         col.child(
                             h_flex()
                                 .flex_shrink_0()

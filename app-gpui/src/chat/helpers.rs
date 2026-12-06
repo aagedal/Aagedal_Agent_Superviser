@@ -977,8 +977,11 @@ pub(super) fn format_work_group_summary(blocks: &[ChatBlock], subagents: &[Subag
             1 => parts[0].clone(),
             2 => format!("{} and {}", parts[0], parts[1]),
             _ => {
-                let last = parts.pop().unwrap();
-                format!("{}, and {last}", parts.join(", "))
+                if let Some(last) = parts.pop() {
+                    format!("{}, and {last}", parts.join(", "))
+                } else {
+                    String::new()
+                }
             }
         };
         let mut chars = joined.chars();

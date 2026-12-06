@@ -602,7 +602,10 @@ impl ChatWindow {
         block_id: usize,
         text: &str,
     ) -> Vec<(String, files::FileInfo)> {
-        let key = (pid.to_string(), block_id, text.len());
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        text.hash(&mut hasher);
+        let key = (pid.to_string(), block_id, text.len(), hasher.finish());
         if let Some(hit) = self.mentioned_files_cache.borrow().get(&key) {
             return hit.clone();
         }
@@ -662,6 +665,7 @@ impl ChatWindow {
         // Auto-dispatch the next queued follow-up when the turn finished cleanly and queue isn't paused.
         if !cancelled && !had_error && !self.queue_paused && !self.queued_followups.is_empty() {
             let next = self.queued_followups.remove(0);
+            let backup = next.clone();
             if !self.send_or_prompt_room(
                 next.display_text,
                 next.prompt_text,
@@ -671,6 +675,9 @@ impl ChatWindow {
                 window,
                 cx,
             ) {
+                if self.pending_send.is_none() {
+                    self.queued_followups.insert(0, backup);
+                }
                 self.queue_paused = true;
             }
         }

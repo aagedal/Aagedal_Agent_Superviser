@@ -243,6 +243,7 @@ pub struct SettingsWindow {
     checking_updates: bool,
     conv_summary: superviser_core::conversations::Summary,
     last_progress_notify: Instant,
+    progress_notify_pending: bool,
     checking_hf: HashSet<String>,
     checked_hf: HashMap<String, Result<(CatalogModel, Option<Fit>), String>>,
     expanded_addons_model: Option<String>,
@@ -400,24 +401,15 @@ impl SettingsWindow {
                                 .map(|(_, t)| *t)
                                 .unwrap_or_else(Instant::now);
                             this.downloads.insert(dl.id.clone(), (dl, started));
-                            if this.last_progress_notify.elapsed().as_millis() >= 100 {
-                                this.last_progress_notify = Instant::now();
-                                cx.notify();
-                            }
+                            this.schedule_progress_notify(cx);
                         }
                     }
                     AppEvent::LoadProgress { .. } => {
-                        if this.last_progress_notify.elapsed().as_millis() >= 100 {
-                            this.last_progress_notify = Instant::now();
-                            cx.notify();
-                        }
+                        this.schedule_progress_notify(cx);
                     }
                     AppEvent::ProxyStats => {
                         this.ensure_live_stats_ticker(cx);
-                        if this.last_progress_notify.elapsed().as_millis() >= 100 {
-                            this.last_progress_notify = Instant::now();
-                            cx.notify();
-                        }
+                        this.schedule_progress_notify(cx);
                     }
                     AppEvent::Mode(mode) => {
                         this.on_mode_changed(mode, cx);
@@ -478,6 +470,7 @@ impl SettingsWindow {
             checking_updates: false,
             conv_summary: superviser_core::conversations::Summary { count: 0, bytes: 0, limit: 0 },
             last_progress_notify: Instant::now(),
+            progress_notify_pending: false,
             checking_hf: HashSet::new(),
             checked_hf: HashMap::new(),
             expanded_addons_model: None,
@@ -539,6 +532,33 @@ impl SettingsWindow {
             this.run_knowledge_update_check(true, cx);
         }
         this
+    }
+
+    /// Trailing-edge coalesced repaint for high-frequency `Download`/`LoadProgress`/`ProxyStats`
+    /// events so fast (<100ms) request completions are never dropped.
+    fn schedule_progress_notify(&mut self, cx: &mut Context<Self>) {
+        if self.last_progress_notify.elapsed().as_millis() >= 100 {
+            self.last_progress_notify = Instant::now();
+            self.progress_notify_pending = false;
+            cx.notify();
+        } else if !self.progress_notify_pending {
+            self.progress_notify_pending = true;
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            self.backend.tokio.spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                let _ = tx.send(());
+            });
+            cx.spawn(async move |this, cx| {
+                if rx.await.is_ok() {
+                    let _ = this.update(cx, |this, cx| {
+                        this.last_progress_notify = Instant::now();
+                        this.progress_notify_pending = false;
+                        cx.notify();
+                    });
+                }
+            })
+            .detach();
+        }
     }
 
     fn refresh_local_storage_info(&mut self, cx: &mut Context<Self>) {
@@ -2215,10 +2235,23 @@ impl Render for SettingsWindow {
                 this.cycle_tab(1, cx);
             }))
             .on_action(cx.listener(|this, _: &FocusSearch, window, cx| {
-                this.active_tab = SettingsTab::Models;
-                this.model_filter = 0;
-                this.show_all_models = true;
-                this.search_input.update(cx, |s, cx| s.focus(window, cx));
+                match this.active_tab {
+                    SettingsTab::Knowledge => {
+                        this.knowledge_search_input.update(cx, |s, cx| s.focus(window, cx));
+                    }
+                    SettingsTab::Safety => {
+                        this.safety_search_input.update(cx, |s, cx| s.focus(window, cx));
+                    }
+                    SettingsTab::Learn => {
+                        this.learn_cmd_input.update(cx, |s, cx| s.focus(window, cx));
+                    }
+                    _ => {
+                        this.active_tab = SettingsTab::Models;
+                        this.model_filter = 0;
+                        this.show_all_models = true;
+                        this.search_input.update(cx, |s, cx| s.focus(window, cx));
+                    }
+                }
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &ToggleShortcutsHelp, _, cx| {

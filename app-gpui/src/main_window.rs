@@ -137,9 +137,15 @@ impl MainWindow {
         }
 
         // Keep the unified toolbar (model status, guard blocks, mode) live with backend events.
+        // Uses trailing-edge coalescing so fast (<100ms) ProxyStats / LoadProgress completions
+        // are never dropped.
         let mut rx = backend.app.bus.subscribe();
+        let tokio_handle = backend.tokio.handle().clone();
         cx.spawn(async move |this, cx| {
-            let mut last_progress = std::time::Instant::now();
+            let mut last_progress = std::time::Instant::now()
+                .checked_sub(std::time::Duration::from_millis(100))
+                .unwrap_or_else(std::time::Instant::now);
+            let mut trailing_pending = false;
             while let Some(event) = rx.recv().await {
                 if this.upgrade().is_none() {
                     break;
@@ -150,6 +156,21 @@ impl MainWindow {
                             last_progress = std::time::Instant::now();
                             true
                         } else {
+                            if !trailing_pending {
+                                trailing_pending = true;
+                                let this_delayed = this.clone();
+                                let (tx, delayed_rx) = tokio::sync::oneshot::channel();
+                                tokio_handle.spawn(async move {
+                                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                                    let _ = tx.send(());
+                                });
+                                cx.spawn(async move |cx| {
+                                    if delayed_rx.await.is_ok() {
+                                        let _ = this_delayed.update(cx, |_, cx| cx.notify());
+                                    }
+                                })
+                                .detach();
+                            }
                             false
                         }
                     }
@@ -172,6 +193,7 @@ impl MainWindow {
                     _ => false,
                 };
                 if notify {
+                    trailing_pending = false;
                     let alive = this
                         .update(cx, |this, cx| {
                             if let AppEvent::Mode(mode) = event {
@@ -201,6 +223,12 @@ impl MainWindow {
             show_server_model_popover: false,
             copied_url: false,
         }
+    }
+
+    pub fn show_settings_notice(&mut self, message: String, is_error: bool, cx: &mut Context<Self>) {
+        self.settings
+            .update(cx, |view, cx| view.show_notice(message, is_error, cx));
+        cx.notify();
     }
 
     pub fn open_chat_view(

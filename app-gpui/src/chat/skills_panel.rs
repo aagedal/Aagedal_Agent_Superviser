@@ -146,8 +146,9 @@ impl ChatWindow {
             Ok(saved) => {
                 if let Some(old) = prev
                     && (old.path != saved.path)
+                    && let Err(e) = skills::delete_skill(&old)
                 {
-                    let _ = skills::delete_skill(&old);
+                    tracing::warn!("failed to remove renamed skill {}: {e:#}", old.path.display());
                 }
                 self.skill_editor = None;
                 self.skill_notice = None;

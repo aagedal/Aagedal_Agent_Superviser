@@ -23,6 +23,7 @@ pub struct AppGlobals {
     pub tray: Option<TrayController>,
     pub main_window: Option<(AnyWindowHandle, Entity<MainWindow>)>,
     pub setup: Option<(AnyWindowHandle, Entity<SetupWindow>)>,
+    pub icon_refresh_gen: u64,
 }
 
 impl Global for AppGlobals {}
@@ -216,11 +217,17 @@ pub fn set_app_icon() {}
 
 /// Applies the Dock icon now and re-applies shortly after so macOS Dock finishes binding the
 /// tile after an `Accessory` -> `Regular` activation-policy transition or initial launch.
+/// Deduplicated by `icon_refresh_gen` so back-to-back window transitions don't stack redundant timers.
 pub fn refresh_app_icon(cx: &mut App) {
     set_app_icon();
     if !cx.has_global::<AppGlobals>() {
         return;
     }
+    let refresh_gen = {
+        let g = cx.global_mut::<AppGlobals>();
+        g.icon_refresh_gen = g.icon_refresh_gen.wrapping_add(1);
+        g.icon_refresh_gen
+    };
     let (tx1, rx1) = tokio::sync::oneshot::channel();
     let (tx2, rx2) = tokio::sync::oneshot::channel();
     cx.global::<AppGlobals>().backend.tokio.spawn(async move {
@@ -231,10 +238,22 @@ pub fn refresh_app_icon(cx: &mut App) {
     });
     cx.spawn(async move |cx| {
         if rx1.await.is_ok() {
-            cx.update(|_| set_app_icon());
+            cx.update(|cx| {
+                if cx.has_global::<AppGlobals>()
+                    && cx.global::<AppGlobals>().icon_refresh_gen == refresh_gen
+                {
+                    set_app_icon();
+                }
+            });
         }
         if rx2.await.is_ok() {
-            cx.update(|_| set_app_icon());
+            cx.update(|cx| {
+                if cx.has_global::<AppGlobals>()
+                    && cx.global::<AppGlobals>().icon_refresh_gen == refresh_gen
+                {
+                    set_app_icon();
+                }
+            });
         }
     })
     .detach();
@@ -355,7 +374,6 @@ pub fn open_chat_now(project_id: Option<String>, cx: &mut App) {
     if cx.global::<AppGlobals>().backend.app.mode() != AppMode::Chat {
         return;
     }
-    activate_regular(cx);
     if let Some((handle, entity)) = cx.global::<AppGlobals>().main_window.clone() {
         let ok = handle.update(cx, |_, window, cx| {
             entity.update(cx, |view, cx| {
@@ -372,7 +390,6 @@ pub fn open_chat_now(project_id: Option<String>, cx: &mut App) {
 }
 
 pub fn open_settings_now(initial_tab: Option<SettingsTab>, cx: &mut App) {
-    activate_regular(cx);
     if let Some((handle, entity)) = cx.global::<AppGlobals>().main_window.clone() {
         let ok = handle.update(cx, |_, window, cx| {
             entity.update(cx, |view, cx| {
@@ -398,6 +415,25 @@ pub fn open_settings_now(initial_tab: Option<SettingsTab>, cx: &mut App) {
         initial_tab.unwrap_or(default_tab),
         cx,
     );
+}
+
+/// Opens Settings on `tab` and displays a user-facing banner notice (used for tray errors).
+pub fn open_settings_with_notice(
+    tab: SettingsTab,
+    message: String,
+    is_error: bool,
+    cx: &mut App,
+) {
+    cx.defer(move |cx| {
+        open_settings_now(Some(tab), cx);
+        if let Some((handle, entity)) = cx.global::<AppGlobals>().main_window.clone() {
+            let _ = handle.update(cx, |_, _window, cx| {
+                entity.update(cx, |view, cx| {
+                    view.show_settings_notice(message, is_error, cx);
+                });
+            });
+        }
+    });
 }
 
 pub fn open_chat(project_id: Option<String>, cx: &mut App) {
@@ -613,25 +649,58 @@ pub fn open_setup(cx: &mut App) {
     }
 }
 
-/// Opens the app's logs directory in Finder (creating it if needed).
+/// Opens the app's logs directory in Finder/file manager (creating it if needed) and reaps the helper process.
 pub fn open_logs_folder(cx: &App) {
     let logs = cx.global::<AppGlobals>().backend.app.paths.logs();
     let _ = std::fs::create_dir_all(&logs);
-    let opener = if cfg!(target_os = "macos") {
-        "/usr/bin/open"
+    open_path_in_file_manager(&logs, false);
+}
+
+/// Reveals a file or folder in Finder (macOS) / file manager (other OSes) and reaps the spawned child process.
+pub fn reveal_in_file_manager(path: &std::path::Path) {
+    open_path_in_file_manager(path, true);
+}
+
+fn open_path_in_file_manager(path: &std::path::Path, reveal: bool) {
+    let mut cmd = if cfg!(target_os = "macos") {
+        let mut c = std::process::Command::new("/usr/bin/open");
+        if reveal {
+            c.arg("-R");
+        }
+        c.arg(path);
+        c
     } else if cfg!(windows) {
-        "explorer"
+        let mut c = std::process::Command::new("explorer");
+        if reveal {
+            c.arg(format!("/select,{}", path.display()));
+        } else {
+            c.arg(path);
+        }
+        c
     } else {
-        "xdg-open"
+        let target = if reveal {
+            path.parent().unwrap_or(path)
+        } else {
+            path
+        };
+        let mut c = std::process::Command::new("xdg-open");
+        c.arg(target);
+        c
     };
-    if let Err(e) = std::process::Command::new(opener)
-        .arg(&logs)
+    match cmd
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .spawn()
     {
-        tracing::warn!("could not open logs folder {}: {e:#}", logs.display());
+        Ok(mut child) => {
+            std::thread::spawn(move || {
+                let _ = child.wait();
+            });
+        }
+        Err(e) => {
+            tracing::warn!("could not open {}: {e:#}", path.display());
+        }
     }
 }
 

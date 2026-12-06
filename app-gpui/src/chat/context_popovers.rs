@@ -30,8 +30,10 @@ impl ChatWindow {
             self.mid_thread_model_warning = None;
         }
         self.selected_model = Some(model_id.clone());
-        if let (Some(pid), Some(sid)) = (&self.selected_project, &self.active_session) {
-            let _ = self.backend.app.set_chat_model(pid, sid, Some(model_id));
+        if let (Some(pid), Some(sid)) = (&self.selected_project, &self.active_session)
+            && let Err(e) = self.backend.app.set_chat_model(pid, sid, Some(model_id))
+        {
+            tracing::warn!("saving chat model: {e:#}");
         }
         cx.notify();
     }
@@ -77,14 +79,18 @@ impl ChatWindow {
         }
         self.provider_selected_model
             .insert(provider, model_id.clone());
-        let _ = self
+        if let Err(e) = self
             .backend
             .app
-            .set_subscription_model(provider, Some(model_id.clone()));
+            .set_subscription_model(provider, Some(model_id.clone()))
+        {
+            tracing::warn!("saving subscription model: {e:#}");
+        }
         if let (Some(pid), Some(sid)) = (&self.selected_project, &self.active_session)
             && self.engine == ChatEngine::Subscription(provider)
+            && let Err(e) = self.backend.app.set_chat_model(pid, sid, Some(model_id))
         {
-            let _ = self.backend.app.set_chat_model(pid, sid, Some(model_id));
+            tracing::warn!("saving chat model: {e:#}");
         }
         cx.notify();
     }
@@ -97,23 +103,32 @@ impl ChatWindow {
             ChatEngine::Subscription(provider) => {
                 if let Some(prev) = warn.from_id {
                     self.provider_selected_model.insert(provider, prev.clone());
-                    let _ = self
+                    if let Err(e) = self
                         .backend
                         .app
-                        .set_subscription_model(provider, Some(prev.clone()));
-                    if let (Some(pid), Some(sid)) = (&self.selected_project, &self.active_session) {
-                        let _ = self.backend.app.set_chat_model(pid, sid, Some(prev));
+                        .set_subscription_model(provider, Some(prev.clone()))
+                    {
+                        tracing::warn!("reverting subscription model: {e:#}");
+                    }
+                    if let (Some(pid), Some(sid)) = (&self.selected_project, &self.active_session)
+                        && let Err(e) = self.backend.app.set_chat_model(pid, sid, Some(prev))
+                    {
+                        tracing::warn!("reverting chat model: {e:#}");
                     }
                 } else {
                     self.provider_selected_model.remove(&provider);
-                    let _ = self.backend.app.set_subscription_model(provider, None);
+                    if let Err(e) = self.backend.app.set_subscription_model(provider, None) {
+                        tracing::warn!("clearing subscription model: {e:#}");
+                    }
                 }
             }
             ChatEngine::Builtin | ChatEngine::OpenCode => {
                 if let Some(prev) = warn.from_id {
                     self.selected_model = Some(prev.clone());
-                    if let (Some(pid), Some(sid)) = (&self.selected_project, &self.active_session) {
-                        let _ = self.backend.app.set_chat_model(pid, sid, Some(prev));
+                    if let (Some(pid), Some(sid)) = (&self.selected_project, &self.active_session)
+                        && let Err(e) = self.backend.app.set_chat_model(pid, sid, Some(prev))
+                    {
+                        tracing::warn!("reverting chat model: {e:#}");
                     }
                 }
             }

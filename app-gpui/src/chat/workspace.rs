@@ -231,6 +231,7 @@ impl ChatWindow {
                                             this.queue_paused = false;
                                             if !this.queued_followups.is_empty() {
                                                 let next = this.queued_followups.remove(0);
+                                                let backup = next.clone();
                                                 if !this.send_or_prompt_room(
                                                     next.display_text,
                                                     next.prompt_text,
@@ -240,6 +241,9 @@ impl ChatWindow {
                                                     window,
                                                     cx,
                                                 ) {
+                                                    if this.pending_send.is_none() {
+                                                        this.queued_followups.insert(0, backup);
+                                                    }
                                                     this.queue_paused = true;
                                                 }
                                             }
