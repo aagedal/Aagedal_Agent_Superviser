@@ -758,7 +758,7 @@ impl<'t> Reader<'t> {
                 }
                 line = stop + 1;
             }
-            self.pos = close;
+            self.pos = (close + 1).min(self.len());
             let name = s.arena[command].name().map(str::to_string);
             let shell = name.as_deref().is_some_and(|n| SHELLS.iter().any(|s| s.eq_ignore_ascii_case(n)));
             if shell && !s.arena[command].words.iter().any(|w| is_shell_c(w)) {
@@ -1658,5 +1658,21 @@ mod tests {
         assert_eq!(names("exec -ca fake ssh host"), ["ssh"]);
         assert_eq!(names("exec -- ssh host"), ["ssh"]);
         assert!(crate::detectors::side_channel::proxy_bypass("env --unset https_proxy curl https://example.org").is_some());
+    }
+
+    #[test]
+    fn multiple_heredocs_on_one_line_advance_past_delimiter_newline() {
+        let text = "cat > a.txt <<A; cat > b.txt <<B\nfirst\nA\nsecond\nB\necho done";
+        let script = parse(text);
+        assert!(script.complete);
+        let bodies: Vec<&str> = script.bodies.iter().map(|&(a, b)| &text[a..b]).collect();
+        assert_eq!(bodies, ["first\n", "second\n"]);
+        assert_eq!(names(text), ["cat", "cat", "echo"]);
+
+        let empty_delim = "cat <<\"\" <<\"\"\nfirst\n\nsecond\n\n";
+        let script = parse(empty_delim);
+        let bodies: Vec<&str> = script.bodies.iter().map(|&(a, b)| &empty_delim[a..b]).collect();
+        assert_eq!(bodies, ["first\n", "second\n"]);
+        assert_eq!(names(empty_delim), ["cat"]);
     }
 }

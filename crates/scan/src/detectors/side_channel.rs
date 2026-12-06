@@ -291,7 +291,11 @@ fn goes_out(line: &str, text: &str) -> bool {
 
 /// The first place the proxy is turned off for a network client going outside.
 pub fn proxy_bypass(text: &str) -> Option<Span> {
-    if !PROXY_BYPASS.is_match(text) && !PROXY_UNSET.is_match(text) {
+    // Cheap case-insensitive prefilter before shell parsing: every PROXY_BYPASS / PROXY_UNSET
+    // alternative contains ASCII "proxy". Avoid running anchored regexes against the raw outer
+    // string, which would miss nested `sh -c 'http_proxy= curl ...'` or backtick commands whose
+    // inline assignment immediately follows a quote or backtick.
+    if !text.as_bytes().windows(5).any(|w| w.eq_ignore_ascii_case(b"proxy")) {
         return None;
     }
     let script = shell::parse(text);
