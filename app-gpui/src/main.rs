@@ -257,58 +257,7 @@ fn main() {
             apply_theme(None, cx);
 
             // Standard macOS keyboard shortcuts and window-scoped navigation bindings.
-            cx.bind_keys([
-                KeyBinding::new("cmd-q", Quit, None),
-                KeyBinding::new("cmd-w", CloseWindow, None),
-                KeyBinding::new("cmd-m", MinimizeWindow, None),
-                KeyBinding::new("cmd-h", HideApp, None),
-                KeyBinding::new("cmd-,", OpenSettingsAction, None),
-                KeyBinding::new("cmd-n", OpenChatAction, None),
-                // Chat window shortcuts
-                KeyBinding::new("cmd-n", NewChat, Some("ChatWindow")),
-                KeyBinding::new("cmd-shift-o", AddProject, Some("ChatWindow")),
-                KeyBinding::new("cmd-shift-i", AttachImage, Some("ChatWindow")),
-                KeyBinding::new("cmd-f", FocusChatSearch, Some("ChatWindow")),
-                KeyBinding::new("cmd-l", FocusComposer, Some("ChatWindow")),
-                KeyBinding::new("cmd-k", FocusComposer, Some("ChatWindow")),
-                KeyBinding::new("cmd-alt-up", PrevChat, Some("ChatWindow")),
-                KeyBinding::new("cmd-alt-up", PrevChat, Some("ChatWindow Input")),
-                KeyBinding::new("cmd-[", PrevChat, Some("ChatWindow")),
-                KeyBinding::new("cmd-alt-down", NextChat, Some("ChatWindow")),
-                KeyBinding::new("cmd-alt-down", NextChat, Some("ChatWindow Input")),
-                KeyBinding::new("cmd-]", NextChat, Some("ChatWindow")),
-                KeyBinding::new("cmd-shift-p", FocusProjectPicker, Some("ChatWindow")),
-                KeyBinding::new("cmd-shift-m", FocusModelPicker, Some("ChatWindow")),
-                KeyBinding::new("cmd-shift-r", FocusReasoningPicker, Some("ChatWindow")),
-                KeyBinding::new("cmd-shift-a", ArchiveActiveChat, Some("ChatWindow")),
-                KeyBinding::new("cmd-shift-g", ToggleGitCommit, Some("ChatWindow")),
-                KeyBinding::new("cmd-.", StopGeneration, Some("ChatWindow")),
-                KeyBinding::new("cmd-/", ToggleShortcutsHelp, Some("ChatWindow")),
-                KeyBinding::new("escape", Dismiss, Some("ChatWindow")),
-                // Settings / Server window shortcuts
-                KeyBinding::new("cmd-1", SelectTab1, Some("SettingsWindow")),
-                KeyBinding::new("cmd-2", SelectTab2, Some("SettingsWindow")),
-                KeyBinding::new("cmd-3", SelectTab3, Some("SettingsWindow")),
-                KeyBinding::new("cmd-4", SelectTab4, Some("SettingsWindow")),
-                KeyBinding::new("cmd-5", SelectTab5, Some("SettingsWindow")),
-                KeyBinding::new("cmd-shift-[", PrevTab, Some("SettingsWindow")),
-                KeyBinding::new("ctrl-shift-tab", PrevTab, Some("SettingsWindow")),
-                KeyBinding::new("cmd-shift-]", NextTab, Some("SettingsWindow")),
-                KeyBinding::new("ctrl-tab", NextTab, Some("SettingsWindow")),
-                KeyBinding::new("cmd-f", FocusSearch, Some("SettingsWindow")),
-                KeyBinding::new("cmd-/", ToggleShortcutsHelp, Some("SettingsWindow")),
-                KeyBinding::new("escape", Dismiss, Some("SettingsWindow")),
-                // Setup window shortcuts
-                KeyBinding::new("cmd-1", SelectStep1, Some("SetupWindow")),
-                KeyBinding::new("cmd-2", SelectStep2, Some("SetupWindow")),
-                KeyBinding::new("cmd-3", SelectStep3, Some("SetupWindow")),
-                KeyBinding::new("cmd-4", SelectStep4, Some("SetupWindow")),
-                KeyBinding::new("cmd-[", PrevStep, Some("SetupWindow")),
-                KeyBinding::new("alt-left", PrevStep, Some("SetupWindow")),
-                KeyBinding::new("cmd-]", NextStep, Some("SetupWindow")),
-                KeyBinding::new("alt-right", NextStep, Some("SetupWindow")),
-                KeyBinding::new("escape", Dismiss, Some("SetupWindow")),
-            ]);
+            cx.bind_keys(app_key_bindings());
             cx.on_action(|_: &Quit, cx| {
                 cx.quit();
             });
@@ -475,9 +424,81 @@ fn main() {
         });
 }
 
+fn app_key_bindings() -> Vec<KeyBinding> {
+    vec![
+        KeyBinding::new("cmd-q", Quit, None),
+        KeyBinding::new("cmd-w", CloseWindow, None),
+        KeyBinding::new("cmd-m", MinimizeWindow, None),
+        KeyBinding::new("cmd-h", HideApp, None),
+        KeyBinding::new("cmd-,", OpenSettingsAction, None),
+        KeyBinding::new("cmd-n", OpenChatAction, None),
+        // Chat window shortcuts
+        KeyBinding::new("cmd-n", NewChat, Some("ChatWindow")),
+        KeyBinding::new("cmd-shift-o", AddProject, Some("ChatWindow")),
+        KeyBinding::new("cmd-shift-i", AttachImage, Some("ChatWindow")),
+        KeyBinding::new("cmd-f", FocusChatSearch, Some("ChatWindow")),
+        KeyBinding::new("cmd-l", FocusComposer, Some("ChatWindow")),
+        KeyBinding::new("cmd-k", FocusComposer, Some("ChatWindow")),
+        KeyBinding::new("cmd-alt-up", PrevChat, Some("ChatWindow")),
+        KeyBinding::new("cmd-alt-up", PrevChat, Some("ChatWindow > Input")),
+        KeyBinding::new("cmd-[", PrevChat, Some("ChatWindow")),
+        KeyBinding::new("cmd-alt-down", NextChat, Some("ChatWindow")),
+        KeyBinding::new("cmd-alt-down", NextChat, Some("ChatWindow > Input")),
+        KeyBinding::new("cmd-]", NextChat, Some("ChatWindow")),
+        KeyBinding::new("cmd-shift-p", FocusProjectPicker, Some("ChatWindow")),
+        KeyBinding::new("cmd-shift-m", FocusModelPicker, Some("ChatWindow")),
+        KeyBinding::new("cmd-shift-r", FocusReasoningPicker, Some("ChatWindow")),
+        KeyBinding::new("cmd-shift-a", ArchiveActiveChat, Some("ChatWindow")),
+        KeyBinding::new("cmd-shift-g", ToggleGitCommit, Some("ChatWindow")),
+        KeyBinding::new("cmd-.", StopGeneration, Some("ChatWindow")),
+        KeyBinding::new("cmd-/", ToggleShortcutsHelp, Some("ChatWindow")),
+        KeyBinding::new("escape", Dismiss, Some("ChatWindow")),
+        // Settings / Server window shortcuts
+        KeyBinding::new("cmd-1", SelectTab1, Some("SettingsWindow")),
+        KeyBinding::new("cmd-2", SelectTab2, Some("SettingsWindow")),
+        KeyBinding::new("cmd-3", SelectTab3, Some("SettingsWindow")),
+        KeyBinding::new("cmd-4", SelectTab4, Some("SettingsWindow")),
+        KeyBinding::new("cmd-5", SelectTab5, Some("SettingsWindow")),
+        KeyBinding::new("cmd-shift-[", PrevTab, Some("SettingsWindow")),
+        KeyBinding::new("ctrl-shift-tab", PrevTab, Some("SettingsWindow")),
+        KeyBinding::new("cmd-shift-]", NextTab, Some("SettingsWindow")),
+        KeyBinding::new("ctrl-tab", NextTab, Some("SettingsWindow")),
+        KeyBinding::new("cmd-f", FocusSearch, Some("SettingsWindow")),
+        KeyBinding::new("cmd-/", ToggleShortcutsHelp, Some("SettingsWindow")),
+        KeyBinding::new("escape", Dismiss, Some("SettingsWindow")),
+        // Setup window shortcuts
+        KeyBinding::new("cmd-1", SelectStep1, Some("SetupWindow")),
+        KeyBinding::new("cmd-2", SelectStep2, Some("SetupWindow")),
+        KeyBinding::new("cmd-3", SelectStep3, Some("SetupWindow")),
+        KeyBinding::new("cmd-4", SelectStep4, Some("SetupWindow")),
+        KeyBinding::new("cmd-[", PrevStep, Some("SetupWindow")),
+        KeyBinding::new("alt-left", PrevStep, Some("SetupWindow")),
+        KeyBinding::new("cmd-]", NextStep, Some("SetupWindow")),
+        KeyBinding::new("alt-right", NextStep, Some("SetupWindow")),
+        KeyBinding::new("escape", Dismiss, Some("SetupWindow")),
+    ]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn all_app_key_bindings_parse_cleanly() {
+        let bindings = app_key_bindings();
+        assert!(!bindings.is_empty());
+
+        let pred = gpui_kit::KeyBindingContextPredicate::parse("ChatWindow > Input")
+            .expect("valid descendant key context predicate");
+        let mut chat_ctx = gpui_kit::KeyContext::default();
+        chat_ctx.add("ChatWindow");
+        let mut settings_ctx = gpui_kit::KeyContext::default();
+        settings_ctx.add("SettingsWindow");
+        let mut input_ctx = gpui_kit::KeyContext::default();
+        input_ctx.add("Input");
+        assert!(pred.eval(&[chat_ctx, input_ctx.clone()]));
+        assert!(!pred.eval(&[settings_ctx, input_ctx]));
+    }
 
     #[test]
     fn startup_action_respects_first_launch_and_mode() {
