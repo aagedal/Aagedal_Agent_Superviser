@@ -1059,74 +1059,131 @@ impl App {
     /// Runs the judge while it is on (globally or for any project), downloaded and a model is
     /// running; stops it otherwise. Options changes reach the guard without a restart.
     pub async fn sync_judge(&self) {
-        let mut server = self.judge_server.lock().await;
-        // Read desired state after acquiring the lock so queued syncs never act on stale settings.
-        let (global_on, any_project_on, fail_closed) = {
-            let settings = self.settings.lock().unwrap();
-            (
-                settings.judge,
-                settings.projects.iter().any(|p| p.judge == ProjectJudge::On),
-                settings.judge_fail_closed,
-            )
-        };
-        let has_consumer =
-            self.latest_model().is_some() || self.engines.any_subscription_running();
-        let judge_desired = (global_on || any_project_on) && has_consumer;
-        let wanted = if judge_desired {
-            self.judge_installed()
-        } else {
-            None
-        };
-        let Some(model) = wanted else {
-            if let Some(mut old) = server.take() {
-                self.remember_pid("judge", None);
-                old.stop().await;
-            }
-            // Fail closed when the safety judge is enabled with `judge_fail_closed` even if
-            // the judge model is not yet downloaded/installed.
-            let fallback = if judge_desired && fail_closed {
-                self.unavailable_judge("safety judge model is not installed")
+        let desired_state = || {
+            let (global_on, any_project_on, fail_closed) = {
+                let settings = self.settings.lock().unwrap();
+                (
+                    settings.judge,
+                    settings.projects.iter().any(|p| p.judge == ProjectJudge::On),
+                    settings.judge_fail_closed,
+                )
+            };
+            let has_consumer =
+                self.latest_model().is_some() || self.engines.any_subscription_running();
+            let judge_desired = (global_on || any_project_on) && has_consumer;
+            let wanted = if judge_desired {
+                self.judge_installed()
             } else {
                 None
             };
-            self.set_guard_judge(fallback, global_on);
-            *self.judge_status.lock().unwrap() = JudgeStatus::Idle;
-            self.bus.emit(AppEvent::Judge);
-            return;
+            (global_on, fail_closed, judge_desired, wanted)
         };
-        if server.as_mut().is_none_or(|s| !s.is_running()) {
+
+        let model_to_start = {
+            let mut server = self.judge_server.lock().await;
+            let (global_on, fail_closed, judge_desired, wanted) = desired_state();
+            let Some(model) = wanted else {
+                if let Some(mut old) = server.take() {
+                    self.remember_pid("judge", None);
+                    old.stop().await;
+                }
+                // Fail closed when the safety judge is enabled with `judge_fail_closed` even if
+                // the judge model is not yet downloaded/installed.
+                let fallback = if judge_desired && fail_closed {
+                    self.unavailable_judge("safety judge model is not installed")
+                } else {
+                    None
+                };
+                self.set_guard_judge(fallback, global_on);
+                *self.judge_status.lock().unwrap() = JudgeStatus::Idle;
+                self.bus.emit(AppEvent::Judge);
+                return;
+            };
+            if server.as_mut().is_some_and(|s| s.is_running()) {
+                let options = JudgeOptions { fail_closed, ..JudgeOptions::default() };
+                let srv = server.as_ref().unwrap();
+                let base = srv.base_url();
+                let key = srv
+                    .api_key()
+                    .map(str::to_string)
+                    .or_else(|| secrets::upstream_api_key(&self.paths).ok());
+                let client = reqwest::Client::builder()
+                    .no_proxy()
+                    .redirect(reqwest::redirect::Policy::none())
+                    .build()
+                    .unwrap_or_else(|_| reqwest::Client::new());
+                self.set_guard_judge(Some(Judge::new(client, &base, key, options)), global_on);
+                *self.judge_status.lock().unwrap() = JudgeStatus::Running;
+                self.bus.emit(AppEvent::Judge);
+                return;
+            }
             // While the judge is starting, install `unavailable_judge` immediately when fail-closed
-            // is active so WARN tool calls cannot slip past during startup.
+            // is active so WARN tool calls cannot slip past during startup. Release `judge_server`
+            // before awaiting `start_judge` so watchdogs and unloads never stall for up to 600s.
             if fail_closed {
                 self.set_guard_judge(self.unavailable_judge("safety judge is starting"), global_on);
             }
             *self.judge_status.lock().unwrap() = JudgeStatus::Loading;
             self.bus.emit(AppEvent::Judge);
-            match self.start_judge(&model).await {
-                Ok(started) => {
-                    *server = Some(started);
-                }
-                Err(e) => {
-                    tracing::warn!("judge: {e:#}");
-                    *server = None;
-                    let msg = format!("safety judge failed to start: {e:#}");
-                    self.set_guard_judge(self.unavailable_judge(&msg), global_on);
-                    *self.judge_status.lock().unwrap() = JudgeStatus::Failed { error: format!("{e:#}") };
+            model
+        };
+
+        let start_res = self.start_judge(&model_to_start).await;
+        let mut server = self.judge_server.lock().await;
+        let (global_on, fail_closed, judge_desired, wanted) = desired_state();
+        match start_res {
+            Ok(mut started) => {
+                if wanted.is_none() {
+                    // Judge was turned off or all models unloaded while it was starting.
+                    started.stop().await;
+                    if let Some(mut old) = server.take() {
+                        self.remember_pid("judge", None);
+                        old.stop().await;
+                    }
+                    let fallback = if judge_desired && fail_closed {
+                        self.unavailable_judge("safety judge model is not installed")
+                    } else {
+                        None
+                    };
+                    self.set_guard_judge(fallback, global_on);
+                    *self.judge_status.lock().unwrap() = JudgeStatus::Idle;
                     self.bus.emit(AppEvent::Judge);
                     return;
                 }
+                if server.as_mut().is_some_and(|s| s.is_running()) {
+                    // Another concurrent `sync_judge` already started a healthy judge server.
+                    started.stop().await;
+                } else {
+                    *server = Some(started);
+                }
+                let options = JudgeOptions { fail_closed, ..JudgeOptions::default() };
+                let srv = server.as_ref().unwrap();
+                let base = srv.base_url();
+                let key = srv
+                    .api_key()
+                    .map(str::to_string)
+                    .or_else(|| secrets::upstream_api_key(&self.paths).ok());
+                let client = reqwest::Client::builder()
+                    .no_proxy()
+                    .redirect(reqwest::redirect::Policy::none())
+                    .build()
+                    .unwrap_or_else(|_| reqwest::Client::new());
+                self.set_guard_judge(Some(Judge::new(client, &base, key, options)), global_on);
+                *self.judge_status.lock().unwrap() = JudgeStatus::Running;
+                self.bus.emit(AppEvent::Judge);
+            }
+            Err(e) => {
+                if server.as_mut().is_some_and(|s| s.is_running()) {
+                    return;
+                }
+                tracing::warn!("judge: {e:#}");
+                *server = None;
+                let msg = format!("safety judge failed to start: {e:#}");
+                self.set_guard_judge(self.unavailable_judge(&msg), global_on);
+                *self.judge_status.lock().unwrap() = JudgeStatus::Failed { error: format!("{e:#}") };
+                self.bus.emit(AppEvent::Judge);
             }
         }
-        let options = JudgeOptions { fail_closed, ..JudgeOptions::default() };
-        let srv = server.as_ref().unwrap();
-        let base = srv.base_url();
-        let key = srv
-            .api_key()
-            .map(str::to_string)
-            .or_else(|| secrets::upstream_api_key(&self.paths).ok());
-        self.set_guard_judge(Some(Judge::new(reqwest::Client::new(), &base, key, options)), global_on);
-        *self.judge_status.lock().unwrap() = JudgeStatus::Running;
-        self.bus.emit(AppEvent::Judge);
     }
 
     async fn start_judge(&self, model: &InstalledModel) -> anyhow::Result<LlamaServer> {
@@ -1280,7 +1337,8 @@ impl App {
     }
 
     pub fn save_settings(&self) -> anyhow::Result<()> {
-        let text = serde_json::to_string_pretty(&*self.settings.lock().unwrap())?;
+        let settings = self.settings.lock().unwrap();
+        let text = serde_json::to_string_pretty(&*settings)?;
         superviser_core::paths::write_private(&self.paths.settings(), text.as_bytes())?;
         Ok(())
     }
@@ -2464,9 +2522,8 @@ impl App {
             self.emit_status();
         }
 
-        // 2. Crash watchdog for the safety judge server.
-        let judge_died = {
-            let mut judge = self.judge_server.lock().await;
+        // 2. Crash watchdog for the safety judge server (skip if a sync/start holds the lock).
+        let judge_died = if let Ok(mut judge) = self.judge_server.try_lock() {
             if let Some(server) = judge.as_mut()
                 && !server.is_running()
             {
@@ -2475,6 +2532,8 @@ impl App {
             } else {
                 false
             }
+        } else {
+            false
         };
         if judge_died {
             tracing::warn!("watchdog: safety judge server exited unexpectedly");
@@ -2583,22 +2642,60 @@ impl App {
             .fold((0, 0), |(gpu, ram), m| (gpu + m.memory, ram + m.ram))
     }
 
-    /// How `model` fits beside the loaded models.
-    fn fit_beside(&self, models: &[LoadedModel], model: &CatalogModel, id: &str) -> Option<Fit> {
-        self.fit_beside_with(models, model, id, KvType::default())
-    }
-
     fn fit_beside_with(&self, models: &[LoadedModel], model: &CatalogModel, id: &str, kv: KvType) -> Option<Fit> {
         let (used, _) = Self::used(models, id);
         model.fit_with(self.model_hardware().model_budget.checked_sub(used)?, kv)
     }
 
+    fn initial_kv_for(&self, model: &CatalogModel) -> KvType {
+        if model.format.is_mlx()
+            && matches!(
+                mlx::find_mlx_runtime(&self.paths).map(|r| r.kind),
+                Some(mlx::MlxBackendKind::VllmMlx)
+            )
+        {
+            // `vllm-mlx` does not accept `--kv-bits 8`, so size memory for a 16-bit KV cache.
+            KvType::F16
+        } else {
+            KvType::default()
+        }
+    }
+
     /// Whether `id` can load now, else what to unload first.
     pub fn room_for(&self, id: &str) -> anyhow::Result<Room> {
         let model = self.find_installed(id).with_context(|| format!("{id} is not installed"))?;
+        let kv = self.initial_kv_for(&model.model);
         let mut models = self.models.lock().unwrap().clone();
+        // Account for detached on-demand loads that have been spawned but have not yet inserted
+        // their `LoadState::Loading` entry into `self.models`, preventing concurrent memory races.
+        let pending_ids: Vec<String> = self
+            .on_demand_loads
+            .lock()
+            .unwrap()
+            .keys()
+            .filter(|pid| pid.as_str() != id && !models.iter().any(|m| m.id == **pid))
+            .cloned()
+            .collect();
+        for pending_id in pending_ids {
+            if let Some(pending) = self.find_installed(&pending_id) {
+                let p_kv = self.initial_kv_for(&pending.model);
+                if let Some(p_fit) = pending.model.fit_with(self.model_hardware().model_budget, p_kv) {
+                    models.push(LoadedModel {
+                        id: pending.id,
+                        name: pending.model.name,
+                        alias: pending.alias,
+                        format: pending.model.format,
+                        state: LoadState::Loading { progress: None, stage: None },
+                        memory: p_fit.required,
+                        speculative: None,
+                        ram: p_fit.required,
+                        load_id: 0,
+                    });
+                }
+            }
+        }
         if models.iter().any(|m| m.id == id && !matches!(m.state, LoadState::Loading { .. } | LoadState::Failed { .. }))
-            || self.fit_beside(&models, &model.model, id).is_some()
+            || self.fit_beside_with(&models, &model.model, id, kv).is_some()
         {
             return Ok(Room { fits: true, unload: Vec::new() });
         }
@@ -2606,7 +2703,7 @@ impl App {
         let mut unload = Vec::new();
         while let Some(index) = models.iter().rposition(|m| matches!(m.state, LoadState::Running { .. })) {
             unload.push(models.remove(index).id);
-            if self.fit_beside(&models, &model.model, id).is_some() {
+            if self.fit_beside_with(&models, &model.model, id, kv).is_some() {
                 return Ok(Room { fits: false, unload });
             }
         }
@@ -2615,7 +2712,7 @@ impl App {
             .filter(|m| m.id != id && matches!(m.state, LoadState::Loading { .. }))
             .map(|m| m.name.clone())
             .collect();
-        if !loading.is_empty() && self.fit(&model.model).is_some() {
+        if !loading.is_empty() && model.model.fit_with(self.model_hardware().model_budget, kv).is_some() {
             bail!("{} is still loading; wait for it or unload it first", loading.join(" and "));
         }
         bail!("{} doesn't fit in this machine's memory", model.model.name)
@@ -3965,14 +4062,24 @@ impl App {
         if let Err(why) = backend.available().and_then(|()| backend.suits(project.main())) {
             bail!("{why}");
         }
+        let mut should_invalidate_managers = false;
         {
             let mut settings = self.settings.lock().unwrap();
             match settings.projects.iter_mut().find(|p| p.id == project.id) {
-                Some(existing) => *existing = project.clone(),
+                Some(existing) => {
+                    should_invalidate_managers = existing.isolation != project.isolation
+                        || existing.network != project.network
+                        || existing.mcp_off != project.mcp_off
+                        || existing.main() != project.main();
+                    *existing = project.clone();
+                }
                 None => settings.projects.insert(0, project.clone()),
             }
         }
         self.save_settings()?;
+        if should_invalidate_managers {
+            self.chats.invalidate_project_managers(&project.id);
+        }
         self.sync_projects();
         self.bus.emit(AppEvent::Projects);
         Ok(project)

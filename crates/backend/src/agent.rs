@@ -548,6 +548,13 @@ impl Chats {
             .map(|(_, runner)| runner.current_cwd())
     }
 
+    /// Drops any cached host MCP/LSP managers for `project_id` (e.g. when project isolation,
+    /// network, or `mcp_off` settings change).
+    pub(crate) fn invalidate_project_managers(&self, project_id: &str) {
+        self.lsp_managers.lock().unwrap().remove(project_id);
+        self.mcp_managers.lock().unwrap().bump_project(project_id);
+    }
+
     /// Returns (or lazily initializes) a warm [`LspManager`] for `project_id` when either
     /// `auto_detect` (`post_edit_check = "lsp"`) or an explicit `[lsp.*]` entry is active.
     pub(crate) fn lsp_manager_for(
@@ -559,6 +566,7 @@ impl Chats {
     ) -> Option<Arc<LspManager>> {
         let has_enabled_custom = configured.values().any(|s| !s.disabled);
         if !auto_detect && !has_enabled_custom {
+            self.lsp_managers.lock().unwrap().remove(project_id);
             return None;
         }
         let cfg_sig = serde_json::to_string(configured).unwrap_or_default();
@@ -944,12 +952,49 @@ pub fn send_with_options(
 
 /// Explicitly compacts older turns of an idle chat (`/compact`).
 pub async fn compact(app: &App, project_id: &str, chat_id: &str, model: &str) -> anyhow::Result<Option<String>> {
-    if app.chats.busy(chat_id) {
-        bail!("Wait for the current turn to finish before compacting.");
-    }
     let project = app.project(project_id).context("that project no longer exists")?;
     let (loaded_model, context_window) = app.loaded(model).context("Load a model first to compact this chat.")?;
     let guard = app.guard_url().context("the guard is not running")?;
+    let session = app.chats.session_for(chat_id);
+    let (mut stopped, steer_rx, follow_up_rx) = session
+        .begin_turn(chat_id, &project.id)
+        .map_err(|_| anyhow::anyhow!("Wait for the current turn to finish before compacting."))?;
+    // Drop steering channels immediately so concurrent sends fail instead of silently steering
+    // into a compaction call that never consumes them.
+    drop(steer_rx);
+    drop(follow_up_rx);
+    app.chats
+        .active_turns
+        .lock()
+        .unwrap()
+        .insert(chat_id.to_string(), project.id.clone());
+    struct CompactTurnGuard<'a> {
+        app: &'a App,
+        session: Arc<SessionManager>,
+        chat_id: String,
+    }
+    impl Drop for CompactTurnGuard<'_> {
+        fn drop(&mut self) {
+            self.app.chats.active_turns.lock().unwrap().remove(&self.chat_id);
+            self.session.end_turn(&self.chat_id);
+            self.app.bus.emit(AppEvent::Chat(ChatEvent::State {
+                chat: self.chat_id.clone(),
+                busy: false,
+                error: None,
+            }));
+        }
+    }
+    app.bus.emit(AppEvent::Chat(ChatEvent::State {
+        chat: chat_id.to_string(),
+        busy: true,
+        error: None,
+    }));
+    let _compact_guard = CompactTurnGuard {
+        app,
+        session: session.clone(),
+        chat_id: chat_id.to_string(),
+    };
+
     let loaded_cfg = load_project_entropy_config(project.main());
     let endpoint = apply_entropy_endpoint_config(
         ModelEndpoint::new(
@@ -962,7 +1007,16 @@ pub async fn compact(app: &App, project_id: &str, chat_id: &str, model: &str) ->
     );
     let store = ChatStore::in_data_dir(&app.paths.data);
     let mut chat = store.load(&project.id, chat_id)?;
-    let summary = compact_chat(&store, &endpoint, &mut chat, 4).await?;
+    let summary = tokio::select! {
+        res = compact_chat(&store, &endpoint, &mut chat, 4) => res?,
+        _ = stopped.wait_for(|&s| s) => {
+            bail!("Compaction cancelled.");
+        }
+    };
+    if session.is_deleted(chat_id) {
+        let _ = Chat::delete_in(&app.paths.data, &project.id, chat_id);
+        bail!("Chat was deleted while compacting.");
+    }
     if summary.is_some() {
         app.bus.emit(AppEvent::Chat(ChatEvent::Notice {
             chat: chat.id.clone(),
@@ -1676,6 +1730,7 @@ async fn run_project_turn(
         app.chats
             .lsp_manager_for(&project.id, &main, &entropy_cfg.lsp, lsp_mode)
     } else {
+        app.chats.lsp_managers.lock().unwrap().remove(&project.id);
         None
     };
     if let Some(lsp_mgr) = lsp.clone() {
@@ -1773,11 +1828,10 @@ async fn run_project_turn(
     // gated by Plan mode, project `mcp_off`, network policy, and isolation mode.
     if !options.plan_mode {
         let mcp_servers = effective_mcp_servers(project, &entropy_cfg);
-        if !mcp_servers.is_empty()
-            && let Some(mcp_mgr) = app
-                .chats
-                .mcp_manager_for(&project.id, &main, &mcp_servers, false)
-                .await
+        if let Some(mcp_mgr) = app
+            .chats
+            .mcp_manager_for(&project.id, &main, &mcp_servers, false)
+            .await
         {
             extra_tools.push(mcp_mgr as Arc<dyn ToolProvider>);
         }
@@ -1829,7 +1883,9 @@ async fn run_project_turn(
     let turn_start_len = chat.messages.len();
     let result = run_turn(&session, sink, cfg, chat, stopped, steer_rx, follow_up_rx).await;
 
-    if let Some(kp) = knowledge_provider {
+    if !session.is_deleted(&chat.id)
+        && let Some(kp) = knowledge_provider
+    {
         let sources = kp.take_recorded_citations();
         if !sources.is_empty() {
             let find_assistant_from = |start: usize| {
