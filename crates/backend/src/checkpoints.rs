@@ -212,6 +212,7 @@ impl CheckpointStore {
         to_chat: &str,
         up_to_msg_index: usize,
     ) {
+        let _op = self.op_lock.lock().unwrap();
         let kept = {
             let _guard = self.lock.lock().unwrap();
             let src = self.load_unlocked(project_id, from_chat);
@@ -232,7 +233,9 @@ impl CheckpointStore {
             }
             kept
         };
-        if let Some(root) = project_root {
+        if let Some(root) = project_root
+            && is_git_repo(root)
+        {
             for cp in kept {
                 pin_git_ref(root, &Self::ref_name(project_id, to_chat, cp.msg_index), &cp.tree_sha);
             }

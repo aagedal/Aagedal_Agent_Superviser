@@ -1028,6 +1028,7 @@ impl ChatWindow {
                             .hover(|d| d.bg(p.chip))
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.filter_project = None;
+                                this.refresh_sidebar_search(cx);
                                 this.close_projects_popout(window, cx);
                             }))
                             .child(
@@ -1106,6 +1107,7 @@ impl ChatWindow {
                                                 .on_click(cx.listener(
                                                     move |this, _, window, cx| {
                                                         this.filter_project = Some(pid.clone());
+                                                        this.refresh_sidebar_search(cx);
                                                         this.close_projects_popout(window, cx);
                                                     },
                                                 ))

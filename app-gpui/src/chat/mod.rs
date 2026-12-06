@@ -1073,7 +1073,8 @@ impl Render for ChatWindow {
         let has_model =
             self.engine.is_subscription() || self.selected_model.is_some();
         let composer_has_content = !self.composer.read(cx).value().trim().is_empty()
-            || !self.pending_images.is_empty();
+            || !self.pending_images.is_empty()
+            || self.active_skill.is_some();
         let can_send = !self.busy
             && !self.compacting
             && proj.is_some()

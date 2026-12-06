@@ -269,7 +269,14 @@ pub struct KnowledgeManager {
     updates: Mutex<Vec<LibraryUpdateStatus>>,
     pack_updates: Mutex<Vec<PackUpdateStatus>>,
     pack_indexes: Mutex<HashMap<String, Arc<GuidePackIndex>>>,
+    pack_index_gen: AtomicU64,
     pub citations: Arc<CitationStore>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum BookTarget {
+    Pack(String),
+    Kiwix,
 }
 
 impl KnowledgeManager {
@@ -287,6 +294,7 @@ impl KnowledgeManager {
             updates: Mutex::new(Vec::new()),
             pack_updates: Mutex::new(Vec::new()),
             pack_indexes: Mutex::new(HashMap::new()),
+            pack_index_gen: AtomicU64::new(0),
             citations,
         }
     }
@@ -319,6 +327,7 @@ impl KnowledgeManager {
         if let Some(cached) = self.pack_indexes.lock().unwrap().get(key).cloned() {
             return Ok(cached);
         }
+        let gen_before = self.pack_index_gen.load(Ordering::SeqCst);
         let pack = self
             .store
             .lock()
@@ -327,25 +336,50 @@ impl KnowledgeManager {
             .cloned()
             .with_context(|| format!("guide pack not found: {key}"))?;
         let index = Arc::new(GuidePackIndex::load_dir(&pack.key, &pack.title, &pack.path)?);
-        self.pack_indexes
-            .lock()
-            .unwrap()
-            .insert(key.to_string(), index.clone());
+        let still_present = self.store.lock().unwrap().pack(key).is_some();
+        if still_present && self.pack_index_gen.load(Ordering::SeqCst) == gen_before {
+            self.pack_indexes
+                .lock()
+                .unwrap()
+                .insert(key.to_string(), index.clone());
+        }
         Ok(index)
     }
 
     fn invalidate_pack_index(&self, key: &str) {
+        self.pack_index_gen.fetch_add(1, Ordering::SeqCst);
         self.pack_indexes.lock().unwrap().remove(key);
     }
 
-    fn resolve_pack_key(&self, book: &str) -> Option<String> {
+    fn resolve_book_target(&self, book: &str) -> anyhow::Result<BookTarget> {
         if let Some(key) = strip_pack_book_id(book) {
             let store = self.store.lock().unwrap();
-            return store.pack(key).map(|p| p.key.clone());
+            let pack = store
+                .pack(key)
+                .with_context(|| format!("Guide pack `{key}` not found."))?;
+            return Ok(BookTarget::Pack(pack.key.clone()));
         }
         let trimmed = book.trim();
-        let store = self.store.lock().unwrap();
-        store.pack(trimmed).map(|p| p.key.clone())
+        let served_has_book = self
+            .served_books
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|b| b.local_book_id() == Some(trimmed));
+        if !served_has_book {
+            let store = self.store.lock().unwrap();
+            if let Some(pack) = store.pack(trimmed) {
+                return Ok(BookTarget::Pack(pack.key.clone()));
+            }
+        }
+        Ok(BookTarget::Kiwix)
+    }
+
+    fn resolve_pack_key(&self, book: &str) -> Option<String> {
+        match self.resolve_book_target(book).ok()? {
+            BookTarget::Pack(key) => Some(key),
+            BookTarget::Kiwix => None,
+        }
     }
 
     pub fn settings(&self) -> KnowledgeSettings {
@@ -499,7 +533,7 @@ impl KnowledgeManager {
         path: &str,
         section: Option<&str>,
     ) -> anyhow::Result<KnowledgeOpenTarget> {
-        if let Some(pack_key) = self.resolve_pack_key(book) {
+        if let BookTarget::Pack(pack_key) = self.resolve_book_target(book)? {
             let index = self.load_pack_index(&pack_key)?;
             let file = index
                 .resolve_file_path(path)
@@ -542,7 +576,7 @@ impl KnowledgeManager {
 
         // If `library` explicitly targets an installed Guide Pack, search only that pack.
         if let Some(lib_filter) = library.map(str::trim).filter(|s| !s.is_empty()) {
-            if let Some(pack_key) = self.resolve_pack_key(lib_filter) {
+            if let BookTarget::Pack(pack_key) = self.resolve_book_target(lib_filter)? {
                 let enabled = self
                     .store
                     .lock()
@@ -649,7 +683,7 @@ impl KnowledgeManager {
         section: Option<&str>,
         max_chars: Option<usize>,
     ) -> anyhow::Result<ArticleContent> {
-        if let Some(pack_key) = self.resolve_pack_key(book) {
+        if let BookTarget::Pack(pack_key) = self.resolve_book_target(book)? {
             let enabled = self
                 .store
                 .lock()
@@ -825,11 +859,17 @@ impl KnowledgeManager {
     /// Checks installed libraries against Kiwix OPDS (gracefully degrading to `AgingOffline`
     /// when offline), caches the results, and emits `AppEvent::Knowledge`.
     pub async fn check_updates(&self, client: &KiwixCatalogClient) -> Vec<LibraryUpdateStatus> {
-        let mut temp_store = KnowledgeStore::load(&self.paths);
-        let statuses = temp_store.check_updates(client, now_unix_secs()).await;
-        {
+        let (libraries, settings) = {
+            let guard = self.store.lock().unwrap();
+            (guard.libraries().to_vec(), guard.settings().clone())
+        };
+        let now = now_unix_secs();
+        let (statuses, any_online_success) =
+            KnowledgeStore::check_libraries_updates(&libraries, &settings, client, now).await;
+        if any_online_success {
             let mut guard = self.store.lock().unwrap();
-            guard.state.last_update_check_secs = temp_store.state.last_update_check_secs;
+            guard.state.last_update_check_secs = now;
+            let _ = guard.save();
         }
         *self.updates.lock().unwrap() = statuses.clone();
         self.bus.emit(AppEvent::Knowledge);
@@ -986,7 +1026,30 @@ impl KnowledgeManager {
             }
         };
 
+        if !msg.is_object() || msg.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
+            return (
+                400,
+                Some(json!({
+                    "jsonrpc": "2.0",
+                    "id": Value::Null,
+                    "error": { "code": -32600, "message": "Invalid Request: expected JSON-RPC 2.0 object" }
+                })),
+            );
+        }
+
         let id = msg.get("id").cloned();
+        if let Some(ref req_id) = id
+            && !(req_id.is_string() || req_id.is_number())
+        {
+            return (
+                400,
+                Some(json!({
+                    "jsonrpc": "2.0",
+                    "id": Value::Null,
+                    "error": { "code": -32600, "message": "Invalid Request: id must be a string or number" }
+                })),
+            );
+        }
         let Some(method) = msg.get("method").and_then(Value::as_str) else {
             return (
                 400,
@@ -2062,6 +2125,24 @@ Graydon Hoare started it in 2006.";
             .await
             .unwrap();
         assert!(matches!(target, KnowledgeOpenTarget::File(p) if p.ends_with("popover.md")));
+
+        // Unknown `pack:` book IDs return a pack-not-found error rather than falling through to kiwix-serve.
+        let err = manager
+            .read_any_article("pack:does-not-exist", "guide.md", None, None)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("Guide pack `does-not-exist` not found"), "{err}");
+
+        // JSON-RPC validation rejects `id: null` and missing `jsonrpc: "2.0"`.
+        let (st_null, _) = manager
+            .handle_mcp_jsonrpc(true, br#"{"jsonrpc":"2.0","id":null,"method":"ping"}"#)
+            .await;
+        assert_eq!(st_null, 400);
+        let (st_ver, _) = manager
+            .handle_mcp_jsonrpc(true, br#"{"id":1,"method":"ping"}"#)
+            .await;
+        assert_eq!(st_ver, 400);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

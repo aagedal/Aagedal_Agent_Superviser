@@ -407,7 +407,26 @@ impl KiwixClient {
             .await?
             .error_for_status()
             .with_context(|| format!("fetching article {book}/{clean_path}"))?;
-        let body = response.text().await?;
+        if let Some(ct) = response
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+        {
+            let mime = ct.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+            let is_text = mime.starts_with("text/")
+                || mime == "application/xhtml+xml"
+                || mime == "application/xml";
+            if !mime.is_empty() && !is_text {
+                bail!("refusing to read non-text ZIM entry `{clean_path}` (Content-Type: {mime})");
+            }
+        }
+        const MAX_ARTICLE_BYTES: usize = 16 * 1024 * 1024;
+        let body = super::opds::read_response_text_bounded(
+            response,
+            MAX_ARTICLE_BYTES,
+            &format!("article {book}/{clean_path}"),
+        )
+        .await?;
 
         let cap = max_chars.unwrap_or(DEFAULT_MAX_CHARS);
         let extracted: ExtractedArticle = html::html_to_markdown(&body, section, cap);

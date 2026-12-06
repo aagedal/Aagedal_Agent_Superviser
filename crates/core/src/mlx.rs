@@ -1089,100 +1089,103 @@ where
     };
     let spec = preferred_mlx_lm_spec().await;
 
-    let install_res: anyhow::Result<()> = match uv_result {
-        Ok(uv) => {
-            tracing::info!("installing {spec} into {} via uv ({})", staging.display(), uv.display());
-            on_progress(0.14, "Preparing isolated Python environment for MLX…");
-            let create = tokio::process::Command::new(&uv)
-                .env("UV_PYTHON_DOWNLOADS", "automatic")
-                .args(["venv", "--python", ">=3.11", "--clear"])
-                .arg(&staging)
-                .kill_on_drop(true)
-                .output()
-                .await
-                .context("creating MLX virtual environment with uv")?;
-            if !create.status.success() {
-                bail!(
-                    "uv venv failed: {}",
-                    String::from_utf8_lossy(&create.stderr).trim()
-                );
-            }
-            let py = staging.join("bin").join("python");
-            on_progress(0.24, "Installing Apple MLX runtime (mlx-lm)…");
-            if let Err(err) = run_uv_pip_install(&uv, &py, spec, on_progress).await {
-                if spec != "mlx-lm" {
-                    tracing::warn!("git mlx-lm install failed ({err:#}); falling back to PyPI mlx-lm");
-                    run_uv_pip_install(&uv, &py, "mlx-lm", on_progress).await?;
-                } else {
-                    return Err(err);
-                }
-            }
-            Ok(())
-        }
-        Err(uv_err) => {
-            tracing::warn!("automatic uv bootstrap unavailable ({uv_err:#}); trying python3 fallback");
-            let python = crate::paths::find_program("python3").with_context(|| {
-                format!(
-                    "automatic MLX setup could not download `uv` ({uv_err:#}) and no `python3` was found on PATH"
-                )
-            })?;
-            if !python_supports_mlx(&python).await {
-                bail!(
-                    "automatic MLX setup could not download `uv` ({uv_err:#}), and {} is older than Python 3.11 (required by mlx-lm)",
-                    python.display()
-                );
-            }
-            tracing::info!("installing {spec} into {} via python3 -m venv", staging.display());
-            on_progress(0.14, "Creating isolated Python environment for MLX…");
-            let create = tokio::process::Command::new(&python)
-                .args(["-m", "venv", "--clear"])
-                .arg(&staging)
-                .kill_on_drop(true)
-                .output()
-                .await
-                .context("creating MLX virtual environment with python3")?;
-            if !create.status.success() {
-                bail!(
-                    "python3 -m venv failed: {}",
-                    String::from_utf8_lossy(&create.stderr).trim()
-                );
-            }
-            let pip = staging.join("bin").join("pip");
-            on_progress(0.24, "Installing Apple MLX runtime (mlx-lm)…");
-            let install = tokio::process::Command::new(&pip)
-                .args(["install", "--upgrade", spec])
-                .kill_on_drop(true)
-                .output()
-                .await
-                .context("installing mlx-lm with pip")?;
-            if !install.status.success() {
-                if spec != "mlx-lm" {
-                    tracing::warn!(
-                        "pip install {spec} failed ({}); falling back to PyPI mlx-lm",
-                        String::from_utf8_lossy(&install.stderr).trim()
+    let install_res: anyhow::Result<()> = async {
+        match uv_result {
+            Ok(uv) => {
+                tracing::info!("installing {spec} into {} via uv ({})", staging.display(), uv.display());
+                on_progress(0.14, "Preparing isolated Python environment for MLX…");
+                let create = tokio::process::Command::new(&uv)
+                    .env("UV_PYTHON_DOWNLOADS", "automatic")
+                    .args(["venv", "--python", ">=3.11", "--relocatable", "--clear"])
+                    .arg(&staging)
+                    .kill_on_drop(true)
+                    .output()
+                    .await
+                    .context("creating MLX virtual environment with uv")?;
+                if !create.status.success() {
+                    bail!(
+                        "uv venv failed: {}",
+                        String::from_utf8_lossy(&create.stderr).trim()
                     );
-                    let fallback = tokio::process::Command::new(&pip)
-                        .args(["install", "--upgrade", "mlx-lm"])
-                        .kill_on_drop(true)
-                        .output()
-                        .await
-                        .context("installing mlx-lm with pip")?;
-                    if !fallback.status.success() {
+                }
+                let py = staging.join("bin").join("python");
+                on_progress(0.24, "Installing Apple MLX runtime (mlx-lm)…");
+                if let Err(err) = run_uv_pip_install(&uv, &py, spec, on_progress).await {
+                    if spec != "mlx-lm" {
+                        tracing::warn!("git mlx-lm install failed ({err:#}); falling back to PyPI mlx-lm");
+                        run_uv_pip_install(&uv, &py, "mlx-lm", on_progress).await?;
+                    } else {
+                        return Err(err);
+                    }
+                }
+                Ok(())
+            }
+            Err(uv_err) => {
+                tracing::warn!("automatic uv bootstrap unavailable ({uv_err:#}); trying python3 fallback");
+                let python = crate::paths::find_program("python3").with_context(|| {
+                    format!(
+                        "automatic MLX setup could not download `uv` ({uv_err:#}) and no `python3` was found on PATH"
+                    )
+                })?;
+                if !python_supports_mlx(&python).await {
+                    bail!(
+                        "automatic MLX setup could not download `uv` ({uv_err:#}), and {} is older than Python 3.11 (required by mlx-lm)",
+                        python.display()
+                    );
+                }
+                tracing::info!("installing {spec} into {} via python3 -m venv", staging.display());
+                on_progress(0.14, "Creating isolated Python environment for MLX…");
+                let create = tokio::process::Command::new(&python)
+                    .args(["-m", "venv", "--clear"])
+                    .arg(&staging)
+                    .kill_on_drop(true)
+                    .output()
+                    .await
+                    .context("creating MLX virtual environment with python3")?;
+                if !create.status.success() {
+                    bail!(
+                        "python3 -m venv failed: {}",
+                        String::from_utf8_lossy(&create.stderr).trim()
+                    );
+                }
+                let py = staging.join("bin").join("python");
+                on_progress(0.24, "Installing Apple MLX runtime (mlx-lm)…");
+                let install = tokio::process::Command::new(&py)
+                    .args(["-m", "pip", "install", "--upgrade", spec])
+                    .kill_on_drop(true)
+                    .output()
+                    .await
+                    .context("installing mlx-lm with pip")?;
+                if !install.status.success() {
+                    if spec != "mlx-lm" {
+                        tracing::warn!(
+                            "pip install {spec} failed ({}); falling back to PyPI mlx-lm",
+                            String::from_utf8_lossy(&install.stderr).trim()
+                        );
+                        let fallback = tokio::process::Command::new(&py)
+                            .args(["-m", "pip", "install", "--upgrade", "mlx-lm"])
+                            .kill_on_drop(true)
+                            .output()
+                            .await
+                            .context("installing mlx-lm with pip")?;
+                        if !fallback.status.success() {
+                            bail!(
+                                "pip install mlx-lm failed: {}",
+                                String::from_utf8_lossy(&fallback.stderr).trim()
+                            );
+                        }
+                    } else {
                         bail!(
                             "pip install mlx-lm failed: {}",
-                            String::from_utf8_lossy(&fallback.stderr).trim()
+                            String::from_utf8_lossy(&install.stderr).trim()
                         );
                     }
-                } else {
-                    bail!(
-                        "pip install mlx-lm failed: {}",
-                        String::from_utf8_lossy(&install.stderr).trim()
-                    );
                 }
+                Ok(())
             }
-            Ok(())
         }
-    };
+    }
+    .await;
 
     if let Err(err) = install_res {
         let _ = std::fs::remove_dir_all(&staging);
@@ -1225,19 +1228,18 @@ async fn run_in_place_upgrade(paths: &Paths, venv: &Path, py: &Path, spec: &str)
             Ok(())
         }
         Err(uv_err) => {
-            let pip = venv.join("bin").join("pip");
-            if !pip.is_file() {
-                bail!(
-                    "could not bootstrap `uv` ({uv_err:#}) and {} is missing",
-                    pip.display()
-                );
-            }
-            let out = tokio::process::Command::new(&pip)
-                .args(["install", "--upgrade", spec])
+            // Invoke `python -m pip` directly rather than `<venv>/bin/pip`, whose `#!` shebang
+            // may point at a removed staging directory after `swap_dir_atomically`.
+            let out = tokio::process::Command::new(py)
+                .args(["-m", "pip", "install", "--upgrade", spec])
                 .kill_on_drop(true)
                 .output()
                 .await
-                .context("upgrading mlx-lm with pip")?;
+                .with_context(|| {
+                    format!(
+                        "upgrading mlx-lm with pip (after `uv` bootstrap failed: {uv_err:#})"
+                    )
+                })?;
             if !out.status.success() {
                 bail!(
                     "pip install --upgrade {spec} failed: {}",

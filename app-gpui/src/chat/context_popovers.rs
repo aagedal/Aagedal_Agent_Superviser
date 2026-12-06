@@ -2257,6 +2257,7 @@ impl ChatWindow {
             .is_some_and(|id| !projects.iter().any(|p| &p.id == id))
         {
             self.filter_project = None;
+            self.refresh_sidebar_search(cx);
         }
         if self.selected_project != prev {
             self.git_panel = None;

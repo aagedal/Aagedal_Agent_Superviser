@@ -277,6 +277,7 @@ pub struct SettingsWindow {
     learn_cmd_input: Entity<InputState>,
     knowledge_search_input: Entity<InputState>,
     knowledge_searching: bool,
+    knowledge_search_gen: u64,
     knowledge_search_results: Vec<superviser_core::knowledge::RemoteLibrary>,
     knowledge_search_error: Option<String>,
     knowledge_checking_updates: bool,
@@ -513,6 +514,7 @@ impl SettingsWindow {
             learn_cmd_input,
             knowledge_search_input,
             knowledge_searching: false,
+            knowledge_search_gen: 0,
             knowledge_search_results: Vec::new(),
             knowledge_search_error: None,
             knowledge_checking_updates: false,
@@ -986,6 +988,11 @@ impl SettingsWindow {
                 .read(cx)
                 .focus_handle(cx)
                 .is_focused(window)
+            || self
+                .knowledge_search_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
         {
             return true;
         }
@@ -1086,6 +1093,9 @@ impl SettingsWindow {
             cx.notify();
         } else if self.confirm_delete_model.take().is_some()
             || self.confirm_delete_project.take().is_some()
+            || self.confirm_delete_knowledge.take().is_some()
+            || self.confirm_delete_pack.take().is_some()
+            || self.pending_knowledge_swap.take().is_some()
             || self.pending_load.take().is_some()
             || self.editing_project.take().is_some()
             || self.notice.take().is_some()

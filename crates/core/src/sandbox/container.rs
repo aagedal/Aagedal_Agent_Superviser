@@ -630,6 +630,14 @@ fn append_git_readonly_overlays(
         );
     }
 
+    // Bind-mount `.git` itself as a mountpoint before mounting child overlays so the Linux VFS
+    // rejects `rename(2)`/`rmdir(2)` on `.git` with `EBUSY`, preventing `mv .git .git.orig` from
+    // moving the read-only overlays aside and planting a writable `.git`.
+    options.extend([
+        "--mount".into(),
+        format!("type=bind,source={},target={vm_root}/.git", git_entry.display()),
+    ]);
+
     for (rel, is_dir) in [
         (".git/config", false),
         (".git/config.worktree", false),
@@ -667,6 +675,11 @@ fn append_git_readonly_overlays(
             );
         }
         Ok(m) if m.is_dir() => {
+            // Bind-mount `.git/info` itself so `mv .git/info .git/info.orig` fails with `EBUSY`.
+            options.extend([
+                "--mount".into(),
+                format!("type=bind,source={},target={vm_root}/.git/info", info_dir.display()),
+            ]);
             let attrs = host_root.join(".git/info/attributes");
             let source = match std::fs::symlink_metadata(&attrs) {
                 Ok(am) if am.file_type().is_symlink() => {
@@ -785,6 +798,20 @@ mod tests {
         let mut opts = Vec::new();
         append_git_readonly_overlays(&mut opts, &repo, "/workspace", &vm_dir).unwrap();
         let joined = opts.join(" ");
+        let git_mount_pos = joined
+            .find("target=/workspace/.git ")
+            .expect("expected .git mountpoint bind before child overlays");
+        let config_mount_pos = joined
+            .find("target=/workspace/.git/config,readonly")
+            .expect("expected .git/config readonly overlay");
+        let info_mount_pos = joined
+            .find("target=/workspace/.git/info ")
+            .expect("expected .git/info mountpoint bind before attributes overlay");
+        let attrs_mount_pos = joined
+            .find("target=/workspace/.git/info/attributes,readonly")
+            .expect("expected .git/info/attributes readonly overlay");
+        assert!(git_mount_pos < config_mount_pos, "{joined}");
+        assert!(info_mount_pos < attrs_mount_pos, "{joined}");
         assert!(joined.contains("target=/workspace/.git/config,readonly"), "{joined}");
         assert!(joined.contains("target=/workspace/.git/config.worktree,readonly"), "{joined}");
         assert!(joined.contains("target=/workspace/.git/hooks,readonly"), "{joined}");

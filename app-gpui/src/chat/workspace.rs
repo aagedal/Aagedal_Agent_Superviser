@@ -1094,12 +1094,13 @@ impl ChatWindow {
             return;
         }
         let len = matches.len();
+        let cur = self.transcript_find_idx % len;
         self.transcript_find_idx = if forward {
-            (self.transcript_find_idx + 1) % len
-        } else if self.transcript_find_idx == 0 {
+            (cur + 1) % len
+        } else if cur == 0 {
             len - 1
         } else {
-            self.transcript_find_idx - 1
+            cur - 1
         };
         let block_idx = matches[self.transcript_find_idx];
         for (gid, start, end) in self.work_group_ranges() {

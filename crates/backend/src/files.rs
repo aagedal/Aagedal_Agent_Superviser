@@ -258,30 +258,38 @@ pub fn open_local_url(url: &str) -> std::io::Result<()> {
     spawn_system_open(url)
 }
 
-/// Opens a verified local Markdown guide file (`.md`/`.markdown`, never executable) in the user's
-/// default viewer or editor.
+/// Opens a verified local Markdown guide file (`.md`/`.markdown`, never symlinked or executable)
+/// in the user's default viewer or editor.
 pub fn open_local_markdown_file(path: &Path) -> std::io::Result<()> {
-    if !path.is_file() {
+    let meta = std::fs::symlink_metadata(path)?;
+    if meta.file_type().is_symlink() {
+        return Err(std::io::Error::other("refusing to open symlinked guide file"));
+    }
+    let canon = std::fs::canonicalize(path)?;
+    if !canon.is_file() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::NotFound,
             "markdown guide file does not exist",
         ));
     }
-    let ext = path
+    let ext = canon
         .extension()
         .and_then(|e| e.to_str())
         .unwrap_or("");
     if !ext.eq_ignore_ascii_case("md") && !ext.eq_ignore_ascii_case("markdown") {
         return Err(std::io::Error::other("only .md/.markdown guide files"));
     }
-    if runs_code(path) {
+    if runs_code(&canon) {
         return Err(std::io::Error::other("refusing to open executable file"));
     }
-    let arg = path.to_string_lossy();
-    spawn_system_open(&arg)
+    spawn_system_open_os(canon.as_os_str())
 }
 
 fn spawn_system_open(url: &str) -> std::io::Result<()> {
+    spawn_system_open_os(std::ffi::OsStr::new(url))
+}
+
+fn spawn_system_open_os(target: &std::ffi::OsStr) -> std::io::Result<()> {
     let opener = if cfg!(target_os = "macos") {
         "/usr/bin/open"
     } else if cfg!(windows) {
@@ -290,7 +298,7 @@ fn spawn_system_open(url: &str) -> std::io::Result<()> {
         "xdg-open"
     };
     std::process::Command::new(opener)
-        .arg(url)
+        .arg(target)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())

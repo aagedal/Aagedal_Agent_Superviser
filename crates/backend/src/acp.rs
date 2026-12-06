@@ -167,6 +167,12 @@ pub struct Engines {
     starting: Mutex<HashMap<EngineKey, StartGate>>,
 }
 
+#[derive(Default)]
+struct PendingRequests {
+    closed: bool,
+    waiters: HashMap<u64, oneshot::Sender<Result<Value, String>>>,
+}
+
 pub struct Engine {
     backend: AcpBackend,
     project: String,
@@ -175,7 +181,7 @@ pub struct Engine {
     fingerprint: String,
     stdin: tokio::sync::Mutex<ChildStdin>,
     next_id: AtomicU64,
-    pending: Mutex<HashMap<u64, oneshot::Sender<Result<Value, String>>>>,
+    pending: Mutex<PendingRequests>,
     /// Permission requests waiting for the user: our id → (the JSON-RPC id to answer, session).
     asks: Mutex<HashMap<String, (Value, String)>>,
     /// Sessions with a prompt in flight, mapped to when the turn started.
@@ -953,7 +959,7 @@ impl Engine {
             fingerprint: launch.fingerprint,
             stdin: tokio::sync::Mutex::new(stdin),
             next_id: AtomicU64::new(1),
-            pending: Mutex::new(HashMap::new()),
+            pending: Mutex::new(PendingRequests::default()),
             asks: Mutex::new(HashMap::new()),
             busy: Mutex::new(HashMap::new()),
             alive: AtomicBool::new(true),
@@ -984,6 +990,7 @@ impl Engine {
                             tracing::warn!(
                                 "{label} acp: oversized stdout frame (>{MAX_ACP_LINE_BYTES} bytes); terminating subprocess"
                             );
+                            let _ = reader.stop();
                             let _ = child.start_kill();
                             break;
                         }
@@ -998,14 +1005,24 @@ impl Engine {
                     }
                     Err(e) => {
                         tracing::warn!("{label} acp stdout read error: {e}");
+                        let _ = reader.stop();
                         let _ = child.start_kill();
                         break;
                     }
                 }
             }
             reader.alive.store(false, Ordering::SeqCst);
-            // Whoever still waits gets an answer.
-            for (_, waiting) in reader.pending.lock().unwrap().drain() {
+            if reader.vm.is_some() {
+                let _ = reader.stop();
+            }
+            // Mark closed under the lock before draining so no concurrent `request()` can insert
+            // a waiter after drain and hang forever.
+            let drained = {
+                let mut pending = reader.pending.lock().unwrap();
+                pending.closed = true;
+                std::mem::take(&mut pending.waiters)
+            };
+            for (_, waiting) in drained {
                 let _ = waiting.send(Err(format!("{label} stopped; see {log_name}")));
             }
             reader.asks.lock().unwrap().clear();
@@ -1117,19 +1134,25 @@ impl Engine {
 
     /// Sends a request and waits for its result (at most `timeout`, when given).
     async fn request(&self, method: &str, params: Value, timeout: Option<Duration>) -> anyhow::Result<Value> {
+        let label = self.backend.label();
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
         let (tx, rx) = oneshot::channel();
-        self.pending.lock().unwrap().insert(id, tx);
+        {
+            let mut pending = self.pending.lock().unwrap();
+            if pending.closed || !self.alive.load(Ordering::SeqCst) {
+                bail!("{label} stopped");
+            }
+            pending.waiters.insert(id, tx);
+        }
         if let Err(e) = self.send(json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params })).await {
-            self.pending.lock().unwrap().remove(&id);
+            self.pending.lock().unwrap().waiters.remove(&id);
             return Err(e);
         }
-        let label = self.backend.label();
         let answer = match timeout {
             Some(limit) => match tokio::time::timeout(limit, rx).await {
                 Ok(answer) => answer,
                 Err(_) => {
-                    self.pending.lock().unwrap().remove(&id);
+                    self.pending.lock().unwrap().waiters.remove(&id);
                     bail!("{label} didn't answer {method} in time");
                 }
             },
@@ -1160,7 +1183,7 @@ impl Engine {
         match (method.as_deref(), message.get("id")) {
             // A response to one of our requests.
             (None, Some(id)) => {
-                if let Some(waiting) = id.as_u64().and_then(|id| self.pending.lock().unwrap().remove(&id)) {
+                if let Some(waiting) = id.as_u64().and_then(|id| self.pending.lock().unwrap().waiters.remove(&id)) {
                     let result = match message.get("error") {
                         Some(error) => Err(error["message"]
                             .as_str()
@@ -1755,6 +1778,11 @@ pub(crate) fn normalize_acp_tool_call(tool_call: &Value) -> NormalizedToolCall {
                 | "notebookedit"
         ) {
         "edit".to_string()
+    } else if is_superviser_knowledge_tool(raw_name) {
+        // Keep Agent Superviser's own read-only knowledge MCP tool names intact so
+        // `evaluate_external_permission` enforces `project.allows("knowledge")` even when an ACP
+        // harness classifies them under generic `kind: "read" | "search" | "fetch"`.
+        raw_name.to_string()
     } else if kind == "fetch"
         || matches!(
             raw_lower.as_str(),
@@ -2232,8 +2260,22 @@ fn is_superviser_knowledge_tool(tool_name: &str) -> bool {
     if matches!(lower.as_str(), "knowledge_search" | "knowledge_read") {
         return true;
     }
-    let has_ns = lower.contains("superviser-knowledge") || lower.contains("superviser_knowledge");
-    has_ns && (lower.ends_with("knowledge_search") || lower.ends_with("knowledge_read"))
+    const PREFIXES: &[&str] = &[
+        "mcp__superviser-knowledge__",
+        "mcp__superviser_knowledge__",
+        "superviser-knowledge__",
+        "superviser_knowledge__",
+        "superviser-knowledge:",
+        "superviser_knowledge:",
+        "superviser-knowledge/",
+        "superviser_knowledge/",
+        "superviser-knowledge.",
+        "superviser_knowledge.",
+    ];
+    PREFIXES
+        .iter()
+        .filter_map(|prefix| lower.strip_prefix(prefix))
+        .any(|rest| matches!(rest, "knowledge_search" | "knowledge_read"))
 }
 
 fn evaluate_external_permission(
@@ -2854,7 +2896,7 @@ mod tests {
             fingerprint: "fp".into(),
             stdin: tokio::sync::Mutex::new(stdin),
             next_id: AtomicU64::new(1),
-            pending: Mutex::new(HashMap::new()),
+            pending: Mutex::new(PendingRequests::default()),
             asks: Mutex::new(HashMap::new()),
             busy: Mutex::new(HashMap::new()),
             open: Mutex::new(HashSet::new()),
@@ -2876,7 +2918,7 @@ mod tests {
 
         // 1. JSON-RPC response resolves pending request.
         let (tx, wait_rx) = oneshot::channel();
-        engine.pending.lock().unwrap().insert(7, tx);
+        engine.pending.lock().unwrap().waiters.insert(7, tx);
         engine
             .receive(&bus, json!({ "jsonrpc": "2.0", "id": 7, "result": { "ok": true } }))
             .await;
@@ -3123,8 +3165,19 @@ mod tests {
         assert!(is_superviser_knowledge_tool("knowledge_read"));
         assert!(is_superviser_knowledge_tool("mcp__superviser-knowledge__knowledge_search"));
         assert!(is_superviser_knowledge_tool("superviser_knowledge:knowledge_read"));
+        assert!(!is_superviser_knowledge_tool("evil-superviser-knowledge__knowledge_read"));
         assert!(!is_superviser_knowledge_tool("other-mcp__knowledge_search"));
         assert!(!is_superviser_knowledge_tool("bash"));
+
+        // `normalize_acp_tool_call` preserves superviser-knowledge names even with generic kinds.
+        for kind in ["read", "search", "fetch"] {
+            let norm = normalize_acp_tool_call(&json!({
+                "name": "mcp__superviser-knowledge__knowledge_read",
+                "kind": kind,
+                "rawInput": {"book": "pack:modern-web-guidance", "path": "guides/popover.md"}
+            }));
+            assert_eq!(norm.canonical_name, "mcp__superviser-knowledge__knowledge_read");
+        }
 
         let mut project = Project::new(PathBuf::from("/tmp/demo"));
         let rules = entropy::ApprovalRules::default();

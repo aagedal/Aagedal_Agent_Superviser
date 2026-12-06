@@ -359,7 +359,11 @@ pub fn parse_rfc3339_unix(raw: &str) -> Option<i64> {
     let year: i64 = d_it.next()?.parse().ok()?;
     let month: u32 = d_it.next()?.parse().ok()?;
     let day: u32 = d_it.next()?.parse().ok()?;
-    if d_it.next().is_some() || !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+    if d_it.next().is_some()
+        || !(1..=9999).contains(&year)
+        || !(1..=12).contains(&month)
+        || !(1..=31).contains(&day)
+    {
         return None;
     }
 
@@ -395,9 +399,13 @@ pub fn parse_rfc3339_unix(raw: &str) -> Option<i64> {
     let m = month as u64;
     let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + (day as u64) - 1;
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    let days = era * 146_097 + (doe as i64) - 719_468;
+    let days = era.checked_mul(146_097)?.checked_add(doe as i64)?.checked_sub(719_468)?;
 
-    Some(days * 86_400 + hour * 3_600 + min * 60 + sec - tz_offset_secs)
+    days.checked_mul(86_400)?
+        .checked_add(hour.checked_mul(3_600)?)?
+        .checked_add(min.checked_mul(60)?)?
+        .checked_add(sec)?
+        .checked_sub(tz_offset_secs)
 }
 
 fn format_claude_plan_label(raw: &str) -> Option<String> {
@@ -2051,5 +2059,13 @@ mod tests {
         let found = read_latest_codex_session_usage_in(&base, fresh_now).unwrap();
         assert_eq!(found.five_hour.as_ref().unwrap().remaining_rounded(), 88);
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn parse_rfc3339_unix_rejects_out_of_range_years_without_overflow() {
+        assert_eq!(parse_rfc3339_unix("999999999999999-01-01T00:00:00Z"), None);
+        assert_eq!(parse_rfc3339_unix("-9223372036854775808-01-01T00:00:00Z"), None);
+        assert_eq!(parse_rfc3339_unix("0000-01-01T00:00:00Z"), None);
+        assert_eq!(parse_rfc3339_unix("1970-01-01T00:00:00Z"), Some(0));
     }
 }
