@@ -50,6 +50,11 @@ pub struct Policy {
     /// Isolated per-project harness config/state dirs carved out after `hidden` (so a harness
     /// gets its own config without ever seeing the user's real `~/.claude`, `~/.codex`, etc.).
     pub writable_after_hidden: Vec<PathBuf>,
+    /// Sensitive config files/dirs inside `writable_after_hidden` that must remain read-only so a
+    /// sandboxed harness cannot persist malicious hooks/settings or redirect API URLs mid-session.
+    pub write_denied_after_hidden: Vec<PathBuf>,
+    /// Case-insensitive POSIX ERE path regexes matching `write_denied_after_hidden` on APFS.
+    pub write_denied_after_hidden_regexes: Vec<String>,
     /// Programs that may not run, besides the ones every project blocks.
     pub blocked: Vec<PathBuf>,
     /// Unix domain sockets that may not be connected to (Docker sockets, guard.sock).
@@ -272,6 +277,8 @@ impl Policy {
             hidden_regexes: Vec::new(),
             readable: Vec::new(),
             writable_after_hidden: Vec::new(),
+            write_denied_after_hidden: Vec::new(),
+            write_denied_after_hidden_regexes: Vec::new(),
             blocked: Vec::new(),
             blocked_sockets: Vec::new(),
             network,
@@ -336,6 +343,22 @@ impl Policy {
         }
     }
 
+    /// Denies writes to `rel_paths` under `root` after `writable_after_hidden` (both literal
+    /// subpaths and case-insensitive APFS regexes) so isolated harness config files stay read-only.
+    pub fn deny_write_after_hidden(&mut self, root: &Path, rel_paths: &[&str]) {
+        let real_root = real(root);
+        for rel in rel_paths {
+            let path = real_root.join(rel);
+            if !self.write_denied_after_hidden.contains(&path) {
+                self.write_denied_after_hidden.push(path);
+            }
+            let re = case_insensitive_subpath_regex(&real_root, rel);
+            if !self.write_denied_after_hidden_regexes.contains(&re) {
+                self.write_denied_after_hidden_regexes.push(re);
+            }
+        }
+    }
+
     /// Also blocks the programs called `names`, wherever they're installed.
     pub fn block_programs(&mut self, names: &[String]) {
         for name in names {
@@ -380,6 +403,13 @@ impl Policy {
             out.push_str(&format!(
                 "(allow file-read* file-write*{})\n",
                 subpaths(&self.writable_after_hidden)
+            ));
+        }
+        if !self.write_denied_after_hidden.is_empty() || !self.write_denied_after_hidden_regexes.is_empty() {
+            out.push_str(&format!(
+                "(deny file-write*{}{})\n",
+                subpaths(&self.write_denied_after_hidden),
+                regexes(&self.write_denied_after_hidden_regexes),
             ));
         }
         let mut blocked: Vec<PathBuf> = BLOCKED_PROGRAMS.iter().map(PathBuf::from).collect();
@@ -480,12 +510,40 @@ pub fn write_project_profile_with_options(
     harness_dirs: &[PathBuf],
     stem: &str,
 ) -> anyhow::Result<PathBuf> {
+    write_project_profile_inner(
+        paths,
+        main,
+        related,
+        network,
+        blocked_programs,
+        allow_common_dirs,
+        harness_dirs,
+        &[],
+        stem,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_project_profile_inner(
+    paths: &Paths,
+    main: &Path,
+    related: &[Folder],
+    network: Network,
+    blocked_programs: &[String],
+    allow_common_dirs: bool,
+    harness_dirs: &[PathBuf],
+    harness_ro_configs: &[(&Path, &[&str])],
+    stem: &str,
+) -> anyhow::Result<PathBuf> {
     validate_stem(stem)?;
     let mut policy = Policy::new_with_options(main, paths, network, allow_common_dirs)?;
     policy.write_also(related.iter().filter(|f| f.writable).map(|f| f.path.clone()));
     policy.block_programs(blocked_programs);
     for dir in harness_dirs {
         policy.writable_after_hidden.push(real(dir));
+    }
+    for &(root, rels) in harness_ro_configs {
+        policy.deny_write_after_hidden(root, rels);
     }
     let profile = paths.data.join("sandbox").join(format!("{stem}.sb"));
     write_private(&profile, policy.profile().as_bytes())?;
@@ -801,7 +859,7 @@ impl Backend for Seatbelt {
                 let settings_file = pi_dir.join("settings.json");
                 write_private(&models_file, models_json.as_bytes())?;
                 write_private(&settings_file, settings_json.as_bytes())?;
-                let profile = write_project_profile_with_options(
+                let profile = write_project_profile_inner(
                     request.paths,
                     request.project,
                     request.related,
@@ -809,6 +867,7 @@ impl Backend for Seatbelt {
                     request.blocked_programs,
                     request.allow_common_dirs,
                     std::slice::from_ref(&pi_dir),
+                    &[(pi_dir.as_path(), &["models.json", "settings.json", "extensions"])],
                     &format!("pi-{stem}"),
                 )?;
                 let extra_env = vec![
@@ -845,7 +904,7 @@ impl Backend for Seatbelt {
                 );
                 let config_file = codex_dir.join("config.toml");
                 write_private(&config_file, config_toml.as_bytes())?;
-                let profile = write_project_profile_with_options(
+                let profile = write_project_profile_inner(
                     request.paths,
                     request.project,
                     request.related,
@@ -853,6 +912,7 @@ impl Backend for Seatbelt {
                     request.blocked_programs,
                     request.allow_common_dirs,
                     std::slice::from_ref(&codex_dir),
+                    &[(codex_dir.as_path(), &["config.toml"])],
                     &format!("codex-{stem}"),
                 )?;
                 let extra_env = vec![("CODEX_HOME", codex_dir.display().to_string())];
@@ -879,7 +939,7 @@ impl Backend for Seatbelt {
                 let _ = secrets::local_api_key(request.paths)?;
                 let claude_dir = request.paths.data.join("sandbox").join(format!("claude-{stem}"));
                 private_dir(&claude_dir)?;
-                let profile = write_project_profile_with_options(
+                let profile = write_project_profile_inner(
                     request.paths,
                     request.project,
                     request.related,
@@ -887,6 +947,7 @@ impl Backend for Seatbelt {
                     request.blocked_programs,
                     request.allow_common_dirs,
                     std::slice::from_ref(&claude_dir),
+                    &[(claude_dir.as_path(), &["settings.json", "settings.local.json"])],
                     &format!("claude-{stem}"),
                 )?;
                 let extra_env = vec![
@@ -1216,6 +1277,31 @@ mod tests {
         assert!(
             tmpdir_profile.contains("^/private/var/folders/xx/T/[Aa][Ss]-"),
             "{tmpdir_profile}"
+        );
+    }
+
+    #[test]
+    fn deny_write_after_hidden_emits_readonly_rules_after_harness_carveout() {
+        let mut policy = Policy::for_home(
+            Path::new("/Users/a/code/app"),
+            Path::new("/Users/a"),
+            Path::new("/private/var/folders/xx/T"),
+            Network::LocalOnly,
+        );
+        let claude_dir = PathBuf::from("/Users/a/Library/Application Support/me.aagedal.AgentSuperviser/sandbox/claude-proj");
+        policy.writable_after_hidden.push(claude_dir.clone());
+        policy.deny_write_after_hidden(&claude_dir, &["settings.json", "settings.local.json"]);
+        let profile = policy.profile();
+        let allow_pos = profile
+            .find("(allow file-read* file-write*\n  (subpath \"/Users/a/Library/Application Support/me.aagedal.AgentSuperviser/sandbox/claude-proj\")")
+            .expect("expected writable_after_hidden rule");
+        let deny_pos = profile
+            .find("(deny file-write*\n  (subpath \"/Users/a/Library/Application Support/me.aagedal.AgentSuperviser/sandbox/claude-proj/settings.json\")")
+            .expect("expected write_denied_after_hidden rule");
+        assert!(allow_pos < deny_pos, "deny must follow writable_after_hidden:\n{profile}");
+        assert!(
+            profile.contains(r"[Ss][Ee][Tt][Tt][Ii][Nn][Gg][Ss]\\.[Jj][Ss][Oo][Nn]"),
+            "expected case-insensitive APFS regex:\n{profile}"
         );
     }
 }

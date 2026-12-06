@@ -220,7 +220,9 @@ impl KiwixServer {
                 let tail = runtime::read_log_tail(&self.log_file, 4096).unwrap_or_default();
                 bail!("kiwix-serve exited early ({status}): {}", tail.trim());
             }
-            if let Ok(books) = client.books().await {
+            if runtime::port_owned_by_child(self.port, self.child.id(), self.pgid).await
+                && let Ok(books) = client.books().await
+            {
                 return Ok(books);
             }
             if start.elapsed() > timeout {
@@ -293,17 +295,47 @@ pub struct KiwixClient {
     base_url: String,
 }
 
+/// Redirect policy for [`KiwixClient`]: allows intra-ZIM article redirects that stay on the exact
+/// same local `kiwix-serve` origin (`scheme`, `host`, `port`) and refuses cross-origin/cross-port
+/// redirects so a hijacked local port cannot induce host-process SSRF.
+fn same_origin_redirect_policy(base_url: &str) -> reqwest::redirect::Policy {
+    let expected = Url::parse(base_url).ok().map(|u| {
+        (
+            u.scheme().to_string(),
+            u.host_str().map(str::to_ascii_lowercase),
+            u.port_or_known_default(),
+        )
+    });
+    reqwest::redirect::Policy::custom(move |attempt| {
+        if attempt.previous().len() >= 10 {
+            return attempt.error("too many redirects");
+        }
+        let Some((ref exp_scheme, ref exp_host, exp_port)) = expected else {
+            return attempt.error("refusing redirect for invalid kiwix-serve base URL");
+        };
+        let target = attempt.url();
+        let same_origin = target.scheme() == exp_scheme.as_str()
+            && target.host_str().map(str::to_ascii_lowercase) == *exp_host
+            && target.port_or_known_default() == exp_port;
+        if same_origin {
+            attempt.follow()
+        } else {
+            attempt.error("refusing redirect outside local kiwix-serve origin")
+        }
+    })
+}
+
 impl KiwixClient {
     pub fn new(base_url: impl Into<String>) -> Self {
+        let base_url = base_url.into().trim_end_matches('/').to_string();
         let client = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(same_origin_redirect_policy(&base_url))
             .connect_timeout(Duration::from_secs(3))
             .timeout(Duration::from_secs(20))
             .build()
             .expect("HTTP client");
-        Self {
-            client,
-            base_url: base_url.into().trim_end_matches('/').to_string(),
-        }
+        Self { client, base_url }
     }
 
     pub fn base_url(&self) -> &str {
