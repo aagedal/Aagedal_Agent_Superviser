@@ -1205,19 +1205,38 @@ impl App {
                         }
                     }
                     Err(e) => {
-                        if !server.as_mut().is_some_and(|s| s.is_running()) {
-                            tracing::warn!("judge: {e:#}");
-                            *server = None;
-                            let msg = format!("safety judge failed to start: {e:#}");
-                            self.set_guard_judge(self.unavailable_judge(&msg), global_on);
-                            *self.judge_status.lock().unwrap() = JudgeStatus::Failed { error: format!("{e:#}") };
+                        if wanted.is_none() {
+                            if let Some(mut old) = server.take() {
+                                self.remove_pid_if_matching("judge", old.pid());
+                                old.stop().await;
+                            }
+                            let fallback = if judge_desired && fail_closed {
+                                self.unavailable_judge("safety judge model is not installed")
+                            } else {
+                                None
+                            };
+                            self.set_guard_judge(fallback, global_on);
+                            *self.judge_status.lock().unwrap() = JudgeStatus::Idle;
                             self.bus.emit(AppEvent::Judge);
+                            should_resync = self.judge_resync_needed.swap(false, Ordering::AcqRel);
+                        } else {
+                            if !server.as_mut().is_some_and(|s| s.is_running()) {
+                                tracing::warn!("judge: {e:#}");
+                                *server = None;
+                                let msg = format!("safety judge failed to start: {e:#}");
+                                self.set_guard_judge(self.unavailable_judge(&msg), global_on);
+                                *self.judge_status.lock().unwrap() = JudgeStatus::Failed { error: format!("{e:#}") };
+                                self.bus.emit(AppEvent::Judge);
+                            }
+                            self.judge_resync_needed.store(false, Ordering::Release);
                         }
-                        self.judge_resync_needed.store(false, Ordering::Release);
                     }
                 }
+                // Clear `judge_starting` while still holding `self.judge_server` so any concurrent
+                // `sync_judge` acquiring `self.judge_server` next cannot observe `judge_starting == true`,
+                // set `judge_resync_needed`, and have that request dropped.
+                drop(start_guard);
             }
-            drop(start_guard);
             if !should_resync {
                 return;
             }
