@@ -574,6 +574,8 @@ pub struct GuardProbeResult {
 
 type OnDemandLoadSender = tokio::sync::watch::Sender<Option<Result<(), String>>>;
 
+type UnloadingReservation = (u64, u64, tokio::sync::watch::Receiver<bool>);
+
 pub struct App {
     pub paths: Paths,
     pub hardware: Hardware,
@@ -598,9 +600,16 @@ pub struct App {
     next_load_id: AtomicU64,
     /// PIDs of model servers currently starting (`wait_ready`), so quit can stop them too.
     loading_pids: Mutex<HashMap<u64, u32>>,
+    /// Models currently draining (`save_conversation` + `server.stop()`), holding their GPU/RAM
+    /// reservation and a completion watch channel so reloads wait until the process exits.
+    unloading_models: Mutex<HashMap<String, UnloadingReservation>>,
     /// Serializes `update_judge` / `set_judge` mutations so rapid toggles never drop updates.
     judge_lock: tokio::sync::Mutex<()>,
     judge_server: tokio::sync::Mutex<Option<LlamaServer>>,
+    /// Single-flight guard preventing concurrent `sync_judge` calls from double-spawning `llama-server`.
+    judge_starting: AtomicBool,
+    /// Set when a concurrent `sync_judge` coalesced onto an in-flight start and wants a re-check.
+    judge_resync_needed: AtomicBool,
     /// Active judge client (shared between the HTTP guard proxy and protocol-level ACP supervision).
     active_judge: Mutex<Option<Judge>>,
     pub judge_status: Mutex<JudgeStatus>,
@@ -692,8 +701,11 @@ impl App {
             on_demand_loads: Mutex::new(HashMap::new()),
             next_load_id: AtomicU64::new(1),
             loading_pids: Mutex::new(HashMap::new()),
+            unloading_models: Mutex::new(HashMap::new()),
             judge_lock: tokio::sync::Mutex::new(()),
             judge_server: tokio::sync::Mutex::new(None),
+            judge_starting: AtomicBool::new(false),
+            judge_resync_needed: AtomicBool::new(false),
             active_judge: Mutex::new(None),
             judge_status: Mutex::new(JudgeStatus::Idle),
             downloads: Mutex::new(HashMap::new()),
@@ -1079,67 +1091,24 @@ impl App {
             (global_on, fail_closed, judge_desired, wanted)
         };
 
-        let model_to_start = {
-            let mut server = self.judge_server.lock().await;
-            let (global_on, fail_closed, judge_desired, wanted) = desired_state();
-            let Some(model) = wanted else {
-                if let Some(mut old) = server.take() {
-                    self.remember_pid("judge", None);
-                    old.stop().await;
-                }
-                // Fail closed when the safety judge is enabled with `judge_fail_closed` even if
-                // the judge model is not yet downloaded/installed.
-                let fallback = if judge_desired && fail_closed {
-                    self.unavailable_judge("safety judge model is not installed")
-                } else {
-                    None
-                };
-                self.set_guard_judge(fallback, global_on);
-                *self.judge_status.lock().unwrap() = JudgeStatus::Idle;
-                self.bus.emit(AppEvent::Judge);
-                return;
-            };
-            if server.as_mut().is_some_and(|s| s.is_running()) {
-                let options = JudgeOptions { fail_closed, ..JudgeOptions::default() };
-                let srv = server.as_ref().unwrap();
-                let base = srv.base_url();
-                let key = srv
-                    .api_key()
-                    .map(str::to_string)
-                    .or_else(|| secrets::upstream_api_key(&self.paths).ok());
-                let client = reqwest::Client::builder()
-                    .no_proxy()
-                    .redirect(reqwest::redirect::Policy::none())
-                    .build()
-                    .unwrap_or_else(|_| reqwest::Client::new());
-                self.set_guard_judge(Some(Judge::new(client, &base, key, options)), global_on);
-                *self.judge_status.lock().unwrap() = JudgeStatus::Running;
-                self.bus.emit(AppEvent::Judge);
-                return;
+        struct JudgeStartGuard<'a>(&'a AtomicBool);
+        impl Drop for JudgeStartGuard<'_> {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::Release);
             }
-            // While the judge is starting, install `unavailable_judge` immediately when fail-closed
-            // is active so WARN tool calls cannot slip past during startup. Release `judge_server`
-            // before awaiting `start_judge` so watchdogs and unloads never stall for up to 600s.
-            if fail_closed {
-                self.set_guard_judge(self.unavailable_judge("safety judge is starting"), global_on);
-            }
-            *self.judge_status.lock().unwrap() = JudgeStatus::Loading;
-            self.bus.emit(AppEvent::Judge);
-            model
-        };
+        }
 
-        let start_res = self.start_judge(&model_to_start).await;
-        let mut server = self.judge_server.lock().await;
-        let (global_on, fail_closed, judge_desired, wanted) = desired_state();
-        match start_res {
-            Ok(mut started) => {
-                if wanted.is_none() {
-                    // Judge was turned off or all models unloaded while it was starting.
-                    started.stop().await;
+        loop {
+            let model_to_start = {
+                let mut server = self.judge_server.lock().await;
+                let (global_on, fail_closed, judge_desired, wanted) = desired_state();
+                let Some(model) = wanted else {
                     if let Some(mut old) = server.take() {
-                        self.remember_pid("judge", None);
+                        self.remove_pid_if_matching("judge", old.pid());
                         old.stop().await;
                     }
+                    // Fail closed when the safety judge is enabled with `judge_fail_closed` even if
+                    // the judge model is not yet downloaded/installed.
                     let fallback = if judge_desired && fail_closed {
                         self.unavailable_judge("safety judge model is not installed")
                     } else {
@@ -1149,39 +1118,108 @@ impl App {
                     *self.judge_status.lock().unwrap() = JudgeStatus::Idle;
                     self.bus.emit(AppEvent::Judge);
                     return;
-                }
+                };
                 if server.as_mut().is_some_and(|s| s.is_running()) {
-                    // Another concurrent `sync_judge` already started a healthy judge server.
-                    started.stop().await;
-                } else {
-                    *server = Some(started);
-                }
-                let options = JudgeOptions { fail_closed, ..JudgeOptions::default() };
-                let srv = server.as_ref().unwrap();
-                let base = srv.base_url();
-                let key = srv
-                    .api_key()
-                    .map(str::to_string)
-                    .or_else(|| secrets::upstream_api_key(&self.paths).ok());
-                let client = reqwest::Client::builder()
-                    .no_proxy()
-                    .redirect(reqwest::redirect::Policy::none())
-                    .build()
-                    .unwrap_or_else(|_| reqwest::Client::new());
-                self.set_guard_judge(Some(Judge::new(client, &base, key, options)), global_on);
-                *self.judge_status.lock().unwrap() = JudgeStatus::Running;
-                self.bus.emit(AppEvent::Judge);
-            }
-            Err(e) => {
-                if server.as_mut().is_some_and(|s| s.is_running()) {
+                    let options = JudgeOptions { fail_closed, ..JudgeOptions::default() };
+                    let srv = server.as_ref().unwrap();
+                    let base = srv.base_url();
+                    let key = srv
+                        .api_key()
+                        .map(str::to_string)
+                        .or_else(|| secrets::upstream_api_key(&self.paths).ok());
+                    let client = reqwest::Client::builder()
+                        .no_proxy()
+                        .redirect(reqwest::redirect::Policy::none())
+                        .build()
+                        .unwrap_or_else(|_| reqwest::Client::new());
+                    self.set_guard_judge(Some(Judge::new(client, &base, key, options)), global_on);
+                    *self.judge_status.lock().unwrap() = JudgeStatus::Running;
+                    self.bus.emit(AppEvent::Judge);
                     return;
                 }
-                tracing::warn!("judge: {e:#}");
-                *server = None;
-                let msg = format!("safety judge failed to start: {e:#}");
-                self.set_guard_judge(self.unavailable_judge(&msg), global_on);
-                *self.judge_status.lock().unwrap() = JudgeStatus::Failed { error: format!("{e:#}") };
+                // While the judge is starting, install `unavailable_judge` immediately when fail-closed
+                // is active so WARN tool calls cannot slip past during startup.
+                if fail_closed {
+                    self.set_guard_judge(self.unavailable_judge("safety judge is starting"), global_on);
+                }
+                if self.judge_starting.swap(true, Ordering::AcqRel) {
+                    // Another `sync_judge` call is already starting `llama-server`: coalesce onto
+                    // that in-flight start instead of double-spawning a second judge process.
+                    self.judge_resync_needed.store(true, Ordering::Release);
+                    return;
+                }
+                *self.judge_status.lock().unwrap() = JudgeStatus::Loading;
                 self.bus.emit(AppEvent::Judge);
+                model
+            };
+
+            let start_guard = JudgeStartGuard(&self.judge_starting);
+            let start_res = self.start_judge(&model_to_start).await;
+            let mut should_resync = false;
+            {
+                let mut server = self.judge_server.lock().await;
+                let (global_on, fail_closed, judge_desired, wanted) = desired_state();
+                match start_res {
+                    Ok(mut started) => {
+                        if wanted.is_none() {
+                            // Judge was turned off or all models unloaded while it was starting.
+                            self.remove_pid_if_matching("judge", started.pid());
+                            started.stop().await;
+                            if let Some(mut old) = server.take() {
+                                self.remove_pid_if_matching("judge", old.pid());
+                                old.stop().await;
+                            }
+                            let fallback = if judge_desired && fail_closed {
+                                self.unavailable_judge("safety judge model is not installed")
+                            } else {
+                                None
+                            };
+                            self.set_guard_judge(fallback, global_on);
+                            *self.judge_status.lock().unwrap() = JudgeStatus::Idle;
+                            self.bus.emit(AppEvent::Judge);
+                            should_resync = self.judge_resync_needed.swap(false, Ordering::AcqRel);
+                        } else {
+                            if server.as_mut().is_some_and(|s| s.is_running()) {
+                                self.remove_pid_if_matching("judge", started.pid());
+                                started.stop().await;
+                            } else {
+                                self.remember_pid("judge", started.pid());
+                                *server = Some(started);
+                            }
+                            let options = JudgeOptions { fail_closed, ..JudgeOptions::default() };
+                            let srv = server.as_ref().unwrap();
+                            let base = srv.base_url();
+                            let key = srv
+                                .api_key()
+                                .map(str::to_string)
+                                .or_else(|| secrets::upstream_api_key(&self.paths).ok());
+                            let client = reqwest::Client::builder()
+                                .no_proxy()
+                                .redirect(reqwest::redirect::Policy::none())
+                                .build()
+                                .unwrap_or_else(|_| reqwest::Client::new());
+                            self.set_guard_judge(Some(Judge::new(client, &base, key, options)), global_on);
+                            *self.judge_status.lock().unwrap() = JudgeStatus::Running;
+                            self.bus.emit(AppEvent::Judge);
+                            self.judge_resync_needed.store(false, Ordering::Release);
+                        }
+                    }
+                    Err(e) => {
+                        if !server.as_mut().is_some_and(|s| s.is_running()) {
+                            tracing::warn!("judge: {e:#}");
+                            *server = None;
+                            let msg = format!("safety judge failed to start: {e:#}");
+                            self.set_guard_judge(self.unavailable_judge(&msg), global_on);
+                            *self.judge_status.lock().unwrap() = JudgeStatus::Failed { error: format!("{e:#}") };
+                            self.bus.emit(AppEvent::Judge);
+                        }
+                        self.judge_resync_needed.store(false, Ordering::Release);
+                    }
+                }
+            }
+            drop(start_guard);
+            if !should_resync {
+                return;
             }
         }
     }
@@ -1215,7 +1253,7 @@ impl App {
             .with_ephemeral_key_file(ephemeral_key);
         self.remember_pid("judge", server.pid());
         if let Err(e) = server.wait_ready(LOAD_TIMEOUT).await {
-            self.remember_pid("judge", None);
+            self.remove_pid_if_matching("judge", server.pid());
             server.stop().await;
             return Err(e.context(format!("see {}", log_file.display())));
         }
@@ -2642,9 +2680,22 @@ impl App {
             .fold((0, 0), |(gpu, ram), m| (gpu + m.memory, ram + m.ram))
     }
 
+    fn unloading_used(&self, except: &str) -> (u64, u64) {
+        self.unloading_models
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(id, _)| id.as_str() != except)
+            .fold((0u64, 0u64), |(gpu, ram), (_, (m, r, _))| {
+                (gpu.saturating_add(*m), ram.saturating_add(*r))
+            })
+    }
+
     fn fit_beside_with(&self, models: &[LoadedModel], model: &CatalogModel, id: &str, kv: KvType) -> Option<Fit> {
         let (used, _) = Self::used(models, id);
-        model.fit_with(self.model_hardware().model_budget.checked_sub(used)?, kv)
+        let (unloading_gpu, _) = self.unloading_used(id);
+        let total_used = used.saturating_add(unloading_gpu);
+        model.fit_with(self.model_hardware().model_budget.checked_sub(total_used)?, kv)
     }
 
     fn initial_kv_for(&self, model: &CatalogModel) -> KvType {
@@ -2735,6 +2786,18 @@ impl App {
     /// for MLX) beside the loaded models, if it fits, and points the guard (and OpenCode) at it.
     /// Emits `AppEvent::Status` on every state change.
     pub async fn load_model(&self, id: &str) -> anyhow::Result<()> {
+        // Wait for any in-flight unload of the same model to finish `save_conversation` and stop
+        // its server so we never double-allocate GPU RAM or race on its slot/PID files.
+        loop {
+            let rx = self
+                .unloading_models
+                .lock()
+                .unwrap()
+                .get(id)
+                .map(|(_, _, rx)| rx.clone());
+            let Some(mut rx) = rx else { break };
+            let _ = rx.wait_for(|done| *done).await;
+        }
         let model = self.find_installed(id).with_context(|| format!("{id} is not installed"))?;
         let is_mlx = model.model.format.is_mlx();
         let entry = model.entry_path().context("model has no entry path")?;
@@ -2812,6 +2875,9 @@ impl App {
                 }
             };
             let (gpu_used, ram_used) = Self::used(&models, id);
+            let (unloading_gpu, unloading_ram) = self.unloading_used(id);
+            let gpu_used = gpu_used.saturating_add(unloading_gpu);
+            let ram_used = ram_used.saturating_add(unloading_ram);
             let hw = self.model_hardware();
             // Only load companion mmproj if its weights also fit in the remaining GPU budget.
             let (active_mmproj, active_mmproj_bytes) = if mmproj_bytes > 0
@@ -3289,6 +3355,9 @@ impl App {
                                         f16.context / 1024
                                     );
                                     let (gpu_used, ram_used) = Self::used(&models, id);
+            let (unloading_gpu, unloading_ram) = self.unloading_used(id);
+            let gpu_used = gpu_used.saturating_add(unloading_gpu);
+            let ram_used = ram_used.saturating_add(unloading_ram);
                                     let hw = self.model_hardware();
                                     fit = f16;
                                     let spare_gpu = hw.model_budget.saturating_sub(
@@ -3515,19 +3584,31 @@ impl App {
         // Hold `self.running` across removing from `self.models` (matching `load_model`'s
         // `running -> models` lock order) so a concurrent `load_model` finishing `restore()`
         // can never insert an orphaned server after `unload_model` drains `running`.
-        let (stopping, cancel_load_ids): (Vec<(String, Running)>, Vec<u64>) = {
+        let (stopping, cancel_load_ids, unload_senders) = {
             let mut running = self.running.lock().await;
             let ids: Vec<String> = running
                 .keys()
                 .filter(|k| id.is_none_or(|id| id == k.as_str()))
                 .cloned()
                 .collect();
-            let stopping = ids
+            let stopping: Vec<(String, Running)> = ids
                 .into_iter()
                 .filter_map(|k| running.remove(&k).map(|r| (k, r)))
                 .collect();
-            let cancel_load_ids = {
+            let mut unload_senders: HashMap<String, tokio::sync::watch::Sender<bool>> = HashMap::new();
+            let cancel_load_ids: Vec<u64> = {
                 let mut models = self.models.lock().unwrap();
+                let mut unloading = self.unloading_models.lock().unwrap();
+                for (model_id, _) in &stopping {
+                    let (gpu_mem, ram_mem) = models
+                        .iter()
+                        .find(|m| m.id == *model_id)
+                        .map(|m| (m.memory, m.ram))
+                        .unwrap_or((0, 0));
+                    let (tx, rx) = tokio::sync::watch::channel(false);
+                    unloading.insert(model_id.clone(), (gpu_mem, ram_mem, rx));
+                    unload_senders.insert(model_id.clone(), tx);
+                }
                 let load_ids = models
                     .iter()
                     .filter(|m| id.is_none_or(|id| id == m.id))
@@ -3536,7 +3617,7 @@ impl App {
                 models.retain(|m| id.is_some_and(|id| id != m.id));
                 load_ids
             };
-            (stopping, cancel_load_ids)
+            (stopping, cancel_load_ids, unload_senders)
         };
         for load_id in cancel_load_ids {
             if let Some(pid) = self.loading_pids.lock().unwrap().remove(&load_id) {
@@ -3548,10 +3629,39 @@ impl App {
         }
         self.last_activity.lock().unwrap().retain(|k, _| id.is_some_and(|id| id != k));
         self.active_calls.lock().unwrap().retain(|k, _| id.is_some_and(|id| id != k));
+        struct UnloadCleanupGuard<'a> {
+            app: &'a App,
+            senders: HashMap<String, tokio::sync::watch::Sender<bool>>,
+        }
+        impl UnloadCleanupGuard<'_> {
+            fn finish(&mut self, model_id: &str) {
+                self.app.unloading_models.lock().unwrap().remove(model_id);
+                if let Some(tx) = self.senders.remove(model_id) {
+                    let _ = tx.send(true);
+                }
+            }
+        }
+        impl Drop for UnloadCleanupGuard<'_> {
+            fn drop(&mut self) {
+                if self.senders.is_empty() {
+                    return;
+                }
+                let mut unloading = self.app.unloading_models.lock().unwrap();
+                for (model_id, tx) in self.senders.drain() {
+                    unloading.remove(&model_id);
+                    let _ = tx.send(true);
+                }
+            }
+        }
+        let mut unload_guard = UnloadCleanupGuard {
+            app: self,
+            senders: unload_senders,
+        };
         for (model_id, mut running) in stopping {
             self.save_conversation(&model_id, &running).await;
-            self.remember_pid(&Self::model_file_key(&model_id), None);
+            self.remove_pid_if_matching(&Self::model_file_key(&model_id), running.server.pid());
             running.server.stop().await;
+            unload_guard.finish(&model_id);
         }
         self.sync_upstreams().await;
         self.sync_judge().await;
@@ -3616,6 +3726,22 @@ impl App {
                 let file = self.paths.run().join(format!("{name}.pid"));
                 let _ = std::fs::remove_file(file);
             }
+        }
+    }
+
+    /// Deletes `<run>/<name>.pid` only when its recorded PID matches `expected_pid`, preventing a
+    /// finishing unload or failed start from deleting a newer server's PID file.
+    fn remove_pid_if_matching(&self, name: &str, expected_pid: Option<u32>) {
+        let Some(expected) = expected_pid else {
+            return;
+        };
+        let file = self.paths.run().join(format!("{name}.pid"));
+        let owned = std::fs::read_to_string(&file)
+            .ok()
+            .and_then(|s| s.lines().next().and_then(|l| l.trim().parse::<u32>().ok()))
+            .is_some_and(|pid| pid == expected);
+        if owned {
+            let _ = std::fs::remove_file(file);
         }
     }
 
@@ -4883,6 +5009,32 @@ mod tests {
         assert_eq!(app.knowledge.citations.list("proj-x", "chat-1").len(), 1);
         app.forget_chat("proj-x", "chat-1").unwrap();
         assert!(app.knowledge.citations.list("proj-x", "chat-1").is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn remove_pid_if_matching_preserves_newer_pid_and_unloading_reserves_memory() {
+        let dir = std::env::temp_dir().join(format!("superviser-pid-own-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let app = App::new_with_paths(Paths::at(&dir), false).unwrap();
+
+        app.remember_pid("judge", Some(2002));
+        // Stale caller trying to remove old PID 1001 must NOT delete newer PID 2002.
+        app.remove_pid_if_matching("judge", Some(1001));
+        assert!(dir.join("run/judge.pid").is_file());
+        // Matching caller removes PID 2002.
+        app.remove_pid_if_matching("judge", Some(2002));
+        assert!(!dir.join("run/judge.pid").exists());
+
+        // Unloading models keep their GPU/RAM reservation until finished.
+        let (_tx, rx) = tokio::sync::watch::channel(false);
+        app.unloading_models
+            .lock()
+            .unwrap()
+            .insert("model-a".into(), (4_000_000_000, 5_000_000_000, rx));
+        assert_eq!(app.unloading_used("model-b"), (4_000_000_000, 5_000_000_000));
+        assert_eq!(app.unloading_used("model-a"), (0, 0));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

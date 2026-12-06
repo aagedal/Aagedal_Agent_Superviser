@@ -1245,12 +1245,15 @@ impl Engine {
                 {
                     // Capture `turn_gen` synchronously before spawning so a concurrent `cancel()`
                     // cannot race ahead of the spawned task and bump `session_gens` first.
+                    // Resolve sub-agent child sessions to their parent session so delegated tool
+                    // calls inherit the active turn's generation, busy state, model, and user task.
                     let session = params["sessionId"].as_str().unwrap_or("");
+                    let root_session = self.root_session_id(session);
                     let turn_gen = self
                         .session_gens
                         .lock()
                         .unwrap()
-                        .get(session)
+                        .get(&root_session)
                         .copied()
                         .unwrap_or(0);
                     let engine = self.clone();
@@ -1283,6 +1286,16 @@ impl Engine {
         }
     }
 
+    /// Maps a sub-agent child session id back to its parent session id when tracked, so
+    /// permission supervision, turn generation checks, and cancellation apply uniformly.
+    fn root_session_id(&self, session: &str) -> String {
+        self.app
+            .as_ref()
+            .and_then(Weak::upgrade)
+            .and_then(|app| app.subagents.parent_session_for_child(&self.project, session))
+            .unwrap_or_else(|| session.to_string())
+    }
+
     fn prompt_user_permission(&self, bus: &EventBus, id: Value, params: &Value) {
         let _ = self.prompt_user_permission_checked(bus, id, params, None);
     }
@@ -1298,7 +1311,8 @@ impl Engine {
         expected_gen: Option<u64>,
     ) -> bool {
         let request = format!("{}-{}", self.project, id);
-        let session = params["sessionId"].as_str().unwrap_or("").to_string();
+        let raw_session = params["sessionId"].as_str().unwrap_or("");
+        let session = self.root_session_id(raw_session);
         if let Some(want_gen) = expected_gen {
             let gens = self.session_gens.lock().unwrap();
             let current = gens.get(&session).copied().unwrap_or(0);
@@ -1359,7 +1373,8 @@ impl Engine {
         params: Value,
         turn_gen: u64,
     ) {
-        let session = params["sessionId"].as_str().unwrap_or("").to_string();
+        let raw_session = params["sessionId"].as_str().unwrap_or("");
+        let session = self.root_session_id(raw_session);
         let tool_call = &params["toolCall"];
         let options = &params["options"];
         let tool_call_id = tool_call["toolCallId"].as_str().unwrap_or("").to_string();
@@ -1674,7 +1689,7 @@ impl Engine {
             }
             busy.insert(session.to_string(), Instant::now());
         }
-        self.bump_session_gen(session);
+        let turn_gen = self.bump_session_gen(session);
         bus.emit(AppEvent::Acp(AcpEvent::State {
             project: self.project.clone(),
             session: session.to_string(),
@@ -1734,6 +1749,9 @@ impl Engine {
             let _awake = Awake::hold();
             let result = async {
                 engine.ensure_open(&session).await?;
+                if !engine.is_session_turn_current(&session, turn_gen) {
+                    return Ok(json!({ "stopReason": "cancelled" }));
+                }
                 if let Some(model_val) = model_value {
                     let choose = json!({
                         "sessionId": session,
@@ -1759,6 +1777,9 @@ impl Engine {
                             tracing::warn!("choosing {model_val} for {session}: {e:#}");
                         }
                     }
+                }
+                if !engine.is_session_turn_current(&session, turn_gen) {
+                    return Ok(json!({ "stopReason": "cancelled" }));
                 }
                 let mut prompt_blocks: Vec<Value> = images
                     .iter()
@@ -2468,6 +2489,61 @@ fn shell_command_escapes_project_depth(
                 Some(t) => {
                     if !path_stays_within_roots(t, base_dir, allowed_roots) {
                         return true;
+                    }
+                }
+            }
+        }
+        // Unwrap nested shell invocations (`sh -c '...'`, `bash -lc '...'`, `sh -c - '...'`)
+        // even when the inner script contains no `/`, `~`, or `..` (e.g. `sh -c 'cd && cat .netrc'`
+        // or `sh -c 'cat escape_link'`).
+        if let Some(first) = segment.first() {
+            let base = Path::new(first)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or(first.as_str())
+                .to_ascii_lowercase();
+            if matches!(base.as_str(), "sh" | "bash" | "zsh" | "dash" | "ksh" | "ash") {
+                let mut saw_c = false;
+                let mut saw_dd = false;
+                let mut skip_next = false;
+                for arg in segment.iter().skip(1) {
+                    if skip_next {
+                        skip_next = false;
+                        continue;
+                    }
+                    if !saw_dd && matches!(arg.as_str(), "--" | "-") {
+                        saw_dd = true;
+                        continue;
+                    }
+                    if !saw_dd && (arg.starts_with('-') || arg.starts_with('+')) && arg.len() > 1 {
+                        if matches!(arg.as_str(), "-o" | "+o" | "-O" | "+O") {
+                            skip_next = true;
+                            continue;
+                        }
+                        if !arg.starts_with("--") && arg.starts_with('-') {
+                            let cluster = &arg[1..];
+                            if cluster.contains('c') {
+                                saw_c = true;
+                            }
+                            if cluster.ends_with(['o', 'O']) {
+                                skip_next = true;
+                            }
+                        }
+                        continue;
+                    }
+                    if saw_c {
+                        if depth >= 3 {
+                            return true;
+                        }
+                        if shell_command_escapes_project_depth(
+                            arg,
+                            base_dir,
+                            allowed_roots,
+                            depth + 1,
+                        ) {
+                            return true;
+                        }
+                        break;
                     }
                 }
             }
@@ -3432,6 +3508,28 @@ mod tests {
                 ApprovalPolicy::Never,
             );
             assert_eq!(sym_bash, ApprovalDecision::Ask);
+
+            // `sh -c` / `bash -c` wrapping bare `cd` or a project-root symlink (without `/`, `~`, `..`)
+            // must also require approval.
+            for wrapped in [
+                "sh -c 'cd && cat .netrc'",
+                "bash -c - 'cd && ls -la'",
+                "sh -c 'cat escape_link'",
+            ] {
+                let args = json!({ "command": wrapped }).to_string();
+                let decision = evaluate_external_permission(
+                    &project,
+                    "bash",
+                    &args,
+                    rules.clone(),
+                    ApprovalPolicy::Never,
+                );
+                assert_eq!(
+                    decision,
+                    ApprovalDecision::Ask,
+                    "expected Ask for wrapped bash `{wrapped}`, got {decision:?}"
+                );
+            }
         }
 
         // Benign in-project bash with `HEAD~1` or `2>/dev/null` does NOT falsely escape.
@@ -3578,7 +3676,7 @@ mod tests {
 
     #[test]
     fn containment_handles_multibyte_utf8_quoted_commands_missing_command_and_file_localhost() {
-        let root = std::env::temp_dir().join(format!("superviser-acp-contain-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("superviser-acp-contain-utf8-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         let canonical = std::fs::canonicalize(&root).unwrap();

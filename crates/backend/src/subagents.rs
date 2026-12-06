@@ -555,6 +555,12 @@ impl SubagentTracker {
             .map(|(k, _)| k.clone())
     }
 
+    /// Returns the parent session id that spawned `child_session`, if tracked.
+    pub fn parent_session_for_child(&self, project: &str, child_session: &str) -> Option<String> {
+        self.find_key_by_child_session(project, child_session)
+            .map(|(_, parent_session, _)| parent_session)
+    }
+
     /// Inspects an OpenCode ACP `session/update` payload and updates tracked sub-agents when:
     /// 1. The update is a `tool_call` / `tool_call_update` invoking `task` or `subagent`, or
     /// 2. The update belongs to a known `child_session` of a tracked sub-agent.
