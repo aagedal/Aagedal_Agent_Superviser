@@ -462,12 +462,25 @@ fn validate_segment(seg: &str, label: &str) -> anyhow::Result<()> {
 
 fn sanitize_article_path(path: &str) -> anyhow::Result<String> {
     let trimmed = path.trim().trim_start_matches('/');
-    if trimmed.is_empty() || trimmed.contains('?') || trimmed.contains('#') || trimmed.contains('\\') {
+    if trimmed.is_empty() || trimmed.contains('?') || trimmed.contains('\\') {
         bail!("invalid article path: {path:?}");
     }
     let parts: Vec<&str> = trimmed.split('/').collect();
-    if parts.iter().any(|p| p.is_empty() || *p == "." || *p == "..") {
-        bail!("invalid article path traversal: {path:?}");
+    for p in &parts {
+        if p.is_empty() || *p == "." || *p == ".." {
+            bail!("invalid article path traversal: {path:?}");
+        }
+        // Reject percent-encoded traversal segments like `%2e%2e` or `%2f` as well.
+        if p.contains('%')
+            && let Some(decoded) = super::opds::percent_decode_utf8(p)
+            && (decoded.is_empty()
+                || decoded == "."
+                || decoded == ".."
+                || decoded.contains('/')
+                || decoded.contains('\\'))
+        {
+            bail!("invalid article path traversal: {path:?}");
+        }
     }
     Ok(parts.join("/"))
 }
@@ -516,5 +529,14 @@ mod tests {
             url,
             "http://127.0.0.1:18765/content/wiki_en/A/C++%20programming#Standard_library"
         );
+        // Round-trip a percent-encoded search link without double-encoding `%`.
+        let (book, path) = super::opds::split_content_link("/content/wiki_en/A/Caf%C3%A9%20C%23").unwrap();
+        assert_eq!(book, "wiki_en");
+        assert_eq!(path, "A/Café C#");
+        let roundtrip = client.article_url(&book, &path, None).unwrap();
+        assert_eq!(roundtrip, "http://127.0.0.1:18765/content/wiki_en/A/Caf%C3%A9%20C%23");
+        // Percent-encoded traversal is rejected by both split_content_link and sanitize_article_path.
+        assert!(super::opds::split_content_link("/content/wiki_en/A/%2e%2e/secret").is_none());
+        assert!(sanitize_article_path("A/%2e%2e/secret").is_err());
     }
 }

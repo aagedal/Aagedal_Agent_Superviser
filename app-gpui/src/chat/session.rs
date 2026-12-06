@@ -412,6 +412,9 @@ impl ChatWindow {
 
     pub(super) fn show_chat(&mut self, session_id: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
         self.chat_gen += 1;
+        // Detach any pre-turn cancellation handle for the previous chat so pressing Stop
+        // or sending in the newly selected chat cannot cancel the previous chat's dispatch.
+        self.active_send_cancel = None;
         let mine = self.chat_gen;
         self.transcript_find_idx = 0;
         self.active_session = session_id.clone();
@@ -1167,8 +1170,11 @@ impl ChatWindow {
         self.send_gen += 1;
         let my_send = self.send_gen;
         self.last_dispatch_gen = my_send;
+        let send_cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        self.active_send_cancel = Some(send_cancelled.clone());
         let my_chat = self.chat_gen;
         let start_session = self.active_session.clone();
+        let start_session_for_cb = start_session.clone();
         let handoff_prefix = self.pending_handoff.take();
         let effective_prompt = match &handoff_prefix {
             Some(prefix) => format!("{prefix}{prompt_text}"),
@@ -1342,15 +1348,24 @@ impl ChatWindow {
                 Err(_) => {
                     let _ = this.update_in(cx, |this, _window, cx| {
                         if this.chat_gen == my_chat && this.last_dispatch_gen == my_send {
+                            this.active_send_cancel = None;
                             this.creating_session = false;
                             this.sending_pre_turn = false;
                             this.buffered_events.clear();
-                            if let Some(sid) = &this.active_session {
+                            if let Some(sid) = this
+                                .active_session
+                                .as_ref()
+                                .or(start_session_for_cb.as_ref())
+                            {
                                 this.working_since_by_session.remove(sid);
                                 this.working_phase_by_session.remove(sid);
                             }
                             this.busy = false;
                             this.working_since = None;
+                            cx.notify();
+                        } else if let Some(sid) = &start_session_for_cb {
+                            this.working_since_by_session.remove(sid);
+                            this.working_phase_by_session.remove(sid);
                             cx.notify();
                         }
                     });
@@ -1358,29 +1373,42 @@ impl ChatWindow {
                 }
             };
             let _ = this.update_in(cx, |this, window, cx| {
+                let cancelled = send_cancelled.load(std::sync::atomic::Ordering::Acquire);
                 if this.chat_gen != my_chat {
                     if this.last_dispatch_gen == my_send {
                         this.creating_session = false;
                         this.sending_pre_turn = false;
                         this.buffered_events.clear();
                     }
-                    if let Ok(target_session) = result {
-                        if this.send_gen != my_send {
-                            this.cancel_remote(engine, &pid, &target_session);
-                        } else {
-                            this.working_since_by_session
-                                .entry(target_session.clone())
-                                .or_insert(started_at);
-                            this.working_phase_by_session
-                                .entry(target_session)
-                                .or_insert(WorkingPhase::ReadingPrompt);
+                    match result {
+                        Ok(target_session) => {
+                            if cancelled {
+                                this.cancel_remote(engine, &pid, &target_session);
+                                this.working_since_by_session.remove(&target_session);
+                                this.working_phase_by_session.remove(&target_session);
+                            } else {
+                                this.working_since_by_session
+                                    .entry(target_session.clone())
+                                    .or_insert(started_at);
+                                this.working_phase_by_session
+                                    .entry(target_session)
+                                    .or_insert(WorkingPhase::ReadingPrompt);
+                            }
+                            cx.notify();
+                        }
+                        Err(_) => {
+                            if let Some(sid) = &start_session_for_cb {
+                                this.working_since_by_session.remove(sid);
+                                this.working_phase_by_session.remove(sid);
+                                cx.notify();
+                            }
                         }
                     }
                     return;
                 }
-                let cancelled = this.send_gen != my_send;
                 let superseded = this.last_dispatch_gen != my_send;
                 if !superseded {
+                    this.active_send_cancel = None;
                     this.creating_session = false;
                     this.sending_pre_turn = false;
                 }
@@ -1720,7 +1748,9 @@ impl ChatWindow {
     }
 
     pub(super) fn stop_current(&mut self, cx: &mut Context<Self>) {
-        self.send_gen += 1;
+        if let Some(flag) = self.active_send_cancel.take() {
+            flag.store(true, std::sync::atomic::Ordering::Release);
+        }
         self.buffered_events.clear();
         if !self.queued_followups.is_empty() {
             self.queue_paused = true;
@@ -1792,10 +1822,13 @@ impl ChatWindow {
         };
         let handoff = build_harness_handoff_context(pending.from.short_label(), &self.blocks);
         self.chat_gen += 1;
+        self.active_send_cancel = None;
+        self.compacting = false;
         self.transcript_find_idx = 0;
         self.pending_handoff = (!handoff.is_empty()).then_some(handoff);
         self.engine = pending.to;
         self.active_session = None;
+        self.active_parent_id = None;
         self.draft_open = true;
         self.busy = false;
         self.working_since = None;
@@ -1806,6 +1839,23 @@ impl ChatWindow {
         self.sessions_error = None;
         self.pending_send = None;
         self.mid_thread_model_warning = None;
+        self.subagents.clear();
+        self.inspected_subagent = None;
+        self.subagent_full_view = false;
+        self.subagent_followup_error = None;
+        self.patch_previews.clear();
+        self.patch_busy.clear();
+        self.patch_three_way_ready.clear();
+        self.patch_notice.clear();
+        self.expanded_patch_preview.clear();
+        self.checkpoints.clear();
+        self.can_redo = false;
+        self.rewind_menu_msg = None;
+        self.citations_by_msg.clear();
+        self.expanded_citation = None;
+        self.expanded_consulted_msgs.clear();
+        self.queued_followups.clear();
+        self.queue_paused = false;
         self.blocks.push(ChatBlock::StatusNote {
             text: format!(
                 "Switched harness from {} to {}. Your next message will start a new {} session with a text handoff of this conversation (your original {} thread stays saved in the sidebar).",

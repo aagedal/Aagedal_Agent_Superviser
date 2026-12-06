@@ -116,12 +116,16 @@ pub fn now_ms() -> u64 {
         .map_or(0, |d| d.as_millis() as u64)
 }
 
+/// Composite registry key `(project, parent_session, id)` so models that emit sequential
+/// deterministic `toolCallId`s (e.g. `"call_0"`) across different chats/projects never collide.
+type SubagentKey = (String, String, String);
+
 /// Single-lock state for `SubagentTracker` so `order`, `records`, and `hydrated` can never
 /// suffer AB/BA lock-order deadlocks or observe half-hydrated sessions.
 #[derive(Default)]
 struct TrackerState {
-    order: Vec<String>,
-    records: HashMap<String, SubagentRecord>,
+    order: Vec<SubagentKey>,
+    records: HashMap<SubagentKey, SubagentRecord>,
     hydrated: HashSet<(String, String)>,
 }
 
@@ -133,7 +137,7 @@ pub struct SubagentTracker {
     /// Serializes per-session disk writes so concurrent updates cannot clobber newer snapshots.
     persist_lock: Mutex<()>,
     /// Direct cancellation channels for built-in/app-managed sub-agents.
-    cancels: Mutex<HashMap<String, watch::Sender<bool>>>,
+    cancels: Mutex<HashMap<SubagentKey, watch::Sender<bool>>>,
     /// Optional directory for persisting `<project>/<parent_session>.json`.
     persist_dir: Option<PathBuf>,
 }
@@ -186,7 +190,12 @@ impl SubagentTracker {
             return;
         }
         for mut rec in saved {
-            if st.records.contains_key(&rec.id) {
+            let rec_key = (
+                rec.project.clone(),
+                rec.parent_session.clone(),
+                rec.id.clone(),
+            );
+            if st.records.contains_key(&rec_key) {
                 continue;
             }
             // Any record left `Running` on disk belonged to a previous terminated process.
@@ -199,8 +208,8 @@ impl SubagentTracker {
             if rec.patch_status.as_deref() == Some("applying") {
                 rec.patch_status = None;
             }
-            st.order.push(rec.id.clone());
-            st.records.insert(rec.id.clone(), rec);
+            st.order.push(rec_key.clone());
+            st.records.insert(rec_key, rec);
         }
     }
 
@@ -226,26 +235,26 @@ impl SubagentTracker {
     /// Deletes persisted and in-memory sub-agent records for one deleted chat session.
     pub fn delete_session(&self, project: &str, parent_session: &str) {
         let _io_guard = self.persist_lock.lock().unwrap();
-        let mut removed_ids = Vec::new();
+        let mut removed_keys = Vec::new();
         {
             let mut st = self.state.lock().unwrap();
             st.hydrated.remove(&(project.to_string(), parent_session.to_string()));
-            st.records.retain(|id, r| {
+            st.records.retain(|key, r| {
                 let keep = !(r.project == project && r.parent_session == parent_session);
                 if !keep {
-                    removed_ids.push(id.clone());
+                    removed_keys.push(key.clone());
                 }
                 keep
             });
-            if !removed_ids.is_empty() {
-                let drop_set: HashSet<&str> = removed_ids.iter().map(String::as_str).collect();
-                st.order.retain(|id| !drop_set.contains(id.as_str()));
+            if !removed_keys.is_empty() {
+                let drop_set: HashSet<&SubagentKey> = removed_keys.iter().collect();
+                st.order.retain(|key| !drop_set.contains(key));
             }
         }
-        if !removed_ids.is_empty() {
+        if !removed_keys.is_empty() {
             let mut cancels = self.cancels.lock().unwrap();
-            for id in removed_ids {
-                if let Some(tx) = cancels.remove(&id) {
+            for key in removed_keys {
+                if let Some(tx) = cancels.remove(&key) {
                     let _ = tx.send(true);
                 }
             }
@@ -258,26 +267,26 @@ impl SubagentTracker {
     /// Deletes all persisted and in-memory sub-agent records for a deleted project.
     pub fn delete_project(&self, project: &str) {
         let _io_guard = self.persist_lock.lock().unwrap();
-        let mut removed_ids = Vec::new();
+        let mut removed_keys = Vec::new();
         {
             let mut st = self.state.lock().unwrap();
             st.hydrated.retain(|(p, _)| p != project);
-            st.records.retain(|id, r| {
+            st.records.retain(|key, r| {
                 let keep = r.project != project;
                 if !keep {
-                    removed_ids.push(id.clone());
+                    removed_keys.push(key.clone());
                 }
                 keep
             });
-            if !removed_ids.is_empty() {
-                let drop_set: HashSet<&str> = removed_ids.iter().map(String::as_str).collect();
-                st.order.retain(|id| !drop_set.contains(id.as_str()));
+            if !removed_keys.is_empty() {
+                let drop_set: HashSet<&SubagentKey> = removed_keys.iter().collect();
+                st.order.retain(|key| !drop_set.contains(key));
             }
         }
-        if !removed_ids.is_empty() {
+        if !removed_keys.is_empty() {
             let mut cancels = self.cancels.lock().unwrap();
-            for id in removed_ids {
-                if let Some(tx) = cancels.remove(&id) {
+            for key in removed_keys {
+                if let Some(tx) = cancels.remove(&key) {
                     let _ = tx.send(true);
                 }
             }
@@ -289,29 +298,32 @@ impl SubagentTracker {
 
     pub fn upsert(&self, record: SubagentRecord, bus: &EventBus) {
         self.hydrate_session(&record.project, &record.parent_session);
-        let id = record.id.clone();
         let project = record.project.clone();
         let parent_session = record.parent_session.clone();
+        let key = (project.clone(), parent_session.clone(), record.id.clone());
         {
             let mut st = self.state.lock().unwrap();
-            if !st.records.contains_key(&id) {
-                st.order.push(id.clone());
+            if !st.records.contains_key(&key) {
+                st.order.push(key.clone());
             }
-            st.records.insert(id, record.clone());
+            st.records.insert(key, record.clone());
         }
         self.persist_session(&project, &parent_session);
         bus.emit(AppEvent::Subagent(Box::new(record)));
     }
 
-    pub fn update_with(
+    pub fn update_with_scoped(
         &self,
+        project: &str,
+        parent_session: &str,
         id: &str,
         bus: &EventBus,
         mutate: impl FnOnce(&mut SubagentRecord),
     ) -> Option<SubagentRecord> {
+        let key = (project.to_string(), parent_session.to_string(), id.to_string());
         let updated = {
             let mut st = self.state.lock().unwrap();
-            let rec = st.records.get_mut(id)?;
+            let rec = st.records.get_mut(&key)?;
             mutate(rec);
             rec.clone()
         };
@@ -326,14 +338,16 @@ impl SubagentTracker {
     pub fn try_begin_patch_apply(
         &self,
         project_id: &str,
+        parent_session: &str,
         id: &str,
         bus: &EventBus,
     ) -> anyhow::Result<(SubagentRecord, Option<String>)> {
+        let key = (project_id.to_string(), parent_session.to_string(), id.to_string());
         let (updated, prev_status) = {
             let mut st = self.state.lock().unwrap();
             let rec = st
                 .records
-                .get_mut(id)
+                .get_mut(&key)
                 .ok_or_else(|| anyhow::anyhow!("that sub-agent is no longer available"))?;
             anyhow::ensure!(
                 rec.project == project_id,
@@ -364,17 +378,57 @@ impl SubagentTracker {
         Ok((updated, prev_status))
     }
 
+    /// Atomically validates a `worktree` sub-agent's patch state and transitions `patch_status`
+    /// to `Some("discarded")`, preventing races with `try_begin_patch_apply` and avoiding
+    /// corrupting already-applied or non-worktree records. Returns the saved `patch_path` (if any).
+    pub fn try_discard_patch(
+        &self,
+        project_id: &str,
+        parent_session: &str,
+        id: &str,
+        bus: &EventBus,
+    ) -> anyhow::Result<Option<String>> {
+        let key = (project_id.to_string(), parent_session.to_string(), id.to_string());
+        let (updated, patch_path) = {
+            let mut st = self.state.lock().unwrap();
+            let rec = st
+                .records
+                .get_mut(&key)
+                .ok_or_else(|| anyhow::anyhow!("that sub-agent is no longer available"))?;
+            anyhow::ensure!(
+                rec.mode.as_deref() == Some("worktree"),
+                "only worktree sub-agents have patches to discard"
+            );
+            match rec.patch_status.as_deref() {
+                Some("applying") => {
+                    anyhow::bail!("Cannot discard a worktree patch while it is being applied.")
+                }
+                Some("applied") => anyhow::bail!("This worktree patch was already applied."),
+                Some("discarded") => anyhow::bail!("This worktree patch was already discarded."),
+                _ => {}
+            }
+            rec.patch_status = Some("discarded".into());
+            (rec.clone(), rec.patch_path.clone())
+        };
+        self.persist_session(&updated.project, &updated.parent_session);
+        bus.emit(AppEvent::Subagent(Box::new(updated)));
+        Ok(patch_path)
+    }
+
     /// Updates in memory and emits on the bus without hitting disk (used for high-frequency
     /// streaming `live_text` deltas).
-    pub fn update_transient(
+    pub fn update_transient_scoped(
         &self,
+        project: &str,
+        parent_session: &str,
         id: &str,
         bus: &EventBus,
         mutate: impl FnOnce(&mut SubagentRecord),
     ) -> Option<SubagentRecord> {
+        let key = (project.to_string(), parent_session.to_string(), id.to_string());
         let updated = {
             let mut st = self.state.lock().unwrap();
-            let rec = st.records.get_mut(id)?;
+            let rec = st.records.get_mut(&key)?;
             mutate(rec);
             rec.clone()
         };
@@ -396,22 +450,41 @@ impl SubagentTracker {
         counts
     }
 
-    pub fn register_cancel(&self, id: &str, tx: watch::Sender<bool>) {
-        self.cancels.lock().unwrap().insert(id.to_string(), tx);
+    pub fn register_cancel(
+        &self,
+        project: &str,
+        parent_session: &str,
+        id: &str,
+        tx: watch::Sender<bool>,
+    ) {
+        self.cancels
+            .lock()
+            .unwrap()
+            .insert((project.to_string(), parent_session.to_string(), id.to_string()), tx);
     }
 
-    pub fn unregister_cancel(&self, id: &str) {
-        self.cancels.lock().unwrap().remove(id);
+    pub fn unregister_cancel(&self, project: &str, parent_session: &str, id: &str) {
+        self.cancels
+            .lock()
+            .unwrap()
+            .remove(&(project.to_string(), parent_session.to_string(), id.to_string()));
     }
 
     /// Cancels an app-managed sub-agent if it has a registered stop channel.
-    pub fn cancel(&self, id: &str, bus: &EventBus) -> bool {
-        let tx = self.cancels.lock().unwrap().remove(id);
+    pub fn cancel_scoped(
+        &self,
+        project: &str,
+        parent_session: &str,
+        id: &str,
+        bus: &EventBus,
+    ) -> bool {
+        let key = (project.to_string(), parent_session.to_string(), id.to_string());
+        let tx = self.cancels.lock().unwrap().remove(&key);
         let Some(tx) = tx else {
             return false;
         };
         let _ = tx.send(true);
-        self.update_with(id, bus, |rec| {
+        self.update_with_scoped(project, parent_session, id, bus, |rec| {
             if rec.state == SubagentState::Running {
                 rec.state = SubagentState::Cancelled;
                 rec.finished_ms = Some(now_ms());
@@ -423,17 +496,17 @@ impl SubagentTracker {
 
     /// Cancels all running app-managed sub-agents belonging to `parent_session`.
     pub fn cancel_for_session(&self, parent_session: &str, bus: &EventBus) {
-        let ids: Vec<String> = self
+        let keys: Vec<SubagentKey> = self
             .state
             .lock()
             .unwrap()
             .records
-            .values()
-            .filter(|r| r.parent_session == parent_session && r.state == SubagentState::Running)
-            .map(|r| r.id.clone())
+            .iter()
+            .filter(|(_, r)| r.parent_session == parent_session && r.state == SubagentState::Running)
+            .map(|(k, _)| k.clone())
             .collect();
-        for id in ids {
-            self.cancel(&id, bus);
+        for (project, session, id) in keys {
+            self.cancel_scoped(&project, &session, &id, bus);
         }
     }
 
@@ -443,25 +516,26 @@ impl SubagentTracker {
         let st = self.state.lock().unwrap();
         st.order
             .iter()
-            .filter_map(|id| st.records.get(id))
+            .filter_map(|key| st.records.get(key))
             .filter(|r| r.project == project && r.parent_session == parent_session)
             .cloned()
             .collect()
     }
 
-    pub fn get(&self, id: &str) -> Option<SubagentRecord> {
-        self.state.lock().unwrap().records.get(id).cloned()
+    pub fn get_scoped(&self, project: &str, parent_session: &str, id: &str) -> Option<SubagentRecord> {
+        let key = (project.to_string(), parent_session.to_string(), id.to_string());
+        self.state.lock().unwrap().records.get(&key).cloned()
     }
 
     /// Finds a tracked sub-agent whose `child_session` matches `session`.
-    pub fn find_by_child_session(&self, project: &str, child_session: &str) -> Option<String> {
+    fn find_key_by_child_session(&self, project: &str, child_session: &str) -> Option<SubagentKey> {
         self.state
             .lock()
             .unwrap()
             .records
-            .values()
-            .find(|r| r.project == project && r.child_session.as_deref() == Some(child_session))
-            .map(|r| r.id.clone())
+            .iter()
+            .find(|(_, r)| r.project == project && r.child_session.as_deref() == Some(child_session))
+            .map(|(k, _)| k.clone())
     }
 
     /// Inspects an OpenCode ACP `session/update` payload and updates tracked sub-agents when:
@@ -476,8 +550,8 @@ impl SubagentTracker {
         bus: &EventBus,
     ) {
         // Case 1: update arriving directly for a known child session.
-        if let Some(parent_subagent_id) = self.find_by_child_session(project, session) {
-            self.ingest_child_session_update(&parent_subagent_id, update, bus);
+        if let Some(parent_key) = self.find_key_by_child_session(project, session) {
+            self.ingest_child_session_update(&parent_key, update, bus);
             return;
         }
 
@@ -491,16 +565,17 @@ impl SubagentTracker {
         };
 
         self.hydrate_session(project, session);
+        let key = (project.to_string(), session.to_string(), call_id.to_string());
         let updated = {
             let mut st = self.state.lock().unwrap();
-            let already_tracked = st.records.contains_key(call_id);
+            let already_tracked = st.records.contains_key(&key);
             if !already_tracked && !looks_like_subagent_call(update) {
                 return;
             }
             if !already_tracked {
-                st.order.push(call_id.to_string());
+                st.order.push(key.clone());
             }
-            let rec = st.records.entry(call_id.to_string()).or_insert_with(|| SubagentRecord {
+            let rec = st.records.entry(key).or_insert_with(|| SubagentRecord {
                 id: call_id.to_string(),
                 project: project.to_string(),
                 parent_session: session.to_string(),
@@ -611,7 +686,8 @@ impl SubagentTracker {
         bus.emit(AppEvent::Subagent(Box::new(updated)));
     }
 
-    fn ingest_child_session_update(&self, id: &str, update: &Value, bus: &EventBus) {
+    fn ingest_child_session_update(&self, key: &SubagentKey, update: &Value, bus: &EventBus) {
+        let (project, parent_session, id) = (&key.0, &key.1, &key.2);
         let kind = update["sessionUpdate"].as_str().unwrap_or("");
         match kind {
             "agent_message_chunk" => {
@@ -619,7 +695,7 @@ impl SubagentTracker {
                 if chunk.is_empty() {
                     return;
                 }
-                self.update_transient(id, bus, |rec| {
+                self.update_transient_scoped(project, parent_session, id, bus, |rec| {
                     let buf = rec.live_text.get_or_insert_with(String::new);
                     buf.push_str(chunk);
                 });
@@ -635,7 +711,7 @@ impl SubagentTracker {
                     let t = extract_tool_content_text(update);
                     (!t.is_empty()).then_some(t)
                 };
-                self.update_with(id, bus, |rec| {
+                self.update_with_scoped(project, parent_session, id, bus, |rec| {
                     if let Some(existing) = rec.steps.iter_mut().find(|s| s.id == step_id) {
                         if !verb.is_empty() {
                             existing.verb = verb;
@@ -875,7 +951,7 @@ mod tests {
         });
         tracker.ingest_acp_update("proj1", "sess_parent", &complete, None, &bus);
 
-        let updated = tracker.get("call_task_1").unwrap();
+        let updated = tracker.get_scoped("proj1", "sess_parent", "call_task_1").unwrap();
         assert_eq!(updated.state, SubagentState::Completed);
         assert_eq!(updated.child_session.as_deref(), Some("sess_child_1"));
         assert_eq!(updated.steps.len(), 2);
@@ -1080,7 +1156,7 @@ mod tests {
             let bar = Arc::clone(&barrier);
             handles.push(std::thread::spawn(move || {
                 bar.wait();
-                t.try_begin_patch_apply("p1", "wt_1", &b).is_ok()
+                t.try_begin_patch_apply("p1", "chat1", "wt_1", &b).is_ok()
             }));
         }
         let winners: usize = handles
@@ -1090,8 +1166,70 @@ mod tests {
             .count();
         assert_eq!(winners, 1, "exactly one concurrent caller may enter applying state");
         assert_eq!(
-            tracker.get("wt_1").unwrap().patch_status.as_deref(),
+            tracker.get_scoped("p1", "chat1", "wt_1").unwrap().patch_status.as_deref(),
             Some("applying")
         );
+        // Discarding while `applying` must fail rather than corrupting state.
+        assert!(tracker.try_discard_patch("p1", "chat1", "wt_1", &bus).is_err());
+    }
+
+    #[test]
+    fn duplicate_tool_call_ids_across_sessions_are_isolated() {
+        let dir = std::env::temp_dir().join(format!("superviser-sub-iso-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let tracker = SubagentTracker::in_dir(dir.clone());
+        let bus = EventBus::new();
+
+        for (session, title) in [("chatA", "Task A"), ("chatB", "Task B")] {
+            tracker.upsert(
+                SubagentRecord {
+                    id: "call_0".into(),
+                    project: "p1".into(),
+                    parent_session: session.into(),
+                    child_session: None,
+                    role: "Explore".into(),
+                    title: title.into(),
+                    prompt: title.into(),
+                    model: None,
+                    state: SubagentState::Running,
+                    started_ms: 1,
+                    finished_ms: None,
+                    steps: Vec::new(),
+                    live_text: None,
+                    result: None,
+                    error: None,
+                    tokens: None,
+                    mode: None,
+                    patch_path: None,
+                    patch_status: None,
+                    follow_ups: Vec::new(),
+                    cancellable: true,
+                },
+                &bus,
+            );
+        }
+
+        let (tx_a, rx_a) = watch::channel(false);
+        let (tx_b, rx_b) = watch::channel(false);
+        tracker.register_cancel("p1", "chatA", "call_0", tx_a);
+        tracker.register_cancel("p1", "chatB", "call_0", tx_b);
+
+        // Cancelling chatA's `call_0` leaves chatB's `call_0` untouched.
+        assert!(tracker.cancel_scoped("p1", "chatA", "call_0", &bus));
+        assert!(*rx_a.borrow());
+        assert!(!*rx_b.borrow());
+        assert_eq!(tracker.get_scoped("p1", "chatA", "call_0").unwrap().state, SubagentState::Cancelled);
+        assert_eq!(tracker.get_scoped("p1", "chatB", "call_0").unwrap().state, SubagentState::Running);
+
+        // Fresh tracker hydrates both sessions cleanly even with identical `call_0`.
+        let reloaded = SubagentTracker::in_dir(dir.clone());
+        let a = reloaded.for_session("p1", "chatA");
+        let b = reloaded.for_session("p1", "chatB");
+        assert_eq!(a.len(), 1);
+        assert_eq!(b.len(), 1);
+        assert_eq!(a[0].title, "Task A");
+        assert_eq!(b[0].title, "Task B");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

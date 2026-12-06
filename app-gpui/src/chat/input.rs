@@ -587,8 +587,10 @@ impl ChatWindow {
             return;
         }
 
-        // 1. Slash command autocomplete navigation while menu is open.
-        if let Some(query) = self.active_slash_query(cx) {
+        let composer_focused = self.composer.read(cx).focus_handle(cx).is_focused(window);
+
+        // 1. Slash command autocomplete navigation while composer is focused and menu is open.
+        if composer_focused && let Some(query) = self.active_slash_query(cx) {
             let items = self.slash_menu_items(&query);
             if !mods.platform && !mods.control && !mods.alt {
                 match key {
@@ -627,8 +629,8 @@ impl ChatWindow {
             }
         }
 
-        // 1b. @file fuzzy path autocomplete while composer has an active @token.
-        if let Some((start_byte, token)) = self.active_at_query(cx) {
+        // 1b. @file fuzzy path autocomplete while composer is focused and has an active @token.
+        if composer_focused && let Some((start_byte, token)) = self.active_at_query(cx) {
             let matches = self.at_file_matches(&token);
             if !mods.platform && !mods.control && !mods.alt {
                 match key {
@@ -668,7 +670,6 @@ impl ChatWindow {
 
         // 1c. Follow-up queue while busy: Alt+Enter or Tab (with text in composer) queues
         // for after this turn finishes, keeping Enter as immediate Pi-style mid-turn steer.
-        let composer_focused = self.composer.read(cx).focus_handle(cx).is_focused(window);
         if composer_focused
             && self.busy
             && !self.composer.read(cx).value().trim().is_empty()

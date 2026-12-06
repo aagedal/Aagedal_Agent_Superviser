@@ -186,6 +186,9 @@ pub struct Engine {
     asks: Mutex<HashMap<String, (Value, String)>>,
     /// Sessions with a prompt in flight, mapped to when the turn started.
     busy: Mutex<HashMap<String, Instant>>,
+    /// Monotonic generation counter per session (bumped on prompt start and cancel) so
+    /// asynchronous permission reviews cannot auto-allow or emit ghost prompts after cancel.
+    session_gens: Mutex<HashMap<String, u64>>,
     /// Sessions this process has open (made or loaded); others must be loaded before a prompt.
     open: Mutex<HashSet<String>>,
     /// Sessions being loaded only to prompt them: their replay isn't shown again.
@@ -925,6 +928,18 @@ impl Launch {
     }
 }
 
+/// Drops and terminates a half-started ACP engine (and its Linux VM, if any) if
+/// `Engine::start` is cancelled/dropped while awaiting `initialize`.
+struct EngineStartGuard(Option<Arc<Engine>>);
+
+impl Drop for EngineStartGuard {
+    fn drop(&mut self) {
+        if let Some(engine) = self.0.take() {
+            let _ = engine.stop();
+        }
+    }
+}
+
 impl Engine {
     async fn start(
         app: &Arc<App>,
@@ -962,6 +977,7 @@ impl Engine {
             pending: Mutex::new(PendingRequests::default()),
             asks: Mutex::new(HashMap::new()),
             busy: Mutex::new(HashMap::new()),
+            session_gens: Mutex::new(HashMap::new()),
             alive: AtomicBool::new(true),
             reaped: Arc::new(AtomicBool::new(false)),
             pid: AtomicU32::new(child.id().unwrap_or(0)),
@@ -1030,6 +1046,7 @@ impl Engine {
             reader.reaped.store(true, Ordering::SeqCst);
             reader.pid.store(0, Ordering::SeqCst);
         });
+        let mut start_guard = EngineStartGuard(Some(engine.clone()));
         let init = json!({
             "protocolVersion": PROTOCOL_VERSION,
             "clientCapabilities": {},
@@ -1042,6 +1059,7 @@ impl Engine {
         {
             Ok(res) => res,
             Err(e) => {
+                start_guard.0 = None;
                 if let Some(vm_stop) = engine.stop() {
                     let _ = tokio::task::spawn_blocking(move || vm_stop.join()).await;
                 }
@@ -1052,6 +1070,7 @@ impl Engine {
             .as_bool()
             .unwrap_or(false);
         engine.mcp_http_supported.store(http_mcp, Ordering::SeqCst);
+        start_guard.0 = None;
         Ok(engine)
     }
 
@@ -1184,7 +1203,7 @@ impl Engine {
             // A response to one of our requests.
             (None, Some(id)) => {
                 if let Some(waiting) = id.as_u64().and_then(|id| self.pending.lock().unwrap().waiters.remove(&id)) {
-                    let result = match message.get("error") {
+                    let result = match message.get("error").filter(|e| !e.is_null()) {
                         Some(error) => Err(error["message"]
                             .as_str()
                             .unwrap_or("ACP server reported an error")
@@ -1272,8 +1291,36 @@ impl Engine {
     ///    `approvals` & `allowed_commands`).
     /// 3. Automatically rejects blocked calls, auto-allows approved calls, or forwards remaining
     ///    requests to the user in Chat.
+    fn bump_session_gen(&self, session: &str) -> u64 {
+        let mut gens = self.session_gens.lock().unwrap();
+        let entry = gens.entry(session.to_string()).or_insert(0);
+        *entry = entry.wrapping_add(1);
+        *entry
+    }
+
+    fn is_session_turn_current(&self, session: &str, expected_gen: u64) -> bool {
+        if !self.alive.load(Ordering::SeqCst) {
+            return false;
+        }
+        let current_gen = self
+            .session_gens
+            .lock()
+            .unwrap()
+            .get(session)
+            .copied()
+            .unwrap_or(0);
+        current_gen == expected_gen && self.busy.lock().unwrap().contains_key(session)
+    }
+
     async fn supervise_permission(&self, app: &Arc<App>, bus: &EventBus, id: Value, params: Value) {
         let session = params["sessionId"].as_str().unwrap_or("").to_string();
+        let turn_gen = self
+            .session_gens
+            .lock()
+            .unwrap()
+            .get(&session)
+            .copied()
+            .unwrap_or(0);
         let tool_call = &params["toolCall"];
         let options = &params["options"];
         let tool_call_id = tool_call["toolCallId"].as_str().unwrap_or("").to_string();
@@ -1308,7 +1355,7 @@ impl Engine {
         let normalized = normalize_acp_tool_call(tool_call);
 
         // 1. Guard + SelfProtection + ProjectRules + Scanner + d3-mini Judge.
-        if let Err(notice) = app
+        let guard_review = app
             .review_external_tool_call(
                 &project,
                 &model_label,
@@ -1316,8 +1363,22 @@ impl Engine {
                 &normalized.canonical_name,
                 &normalized.args_json,
             )
-            .await
-        {
+            .await;
+
+        // If the turn was cancelled or ended while awaiting the guard/judge review, respond
+        // with `cancelled` instead of auto-allowing a tool or emitting a ghost prompt.
+        if !self.is_session_turn_current(&session, turn_gen) {
+            let _ = self
+                .send(json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": { "outcome": { "outcome": "cancelled" } }
+                }))
+                .await;
+            return;
+        }
+
+        if let Err(notice) = guard_review {
             self.send_permission_reject(id, options).await;
             bus.emit(AppEvent::Acp(AcpEvent::GuardBlocked {
                 project: self.project.clone(),
@@ -1550,6 +1611,7 @@ impl Engine {
             }
             busy.insert(session.to_string(), Instant::now());
         }
+        self.bump_session_gen(session);
         bus.emit(AppEvent::Acp(AcpEvent::State {
             project: self.project.clone(),
             session: session.to_string(),
@@ -1692,6 +1754,7 @@ impl Engine {
 
     /// Asks the ACP server to stop the session's prompt; it ends with stop reason `cancelled`.
     pub async fn cancel(&self, session: &str) -> anyhow::Result<()> {
+        self.bump_session_gen(session);
         let open: Vec<Value> = {
             let mut asks = self.asks.lock().unwrap();
             let keys: Vec<String> = asks
@@ -1819,6 +1882,15 @@ pub(crate) fn normalize_acp_tool_call(tool_call: &Value) -> NormalizedToolCall {
         _ => json!({}),
     };
 
+    // Merge ACP `toolCall.locations` (`[{"path": "..."}]`) into normalized args so path
+    // containment always inspects location targets even when `rawInput` omits them.
+    if let Some(locs) = tool_call.get("locations").filter(|v| v.as_array().is_some_and(|a| !a.is_empty()))
+        && let Some(obj) = args.as_object_mut()
+        && !obj.contains_key("locations")
+    {
+        obj.insert("locations".into(), locs.clone());
+    }
+
     // Ensure shell commands using alternate keys (e.g. `CommandLine`) OR argv arrays
     // (e.g. Codex `local_shell`: `{"command": ["bash", "-lc", "rm -rf /"]}`) are normalized
     // to a string under `command` so both `superviser-guard` and `entropy::ApprovalRules`
@@ -1945,6 +2017,10 @@ const PATH_ARG_KEYS: &[&str] = &[
     "search_dir",
     "folder",
     "location",
+    "locations",
+    "uri",
+    "fileuri",
+    "file_uri",
     "filename",
     "file_name",
     "target_file",
@@ -2035,8 +2111,8 @@ fn resolve_path_for_containment(raw: &str, base_dir: &Path) -> Option<PathBuf> {
     if trimmed.is_empty() {
         return Some(base_dir.to_path_buf());
     }
-    let decoded = if let Some(rest) = trimmed.strip_prefix("file://") {
-        percent_decode(rest)
+    let decoded = if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("file://") {
+        percent_decode(&trimmed[7..])
     } else {
         trimmed.to_string()
     };
@@ -2109,8 +2185,9 @@ fn path_stays_within_roots(raw: &str, base_dir: &Path, allowed_roots: &[PathBuf]
     allowed_roots.iter().any(|root| resolved.starts_with(root))
 }
 
-fn extract_shell_tokens(cmd: &str) -> Vec<String> {
-    let mut tokens = Vec::new();
+fn extract_shell_segments(cmd: &str) -> Vec<Vec<String>> {
+    let mut segments: Vec<Vec<String>> = Vec::new();
+    let mut tokens: Vec<String> = Vec::new();
     let mut cur = String::new();
     let mut chars = cmd.chars().peekable();
     let mut quote: Option<char> = None;
@@ -2137,9 +2214,15 @@ fn extract_shell_tokens(cmd: &str) -> Vec<String> {
                     cur.push(next);
                 }
             }
-            c if c.is_whitespace()
-                || matches!(c, ';' | '|' | '&' | '(' | ')' | '`' | '<' | '>') =>
-            {
+            '\n' | ';' | '|' | '&' => {
+                if !cur.is_empty() {
+                    tokens.push(std::mem::take(&mut cur));
+                }
+                if !tokens.is_empty() {
+                    segments.push(std::mem::take(&mut tokens));
+                }
+            }
+            c if c.is_whitespace() || matches!(c, '(' | ')' | '`' | '<' | '>') => {
                 if !cur.is_empty() {
                     tokens.push(std::mem::take(&mut cur));
                 }
@@ -2150,7 +2233,10 @@ fn extract_shell_tokens(cmd: &str) -> Vec<String> {
     if !cur.is_empty() {
         tokens.push(cur);
     }
-    tokens
+    if !tokens.is_empty() {
+        segments.push(tokens);
+    }
+    segments
 }
 
 fn has_parent_dir_segment(tok: &str) -> bool {
@@ -2165,8 +2251,27 @@ fn shell_token_escapes_project(tok: &str, base_dir: &Path, allowed_roots: &[Path
     if trimmed.is_empty() || trimmed == "/dev/null" || is_url_like(trimmed) {
         return false;
     }
-    if trimmed.contains("$HOME") || trimmed.contains("${HOME}") {
+    if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("file://") {
         return !path_stays_within_roots(trimmed, base_dir, allowed_roots);
+    }
+    // Fail closed on `$` expansions (e.g. `$'...'`, `$"..."`, `${HOME:-}`, `$VAR`), except
+    // plain `$HOME`/`${HOME}` which we can resolve directly.
+    if trimmed.contains('$') {
+        let is_plain_home = trimmed == "$HOME"
+            || trimmed == "${HOME}"
+            || (trimmed.starts_with("$HOME/") && !trimmed[6..].contains('$'))
+            || (trimmed.starts_with("${HOME}/") && !trimmed[8..].contains('$'));
+        if is_plain_home {
+            return !path_stays_within_roots(trimmed, base_dir, allowed_roots);
+        }
+        return true;
+    }
+    // Fail closed on brace expansions that include path characters (e.g. `{/etc/passwd,foo}`).
+    if trimmed.contains('{')
+        && trimmed.contains('}')
+        && (trimmed.contains('/') || trimmed.contains('~') || trimmed.contains(".."))
+    {
+        return true;
     }
     if trimmed.starts_with('~') {
         return !path_stays_within_roots(trimmed, base_dir, allowed_roots);
@@ -2176,6 +2281,28 @@ fn shell_token_escapes_project(tok: &str, base_dir: &Path, allowed_roots: &[Path
     }
     if has_parent_dir_segment(trimmed) {
         return !path_stays_within_roots(trimmed, base_dir, allowed_roots);
+    }
+    // Short flags with attached path arguments (e.g. `rg -f/etc/passwd`, `rg -if/etc/passwd`,
+    // `file -f../secret`, `cat -f~/secret`).
+    if trimmed.starts_with('-') && !trimmed.starts_with("--") && !trimmed.contains('=') && trimmed.len() > 2 {
+        let attached = &trimmed[2..];
+        if attached.starts_with('/')
+            || attached.starts_with('~')
+            || attached.contains('~')
+            || has_parent_dir_segment(attached)
+            || (attached.len() >= 7 && attached[..7].eq_ignore_ascii_case("file://"))
+        {
+            return !path_stays_within_roots(attached, base_dir, allowed_roots);
+        }
+        if attached.contains('/') && !attached.contains("://") {
+            // Check whether `-X<relpath>` resolves to an existing in-project file/dir;
+            // otherwise fail closed so clustered flags like `-if/etc/passwd` cannot bypass.
+            let candidate = base_dir.join(attached);
+            if std::fs::symlink_metadata(&candidate).is_ok() {
+                return !path_stays_within_roots(attached, base_dir, allowed_roots);
+            }
+            return true;
+        }
     }
     if !trimmed.starts_with('-') && trimmed.contains('/') && !trimmed.contains("://") {
         return !path_stays_within_roots(trimmed, base_dir, allowed_roots);
@@ -2190,25 +2317,47 @@ fn shell_token_escapes_project(tok: &str, base_dir: &Path, allowed_roots: &[Path
 }
 
 fn shell_command_escapes_project(cmd: &str, base_dir: &Path, allowed_roots: &[PathBuf]) -> bool {
-    for tok in extract_shell_tokens(cmd) {
-        if shell_token_escapes_project(&tok, base_dir, allowed_roots) {
-            return true;
-        }
-        if let Some((_, rhs)) = tok.split_once('=')
-            && shell_token_escapes_project(rhs, base_dir, allowed_roots)
+    for segment in extract_shell_segments(cmd) {
+        // Bare `cd`/`pushd` switches cwd to `$HOME`, and `cd -` switches to `$OLDPWD`.
+        if let Some(first) = segment.first()
+            && matches!(first.as_str(), "cd" | "pushd")
         {
-            return true;
+            let target = segment
+                .iter()
+                .skip(1)
+                .find(|a| !a.starts_with('-') || a.as_str() == "-");
+            match target {
+                None => return true,
+                Some(t) if t == "-" => return true,
+                Some(t) => {
+                    if !path_stays_within_roots(t, base_dir, allowed_roots) {
+                        return true;
+                    }
+                }
+            }
+        }
+        for tok in &segment {
+            if shell_token_escapes_project(tok, base_dir, allowed_roots) {
+                return true;
+            }
+            if let Some((_, rhs)) = tok.split_once('=')
+                && shell_token_escapes_project(rhs, base_dir, allowed_roots)
+            {
+                return true;
+            }
         }
     }
     false
 }
 
 /// Returns `true` when an unsandboxed external ACP tool call references (or may resolve to) any
-/// path outside `project.folders`.
+/// path outside `project.folders` (or, for mutating tools, outside writable `project.folders`).
 fn external_tool_call_escapes_project(project: &Project, tool_name: &str, args_json: &str) -> bool {
+    let is_mutating = matches!(tool_name, "edit" | "bash" | "shell");
     let allowed_roots: Vec<PathBuf> = project
         .folders
         .iter()
+        .filter(|f| !is_mutating || f.writable)
         .map(|f| normalize_allowed_root(&f.path))
         .collect();
     if allowed_roots.is_empty() {
@@ -2235,6 +2384,10 @@ fn external_tool_call_escapes_project(project: &Project, tool_name: &str, args_j
 
     let mut referenced_paths = Vec::new();
     collect_json_path_args(&parsed, &mut referenced_paths);
+    // Fail closed when `read` or `edit` provides no recognizable target path.
+    if referenced_paths.is_empty() && matches!(tool_name, "read" | "edit") {
+        return true;
+    }
     for raw in &referenced_paths {
         if !path_stays_within_roots(raw, &base_dir, &allowed_roots) {
             return true;
@@ -2899,6 +3052,7 @@ mod tests {
             pending: Mutex::new(PendingRequests::default()),
             asks: Mutex::new(HashMap::new()),
             busy: Mutex::new(HashMap::new()),
+            session_gens: Mutex::new(HashMap::new()),
             open: Mutex::new(HashSet::new()),
             quiet: Mutex::new(HashSet::new()),
             session_models: Mutex::new(HashMap::new()),
@@ -2916,13 +3070,23 @@ mod tests {
         let bus = EventBus::new();
         let mut rx = bus.subscribe();
 
-        // 1. JSON-RPC response resolves pending request.
+        // 1. JSON-RPC response resolves pending request (including explicit `"error": null`).
         let (tx, wait_rx) = oneshot::channel();
         engine.pending.lock().unwrap().waiters.insert(7, tx);
         engine
             .receive(&bus, json!({ "jsonrpc": "2.0", "id": 7, "result": { "ok": true } }))
             .await;
         assert_eq!(wait_rx.await.unwrap().unwrap(), json!({ "ok": true }));
+
+        let (tx_null_err, wait_null_err) = oneshot::channel();
+        engine.pending.lock().unwrap().waiters.insert(8, tx_null_err);
+        engine
+            .receive(
+                &bus,
+                json!({ "jsonrpc": "2.0", "id": 8, "result": { "ok": 2 }, "error": null }),
+            )
+            .await;
+        assert_eq!(wait_null_err.await.unwrap().unwrap(), json!({ "ok": 2 }));
 
         // 2. Quiet session suppresses `session/update` events; unmuted emits them.
         engine.quiet.lock().unwrap().insert("s1".into());
@@ -3085,6 +3249,14 @@ mod tests {
             "cat $HOME/.aws/credentials",
             "cat ${HOME}/.ssh/id_rsa",
             "grep root /etc/passwd",
+            // Attached short flags, ANSI-C quoting, parameter expansion, bare cd, file:// URI.
+            "rg -f/etc/passwd .",
+            "rg -if/etc/passwd .",
+            "file -f../other/secret.txt",
+            "cat $'/etc/passwd'",
+            "cat ${HOME:-}/.ssh/id_rsa",
+            "cd && cat .ssh/id_rsa",
+            "cat file:///etc/passwd",
         ] {
             let args = json!({ "command": cmd }).to_string();
             for policy in [ApprovalPolicy::Commands, ApprovalPolicy::Everything, ApprovalPolicy::Never] {
@@ -3126,6 +3298,63 @@ mod tests {
             "bash",
             r#"{"command":"git diff HEAD~1 2>/dev/null"}"#,
         ));
+
+        // `toolCall.locations` is merged and checked; empty `read` args fail closed; read-only
+        // related folders allow reads but require approval for `edit`/`bash`.
+        let loc_norm = normalize_acp_tool_call(&json!({
+            "kind": "read",
+            "rawInput": {},
+            "locations": [{"path": "/etc/passwd"}]
+        }));
+        assert_eq!(
+            evaluate_external_permission(
+                &project,
+                &loc_norm.canonical_name,
+                &loc_norm.args_json,
+                rules.clone(),
+                ApprovalPolicy::Everything,
+            ),
+            ApprovalDecision::Ask
+        );
+        assert_eq!(
+            evaluate_external_permission(
+                &project,
+                "read",
+                "{}",
+                rules.clone(),
+                ApprovalPolicy::Everything,
+            ),
+            ApprovalDecision::Ask
+        );
+        let ro_dir = root.join("readonly_docs");
+        std::fs::create_dir_all(&ro_dir).unwrap();
+        std::fs::write(ro_dir.join("notes.md"), "doc\n").unwrap();
+        let mut ro_project = project.clone();
+        ro_project.folders.push(Folder {
+            path: ro_dir.clone(),
+            writable: false,
+        });
+        let ro_target = json!({ "file_path": ro_dir.join("notes.md") }).to_string();
+        assert_eq!(
+            evaluate_external_permission(
+                &ro_project,
+                "read",
+                &ro_target,
+                rules.clone(),
+                ApprovalPolicy::Commands,
+            ),
+            ApprovalDecision::Allow
+        );
+        assert_eq!(
+            evaluate_external_permission(
+                &ro_project,
+                "edit",
+                &ro_target,
+                rules.clone(),
+                ApprovalPolicy::Never,
+            ),
+            ApprovalDecision::Ask
+        );
 
         let _ = std::fs::remove_dir_all(&root);
     }

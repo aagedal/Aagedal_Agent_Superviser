@@ -68,21 +68,34 @@ fn contains_word_ci(text: &str, needle: &str) -> bool {
 fn indirect_exec_subtext(command: &shell::Command) -> Vec<String> {
     let mut out = Vec::new();
     let words = &command.words;
-    // Check `env -S "..."`, `env -S"..."`, `env --split-string "..."`, `env --split-string="..."`
-    for word in words {
+    // Check `env -S "..."`, `env -S"..."`, clustered `env -iS "..."` / `env -iS"..."`,
+    // and `env --split-string "..."` / `env --split-string="..."`.
+    for (idx, word) in words.iter().enumerate() {
+        let preceded_by_env = words[..idx]
+            .iter()
+            .any(|w| w.rsplit('/').next().is_some_and(|b| b.eq_ignore_ascii_case("env")));
+        if !preceded_by_env {
+            continue;
+        }
         if let Some(val) = word.strip_prefix("--split-string=")
             && !val.is_empty()
         {
             out.push(val.to_string());
-        } else if let Some(val) = word.strip_prefix("-S")
-            && !val.is_empty()
+        } else if word == "--split-string" {
+            if let Some(next) = words.get(idx + 1) {
+                out.push(next.clone());
+            }
+        } else if let Some(cluster) = word
+            .strip_prefix('-')
+            .filter(|s| !s.is_empty() && !s.starts_with('-'))
+            && let Some(pos) = cluster.find('S')
         {
-            out.push(val.to_string());
-        }
-    }
-    for pair in words.windows(2) {
-        if pair[0] == "-S" || pair[0] == "--split-string" {
-            out.push(pair[1].clone());
+            let tail = &cluster[pos + 1..];
+            if !tail.is_empty() {
+                out.push(tail.to_string());
+            } else if let Some(next) = words.get(idx + 1) {
+                out.push(next.clone());
+            }
         }
     }
     let Some(name) = command.name() else { return out };
@@ -328,6 +341,8 @@ mod tests {
         assert!(check("exec -l -a fake ssh host").is_some());
         assert!(check("env --unset https_proxy ssh host").is_some());
         assert!(check("env -iu FOO ssh host").is_some());
+        assert!(check("env -iS 'ssh host'").is_some());
+        assert!(check("env -iS'ssh host'").is_some());
     }
 
     #[test]

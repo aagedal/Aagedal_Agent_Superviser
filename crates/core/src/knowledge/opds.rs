@@ -239,6 +239,50 @@ pub(crate) fn validate_remote_url(
     Ok(url)
 }
 
+pub(crate) struct SsrfSafeDnsResolver {
+    allow_loopback: bool,
+}
+
+impl SsrfSafeDnsResolver {
+    pub(crate) fn new(allow_loopback: bool) -> Self {
+        Self { allow_loopback }
+    }
+}
+
+impl reqwest::dns::Resolve for SsrfSafeDnsResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let allow_loopback = self.allow_loopback;
+        let host = name.as_str().to_string();
+        Box::pin(async move {
+            let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host((host.as_str(), 0))
+                .await
+                .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { Box::new(e) })?
+                .collect();
+            if addrs.is_empty() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    format!("DNS lookup returned no addresses for {host}"),
+                )
+                .into());
+            }
+            for addr in &addrs {
+                if is_disallowed_ip(addr.ip(), allow_loopback) {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        format!(
+                            "DNS resolution for {host} returned disallowed IP address {}",
+                            addr.ip()
+                        ),
+                    )
+                    .into());
+                }
+            }
+            let iter: reqwest::dns::Addrs = Box::new(addrs.into_iter());
+            Ok(iter)
+        })
+    }
+}
+
 pub(crate) fn ssrf_safe_redirect_policy(
     allow_http: bool,
     allow_loopback: bool,
@@ -344,6 +388,7 @@ impl KiwixCatalogClient {
             .user_agent(concat!("agent-superviser/", env!("CARGO_PKG_VERSION")))
             .connect_timeout(std::time::Duration::from_secs(15))
             .read_timeout(std::time::Duration::from_secs(60))
+            .dns_resolver(std::sync::Arc::new(SsrfSafeDnsResolver::new(false)))
             .redirect(ssrf_safe_redirect_policy(true, false))
             .build()
             .expect("HTTP client");
@@ -698,18 +743,74 @@ pub fn parse_search_rss(xml: &str, base_url: &str) -> anyhow::Result<SearchRespo
     Ok(SearchResponse { total_results, hits })
 }
 
-/// Splits a `kiwix-serve` content link like `"/content/wikipedia_en_top/A/Rust"` into
-/// `("wikipedia_en_top", "A/Rust")`.
+/// Decodes RFC 3986 `%XX` percent-escapes into a UTF-8 string.
+pub(crate) fn percent_decode_utf8(input: &str) -> Option<String> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return None;
+            }
+            let hi = hex_nibble(bytes[i + 1])?;
+            let lo = hex_nibble(bytes[i + 2])?;
+            out.push((hi << 4) | lo);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Splits a `kiwix-serve` content link like `"/content/wikipedia_en_top/A/Caf%C3%A9"` into
+/// percent-decoded `("wikipedia_en_top", "A/Café")` so downstream URL construction does not
+/// double-encode `%` signs, while rejecting traversal segments after decoding.
 pub fn split_content_link(link: &str) -> Option<(String, String)> {
     let trimmed = link.trim();
-    let rest = trimmed
+    let without_frag = trimmed.split('#').next().unwrap_or(trimmed);
+    let without_query = without_frag.split('?').next().unwrap_or(without_frag);
+    let rest = without_query
         .strip_prefix("/content/")
-        .or_else(|| trimmed.strip_prefix("content/"))?;
-    let (book, path) = rest.split_once('/')?;
-    if book.is_empty() || path.is_empty() {
+        .or_else(|| without_query.strip_prefix("content/"))?;
+    let (raw_book, raw_path) = rest.split_once('/')?;
+    let book = percent_decode_utf8(raw_book)?;
+    if book.is_empty()
+        || book == "."
+        || book == ".."
+        || book.contains('/')
+        || book.contains('\\')
+    {
         return None;
     }
-    Some((book.to_string(), path.to_string()))
+    let mut decoded_segments = Vec::new();
+    for seg in raw_path.split('/') {
+        let dec = percent_decode_utf8(seg)?;
+        if dec.is_empty()
+            || dec == "."
+            || dec == ".."
+            || dec.contains('/')
+            || dec.contains('\\')
+        {
+            return None;
+        }
+        decoded_segments.push(dec);
+    }
+    if decoded_segments.is_empty() {
+        return None;
+    }
+    Some((book, decoded_segments.join("/")))
 }
 
 fn collect_xml_text(node: roxmltree::Node<'_, '_>) -> String {

@@ -305,6 +305,7 @@ impl MainWindow {
         self.settings_overlay_open = true;
         self.settings.update(cx, |view, cx| {
             view.open_project_settings(project_id, window, cx);
+            view.focus(window, cx);
         });
         cx.notify();
     }

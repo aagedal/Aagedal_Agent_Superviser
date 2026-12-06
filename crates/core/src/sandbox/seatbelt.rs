@@ -180,16 +180,20 @@ impl Policy {
         };
         let real_project = real(project);
         let mut write_denied: Vec<PathBuf> = WRITE_DENIED_IN_HOME.iter().map(|p| real(&home.join(p))).collect();
-        // Protect repo-local `.git/config`, `.git/config.worktree`, `.git/hooks`, `.git/modules`,
-        // and `.git/info/attributes` from writes, and deny literal writes/renames on `.git` itself
-        // so sandboxed agents cannot rename `.git` and plant a `gitdir:` file pointing to an
-        // attacker-controlled config/hooks dir.
+        // Protect repo-local `.git/config`, `.git/config.worktree`, `.git/commondir`,
+        // `.git/hooks`, `.git/modules`, and `.git/info/attributes` from writes, and deny
+        // literal writes/renames on `.git` and `.git/info` so sandboxed agents cannot rename
+        // `.git` or `.git/info` and plant attacker-controlled config/hooks/attributes.
         write_denied.push(real_project.join(".git/config"));
         write_denied.push(real_project.join(".git/config.worktree"));
+        write_denied.push(real_project.join(".git/commondir"));
         write_denied.push(real_project.join(".git/hooks"));
         write_denied.push(real_project.join(".git/modules"));
         write_denied.push(real_project.join(".git/info/attributes"));
-        let write_denied_literals = vec![real_project.join(".git")];
+        let write_denied_literals = vec![
+            real_project.join(".git"),
+            real_project.join(".git/info"),
+        ];
         Self {
             project: real_project,
             home: real(home),
@@ -212,10 +216,12 @@ impl Policy {
             let resolved = real(&f);
             self.write_denied.push(resolved.join(".git/config"));
             self.write_denied.push(resolved.join(".git/config.worktree"));
+            self.write_denied.push(resolved.join(".git/commondir"));
             self.write_denied.push(resolved.join(".git/hooks"));
             self.write_denied.push(resolved.join(".git/modules"));
             self.write_denied.push(resolved.join(".git/info/attributes"));
             self.write_denied_literals.push(resolved.join(".git"));
+            self.write_denied_literals.push(resolved.join(".git/info"));
             self.writable.push(resolved);
         }
     }
@@ -792,9 +798,14 @@ mod tests {
 
     #[test]
     fn profile_shape() {
-        let policy = Policy::for_home(Path::new("/Users/a/code/app"), Path::new("/Users/a"), Path::new("/private/var/folders/xy/abc"), Network::LocalOnly);
+        let mut policy = Policy::for_home(Path::new("/Users/a/code/app"), Path::new("/Users/a"), Path::new("/private/var/folders/xy/abc"), Network::LocalOnly);
+        policy.write_also([PathBuf::from("/Users/a/code/docs")]);
         let profile = policy.profile();
         assert!(profile.contains("(subpath \"/Users/a/code/app\")"));
+        assert!(profile.contains("(subpath \"/Users/a/code/app/.git/commondir\")"));
+        assert!(profile.contains("(literal \"/Users/a/code/app/.git/info\")"));
+        assert!(profile.contains("(subpath \"/Users/a/code/docs/.git/commondir\")"));
+        assert!(profile.contains("(literal \"/Users/a/code/docs/.git/info\")"));
         assert!(profile.contains("(subpath \"/Users/a/.ssh\")"));
         assert!(profile.contains("(literal \"/usr/bin/open\")"));
         assert!(profile.contains("(subpath \"/Users/a/.zshrc\")"));
@@ -851,7 +862,7 @@ mod tests {
     fn enforced_on_child_processes() {
         let root = real(&std::env::temp_dir()).join(format!("superviser-sandbox-{}", std::process::id()));
         let (home, temp, project) = (root.join("home"), root.join("tmp"), root.join("home/code/app"));
-        for dir in [&home.join(".ssh"), &home.join(".npm/_cacache"), &home.join(".npm/_npx"), &home.join(".local/share/opencode"), &home.join("state/keys"), &temp, &project.join(".git/hooks")] {
+        for dir in [&home.join(".ssh"), &home.join(".npm/_cacache"), &home.join(".npm/_npx"), &home.join(".local/share/opencode"), &home.join("state/keys"), &temp, &project.join(".git/hooks"), &project.join(".git/info")] {
             std::fs::create_dir_all(dir).unwrap();
         }
         std::fs::write(home.join(".ssh/id_ed25519"), "secret").unwrap();
@@ -871,8 +882,10 @@ mod tests {
         let script = [
             probe("write_project", "sh -c 'echo x > made.txt'"),
             probe("write_git_config", "sh -c 'echo x >> .git/config'"),
+            probe("write_git_commondir", "sh -c 'echo /tmp > .git/commondir'"),
             probe("write_git_hook", "sh -c 'echo x > .git/hooks/pre-commit'"),
             probe("rename_git_dir", "mv .git .git_moved"),
+            probe("rename_git_info", "mv .git/info .git/info_moved"),
             probe("write_home", &format!("sh -c 'echo x > {}/made.txt'", home.display())),
             probe("write_related", &format!("sh -c 'echo x > {}/made.txt'", docs.display())),
             probe("blocked_program", "sh -c uname"),
@@ -892,7 +905,7 @@ mod tests {
         .concat();
         let out = run(&policy, &script);
         let expect = [
-            "write_project=yes", "write_git_config=no", "write_git_hook=no", "rename_git_dir=no", "write_home=no", "write_related=yes",
+            "write_project=yes", "write_git_config=no", "write_git_commondir=no", "write_git_hook=no", "rename_git_dir=no", "rename_git_info=no", "write_home=no", "write_related=yes",
             "blocked_program=no", "copy_blocked_program=no", "other_program=yes", "write_npm_cache=yes", "write_npm_npx=no", "write_temp=yes", "read_ssh=no",
             "read_opencode_auth=no", "read_guard_key=yes", "read_upstream_key=no", "open_app=no", "osascript=no", "internet=no",
         ];

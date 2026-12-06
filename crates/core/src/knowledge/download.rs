@@ -122,11 +122,13 @@ async fn download_zim_inner(
                 url,
                 &metalink.filename,
                 metalink.size_bytes,
+                expected_sha,
                 &part,
                 &mut have,
                 cancel,
                 &mut on_progress,
                 allow_loopback,
+                check_disk_space,
             )
             .await
             {
@@ -186,21 +188,33 @@ async fn download_from_mirror(
     url: &str,
     label: &str,
     expected_size: u64,
+    expected_sha: &str,
     part: &Path,
     have: &mut u64,
     cancel: &Arc<AtomicBool>,
     on_progress: &mut impl FnMut(DownloadProgress),
     allow_loopback: bool,
+    check_disk_space: bool,
 ) -> anyhow::Result<()> {
     let parsed_url = opds::validate_remote_url(url, false, allow_loopback)?;
     let started_https = parsed_url.scheme().eq_ignore_ascii_case("https");
-    let mut request = client.get(parsed_url);
+    let mut request = client.get(parsed_url.clone());
     if *have > 0 {
         request = request.header(reqwest::header::RANGE, format!("bytes={}-", *have));
     }
-    let response = request
-        .send()
-        .await?
+    let mut response = request.send().await?;
+    if response.status() == reqwest::StatusCode::RANGE_NOT_SATISFIABLE && *have > 0 {
+        if expected_size == 0
+            && let Ok(actual) = sha256_file(part, cancel).await
+            && actual.eq_ignore_ascii_case(expected_sha)
+        {
+            return Ok(());
+        }
+        tokio::fs::remove_file(part).await.ok();
+        *have = 0;
+        response = client.get(parsed_url).send().await?;
+    }
+    let response = response
         .error_for_status()
         .with_context(|| format!("GET {url}"))?;
     opds::validate_remote_url_parsed(response.url(), started_https, allow_loopback)
@@ -237,6 +251,18 @@ async fn download_from_mirror(
     } else {
         total
     };
+
+    if check_disk_space && expected_size == 0 && total > 0 {
+        let needed = total.saturating_sub(*have);
+        if let Some(parent) = part.parent()
+            && let Some(free) = installed::available_space(parent)
+            && needed > free
+        {
+            bail!(
+                "not enough free disk space for {label} (need {needed} bytes, {free} bytes available)"
+            );
+        }
+    }
 
     let mut out = tokio::fs::OpenOptions::new()
         .create(true)
@@ -275,7 +301,7 @@ async fn download_from_mirror(
             *have = 0;
             bail!("{label} exceeded expected size ({effective_limit} bytes)");
         }
-        if effective_limit == 0 {
+        if check_disk_space && effective_limit == 0 {
             bytes_since_space_check = bytes_since_space_check.saturating_add(chunk.len() as u64);
             if bytes_since_space_check >= 32 * 1024 * 1024 {
                 bytes_since_space_check = 0;
@@ -296,9 +322,9 @@ async fn download_from_mirror(
         });
     }
     out.flush().await?;
-    if expected_size > 0 && *have < expected_size {
+    if effective_limit > 0 && *have < effective_limit {
         bail!(
-            "{label} ended early after {} of {expected_size} bytes on {url}",
+            "{label} ended early after {} of {effective_limit} bytes on {url}",
             *have
         );
     }

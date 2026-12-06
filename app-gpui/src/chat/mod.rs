@@ -166,6 +166,9 @@ pub struct ChatWindow {
     list_gen: u64,
     send_gen: u64,
     last_dispatch_gen: u64,
+    /// Per-dispatch cancellation flag for the currently viewed chat's pre-turn send so sending
+    /// or stopping in another chat never aborts an earlier chat's in-flight dispatch.
+    active_send_cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
     next_block_id: usize,
     model_explanations: HashMap<String, ModelExplainState>,
     skills: Vec<Skill>,
@@ -281,7 +284,14 @@ impl ChatWindow {
             window,
             |this, _, event: &InputEvent, window, cx| match event {
                 InputEvent::Change => {
-                    this.projects_popout_selected = 0;
+                    let q = this.projects_popout_search.read(cx).value().to_string();
+                    this.projects_popout_selected = if q.trim().is_empty() {
+                        1
+                    } else if !this.ordered_projects(&q).is_empty() {
+                        2
+                    } else {
+                        0
+                    };
                     cx.notify();
                 }
                 InputEvent::PressEnter { .. } => {
@@ -558,6 +568,7 @@ impl ChatWindow {
             list_gen: 0,
             send_gen: 0,
             last_dispatch_gen: 0,
+            active_send_cancel: None,
             next_block_id: 1,
             model_explanations: HashMap::new(),
             skills: Vec::new(),

@@ -436,7 +436,7 @@ impl KnowledgeStore {
         if let Some(existing) = self.state.packs.iter_mut().find(|p| p.key == key) {
             let preserve_enabled = existing.enabled;
             *existing = pack.clone();
-            existing.enabled = preserve_enabled || pack.enabled;
+            existing.enabled = preserve_enabled;
         } else {
             self.state.packs.push(pack.clone());
         }
@@ -794,8 +794,31 @@ impl KnowledgeStore {
             if let Some(parent) = dest.parent() {
                 std::fs::create_dir_all(parent)?;
             }
-            std::fs::copy(source, &dest)
-                .with_context(|| format!("copying {} to {}", source.display(), dest.display()))?;
+            let same_file = match (std::fs::canonicalize(source), std::fs::canonicalize(&dest)) {
+                (Ok(a), Ok(b)) => a == b,
+                _ => false,
+            };
+            if !same_file {
+                static IMPORT_TMP_SEQ: std::sync::atomic::AtomicU64 =
+                    std::sync::atomic::AtomicU64::new(0);
+                let seq = IMPORT_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let tmp = dest.with_extension(format!(
+                    "zim.importing-{}-{seq}",
+                    std::process::id()
+                ));
+                if let Err(err) = std::fs::copy(source, &tmp)
+                    .with_context(|| format!("copying {} to {}", source.display(), dest.display()))
+                {
+                    let _ = std::fs::remove_file(&tmp);
+                    return Err(err);
+                }
+                if let Err(err) = std::fs::rename(&tmp, &dest)
+                    .with_context(|| format!("moving imported ZIM into {}", dest.display()))
+                {
+                    let _ = std::fs::remove_file(&tmp);
+                    return Err(err);
+                }
+            }
             (dest, true)
         } else {
             let canon = std::fs::canonicalize(source).unwrap_or_else(|_| source.to_path_buf());
@@ -1499,6 +1522,54 @@ mod tests {
         let reloaded = KnowledgeStore::load(&paths);
         assert_eq!(reloaded.libraries().len(), 1);
         assert_eq!(reloaded.libraries()[0].title, "Rust Docs");
+
+        let _ = std::fs::remove_dir_all(&paths.data);
+    }
+
+    #[test]
+    fn import_local_zim_self_copy_does_not_truncate_and_register_pack_preserves_disabled() {
+        let paths = temp_paths("self-copy-and-pack-enabled");
+        let mut store = KnowledgeStore::load(&paths);
+
+        // 1. Re-importing a `.zim` already inside the store with `copy_into_store = true`
+        //    must not truncate the file to 0 bytes.
+        let src = store.snapshot_dest_path("wiki_mini", "2026-10", "wiki_mini_2026-10.zim");
+        std::fs::create_dir_all(src.parent().unwrap()).unwrap();
+        std::fs::write(&src, b"precious-zim-payload").unwrap();
+        let outcome = store.import_local_zim(&src, true, None).unwrap();
+        assert_eq!(outcome.snapshot.size_bytes, 20);
+        assert_eq!(std::fs::read(&src).unwrap(), b"precious-zim-payload");
+
+        // 2. Updating a disabled guide pack preserves `enabled == false`.
+        let pack_dir = paths.data.join("pack-src");
+        std::fs::create_dir_all(&pack_dir).unwrap();
+        std::fs::write(pack_dir.join("guide.md"), "# Guide\n").unwrap();
+        let pack = InstalledGuidePack {
+            key: "my-pack".into(),
+            title: "My Pack".into(),
+            summary: String::new(),
+            source_repo: None,
+            topic_hint: String::new(),
+            path: pack_dir.clone(),
+            version: Some("v1".into()),
+            released_at: None,
+            downloaded_at_secs: 1,
+            guide_count: 1,
+            size_bytes: 8,
+            sha256: None,
+            enabled: true,
+            managed: false,
+        };
+        store.register_pack(pack.clone()).unwrap();
+        store.set_pack_enabled("my-pack", false).unwrap();
+        assert!(!store.pack("my-pack").unwrap().enabled);
+
+        let mut updated = pack;
+        updated.version = Some("v2".into());
+        updated.enabled = true;
+        store.register_pack(updated).unwrap();
+        assert!(!store.pack("my-pack").unwrap().enabled);
+        assert_eq!(store.pack("my-pack").unwrap().version.as_deref(), Some("v2"));
 
         let _ = std::fs::remove_dir_all(&paths.data);
     }

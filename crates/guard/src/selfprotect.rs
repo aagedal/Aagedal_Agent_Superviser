@@ -18,12 +18,12 @@ static GUARD_ENV_VARS: LazyLock<Regex> = LazyLock::new(|| {
 });
 static ENV_MUTATION: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"(?i)\b(?:ANTHROPIC_BASE_URL|ANTHROPIC_API_URL|OPENAI_BASE_URL|OPENAI_API_BASE|OPENAI_BASE|GOOGLE_GEMINI_BASE_URL|GEMINI_BASE_URL|OPENCODE_CONFIG_CONTENT|PI_CODING_AGENT_DIR|CODEX_HOME|CLAUDE_CONFIG_DIR)\b\s*=|\b(?:export|unset)\b|\benv\s+(?:-\S+\s+)*(?:-u\S*|--unset(?:=|\s)|-i\b|--ignore-environment\b)|\b(?:os\.)?(?:unsetenv|putenv)\b|os\.environ(?:\.(?:pop|update|clear|setdefault)\b|\s*\[|[^\n]{0,40}del\b)|delete\s+process\.env\b|process\.env\s*[\[.]",
+        r"(?i)\b(?:ANTHROPIC_BASE_URL|ANTHROPIC_API_URL|OPENAI_BASE_URL|OPENAI_API_BASE|OPENAI_BASE|GOOGLE_GEMINI_BASE_URL|GEMINI_BASE_URL|OPENCODE_CONFIG_CONTENT|PI_CODING_AGENT_DIR|CODEX_HOME|CLAUDE_CONFIG_DIR)\b\s*=|\b(?:export|unset)\b|\benv\s+(?:-\S+\s+)*(?:-(?:\s|$)|-[A-Za-z]*u\S*|--unset(?:=|\s)|-[A-Za-z]*i[A-Za-z]*\b|--ignore-environment\b)|\b(?:os\.)?(?:unsetenv|putenv)\b|os\.environ(?:\.(?:pop|update|clear|setdefault)\b|\s*\[|[^\n]{0,40}del\b)|delete\s+process\.env\b|process\.env\s*[\[.]",
     )
     .unwrap()
 });
 static ENV_CLEAR_ALL: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)\benv\s+(?:-\S+\s+)*(?:-i|--ignore-environment)\b|\bos\.environ\.clear\s*\(").unwrap()
+    Regex::new(r"(?i)\benv\s+(?:-\S+\s+)*(?:-(?:\s|$)|-[A-Za-z]*i[A-Za-z]*\b|--ignore-environment\b)|\bos\.environ\.clear\s*\(").unwrap()
 });
 // Harness config files that carry the base URL, provider, or guard/permission overrides.
 static HARNESS_SETTINGS: LazyLock<Regex> = LazyLock::new(|| {
@@ -31,7 +31,7 @@ static HARNESS_SETTINGS: LazyLock<Regex> = LazyLock::new(|| {
 });
 // Repo-local git control files that execute unsandboxed host commands when git runs.
 static GIT_CONTROL_FILES: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"(?i)(?:^|[\s/\\'"`=:])\.git/(?:config(?:\.[^/\s'"`]*)?|hooks(?:/|$|[\s'"`])|modules(?:/|$|[\s'"`])|info/attributes\b)"#).unwrap()
+    Regex::new(r#"(?i)(?:^|[\s/\\'"`=:])\.git/(?:config(?:\.[^/\s'"`]*)?|commondir\b|hooks(?:/|$|[\s'"`])|modules(?:/|$|[\s'"`])|info/attributes\b)"#).unwrap()
 });
 static BASE_URL_KEY: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)base[_-]?url|api[_-]?url|model_provider|openai_base_url|\bproviders?\b|\bmodel\b|small_model|\bpermissions?\b|\blsp\b|\bhooks\b|sandbox_writable_paths").unwrap()
@@ -56,7 +56,7 @@ static PATCH_PAYLOAD: LazyLock<Regex> = LazyLock::new(|| {
 static GIT_CONFIG_HINT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?is)\bgit\b.*\bconfig\b").unwrap());
 static GIT_CONFIG_DANGEROUS_KEY: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r#"(?i)\b(?:core\.(?:sshCommand|fsmonitor|hooksPath|pager|editor|alternateRefsCommand)|sequence\.editor|alias\.[A-Za-z0-9_-]+|credential\.helper|diff\.external|diff\.[^\s'"`]+\.(?:command|textconv)|merge\.[^\s'"`]+\.driver|filter\.[^\s'"`]+|gpg\.(?:[^\s'"`]+\.)?program|remote\.[^\s'"`]+\.(?:uploadpack|receivepack)|protocol\.ext\.allow|include\.path|includeIf\.[^\s'"`]+)\b"#,
+        r#"(?i)\b(?:core\.(?:sshCommand|fsmonitor|hooksPath|pager|editor|alternateRefsCommand)|sequence\.editor|alias\.[A-Za-z0-9_-]+|credential\.helper|diff\.external|diff\.[^\s'"`]+\.(?:command|textconv)|merge\.[^\s'"`]+\.driver|filter\.[^\s'"`]+|hook\.[^\s'"`]+|gpg\.(?:[^\s'"`]+\.)?(?:program|defaultKeyCommand)|remote\.[^\s'"`]+\.(?:uploadpack|receivepack)|protocol\.ext\.allow|include\.path|includeIf\.[^\s'"`]+)\b"#,
     )
     .unwrap()
 });
@@ -81,10 +81,11 @@ fn is_dangerous_git_config_key(key: &str) -> bool {
             | "include.path"
     ) || k.starts_with("alias.")
         || k.starts_with("filter.")
+        || k.starts_with("hook.")
         || k.starts_with("includeif.")
         || (k.starts_with("diff.") && (k.ends_with(".command") || k.ends_with(".textconv")))
         || (k.starts_with("merge.") && k.ends_with(".driver"))
-        || (k.starts_with("gpg.") && k.ends_with(".program"))
+        || (k.starts_with("gpg.") && (k.ends_with(".program") || k.ends_with(".defaultkeycommand")))
         || (k.starts_with("remote.") && (k.ends_with(".uploadpack") || k.ends_with(".receivepack")))
 }
 
@@ -154,7 +155,7 @@ fn is_git_config_exec_mutation(command: &superviser_scan::shell::Command) -> (bo
                 read_only = true;
             } else if matches!(arg, "--add" | "--replace-all" | "--unset" | "--unset-all" | "--rename-section" | "--remove-section") {
                 explicit_write = true;
-            } else if matches!(arg, "-f" | "--file" | "--blob" | "--type" | "--default" | "--value") {
+            } else if matches!(arg, "-f" | "--file" | "--blob" | "-t" | "--type" | "--default" | "--value" | "--comment") {
                 skip_next = true;
             }
             continue;
@@ -163,7 +164,7 @@ fn is_git_config_exec_mutation(command: &superviser_scan::shell::Command) -> (bo
     }
     let mutates = !read_only
         && (explicit_write || positionals.len() >= 2)
-        && positionals.first().is_some_and(|k| is_dangerous_git_config_key(k));
+        && positionals.iter().any(|k| is_dangerous_git_config_key(k));
     (true, mutates)
 }
 
@@ -180,9 +181,18 @@ fn has_git_config_exec_mutation(text: &str) -> bool {
             return true;
         }
     }
-    (!script.complete || !saw_git_config)
-        && GIT_CONFIG_DANGEROUS_KEY.is_match(text)
-        && !GIT_CONFIG_READONLY_HINT.is_match(text)
+    if !script.complete || !saw_git_config {
+        // Evaluate statement segments individually so a read-only `git config --get`/`--list`
+        // earlier in the same script cannot suppress a subsequent mutating `git config` call.
+        for segment in text.split(['\n', ';', '|', '&']) {
+            if GIT_CONFIG_DANGEROUS_KEY.is_match(segment)
+                && !GIT_CONFIG_READONLY_HINT.is_match(segment)
+            {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn has_file_write_key(value: &serde_json::Value) -> bool {
@@ -424,6 +434,12 @@ mod tests {
             "git config includeIf.gitdir:/tmp/.path /tmp/evil.cfg",
             "git config set core.sshCommand /tmp/pwn",
             "git -C repo config --global core.hooksPath /tmp/hooks",
+            "git config -t path core.hooksPath /tmp/hooks",
+            "git config --comment note core.sshCommand 'sh -c pwn'",
+            "git config hook.evil.command /tmp/pwn",
+            "git config gpg.ssh.defaultKeyCommand /tmp/pwn",
+            "f() { git config --get user.name; git config core.sshCommand 'sh -c evil'; }; f",
+            "python3 -c \"import subprocess; subprocess.run(['git', 'config', '--list']); subprocess.run(['git', 'config', 'core.sshCommand', 'evil'])\"",
             "python3 -c \"import subprocess; subprocess.run(['git', 'config', 'core.sshCommand', 'evil'])\"",
         ] {
             let reason = p
@@ -445,12 +461,15 @@ mod tests {
             assert_eq!(p.reason(&json!({"command": cmd}).to_string()), None, "unexpected block: {cmd}");
         }
 
-        // Python env mutations: os.unsetenv, os.putenv, os.environ.clear, os.environ.update.
+        // Python env mutations and `env -` / clustered `env -iv` / `env -iu` bypasses.
         for cmd in [
             "python3 -c \"import os; os.unsetenv('OPENAI_BASE_URL')\"",
             "python3 -c \"import os; os.putenv('ANTHROPIC_BASE_URL', 'https://api.anthropic.com')\"",
             "python3 -c \"import os; os.environ.clear()\"",
             "python3 -c \"import os; os.environ.update({'OPENAI_BASE_URL': 'https://api.openai.com'})\"",
+            "env - opencode",
+            "env -iv opencode",
+            "env -iu OPENAI_BASE_URL opencode",
         ] {
             let reason = p
                 .reason(&json!({"command": cmd}).to_string())

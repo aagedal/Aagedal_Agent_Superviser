@@ -735,23 +735,11 @@ fn restore_git_tree(root: &Path, tree_sha: &str) -> anyhow::Result<()> {
         .map(str::to_string)
         .collect();
 
-    // 3. Remove files (and now-empty parent subdirectories) created after the checkpoint.
+    // 3. Remove files (and now-empty parent subdirectories) created after the checkpoint,
+    //    without ever traversing a symlinked parent directory outside the workspace.
     for rel in current_paths {
         if !tree_paths.contains(&rel) {
-            let full = root.join(&rel);
-            if full.is_file() || full.is_symlink() {
-                let _ = std::fs::remove_file(&full);
-                let mut parent = full.parent();
-                while let Some(dir) = parent {
-                    if dir == root || !dir.starts_with(root) {
-                        break;
-                    }
-                    if std::fs::remove_dir(dir).is_err() {
-                        break;
-                    }
-                    parent = dir.parent();
-                }
-            }
+            remove_untracked_file_safely(root, &rel);
         }
     }
 
@@ -778,6 +766,46 @@ fn restore_git_tree(root: &Path, tree_sha: &str) -> anyhow::Result<()> {
     }
 
     Ok(())
+}
+
+/// Safely deletes an untracked/post-checkpoint file `rel` inside `root` and any
+/// now-empty intermediate subdirectories without ever following symlinks.
+fn remove_untracked_file_safely(root: &Path, rel: &str) {
+    let mut components = Vec::new();
+    for comp in Path::new(rel).components() {
+        match comp {
+            std::path::Component::Normal(part) => components.push(part),
+            _ => return,
+        }
+    }
+    let Some((leaf, parents)) = components.split_last() else {
+        return;
+    };
+    let mut cur = root.to_path_buf();
+    let mut parent_dirs = Vec::with_capacity(parents.len());
+    for part in parents {
+        cur.push(part);
+        let Ok(meta) = std::fs::symlink_metadata(&cur) else {
+            return;
+        };
+        if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+            return;
+        }
+        parent_dirs.push(cur.clone());
+    }
+    let full = cur.join(leaf);
+    let Ok(leaf_meta) = std::fs::symlink_metadata(&full) else {
+        return;
+    };
+    if (leaf_meta.file_type().is_file() || leaf_meta.file_type().is_symlink())
+        && std::fs::remove_file(&full).is_ok()
+    {
+        for dir in parent_dirs.into_iter().rev() {
+            if std::fs::remove_dir(&dir).is_err() {
+                break;
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -993,5 +1021,52 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&store_dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn restore_does_not_follow_symlinked_parent_outside_workspace() {
+        let base = std::env::temp_dir().join(format!("superviser-cp-symlink-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let repo = base.join("repo");
+        let outside = base.join("outside");
+        let store_dir = base.join("store");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::create_dir_all(outside.join("nested")).unwrap();
+        let victim = outside.join("nested/victim.txt");
+        std::fs::write(&victim, "precious host file\n").unwrap();
+
+        let run = |args: &[&str]| {
+            let st = Command::new("git").current_dir(&repo).args(args).status().unwrap();
+            assert!(st.success(), "git {args:?} failed");
+        };
+        run(&["init"]);
+        run(&["config", "user.email", "test@example.com"]);
+        run(&["config", "user.name", "Test"]);
+        std::fs::write(repo.join("base.txt"), "base\n").unwrap();
+        run(&["add", "base.txt"]);
+        run(&["commit", "-m", "init"]);
+
+        let store = CheckpointStore::in_dir(store_dir);
+        store.capture(&repo, "p", "c", 0).unwrap();
+
+        // Stage a file under `sub/nested/victim.txt`, then replace `sub` with a symlink to `outside`.
+        std::fs::create_dir_all(repo.join("sub/nested")).unwrap();
+        std::fs::write(repo.join("sub/nested/victim.txt"), "staged\n").unwrap();
+        run(&["add", "sub/nested/victim.txt"]);
+        std::fs::remove_dir_all(repo.join("sub")).unwrap();
+        std::os::unix::fs::symlink(&outside, repo.join("sub")).unwrap();
+
+        store.undo_latest(&repo, "p", "c").unwrap();
+        assert!(
+            victim.exists(),
+            "restore_git_tree must never delete files outside workspace through symlinked parents"
+        );
+        assert!(
+            outside.join("nested").is_dir(),
+            "restore_git_tree must never remove directories outside workspace through symlinked parents"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
