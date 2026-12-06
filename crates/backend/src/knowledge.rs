@@ -337,18 +337,27 @@ impl KnowledgeManager {
             .with_context(|| format!("guide pack not found: {key}"))?;
         let index = Arc::new(GuidePackIndex::load_dir(&pack.key, &pack.title, &pack.path)?);
         let still_present = self.store.lock().unwrap().pack(key).is_some();
-        if still_present && self.pack_index_gen.load(Ordering::SeqCst) == gen_before {
-            self.pack_indexes
-                .lock()
-                .unwrap()
-                .insert(key.to_string(), index.clone());
+        if still_present {
+            let mut indexes = self.pack_indexes.lock().unwrap();
+            if self.pack_index_gen.load(Ordering::SeqCst) == gen_before {
+                indexes.insert(key.to_string(), index.clone());
+            }
         }
         Ok(index)
     }
 
     fn invalidate_pack_index(&self, key: &str) {
+        let mut indexes = self.pack_indexes.lock().unwrap();
         self.pack_index_gen.fetch_add(1, Ordering::SeqCst);
-        self.pack_indexes.lock().unwrap().remove(key);
+        indexes.remove(key);
+    }
+
+    fn prune_library_update(&self, key: &str) {
+        self.updates.lock().unwrap().retain(|u| match u {
+            LibraryUpdateStatus::UpToDate { key: k, .. }
+            | LibraryUpdateStatus::UpdateAvailable { key: k, .. }
+            | LibraryUpdateStatus::AgingOffline { key: k, .. } => k != key,
+        });
     }
 
     fn resolve_book_target(&self, book: &str) -> anyhow::Result<BookTarget> {
@@ -456,7 +465,8 @@ impl KnowledgeManager {
     /// if the active ZIM list changed.
     pub async fn ensure_client(&self) -> anyhow::Result<KiwixClient> {
         let mut slot = self.server.lock().await;
-        let active_zims = self.store.lock().unwrap().active_zim_paths();
+        let mut start_gen = self.server_gen.load(Ordering::SeqCst);
+        let mut active_zims = self.store.lock().unwrap().active_zim_paths();
         if active_zims.is_empty() {
             if let Some(mut existing) = slot.take() {
                 existing.stop().await;
@@ -471,9 +481,16 @@ impl KnowledgeManager {
             }
             existing.stop().await;
             *slot = None;
+            // Re-snapshot generation and active ZIMs together after stopping the old
+            // server so any concurrent store mutation during `stop().await` is observed.
+            start_gen = self.server_gen.load(Ordering::SeqCst);
+            active_zims = self.store.lock().unwrap().active_zim_paths();
+            if active_zims.is_empty() {
+                self.served_books.lock().unwrap().clear();
+                bail!("No offline knowledge libraries are installed or enabled.");
+            }
         }
 
-        let start_gen = self.server_gen.load(Ordering::SeqCst);
         let binary = resolve_kiwix_serve()
             .context(
                 "kiwix-serve binary not found (expected bundled sidecar or SUPERVISER_KIWIX_SERVE)",
@@ -779,6 +796,7 @@ impl KnowledgeManager {
             let mut guard = self.store.lock().unwrap();
             guard.commit_downloaded_remote(downloaded)?
         };
+        self.prune_library_update(&outcome.key);
         self.stop_server().await;
         self.bus.emit(AppEvent::Knowledge);
         Ok(outcome)
@@ -795,6 +813,7 @@ impl KnowledgeManager {
             let mut store = self.store.lock().unwrap();
             store.import_local_zim(source, copy_into_store, title_override)?
         };
+        self.prune_library_update(&outcome.key);
         self.stop_server().await;
         self.bus.emit(AppEvent::Knowledge);
         Ok(outcome)
@@ -825,6 +844,7 @@ impl KnowledgeManager {
             let mut store = self.store.lock().unwrap();
             store.delete_snapshot(key, snapshot_id)?
         };
+        self.prune_library_update(key);
         self.stop_server().await;
         self.bus.emit(AppEvent::Knowledge);
         Ok(reclaimed)
@@ -844,6 +864,7 @@ impl KnowledgeManager {
             let mut store = self.store.lock().unwrap();
             store.delete_library(key)?
         };
+        self.prune_library_update(key);
         self.stop_server().await;
         self.bus.emit(AppEvent::Knowledge);
         Ok(reclaimed)
@@ -2143,6 +2164,24 @@ Graydon Hoare started it in 2006.";
             .handle_mcp_jsonrpc(true, br#"{"id":1,"method":"ping"}"#)
             .await;
         assert_eq!(st_ver, 400);
+
+        // Deleting a ZIM library prunes any cached update status for that library.
+        let zim_src = dir.join("sample_2026-10.zim");
+        std::fs::write(&zim_src, b"zim-bytes").unwrap();
+        let imported = manager.import_local_zim(&zim_src, true, None).await.unwrap();
+        manager
+            .updates
+            .lock()
+            .unwrap()
+            .push(LibraryUpdateStatus::AgingOffline {
+                key: imported.key.clone(),
+                title: "Sample".into(),
+                installed_released_at: Some("2026-10-01T00:00:00Z".into()),
+                age_days: 200,
+            });
+        assert_eq!(manager.cached_updates().len(), 1);
+        manager.delete_library(&imported.key).await.unwrap();
+        assert!(manager.cached_updates().is_empty());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

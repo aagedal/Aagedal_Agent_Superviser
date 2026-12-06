@@ -219,6 +219,7 @@ pub fn github_http_client() -> reqwest::Client {
     reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(15))
         .timeout(Duration::from_secs(120))
+        .dns_resolver(std::sync::Arc::new(super::opds::SsrfSafeDnsResolver::new(false)))
         .redirect(super::opds::ssrf_safe_redirect_policy(true, false))
         .user_agent(concat!("AgentSuperviser/", env!("CARGO_PKG_VERSION")))
         .build()
