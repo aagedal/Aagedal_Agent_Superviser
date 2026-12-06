@@ -490,57 +490,62 @@ pub async fn download_and_extract_pack(
 
     let sha256 = hex::encode(hasher.finalize());
     let packs_root = paths.knowledge_packs_dir();
-    std::fs::create_dir_all(&packs_root)
-        .with_context(|| format!("creating {}", packs_root.display()))?;
+    let key_clone = key.clone();
+    let remote_title = remote.title.clone();
+    let (final_dir, guide_count, extracted_bytes) = tokio::task::spawn_blocking(move || -> anyhow::Result<(PathBuf, usize, u64)> {
+        std::fs::create_dir_all(&packs_root)
+            .with_context(|| format!("creating {}", packs_root.display()))?;
 
-    let seq = STAGING_SEQ.fetch_add(1, Ordering::Relaxed);
-    let pid = std::process::id();
-    let staging = packs_root.join(format!(".{key}.staging-{}-{pid}-{seq}", now_unix_secs()));
-    if staging.exists() {
-        let _ = std::fs::remove_dir_all(&staging);
-    }
-    std::fs::create_dir_all(&staging)?;
-    let mut staging_cleanup = StagingCleanup::new(staging.clone());
-
-    let stats = extract_markdown_tar_gz(&archive_bytes, &staging)?;
-    if stats.markdown_files == 0 {
-        bail!(
-            "downloaded archive for `{}` contained no Markdown guides",
-            remote.title
-        );
-    }
-    let extracted_bytes = stats.total_bytes;
-
-    // Validate by indexing the staged directory before swapping into place.
-    let index = GuidePackIndex::load_dir(&key, &remote.title, &staging)?;
-    let guide_count = index.len();
-    if guide_count == 0 {
-        bail!(
-            "downloaded archive for `{}` contained no usable guides",
-            remote.title
-        );
-    }
-
-    let final_dir = packs_root.join(&key);
-    let backup_dir = packs_root.join(format!(".{key}.old-{}-{pid}-{seq}", now_unix_secs()));
-    if backup_dir.exists() {
-        let _ = std::fs::remove_dir_all(&backup_dir);
-    }
-    let had_existing = final_dir.exists();
-    if had_existing {
-        std::fs::rename(&final_dir, &backup_dir)
-            .with_context(|| format!("backing up previous pack {}", final_dir.display()))?;
-    }
-    if let Err(err) = std::fs::rename(&staging, &final_dir) {
-        if had_existing {
-            let _ = std::fs::rename(&backup_dir, &final_dir);
+        let seq = STAGING_SEQ.fetch_add(1, Ordering::Relaxed);
+        let pid = std::process::id();
+        let staging = packs_root.join(format!(".{key_clone}.staging-{}-{pid}-{seq}", now_unix_secs()));
+        if staging.exists() {
+            let _ = std::fs::remove_dir_all(&staging);
         }
-        return Err(err).with_context(|| format!("activating pack {}", final_dir.display()));
-    }
-    staging_cleanup.disarm();
-    if had_existing {
-        let _ = std::fs::remove_dir_all(&backup_dir);
-    }
+        std::fs::create_dir_all(&staging)?;
+        let mut staging_cleanup = StagingCleanup::new(staging.clone());
+
+        let stats = extract_markdown_tar_gz(&archive_bytes, &staging)?;
+        if stats.markdown_files == 0 {
+            bail!(
+                "downloaded archive for `{remote_title}` contained no Markdown guides",
+            );
+        }
+        let extracted_bytes = stats.total_bytes;
+
+        // Validate by indexing the staged directory before swapping into place.
+        let index = GuidePackIndex::load_dir(&key_clone, &remote_title, &staging)?;
+        let guide_count = index.len();
+        if guide_count == 0 {
+            bail!(
+                "downloaded archive for `{remote_title}` contained no usable guides",
+            );
+        }
+
+        let final_dir = packs_root.join(&key_clone);
+        let backup_dir = packs_root.join(format!(".{key_clone}.old-{}-{pid}-{seq}", now_unix_secs()));
+        if backup_dir.exists() {
+            let _ = std::fs::remove_dir_all(&backup_dir);
+        }
+        let had_existing = final_dir.exists();
+        if had_existing {
+            std::fs::rename(&final_dir, &backup_dir)
+                .with_context(|| format!("backing up previous pack {}", final_dir.display()))?;
+        }
+        if let Err(err) = std::fs::rename(&staging, &final_dir) {
+            if had_existing {
+                let _ = std::fs::rename(&backup_dir, &final_dir);
+            }
+            return Err(err).with_context(|| format!("activating pack {}", final_dir.display()));
+        }
+        staging_cleanup.disarm();
+        if had_existing {
+            let _ = std::fs::remove_dir_all(&backup_dir);
+        }
+        Ok((final_dir, guide_count, extracted_bytes))
+    })
+    .await
+    .context("pack extraction task panicked")??;
 
     Ok(InstalledGuidePack {
         key,
@@ -1284,8 +1289,14 @@ impl GuidePackIndex {
     }
 }
 
+const MAX_SCAN_DEPTH: usize = 32;
+
 fn collect_markdown_files(root: &Path, dir: &Path, out: &mut Vec<PathBuf>) -> anyhow::Result<()> {
-    if out.len() >= MAX_PACK_FILES {
+    collect_markdown_files_depth(root, dir, 0, out)
+}
+
+fn collect_markdown_files_depth(root: &Path, dir: &Path, depth: usize, out: &mut Vec<PathBuf>) -> anyhow::Result<()> {
+    if depth > MAX_SCAN_DEPTH || out.len() >= MAX_PACK_FILES {
         return Ok(());
     }
     let entries = match std::fs::read_dir(dir) {
@@ -1315,7 +1326,7 @@ fn collect_markdown_files(root: &Path, dir: &Path, out: &mut Vec<PathBuf>) -> an
             if dir == root && name_str.starts_with('.') && name_str != ".agents" {
                 continue;
             }
-            collect_markdown_files(root, &path, out)?;
+            collect_markdown_files_depth(root, &path, depth + 1, out)?;
         } else if ft.is_file() && is_markdown_path(&path) {
             out.push(path);
         }

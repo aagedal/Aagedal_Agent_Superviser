@@ -1257,13 +1257,17 @@ pub fn is_local_server_configured(provider: SubscriptionProvider) -> bool {
     }
 }
 
-fn is_localhost_url(url: &str) -> bool {
-    let lower = url.trim().to_ascii_lowercase();
-    lower.starts_with("http://127.0.0.1")
-        || lower.starts_with("http://localhost")
-        || lower.starts_with("http://[::1]")
-        || lower.starts_with("https://127.0.0.1")
-        || lower.starts_with("https://localhost")
+pub(crate) fn is_localhost_url(url: &str) -> bool {
+    let Ok(parsed) = reqwest::Url::parse(url.trim()) else {
+        return false;
+    };
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return false;
+    }
+    matches!(
+        parsed.host_str().map(|h| h.to_ascii_lowercase()).as_deref(),
+        Some("localhost" | "127.0.0.1" | "[::1]" | "::1")
+    )
 }
 
 /// Prepares environment variables for running `provider` as a supervised cloud/subscription harness
@@ -1311,7 +1315,7 @@ pub fn sanitize_command_env(provider: SubscriptionProvider, cmd: &mut Command) {
     }
 }
 
-fn run_with_timeout(mut cmd: Command, timeout: Duration) -> Option<std::process::Output> {
+pub(crate) fn run_with_timeout(mut cmd: Command, timeout: Duration) -> Option<std::process::Output> {
     use std::io::Read;
     const MAX_CAPTURE_BYTES: u64 = 2 * 1024 * 1024;
 
@@ -1367,16 +1371,11 @@ fn run_with_timeout(mut cmd: Command, timeout: Duration) -> Option<std::process:
         }
     };
     // Guard against a background grandchild inheriting stdout/stderr after the direct child exits:
-    // wait up to the remaining deadline, then terminate the process group if pipes stay open.
+    // wait up to the remaining deadline without signaling a possibly-recycled PID after `try_wait`
+    // has already reaped the direct child.
     let recv_bounded = |rx: std::sync::mpsc::Receiver<Vec<u8>>| -> Vec<u8> {
         let rem = deadline.saturating_duration_since(Instant::now());
-        match rx.recv_timeout(rem) {
-            Ok(buf) => buf,
-            Err(_) => {
-                crate::runtime::kill_process_group_sync(Some(pid));
-                rx.recv_timeout(Duration::from_millis(250)).unwrap_or_default()
-            }
-        }
+        rx.recv_timeout(rem).unwrap_or_default()
     };
     let stdout = recv_bounded(stdout_rx);
     let stderr = recv_bounded(stderr_rx);
@@ -1439,7 +1438,7 @@ fn classify_claude_auth(success: bool, stdout: &str, stderr: &str) -> (AuthState
     if success {
         (AuthState::SignedIn, None)
     } else {
-        (AuthState::SignedOut, None)
+        (AuthState::Unknown, None)
     }
 }
 

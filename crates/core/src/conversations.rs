@@ -232,7 +232,10 @@ impl Conversations {
             let name = entry.file_name().to_string_lossy().into_owned();
             // Another model's save or atomic metadata write in progress.
             let in_progress = (name.ends_with("-saving.bin") || name.ends_with(".tmp"))
-                && entry.metadata().and_then(|m| m.modified()).is_ok_and(|t| t.elapsed().is_ok_and(|age| age < SAVING_AGE));
+                && entry
+                    .metadata()
+                    .and_then(|m| m.modified())
+                    .is_ok_and(|t| t.elapsed().map_or(true, |age| age < SAVING_AGE));
             if !in_progress && !known.contains(&name) {
                 let _ = std::fs::remove_file(entry.path());
             }
@@ -289,9 +292,9 @@ impl Conversations {
             }
         };
         let final_path = self.dir.join(Self::file_name(id));
-        let disk_bytes = std::fs::metadata(&temp).map(|m| m.len()).unwrap_or(0);
-        let bytes = if saved.bytes > 0 { saved.bytes } else { disk_bytes };
-        {
+        tokio::task::block_in_place(|| {
+            let disk_bytes = std::fs::metadata(&temp).map(|m| m.len()).unwrap_or(0);
+            let bytes = if saved.bytes > 0 { saved.bytes } else { disk_bytes };
             // Hold `self.lock` across limit check, atomic rename + meta write, and post-commit
             // prune so a concurrent `prune()` can never observe `.bin` without `.json` and delete it.
             let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -304,8 +307,8 @@ impl Conversations {
             let meta = Meta { id: id.to_string(), key: key.clone(), tokens: saved.tokens, bytes, used: now() };
             Self::write_meta(&self.meta_path(id), &meta)?;
             self.prune_locked(Some(id), limit);
-        }
-        Ok(Some(Saved { tokens: saved.tokens, bytes }))
+            Ok(Some(Saved { tokens: saved.tokens, bytes }))
+        })
     }
 
     /// Loads `id`'s conversation into `server` if one was saved with `key`; returns its tokens.

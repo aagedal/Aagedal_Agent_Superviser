@@ -255,7 +255,8 @@ fn gguf_groups(dir: &Path, depth: usize, source: Source, discovery: &mut Discove
         let shards: Vec<(u32, u32)> = files.iter().filter_map(|f| quant::shard(f)).collect();
         if let Some(&(_, total)) = shards.first() {
             let indices: HashSet<u32> = shards.iter().map(|s| s.0).collect();
-            if (1..=total).any(|i| !indices.contains(&i)) {
+            let invalid_total = total == 0 || shards.iter().any(|&(_, t)| t != total);
+            if invalid_total || (1..=total).any(|i| !indices.contains(&i)) {
                 let reason = format!("incomplete download ({} of {total} parts)", indices.len());
                 discovery.skipped.push(Skipped { source, name: stem, path: dir.join(&files[0]), reason });
                 continue;
@@ -435,7 +436,7 @@ fn evaluate(candidate: Candidate) -> Result<InstalledModel, String> {
         let size = std::fs::metadata(candidate.dir.join(rel)).map_err(|e| e.to_string())?.len();
         files.push(RemoteFile { path: rel.clone(), size, sha256: None });
     }
-    let size = files.iter().map(|f| f.size).sum();
+    let size = files.iter().fold(0u64, |acc, f| acc.saturating_add(f.size));
     let lazy_bytes = if info.has_lazy_ple_arch() && files.len() > 1 {
         files
             .last()

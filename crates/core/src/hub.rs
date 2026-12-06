@@ -413,7 +413,14 @@ impl Hub {
         }
         progress(have);
 
-        if file.size == 0 {
+        const EMPTY_SHA256: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+        let confirmed_empty = file.size == 0
+            && file
+                .sha256
+                .as_deref()
+                .is_some_and(|s| s.eq_ignore_ascii_case(EMPTY_SHA256));
+
+        if confirmed_empty {
             if cancel.load(Ordering::Relaxed) {
                 bail!("download cancelled");
             }
@@ -425,7 +432,7 @@ impl Hub {
                     .open(&part)
                     .await?;
             }
-        } else if have < file.size {
+        } else if file.size == 0 || have < file.size {
             if cancel.load(Ordering::Relaxed) {
                 bail!("download cancelled");
             }
@@ -434,7 +441,15 @@ impl Hub {
             if have > 0 {
                 request = request.header(reqwest::header::RANGE, format!("bytes={have}-"));
             }
-            let response = request.send().await?.error_for_status()?;
+            let mut response = request.send().await?;
+            // Recover from HTTP 416 Range Not Satisfiable by discarding the stale `.part` and restarting from byte 0.
+            if response.status() == reqwest::StatusCode::RANGE_NOT_SATISFIABLE && have > 0 {
+                let _ = tokio::fs::remove_file(&part).await;
+                have = 0;
+                progress(0);
+                response = self.get(&url).send().await?;
+            }
+            let response = response.error_for_status()?;
             let content_range = response
                 .headers()
                 .get(reqwest::header::CONTENT_RANGE)

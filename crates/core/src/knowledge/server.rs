@@ -134,14 +134,23 @@ impl KiwixServer {
             bail!("cannot start kiwix-serve without at least one .zim file");
         }
         if let Some(parent) = config.log_file.parent() {
-            std::fs::create_dir_all(parent)?;
+            crate::paths::private_dir(parent)?;
         }
-        let log = std::fs::OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
+        let mut log_opts = std::fs::OpenOptions::new();
+        log_opts.create(true).write(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            log_opts.mode(0o600);
+        }
+        let log = log_opts
             .open(&config.log_file)
             .with_context(|| format!("opening {}", config.log_file.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = log.set_permissions(std::fs::Permissions::from_mode(0o600));
+        }
         let log_err = log.try_clone()?;
 
         let argv = args(&config);
@@ -162,10 +171,7 @@ impl KiwixServer {
         if let Some(pid_path) = &config.pid_file
             && let Some(pid) = pgid
         {
-            if let Some(parent) = pid_path.parent() {
-                let _ = std::fs::create_dir_all(parent);
-            }
-            let _ = std::fs::write(pid_path, format!("{pid}\n{}\n", config.port));
+            let _ = crate::paths::write_private(pid_path, format!("{pid}\n{}\n", config.port).as_bytes());
         }
 
         Ok(Self {

@@ -215,9 +215,32 @@ fn prune_empty_ancestors(mut dir: Option<&Path>, stop_at: &Path) {
 /// behind) under `paths.models()` and `paths.judge_model()`. Returns bytes freed.
 pub fn cleanup_stale_partials(paths: &Paths, max_age: std::time::Duration) -> u64 {
     let mut freed = 0u64;
-    for root in [paths.models(), paths.judge_model()] {
+    for root in [paths.models(), paths.judge_model(), paths.knowledge()] {
         if root.is_dir() {
             freed += cleanup_partials_in(&root, &root, max_age, 0);
+        }
+    }
+    // Also clean up abandoned updater/bootstrap temp directories in `paths.cache`.
+    if let Ok(entries) = std::fs::read_dir(&paths.cache) {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(name_str) = name.to_str() else { continue };
+            if !(name_str.starts_with("llama-update-") || name_str.starts_with("uv-bootstrap-")) {
+                continue;
+            }
+            let Ok(ft) = entry.file_type() else { continue };
+            if !ft.is_dir() {
+                continue;
+            }
+            let stale = entry
+                .metadata()
+                .ok()
+                .and_then(|m| m.modified().ok())
+                .and_then(|t| t.elapsed().ok())
+                .is_some_and(|age| age >= max_age);
+            if stale {
+                let _ = std::fs::remove_dir_all(entry.path());
+            }
         }
     }
     freed

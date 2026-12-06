@@ -315,11 +315,13 @@ pub async fn update_llama_cpp(paths: &Paths) -> anyhow::Result<Option<String>> {
         latest.tag
     );
 
-    std::fs::create_dir_all(&paths.cache)?;
+    let staged_root = paths.managed_llama_dir();
+    let _ = tokio::fs::create_dir_all(&paths.cache).await;
     let mut nonce = [0u8; 6];
     let _ = getrandom::fill(&mut nonce);
-    let tmp_root = paths.cache.join(format!("llama-update-{}", hex::encode(nonce)));
-    std::fs::create_dir_all(&tmp_root)?;
+    let nonce_hex = hex::encode(nonce);
+    let tmp_root = paths.cache.join(format!("llama-update-{nonce_hex}"));
+    tokio::fs::create_dir_all(&tmp_root).await?;
 
     let install_result: anyhow::Result<String> = async {
         let archive_path = tmp_root.join(&latest.name);
@@ -359,7 +361,7 @@ pub async fn update_llama_cpp(paths: &Paths) -> anyhow::Result<Option<String>> {
         }
 
         let extract_dir = tmp_root.join("extracted");
-        std::fs::create_dir_all(&extract_dir)?;
+        tokio::fs::create_dir_all(&extract_dir).await?;
         let tar = tokio::process::Command::new("/usr/bin/tar")
             .args(["-xzf"])
             .arg(&archive_path)
@@ -376,53 +378,77 @@ pub async fn update_llama_cpp(paths: &Paths) -> anyhow::Result<Option<String>> {
             );
         }
 
-        let canon_extract = std::fs::canonicalize(&extract_dir)?;
-        let extracted_bin = find_extracted_llama_server(&extract_dir)
-            .context("downloaded llama.cpp archive did not contain llama-server")?;
-        let canon_bin = std::fs::canonicalize(&extracted_bin)?;
-        anyhow::ensure!(
-            canon_bin.starts_with(&canon_extract),
-            "extracted llama-server points outside extraction directory"
-        );
-        let src_dir = extracted_bin
-            .parent()
-            .context("extracted llama-server has no parent directory")?;
+        // Stage directly inside `managed_root` so final activation is always a same-filesystem atomic rename.
+        let staging_dir = staged_root.join(format!(".staging-{nonce_hex}"));
+        let extract_dir_for_copy = extract_dir.clone();
+        let staging_dir_for_copy = staging_dir.clone();
+        let tag_for_copy = latest.tag.clone();
+        let staged_bin = tokio::task::spawn_blocking(move || -> anyhow::Result<PathBuf> {
+            let canon_extract = std::fs::canonicalize(&extract_dir_for_copy)?;
+            let extracted_bin = find_extracted_llama_server(&extract_dir_for_copy)
+                .context("downloaded llama.cpp archive did not contain llama-server")?;
+            let canon_bin = std::fs::canonicalize(&extracted_bin)?;
+            anyhow::ensure!(
+                canon_bin.starts_with(&canon_extract),
+                "extracted llama-server points outside extraction directory"
+            );
+            let src_dir = extracted_bin
+                .parent()
+                .context("extracted llama-server has no parent directory")?;
 
-        let staged_dir = tmp_root.join("staged");
-        std::fs::create_dir_all(&staged_dir)?;
-        let staged_bin = staged_dir.join("llama-server");
-        std::fs::copy(&canon_bin, &staged_bin).context("copying llama-server")?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&staged_bin, std::fs::Permissions::from_mode(0o755))?;
-        }
-
-        // Copy all sibling shared libraries (resolving symlinks only if they stay inside extract_dir).
-        for entry in std::fs::read_dir(src_dir)?.flatten() {
-            let path = entry.path();
-            let Some(name) = path.file_name().and_then(|n| n.to_str()) else { continue };
-            if (name.ends_with(".dylib") || name == "LICENSE")
-                && path.is_file()
-                && let Ok(canon) = std::fs::canonicalize(&path)
-                && canon.starts_with(&canon_extract)
-            {
-                std::fs::copy(&canon, staged_dir.join(name))
-                    .with_context(|| format!("copying {name}"))?;
+            if let Some(parent) = staging_dir_for_copy.parent() {
+                std::fs::create_dir_all(parent)?;
             }
-        }
-        std::fs::write(staged_dir.join("VERSION"), format!("{}\n", latest.tag))?;
+            if staging_dir_for_copy.exists() {
+                let _ = std::fs::remove_dir_all(&staging_dir_for_copy);
+            }
+            std::fs::create_dir_all(&staging_dir_for_copy)?;
+            let staged_bin = staging_dir_for_copy.join("llama-server");
+            std::fs::copy(&canon_bin, &staged_bin).context("copying llama-server")?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&staged_bin, std::fs::Permissions::from_mode(0o755))?;
+            }
+
+            // Copy all sibling shared libraries (resolving symlinks only if they stay inside extract_dir).
+            for entry in std::fs::read_dir(src_dir)?.flatten() {
+                let path = entry.path();
+                let Some(name) = path.file_name().and_then(|n| n.to_str()) else { continue };
+                if (name.ends_with(".dylib") || name == "LICENSE")
+                    && path.is_file()
+                    && let Ok(canon) = std::fs::canonicalize(&path)
+                    && canon.starts_with(&canon_extract)
+                {
+                    std::fs::copy(&canon, staging_dir_for_copy.join(name))
+                        .with_context(|| format!("copying {name}"))?;
+                }
+            }
+            std::fs::write(staging_dir_for_copy.join("VERSION"), format!("{tag_for_copy}\n"))?;
+            Ok(staged_bin)
+        })
+        .await
+        .context("staging llama.cpp task panicked")??;
 
         // Smoke-test the extracted binary before activating it.
         let check = tokio::process::Command::new(&staged_bin)
             .arg("--version")
             .kill_on_drop(true)
             .output();
-        let out = tokio::time::timeout(Duration::from_secs(10), check)
-            .await
-            .context("timed out verifying downloaded llama-server --version")?
-            .context("failed executing downloaded llama-server --version")?;
+        let verify_res = tokio::time::timeout(Duration::from_secs(10), check).await;
+        let out = match verify_res {
+            Ok(Ok(out)) => out,
+            Ok(Err(e)) => {
+                let _ = tokio::fs::remove_dir_all(&staging_dir).await;
+                return Err(e).context("failed executing downloaded llama-server --version");
+            }
+            Err(_) => {
+                let _ = tokio::fs::remove_dir_all(&staging_dir).await;
+                bail!("timed out verifying downloaded llama-server --version");
+            }
+        };
         if !out.status.success() {
+            let _ = tokio::fs::remove_dir_all(&staging_dir).await;
             bail!(
                 "downloaded llama-server --version failed ({}): {}",
                 out.status,
@@ -430,34 +456,32 @@ pub async fn update_llama_cpp(paths: &Paths) -> anyhow::Result<Option<String>> {
             );
         }
 
-        let managed_root = paths.managed_llama_dir();
-        std::fs::create_dir_all(&managed_root)?;
-        let dest_dir = managed_root.join(&latest.tag);
-        if dest_dir.exists() {
-            let _ = std::fs::remove_dir_all(&dest_dir);
-        }
-        // Move staged folder into <data>/llama.cpp/<tag> (fall back to recursive copy if cross-device).
-        if std::fs::rename(&staged_dir, &dest_dir).is_err() {
-            std::fs::create_dir_all(&dest_dir)?;
-            for entry in std::fs::read_dir(&staged_dir)?.flatten() {
-                let src = entry.path();
-                if src.is_file() {
-                    std::fs::copy(&src, dest_dir.join(entry.file_name()))?;
+        let managed_root = staged_root.clone();
+        let tag_for_swap = latest.tag.clone();
+        tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+            let dest_dir = managed_root.join(&tag_for_swap);
+            let backup_dir = managed_root.join(format!(".backup-{nonce_hex}"));
+            let had_existing = dest_dir.exists();
+            if had_existing {
+                std::fs::rename(&dest_dir, &backup_dir)?;
+            }
+            if let Err(err) = std::fs::rename(&staging_dir, &dest_dir) {
+                if had_existing {
+                    let _ = std::fs::rename(&backup_dir, &dest_dir);
                 }
+                let _ = std::fs::remove_dir_all(&staging_dir);
+                return Err(err.into());
             }
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = std::fs::set_permissions(
-                    dest_dir.join("llama-server"),
-                    std::fs::Permissions::from_mode(0o755),
-                );
+            if had_existing {
+                let _ = std::fs::remove_dir_all(&backup_dir);
             }
-        }
-
-        paths::write_private(&managed_root.join("current"), format!("{}\n", latest.tag).as_bytes())
-            .context("activating updated llama.cpp release")?;
-        prune_old_llama_versions(&managed_root, &latest.tag);
+            paths::write_private(&managed_root.join("current"), format!("{tag_for_swap}\n").as_bytes())
+                .context("activating updated llama.cpp release")?;
+            prune_old_llama_versions(&managed_root, &tag_for_swap);
+            Ok(())
+        })
+        .await
+        .context("activating llama.cpp task panicked")??;
 
         tracing::info!("activated auto-updated llama.cpp {}", latest.tag);
         Ok(latest.tag.clone())
