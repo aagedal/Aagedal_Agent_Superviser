@@ -86,8 +86,13 @@ impl ChatWindow {
             &message_input,
             window,
             |this, _, event: &InputEvent, _window, cx| {
-                if let InputEvent::PressEnter { .. } = event {
-                    this.submit_commit(false, cx);
+                if let InputEvent::PressEnter { secondary, .. } = event {
+                    let can_push = *secondary
+                        && this
+                            .git_status
+                            .as_ref()
+                            .is_some_and(|s| s.has_remote && !s.detached);
+                    this.submit_commit(can_push, cx);
                 }
             },
         );

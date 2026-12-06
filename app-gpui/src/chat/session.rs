@@ -419,12 +419,29 @@ impl ChatWindow {
         .detach();
     }
 
+    /// Stashes the active busy ACP/Subscription transcript before navigating away so switching
+    /// back while the turn is still running restores the in-flight conversation instead of blanking.
+    pub(super) fn stash_busy_acp_blocks(&mut self) {
+        if self.engine.acp_backend().is_some()
+            && self.busy
+            && !self.blocks.is_empty()
+            && let (Some(pid), Some(sid)) = (self.selected_project.clone(), self.active_session.clone())
+        {
+            let blocks = std::mem::take(&mut self.blocks);
+            self.acp_live_blocks.insert((pid, sid), blocks);
+        }
+    }
+
     pub(super) fn show_chat(&mut self, session_id: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
+        self.stash_busy_acp_blocks();
         self.chat_gen += 1;
         // Detach any pre-turn cancellation handle for the previous chat so pressing Stop
         // or sending in the newly selected chat cannot cancel the previous chat's dispatch.
         self.active_send_cancel = None;
+        self.loading_chat_gen = None;
+        self.loading_chat_events.clear();
         let mine = self.chat_gen;
+        let my_send = self.last_dispatch_gen;
         self.transcript_find_idx = 0;
         self.active_session = session_id.clone();
         self.draft_open = false;
@@ -535,9 +552,11 @@ impl ChatWindow {
             return;
         };
         self.focus_composer(window, cx);
+        self.loading_chat_gen = Some(mine);
 
         let app = self.backend.app.clone();
         let engine = self.engine;
+        let pid_for_ui = pid.clone();
         let sid_for_ui = sid.clone();
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.backend.tokio.spawn(async move {
@@ -586,12 +605,23 @@ impl ChatWindow {
         });
 
         cx.notify();
-        cx.spawn(async move |this, cx| {
+        cx.spawn_in(window, async move |this, cx| {
             let Ok(result) = rx.await else {
                 return;
             };
-            let _ = this.update(cx, |this, cx| {
+            let _ = this.update_in(cx, |this, window, cx| {
                 if this.chat_gen != mine {
+                    return;
+                }
+                this.loading_chat_gen = None;
+                let queued_during_load = std::mem::take(&mut this.loading_chat_events);
+                // If the user already sent a message while `show_chat` was still loading,
+                // never clobber the active send's busy state, approvals, or optimistic blocks.
+                if this.last_dispatch_gen != my_send || this.sending_pre_turn {
+                    for ev in queued_during_load {
+                        this.handle_app_event(ev, window, cx);
+                    }
+                    cx.notify();
                     return;
                 }
                 match result {
@@ -627,11 +657,24 @@ impl ChatWindow {
                                         ),
                                     );
                                 }
+                            } else {
+                                let acp_key = (pid_for_ui.clone(), sid_for_ui.clone());
+                                if let Some(saved_blocks) = this.acp_live_blocks.remove(&acp_key) {
+                                    this.blocks = saved_blocks;
+                                }
+                                if let Some(bg_updates) = this.acp_bg_updates.remove(&acp_key) {
+                                    for upd in bg_updates {
+                                        this.apply_acp_update(&upd);
+                                    }
+                                }
                             }
                         } else {
                             this.working_since_by_session.remove(&sid_for_ui);
                             this.working_phase_by_session.remove(&sid_for_ui);
                             this.clear_session_approvals(&sid_for_ui);
+                            let acp_key = (pid_for_ui.clone(), sid_for_ui.clone());
+                            this.acp_live_blocks.remove(&acp_key);
+                            this.acp_bg_updates.remove(&acp_key);
                             this.busy = false;
                             this.working_since = None;
                         }
@@ -661,6 +704,9 @@ impl ChatWindow {
                                 ),
                                 is_error: false,
                             });
+                        }
+                        for ev in queued_during_load {
+                            this.handle_app_event(ev, window, cx);
                         }
                         this.reapply_pending_approvals(&sid_for_ui);
                         this.jump_to_bottom();
@@ -803,6 +849,9 @@ impl ChatWindow {
         let app = self.backend.app.clone();
         let chat_id_for_cleanup = chat_id.clone();
         self.persistent_shell_overrides.remove(&chat_id_for_cleanup);
+        let acp_cleanup_key = (pid.clone(), chat_id_for_cleanup);
+        self.acp_live_blocks.remove(&acp_cleanup_key);
+        self.acp_bg_updates.remove(&acp_cleanup_key);
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.backend.tokio.spawn(async move {
             let res: Result<(), String> = match engine {
@@ -1187,6 +1236,8 @@ impl ChatWindow {
         self.pending_harness_switch = None;
         self.mid_thread_model_warning = None;
         self.active_skill = None;
+        self.loading_chat_gen = None;
+        self.loading_chat_events.clear();
         self.send_gen += 1;
         let my_send = self.send_gen;
         self.last_dispatch_gen = my_send;
@@ -1497,6 +1548,9 @@ impl ChatWindow {
                             }
                             return;
                         }
+                        if superseded {
+                            return;
+                        }
                         this.archived.remove(&(pid.clone(), target_session.clone()));
                         if let Some(ov) = this.draft_persistent_shell_override.take() {
                             this.persistent_shell_overrides
@@ -1544,6 +1598,9 @@ impl ChatWindow {
                                 this.buffered_events.clear();
                                 cx.notify();
                             }
+                            return;
+                        }
+                        if superseded {
                             return;
                         }
                         if let Some(provider) = this.engine.subscription()
@@ -1904,7 +1961,15 @@ impl ChatWindow {
         let handoff = build_harness_handoff_context(pending.from.short_label(), &self.blocks);
         self.chat_gen += 1;
         self.active_send_cancel = None;
+        self.loading_chat_gen = None;
+        self.loading_chat_events.clear();
         self.compacting = false;
+        self.builtin_msg_count = 0;
+        for block in &mut self.blocks {
+            if let ChatBlock::User { msg_index, .. } = block {
+                *msg_index = None;
+            }
+        }
         self.transcript_find_idx = 0;
         self.pending_handoff = (!handoff.is_empty()).then_some(handoff);
         self.engine = pending.to;
@@ -1982,6 +2047,7 @@ impl ChatWindow {
         if self.engine == next {
             return;
         }
+        self.stash_busy_acp_blocks();
         let was_draft = self.draft_open && self.active_session.is_none();
         self.engine = next;
         self.sessions_error = None;
@@ -2056,14 +2122,30 @@ impl ChatWindow {
             return;
         };
         for (call_id, pending) in pending_list {
+            let mut found = false;
             for block in &mut self.blocks {
                 if let ChatBlock::ToolCall(tc) = block
                     && tc.call_id == call_id
-                    && !matches!(tc.status.as_str(), "failed" | "declined")
                 {
-                    tc.open = true;
-                    tc.status = "waiting for you".into();
-                    tc.approval = Some(pending.clone());
+                    found = true;
+                    if !matches!(tc.status.as_str(), "failed" | "declined") {
+                        tc.open = true;
+                        tc.status = "waiting for you".into();
+                        tc.approval = Some(pending.clone());
+                    }
+                }
+            }
+            if !found && let Some(ref tc_val) = pending.tool_call {
+                self.upsert_tool_call(tc_val);
+                for block in &mut self.blocks {
+                    if let ChatBlock::ToolCall(tc) = block
+                        && tc.call_id == call_id
+                        && !matches!(tc.status.as_str(), "failed" | "declined")
+                    {
+                        tc.open = true;
+                        tc.status = "waiting for you".into();
+                        tc.approval = Some(pending.clone());
+                    }
                 }
             }
         }

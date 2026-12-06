@@ -1101,6 +1101,8 @@ impl SettingsWindow {
             || self.pending_knowledge_swap.take().is_some()
             || self.pending_load.take().is_some()
             || self.editing_project.take().is_some()
+            || std::mem::take(&mut self.confirm_clear_convs)
+            || std::mem::take(&mut self.confirm_regen_key)
         {
             self.focus_handle.focus(window, cx);
             cx.notify();

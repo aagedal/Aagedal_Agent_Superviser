@@ -322,6 +322,9 @@ pub(super) struct PermissionOption {
 pub(super) struct PendingApproval {
     pub(super) request_id: String,
     pub(super) options: Vec<PermissionOption>,
+    /// Raw ACP `toolCall` payload captured with `AcpEvent::Permission` so switching back to a busy
+    /// ACP session can materialize a missing `ToolCall` card and keep the approval answerable.
+    pub(super) tool_call: Option<Value>,
 }
 
 #[derive(Clone)]
