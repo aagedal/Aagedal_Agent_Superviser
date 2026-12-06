@@ -178,7 +178,7 @@ pub(crate) fn indirect_exec_subtext(command: &shell::Command) -> Vec<String> {
                     skip_next = false;
                     continue;
                 }
-                if !saw_dd && *arg == "--" {
+                if !saw_dd && matches!(*arg, "--" | "-") {
                     saw_dd = true;
                     continue;
                 }
@@ -201,6 +201,114 @@ pub(crate) fn indirect_exec_subtext(command: &shell::Command) -> Vec<String> {
                 if saw_c {
                     out.push((*arg).to_string());
                     break;
+                }
+            }
+        }
+        "rsync" => {
+            let mut take_rsh = false;
+            for arg in argv.iter().skip(1) {
+                if take_rsh {
+                    take_rsh = false;
+                    if !arg.trim().is_empty() {
+                        out.push((*arg).to_string());
+                    }
+                    continue;
+                }
+                if *arg == "--" {
+                    break;
+                }
+                if *arg == "--rsh" || *arg == "-e" {
+                    take_rsh = true;
+                    continue;
+                }
+                if let Some(cmd) = arg.strip_prefix("--rsh=") {
+                    if !cmd.trim().is_empty() {
+                        out.push(cmd.to_string());
+                    }
+                    continue;
+                }
+                if arg.starts_with('-') && !arg.starts_with("--") && arg.len() > 1 {
+                    let cluster = &arg[1..];
+                    if let Some(pos) = cluster.find('e') {
+                        let tail = &cluster[pos + 1..];
+                        if tail.is_empty() {
+                            take_rsh = true;
+                        } else {
+                            out.push(tail.to_string());
+                        }
+                    }
+                }
+            }
+        }
+        "git" => {
+            let mut take_config = false;
+            let mut take_cmd = false;
+            let push_cfg_cmd = |kv: &str, out: &mut Vec<String>| {
+                if let Some((k, v)) = kv.split_once('=') {
+                    let key = k.trim().to_ascii_lowercase();
+                    let is_exec_key = matches!(
+                        key.as_str(),
+                        "core.sshcommand"
+                            | "core.gitproxy"
+                            | "core.fsmonitor"
+                            | "core.askpass"
+                            | "core.pager"
+                            | "core.editor"
+                            | "core.alternaterefscommand"
+                            | "credential.helper"
+                            | "diff.external"
+                    ) || (key.starts_with("credential.") && key.ends_with(".helper"))
+                        || (key.starts_with("remote.")
+                            && (key.ends_with(".uploadpack") || key.ends_with(".receivepack")));
+                    if is_exec_key && !v.trim().is_empty() {
+                        let cmd_text = v.trim().strip_prefix('!').unwrap_or(v.trim());
+                        if !cmd_text.is_empty() {
+                            out.push(cmd_text.to_string());
+                        }
+                    }
+                }
+            };
+            for arg in argv.iter().skip(1) {
+                if take_config {
+                    take_config = false;
+                    push_cfg_cmd(arg, &mut out);
+                    continue;
+                }
+                if take_cmd {
+                    take_cmd = false;
+                    if !arg.trim().is_empty() {
+                        out.push((*arg).to_string());
+                    }
+                    continue;
+                }
+                if *arg == "--" {
+                    break;
+                }
+                if matches!(*arg, "-c" | "--config") {
+                    take_config = true;
+                    continue;
+                }
+                if let Some(kv) = arg.strip_prefix("--config=") {
+                    push_cfg_cmd(kv, &mut out);
+                    continue;
+                }
+                if let Some(kv) = arg.strip_prefix("-c")
+                    && kv.contains('=')
+                {
+                    push_cfg_cmd(kv, &mut out);
+                    continue;
+                }
+                if matches!(*arg, "--upload-pack" | "--receive-pack" | "--exec") {
+                    take_cmd = true;
+                    continue;
+                }
+                if let Some(cmd) = arg
+                    .strip_prefix("--upload-pack=")
+                    .or_else(|| arg.strip_prefix("--receive-pack="))
+                    .or_else(|| arg.strip_prefix("--exec="))
+                    && !cmd.trim().is_empty()
+                {
+                    out.push(cmd.to_string());
                 }
             }
         }
@@ -426,6 +534,12 @@ mod tests {
         assert!(check("echo host | xargs --max-args 1 ssh").is_some());
         assert!(check("echo host | xargs -0n 1 ssh").is_some());
         assert!(check("bash -c -o errexit 'ssh host'").is_some());
+        assert!(check("bash -c - 'ssh host'").is_some());
+        assert!(check("sh -c - 'ssh host'").is_some());
+        assert!(check("rsync -e 'ssh -J host' /etc/hosts localhost:/tmp/").is_some());
+        assert!(check("rsync --rsh='ssh host' /etc/hosts localhost:/tmp/").is_some());
+        assert!(check("git -c core.sshCommand='ssh host' clone git@github.com:org/repo").is_some());
+        assert!(check("git clone --upload-pack='ssh host' git@github.com:org/repo").is_some());
     }
 
     #[test]
