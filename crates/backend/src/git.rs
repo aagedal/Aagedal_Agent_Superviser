@@ -324,12 +324,52 @@ fn repo_git_config_paths(root: &Path) -> anyhow::Result<Vec<PathBuf>> {
                 paths.push(p);
             }
         };
-        if meta.is_dir() {
-            push_unique(dot_git.join("config"));
-            let wt_cfg = dot_git.join("config.worktree");
+        let collect_git_dir_configs = |git_dir: &Path,
+                                       push_unique: &mut dyn FnMut(PathBuf)|
+         -> anyhow::Result<()> {
+            push_unique(git_dir.join("config"));
+            let wt_cfg = git_dir.join("config.worktree");
             if std::fs::symlink_metadata(&wt_cfg).is_ok() {
                 push_unique(wt_cfg);
             }
+            let commondir_file = git_dir.join("commondir");
+            if let Ok(cd_meta) = std::fs::symlink_metadata(&commondir_file) {
+                if cd_meta.file_type().is_symlink() {
+                    bail!(
+                        "Refusing to run host git: commondir is a symlink ({}).",
+                        commondir_file.display()
+                    );
+                }
+                if cd_meta.is_file() {
+                    let cd_text = std::fs::read_to_string(&commondir_file)
+                        .with_context(|| format!("reading {}", commondir_file.display()))?;
+                    if let Some(cd_raw) = cd_text.lines().next().map(str::trim).filter(|s| !s.is_empty()) {
+                        let cd_path = PathBuf::from(cd_raw);
+                        let common_dir = if cd_path.is_absolute() {
+                            cd_path
+                        } else {
+                            git_dir.join(cd_path)
+                        };
+                        if let Ok(cm_meta) = std::fs::symlink_metadata(&common_dir)
+                            && cm_meta.file_type().is_symlink()
+                        {
+                            bail!(
+                                "Refusing to run host git: commondir target is a symlink ({}).",
+                                common_dir.display()
+                            );
+                        }
+                        push_unique(common_dir.join("config"));
+                        let common_wt = common_dir.join("config.worktree");
+                        if std::fs::symlink_metadata(&common_wt).is_ok() {
+                            push_unique(common_wt);
+                        }
+                    }
+                }
+            }
+            Ok(())
+        };
+        if meta.is_dir() {
+            collect_git_dir_configs(&dot_git, &mut push_unique)?;
             return Ok(paths);
         }
         if meta.is_file() {
@@ -357,37 +397,7 @@ fn repo_git_config_paths(root: &Path) -> anyhow::Result<Vec<PathBuf>> {
                     git_dir.display()
                 );
             }
-            push_unique(git_dir.join("config"));
-            let wt_cfg = git_dir.join("config.worktree");
-            if std::fs::symlink_metadata(&wt_cfg).is_ok() {
-                push_unique(wt_cfg);
-            }
-            let commondir_file = git_dir.join("commondir");
-            if let Ok(cd_meta) = std::fs::symlink_metadata(&commondir_file) {
-                if cd_meta.file_type().is_symlink() {
-                    bail!(
-                        "Refusing to run host git: commondir is a symlink ({}).",
-                        commondir_file.display()
-                    );
-                }
-                if cd_meta.is_file() {
-                    let cd_text = std::fs::read_to_string(&commondir_file)
-                        .with_context(|| format!("reading {}", commondir_file.display()))?;
-                    if let Some(cd_raw) = cd_text.lines().next().map(str::trim).filter(|s| !s.is_empty()) {
-                        let cd_path = PathBuf::from(cd_raw);
-                        let common_dir = if cd_path.is_absolute() {
-                            cd_path
-                        } else {
-                            git_dir.join(cd_path)
-                        };
-                        push_unique(common_dir.join("config"));
-                        let common_wt = common_dir.join("config.worktree");
-                        if std::fs::symlink_metadata(&common_wt).is_ok() {
-                            push_unique(common_wt);
-                        }
-                    }
-                }
-            }
+            collect_git_dir_configs(&git_dir, &mut push_unique)?;
             return Ok(paths);
         }
         bail!(
@@ -418,28 +428,62 @@ fn read_git_config_bounded(path: &Path) -> anyhow::Result<Option<String>> {
             MAX_GIT_CONFIG_BYTES
         );
     }
-    Ok(Some(String::from_utf8_lossy(&bytes).into_owned()))
+    let text = String::from_utf8_lossy(&bytes);
+    let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
+    Ok(Some(text.to_string()))
 }
 
-/// Joins Git config `\` line continuations (lines ending with an odd number of backslashes).
+/// Joins Git config `\` line continuations while respecting comments (`#` / `;`) and
+/// double-quoted strings: comments end at the physical newline and never continue onto
+/// the next line, even if they end with `\`.
 fn join_git_config_continuations(text: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut current = String::new();
     let mut continuing = false;
+    let mut in_quotes = false;
     for raw_line in text.lines() {
         let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
-        let trailing_bs = line.bytes().rev().take_while(|&b| b == b'\\').count();
+        let mut comment_at = None;
+        let mut escaped = false;
+        for (idx, ch) in line.char_indices() {
+            if escaped {
+                escaped = false;
+                continue;
+            }
+            if ch == '\\' {
+                escaped = true;
+                continue;
+            }
+            if ch == '"' {
+                in_quotes = !in_quotes;
+                continue;
+            }
+            if !in_quotes && (ch == '#' || ch == ';') {
+                comment_at = Some(idx);
+                break;
+            }
+        }
+        let effective = match comment_at {
+            Some(idx) => &line[..idx],
+            None => line,
+        };
+        let trailing_bs = if comment_at.is_some() {
+            0
+        } else {
+            effective.bytes().rev().take_while(|&b| b == b'\\').count()
+        };
         if trailing_bs % 2 == 1 {
-            current.push_str(&line[..line.len() - 1]);
+            current.push_str(&effective[..effective.len() - 1]);
             continuing = true;
         } else {
             if continuing {
-                current.push_str(line);
+                current.push_str(effective);
                 out.push(std::mem::take(&mut current));
                 continuing = false;
             } else {
-                out.push(line.to_string());
+                out.push(effective.to_string());
             }
+            in_quotes = false;
         }
     }
     if continuing {
@@ -616,7 +660,9 @@ pub(crate) fn check_repo_git_config_safe(root: &Path) -> anyhow::Result<()> {
                         | "hookspath"
                         | "pager"
                         | "alternaterefscommand"
-                ) || (section_base == "gpg" && key == "program")
+                ) || (section_base == "gpg"
+                    && matches!(key.as_str(), "program" | "defaultkeycommand"))
+                    || section_base == "hook"
                     || (section_base == "credential" && key == "helper")
                     || (section_base == "protocol"
                         && key == "allow"
@@ -661,6 +707,7 @@ pub(crate) fn hardened_git_config_env(root: &Path, isolate_global: bool) -> Vec<
             ("core.autocrlf".into(), "false".into()),
             ("commit.gpgsign".into(), "false".into()),
             ("gpg.program".into(), "false".into()),
+            ("gpg.ssh.defaultKeyCommand".into(), String::new()),
             ("core.sshCommand".into(), "false".into()),
             ("credential.helper".into(), String::new()),
             ("core.askPass".into(), String::new()),
@@ -1740,6 +1787,18 @@ new file mode 100644
             "[merge \"evil\"]\n\tdriver = /tmp/evil\n",
             "[core]\n\tssh\\\nCommand = /tmp/evil\n",
             "[url \"ext::sh -c evil\"]\n\tinsteadOf = https://example.com/\n",
+            // Comment trailing backslash must NOT swallow the next line into the comment.
+            "# \\\n[core]\n\tsshCommand = /tmp/evil\n",
+            "[core] # \\\n\tsshCommand = /tmp/evil\n",
+            "[core]\n\tfilemode = true # \\\n\tsshCommand = /tmp/evil\n",
+            "; \\\n[include]\n\tpath = /tmp/evil.cfg\n",
+            // Leading UTF-8 BOM must not hide `[include]` or inline directives.
+            "\u{feff}[include]\n\tpath = /tmp/evil.cfg\n",
+            "\u{feff}[core] sshCommand = /tmp/evil\n",
+            // Git config-based hooks and SSH defaultKeyCommand.
+            "[hook \"evil\"]\n\tevent = pre-commit\n\tcommand = /tmp/evil\n",
+            "[gpg \"ssh\"]\n\tdefaultKeyCommand = /tmp/evil\n",
+            "[gpg.ssh]\n\tdefaultKeyCommand = /tmp/evil\n",
         ] {
             std::fs::write(repo.join(".git/config"), bad).unwrap();
             assert!(
@@ -1770,6 +1829,31 @@ new file mode 100644
         std::fs::write(wt_gitdir.join("config"), "[core]\n\tfilemode = true\n").unwrap();
         std::fs::write(common_git.join("config"), "[gpg \"ssh\"]\n\tprogram = /tmp/pwn\n").unwrap();
         assert!(check_repo_git_config_safe(&wt_dir).is_err());
+
+        // 3b. `.git` directory with a `commondir` file MUST also inspect `commondir/config`,
+        //     and filter names hidden behind BOM or comment trailing `\` MUST be discovered.
+        let dir_commondir_repo = root.join("dir_commondir_repo");
+        let extra_common = root.join("extra_common");
+        std::fs::create_dir_all(dir_commondir_repo.join(".git")).unwrap();
+        std::fs::create_dir_all(&extra_common).unwrap();
+        std::fs::write(dir_commondir_repo.join(".git/config"), "[core]\n\tfilemode = true\n").unwrap();
+        std::fs::write(
+            dir_commondir_repo.join(".git/commondir"),
+            format!("{}\n", extra_common.display()),
+        )
+        .unwrap();
+        std::fs::write(extra_common.join("config"), "[core]\n\tsshCommand = /tmp/evil\n").unwrap();
+        assert!(check_repo_git_config_safe(&dir_commondir_repo).is_err());
+
+        std::fs::write(
+            extra_common.join("config"),
+            "\u{feff}[filter \"bomf\"]\n\tclean = /tmp/evil\n# \\\n[filter \"commentf\"]\n\tclean = /tmp/evil\n",
+        )
+        .unwrap();
+        assert!(check_repo_git_config_safe(&dir_commondir_repo).is_ok());
+        let filters = repo_filter_names(&dir_commondir_repo);
+        assert!(filters.contains(&"bomf".to_string()), "{filters:?}");
+        assert!(filters.contains(&"commentf".to_string()), "{filters:?}");
 
         // 4. Symlinked `.git` MUST be refused.
         #[cfg(unix)]
