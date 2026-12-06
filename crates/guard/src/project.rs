@@ -325,6 +325,54 @@ pub(crate) fn indirect_exec_subtext(command: &shell::Command) -> Vec<String> {
                 }
             }
         }
+        "setsid" | "strace" | "watch" | "parallel" => {
+            // Skip wrapper options to inspect the wrapped command.
+            let mut idx = 1;
+            let mut skip_val = false;
+            while idx < argv.len() {
+                let arg = argv[idx];
+                if skip_val {
+                    skip_val = false;
+                    idx += 1;
+                    continue;
+                }
+                if arg == "--" {
+                    idx += 1;
+                    break;
+                }
+                if arg.starts_with('-') {
+                    if matches!(arg, "-n" | "--interval" | "-o" | "-e" | "-p" | "-s" | "-j" | "--jobs") {
+                        skip_val = true;
+                    }
+                    idx += 1;
+                    continue;
+                }
+                break;
+            }
+            if idx < argv.len() {
+                let joined = argv[idx..]
+                    .iter()
+                    .map(|w| shell_quote_word(w))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                out.push(joined);
+            }
+        }
+        "flock" | "script" => {
+            let mut take_cmd = false;
+            for arg in argv.iter().skip(1) {
+                if take_cmd {
+                    out.push((*arg).to_string());
+                    take_cmd = false;
+                    continue;
+                }
+                if matches!(*arg, "-c" | "--command") {
+                    take_cmd = true;
+                } else if let Some(val) = arg.strip_prefix("--command=") {
+                    out.push(val.to_string());
+                }
+            }
+        }
         _ => {}
     }
     out
@@ -450,9 +498,28 @@ impl ProjectRules {
                 }
                 let prog_lower = program.to_ascii_lowercase();
                 if matches!(prog_lower.as_str(), "sh" | "bash" | "zsh" | "dash" | "ksh" | "ash")
-                    && (text.contains("<<") || text.contains('|'))
+                    && (text.contains('<') || text.contains('|'))
                 {
                     has_pipe_to_shell = true;
+                }
+                if matches!(
+                    prog_lower.as_str(),
+                    "python" | "python3" | "node" | "nodejs" | "ruby" | "perl" | "php"
+                ) {
+                    let argv: Vec<&str> = cmd.argv().into_iter().map(|(w, _)| w).collect();
+                    let mut take_inline = false;
+                    for arg in argv.iter().skip(1) {
+                        if take_inline {
+                            if let Some(blocked) = self.blocked_programs.iter().find(|p| contains_word_ci(arg, p)) {
+                                return Some(format!("`{blocked}` is blocked for project {}", self.name));
+                            }
+                            take_inline = false;
+                            continue;
+                        }
+                        if matches!(*arg, "-c" | "-e" | "-E" | "-r" | "--eval") {
+                            take_inline = true;
+                        }
+                    }
                 }
             }
             for sub in indirect_exec_subtext(cmd) {
@@ -570,6 +637,10 @@ mod tests {
         // Responses API `shell_call` plural `"commands"` array holds independent command strings.
         assert!(rules().check("shell_call", r#"{"commands": ["ssh host uptime"]}"#).is_some());
         assert!(rules().check("shell_call", r#"{"commands": ["ls -la", "ssh host uptime"]}"#).is_some());
+        // Process substitution, wrappers, and inline interpreter execution of blocked programs.
+        assert!(check("sh <(echo 'ssh host')").is_some());
+        assert!(check("setsid ssh host").is_some());
+        assert!(check("python3 -c \"import subprocess; subprocess.run(['ssh', 'host'])\"").is_some());
     }
 
     #[test]

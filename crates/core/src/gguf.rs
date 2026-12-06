@@ -338,9 +338,10 @@ impl GgufInfo {
         let interval = self.int("full_attention_interval");
         // Sparse-attention block indexer cache per full-attention layer (e.g. Qwen4 QSA keeps
         // raw and pooled indexer keys alongside the main KV cache, matching `mlx.rs`).
+        let indexer_kv_heads = self.int("attention.indexer.head_count_kv").unwrap_or(1);
         let indexer_per_token = self
             .int("attention.indexer.key_length")
-            .and_then(|dim| dim.checked_mul(2)?.checked_mul(F16))
+            .and_then(|dim| indexer_kv_heads.checked_mul(dim)?.checked_mul(2)?.checked_mul(F16))
             .unwrap_or(0);
         let mut cache = KvCache::default();
         for index in slots {
@@ -359,10 +360,11 @@ impl GgufInfo {
                     cache.fixed = cache.fixed.checked_add(delta)?;
                 }
                 None => {
+                    let layer_indexer = if kv_heads > 0 { indexer_per_token } else { 0 };
                     let delta = kv_heads
                         .checked_mul(key_len.checked_add(value_len)?)?
                         .checked_mul(F16)?
-                        .checked_add(indexer_per_token)?;
+                        .checked_add(layer_indexer)?;
                     cache.per_token = cache.per_token.checked_add(delta)?;
                 }
             }

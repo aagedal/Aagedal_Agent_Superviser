@@ -3,16 +3,7 @@
 use super::*;
 
 impl ChatWindow {
-    pub fn select_project(
-        &mut self,
-        project_id: String,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if project_id.is_empty() {
-            return;
-        }
-        self.stash_busy_acp_blocks();
+    fn reset_for_project_switch(&mut self, project_id: String, cx: &mut Context<Self>) {
         self.selected_project = Some(project_id);
         self.post_edit_check_override = None;
         self.draft_persistent_shell_override = None;
@@ -27,6 +18,19 @@ impl ChatWindow {
         self.refresh_persistent_shell();
         self.refresh_project_memory();
         self.refresh_workspace_files(cx);
+    }
+
+    pub fn select_project(
+        &mut self,
+        project_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if project_id.is_empty() {
+            return;
+        }
+        self.stash_busy_acp_blocks();
+        self.reset_for_project_switch(project_id, cx);
         self.show_chat(None, window, cx);
         self.refresh_sidebar_search(cx);
         self.refresh_sessions(cx);
@@ -62,20 +66,7 @@ impl ChatWindow {
             }
         }
         if self.selected_project.as_deref() != Some(project_id.as_str()) {
-            self.selected_project = Some(project_id);
-            self.post_edit_check_override = None;
-            self.draft_persistent_shell_override = None;
-            self.git_panel = None;
-            self.git_notice = None;
-            self.git_status = None;
-            self.show_diff_drawer = false;
-            self.diff_report = None;
-            self.refresh_workspace_trust();
-            self.refresh_skills();
-            self.refresh_post_edit_check();
-            self.refresh_persistent_shell();
-            self.refresh_project_memory();
-            self.refresh_workspace_files(cx);
+            self.reset_for_project_switch(project_id, cx);
             self.refresh_git(true, cx);
         }
         self.show_chat(Some(session_id), window, cx);
@@ -140,42 +131,51 @@ impl ChatWindow {
 
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.backend.tokio.spawn(async move {
-            let mut archived: HashSet<(String, String)> = HashSet::new();
-            for proj in &projects {
-                for cid in app.archived_chats(&proj.id) {
-                    archived.insert((proj.id.clone(), cid));
-                }
-            }
             let installed_names: HashMap<String, String> = app
                 .installed()
                 .into_iter()
                 .map(|m| (m.id, m.model.name))
                 .collect();
-            let mut sessions: Vec<SessionMeta> = Vec::new();
+
+            // 1. Always collect Local (Builtin Entropy) threads and archived sets from disk on
+            // the blocking pool so directory scans never stall Tokio worker threads.
+            let app_disk = app.clone();
+            let projects_disk = projects.clone();
+            let installed_names_disk = installed_names.clone();
+            let (archived, mut sessions) = tokio::task::spawn_blocking(move || {
+                let mut archived: HashSet<(String, String)> = HashSet::new();
+                for proj in &projects_disk {
+                    for cid in app_disk.archived_chats(&proj.id) {
+                        archived.insert((proj.id.clone(), cid));
+                    }
+                }
+                let mut sessions: Vec<SessionMeta> = Vec::new();
+                for proj in &projects_disk {
+                    for c in Chat::list_in(&app_disk.paths.data, &proj.id) {
+                        let model_name = app_disk
+                            .chat_model(&proj.id, &c.id)
+                            .and_then(|mid| installed_names_disk.get(&mid).cloned());
+                        sessions.push(SessionMeta {
+                            id: c.id,
+                            engine: ChatEngine::Builtin,
+                            project_id: proj.id.clone(),
+                            project_name: proj.name.clone(),
+                            isolation: proj.isolation,
+                            title: c.title,
+                            updated_at: (c.updated > 0).then_some(c.updated),
+                            model_name,
+                            parent_id: c.parent_id,
+                            forked_at: c.forked_at,
+                            message_count: c.message_count,
+                        });
+                    }
+                }
+                (archived, sessions)
+            })
+            .await
+            .unwrap_or_default();
             let mut active_engine_error: Option<String> = None;
             let mut provider_auth_errors: HashMap<SubscriptionProvider, bool> = HashMap::new();
-
-            // 1. Always collect Local (Builtin Entropy) threads from disk (instant).
-            for proj in &projects {
-                for c in Chat::list_in(&app.paths.data, &proj.id) {
-                    let model_name = app
-                        .chat_model(&proj.id, &c.id)
-                        .and_then(|mid| installed_names.get(&mid).cloned());
-                    sessions.push(SessionMeta {
-                        id: c.id,
-                        engine: ChatEngine::Builtin,
-                        project_id: proj.id.clone(),
-                        project_name: proj.name.clone(),
-                        isolation: proj.isolation,
-                        title: c.title,
-                        updated_at: (c.updated > 0).then_some(c.updated),
-                        model_name,
-                        parent_id: c.parent_id,
-                        forked_at: c.forked_at,
-                        message_count: c.message_count,
-                    });
-                }
-            }
 
             // 2. If legacy OpenCode local ACP is active, also include its sessions.
             if active_engine == ChatEngine::OpenCode {
@@ -616,7 +616,7 @@ impl ChatWindow {
                     ))
                 }
                 .await,
-                ChatEngine::Builtin => {
+                ChatEngine::Builtin => tokio::task::spawn_blocking(move || {
                     match superviser_backend::agent::load_and_reconcile_chat(&app, &pid, &sid) {
                         Ok((chat, reconcile)) => {
                             let busy_since = app.chats.busy_since(&chat.id);
@@ -625,7 +625,9 @@ impl ChatWindow {
                         }
                         Err(e) => Err(format!("{e:#}")),
                     }
-                }
+                })
+                .await
+                .unwrap_or_else(|e| Err(format!("Chat load task failed: {e}"))),
             };
             let _ = tx.send(res);
         });
@@ -940,15 +942,22 @@ impl ChatWindow {
                     eng.delete_session(&chat_id)
                         .await
                         .map_err(|e| format!("{e:#}"))?;
-                    app.forget_chat(&pid, &chat_id)
-                        .map_err(|e| format!("{e:#}"))
+                    tokio::task::spawn_blocking(move || {
+                        app.forget_chat(&pid, &chat_id).map_err(|e| format!("{e:#}"))
+                    })
+                    .await
+                    .unwrap_or_else(|e| Err(format!("Chat cleanup task failed: {e}")))
                 }
                 .await,
                 ChatEngine::Builtin => {
                     app.chats.stop_and_delete(&chat_id);
-                    Chat::delete_in(&app.paths.data, &pid, &chat_id)
-                        .and_then(|_| app.forget_chat(&pid, &chat_id))
-                        .map_err(|e| format!("{e:#}"))
+                    tokio::task::spawn_blocking(move || {
+                        Chat::delete_in(&app.paths.data, &pid, &chat_id)
+                            .and_then(|_| app.forget_chat(&pid, &chat_id))
+                            .map_err(|e| format!("{e:#}"))
+                    })
+                    .await
+                    .unwrap_or_else(|e| Err(format!("Chat delete task failed: {e}")))
                 }
             };
             let _ = tx.send(res);
@@ -1313,6 +1322,21 @@ impl ChatWindow {
         true
     }
 
+    pub(super) fn restore_pending_send_if_queued(&mut self, pending: PendingSend) {
+        if !pending.from_composer {
+            self.queued_followups.insert(
+                0,
+                QueuedFollowup {
+                    display_text: pending.display_text,
+                    prompt_text: pending.prompt_text,
+                    images: pending.images,
+                    model_id: pending.model_id,
+                },
+            );
+            self.queue_paused = true;
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn dispatch_send(
         &mut self,
@@ -1338,6 +1362,9 @@ impl ChatWindow {
         self.last_dispatch_gen = my_send;
         let send_cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
         self.active_send_cancel = Some(send_cancelled.clone());
+        self.active_send_loading_model = (!self.engine.is_subscription()
+            && self.backend.app.loaded(&model_id).is_none())
+        .then(|| model_id.clone());
         let my_chat = self.chat_gen;
         let start_session = self.active_session.clone();
         let start_session_for_cb = start_session.clone();
@@ -1347,11 +1374,10 @@ impl ChatWindow {
             None => prompt_text.clone(),
         };
 
-        // Optimistic user bubble (for OpenCode, ACP also replays user_message_chunk on load,
-        // while during prompt OpenCode doesn't echo our user text until replay).
-        let user_block_idx = self.blocks.len();
+        // Optimistic user bubble keyed by a unique synthetic id so rollback never relies on a stale Vec index.
+        let optimistic_key = format!("__optimistic_send_{my_send}");
         self.blocks.push(ChatBlock::User {
-            key: None,
+            key: Some(optimistic_key.clone()),
             text: display_text.clone(),
             images: images.clone(),
             msg_index: None,
@@ -1719,13 +1745,14 @@ impl ChatWindow {
                         for ev in drained {
                             this.handle_app_event(ev, window, cx);
                         }
-                        // Remove optimistic user bubble and restore unsent text & handoff.
+                        // Remove optimistic user bubble by unique key and restore unsent text & handoff.
+                        this.active_send_loading_model = None;
                         if handoff_prefix.is_some() && this.pending_handoff.is_none() {
                             this.pending_handoff = handoff_prefix;
                         }
-                        if user_block_idx < this.blocks.len() {
-                            this.blocks.remove(user_block_idx);
-                        }
+                        this.blocks.retain(|b| {
+                            !matches!(b, ChatBlock::User { key: Some(k), .. } if k == &optimistic_key)
+                        });
                         if this.composer.read(cx).value().trim().is_empty() && !display_text.is_empty() {
                             this.composer.update(cx, |s, cx| {
                                 s.set_value(display_text.clone(), window, cx)
@@ -1766,9 +1793,10 @@ impl ChatWindow {
             return;
         };
         let my_chat = self.chat_gen;
-        let user_block_idx = self.blocks.len();
+        self.send_gen += 1;
+        let optimistic_key = format!("__optimistic_steer_{}", self.send_gen);
         self.blocks.push(ChatBlock::User {
-            key: None,
+            key: Some(optimistic_key.clone()),
             text: display_text.clone(),
             images: images.clone(),
             msg_index: None,
@@ -1804,9 +1832,9 @@ impl ChatWindow {
                     return;
                 }
                 if let Err(err) = result {
-                    if user_block_idx < this.blocks.len() {
-                        this.blocks.remove(user_block_idx);
-                    }
+                    this.blocks.retain(|b| {
+                        !matches!(b, ChatBlock::User { key: Some(k), .. } if k == &optimistic_key)
+                    });
                     if this.composer.read(cx).value().trim().is_empty() && !display_text.is_empty()
                     {
                         this.composer.update(cx, |s, cx| {
@@ -1883,10 +1911,16 @@ impl ChatWindow {
             let res = match superviser_backend::agent::compact(&app, &pid_task, &sid_task, &model_id)
                 .await
             {
-                Ok(Some(_)) => match Chat::load_in(&app.paths.data, &pid_task, &sid_task) {
-                    Ok(chat) => Ok(Some(chat)),
-                    Err(e) => Err(format!("{e:#}")),
-                },
+                Ok(Some(_)) => {
+                    let data_dir = app.paths.data.clone();
+                    tokio::task::spawn_blocking(move || {
+                        Chat::load_in(&data_dir, &pid_task, &sid_task)
+                            .map(Some)
+                            .map_err(|e| format!("{e:#}"))
+                    })
+                    .await
+                    .unwrap_or_else(|e| Err(format!("Chat reload task failed: {e}")))
+                }
                 Ok(None) => Ok(None),
                 Err(e) => Err(format!("{e:#}")),
             };
@@ -1999,6 +2033,7 @@ impl ChatWindow {
         if let Some(flag) = self.active_send_cancel.take() {
             flag.store(true, std::sync::atomic::Ordering::Release);
         }
+        let pre_turn_loading = self.active_send_loading_model.take();
         self.buffered_events.clear();
         if !self.queued_followups.is_empty() {
             self.queue_paused = true;
@@ -2007,6 +2042,18 @@ impl ChatWindow {
         let active = self.selected_project.clone().zip(self.active_session.clone());
         if let Some((pid, sid)) = active.as_ref() {
             self.cancel_remote(self.engine, pid, sid);
+        }
+        if was_pre_turn
+            && let Some(model_id) = pre_turn_loading
+            && self
+                .backend
+                .app
+                .models()
+                .iter()
+                .any(|m| m.id == model_id && matches!(m.state, LoadState::Loading { .. }))
+        {
+            // Abort the in-flight local model load we initiated for this pre-turn send.
+            self.backend.spawn_unload_model(Some(model_id));
         }
         if was_pre_turn || active.is_none() {
             // Cancelled before the backend turn started (e.g. while loading model or creating session).
@@ -2068,9 +2115,19 @@ impl ChatWindow {
         let Some(pending) = self.pending_harness_switch.take() else {
             return;
         };
+        // Preserve in-flight ACP transcript blocks before detaching so returning to the original
+        // thread later still shows its live turn (matching `switch_engine`).
+        if self.engine.acp_backend().is_some()
+            && self.busy
+            && let (Some(pid), Some(sid)) = (self.selected_project.clone(), self.active_session.clone())
+        {
+            self.acp_live_blocks
+                .insert((pid, sid), self.blocks.clone());
+        }
         let handoff = build_harness_handoff_context(pending.from.short_label(), &self.blocks);
         self.chat_gen += 1;
         self.active_send_cancel = None;
+        self.active_send_loading_model = None;
         self.loading_chat_gen = None;
         self.loading_chat_events.clear();
         self.compacting = false;

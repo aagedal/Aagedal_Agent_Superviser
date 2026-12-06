@@ -204,12 +204,18 @@ pub fn open_file(
     let file = project
         .find(path)
         .ok_or_else(|| anyhow::anyhow!("{path} isn't in this project's folders"))?;
-    let mut command = std::process::Command::new("/usr/bin/open");
+    let mut command = if cfg!(target_os = "macos") {
+        std::process::Command::new("/usr/bin/open")
+    } else if cfg!(windows) {
+        std::process::Command::new("explorer")
+    } else {
+        std::process::Command::new("xdg-open")
+    };
     match how {
-        "finder" => {
+        "finder" if cfg!(target_os = "macos") => {
             command.arg("-R");
         }
-        "editor" => {
+        "editor" if cfg!(target_os = "macos") => {
             let configured = app.default_editor();
             let chosen = editor
                 .filter(|e| EDITORS.contains(e) && installed_app(e))
@@ -226,14 +232,22 @@ pub fn open_file(
         }
         _ => {}
     }
-    command
+    let child = command
         .arg(&file)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .spawn()
-        .map(|_| ())
-        .map_err(|e| anyhow::anyhow!("couldn't open {}: {e}", file.display()))
+        .map_err(|e| anyhow::anyhow!("couldn't open {}: {e}", file.display()))?;
+    reap_child_async(child);
+    Ok(())
+}
+
+/// Reaps a detached helper process (`open`/`xdg-open`/`explorer`) so it never lingers as a zombie.
+fn reap_child_async(mut child: std::process::Child) {
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
 }
 
 /// Opens an https link in the default browser.
@@ -250,9 +264,12 @@ pub fn open_local_url(url: &str) -> std::io::Result<()> {
     let Some(rest) = url.strip_prefix("http://127.0.0.1:") else {
         return Err(std::io::Error::other("only http://127.0.0.1:<port> links"));
     };
-    let port_end = rest.find('/').unwrap_or(rest.len());
+    let port_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
     let port_str = &rest[..port_end];
-    if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
+    let port: u16 = port_str
+        .parse()
+        .map_err(|_| std::io::Error::other("invalid localhost port"))?;
+    if port == 0 {
         return Err(std::io::Error::other("invalid localhost port"));
     }
     spawn_system_open(url)
@@ -297,13 +314,14 @@ fn spawn_system_open_os(target: &std::ffi::OsStr) -> std::io::Result<()> {
     } else {
         "xdg-open"
     };
-    std::process::Command::new(opener)
+    let child = std::process::Command::new(opener)
         .arg(target)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
-        .spawn()
-        .map(|_| ())
+        .spawn()?;
+    reap_child_async(child);
+    Ok(())
 }
 
 #[cfg(test)]
@@ -327,6 +345,8 @@ mod tests {
         assert!(open_local_url("http://example.com:8080/a").is_err());
         assert!(open_local_url("http://127.0.0.1/no-port").is_err());
         assert!(open_local_url("http://127.0.0.1:abc/content").is_err());
+        assert!(open_local_url("http://127.0.0.1:0/content").is_err());
+        assert!(open_local_url("http://127.0.0.1:99999/content").is_err());
         assert!(open_local_url("file:///etc/passwd").is_err());
     }
 }

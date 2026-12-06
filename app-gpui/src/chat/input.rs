@@ -604,8 +604,9 @@ impl ChatWindow {
                     }
                     "tab" | "enter" if !mods.shift && !items.is_empty() => {
                         let idx = self.slash_selected.min(items.len() - 1);
-                        let chosen = items.into_iter().nth(idx).unwrap();
-                        self.activate_slash_item(chosen, window, cx);
+                        if let Some(chosen) = items.into_iter().nth(idx) {
+                            self.activate_slash_item(chosen, window, cx);
+                        }
                         return true;
                     }
                     "escape" => {
@@ -654,13 +655,19 @@ impl ChatWindow {
             }
         }
 
-        // 1c. Follow-up queue while busy: Alt+Enter or Tab (with text in composer) queues
-        // for after this turn finishes, keeping Enter as immediate Pi-style mid-turn steer.
+        // 1c. Follow-up queue while busy: Alt+Enter (with text, images, or active skill) queues
+        // for after this turn finishes, keeping Enter as immediate Pi-style mid-turn steer and
+        // leaving bare Tab free for standard focus traversal.
+        let has_draft = !self.composer.read(cx).value().trim().is_empty()
+            || !self.pending_images.is_empty()
+            || self.active_skill.is_some();
         if composer_focused
             && self.busy
-            && !self.composer.read(cx).value().trim().is_empty()
-            && ((mods.alt && !mods.platform && !mods.control && key == "enter")
-                || (!mods.platform && !mods.control && !mods.alt && !mods.shift && key == "tab"))
+            && has_draft
+            && mods.alt
+            && !mods.platform
+            && !mods.control
+            && key == "enter"
         {
             self.queue_followup_current(window, cx);
             return true;
@@ -862,8 +869,11 @@ impl ChatWindow {
             self.subagent_full_view = false;
             self.focus_composer(window, cx);
             cx.notify();
+        } else if let Some(pending) = self.pending_send.take() {
+            self.restore_pending_send_if_queued(pending);
+            self.focus_composer(window, cx);
+            cx.notify();
         } else if self.confirm_delete_chat.take().is_some()
-            || self.pending_send.take().is_some()
             || self.pending_harness_switch.take().is_some()
             || self.mid_thread_model_warning.take().is_some()
         {

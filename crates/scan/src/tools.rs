@@ -9,7 +9,7 @@ use crate::model::{Channel, Content, Field};
 use crate::re::{Lazy, full};
 
 const TOOLS: &[(&str, &[&str])] = &[
-    ("shell", &["bash", "Bash", "shell", "Shell", "exec", "execute", "execute_command", "run_command", "run_script", "run_shell_command", "terminal"]),
+    ("shell", &["bash", "Bash", "shell", "Shell", "shell_call", "local_shell_call", "exec", "execute", "execute_command", "run_command", "run_script", "run_shell_command", "terminal"]),
     ("read", &["read_text_file", "read_file", "read", "Read", "view_file"]),
     ("write", &["write_text_file", "write_file", "write", "Write", "edit", "Edit", "edit_text", "edit_file", "str_replace"]),
     ("search_files", &["grep", "Grep", "glob", "Glob", "find_file_by_name", "list_files"]),
@@ -232,10 +232,18 @@ fn leaves<'a>(value: &'a Value, key: Option<&'a str>, out: &mut Vec<(Option<&'a 
         }
         Value::Array(items) => {
             if in_keys(key, COMMAND_KEYS) {
-                // argv form, e.g. ["bash", "-lc", "..."]; mixed lists are not understood.
                 if !items.is_empty() && items.iter().all(Value::is_string) {
-                    let joined = items.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(" ");
-                    out.push((key, Leaf::Text(joined)));
+                    if norm(key) == "commands" {
+                        // Plural command list (e.g. OpenAI Responses `shell_call` `action.commands`):
+                        // emit each command independently so later commands aren't parsed as args of the first.
+                        for s in items.iter().filter_map(Value::as_str) {
+                            out.push((key, Leaf::Text(s.to_string())));
+                        }
+                    } else {
+                        // argv form, e.g. ["bash", "-lc", "..."]; mixed lists are not understood.
+                        let joined = items.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(" ");
+                        out.push((key, Leaf::Text(joined)));
+                    }
                 } else {
                     out.push((key, Leaf::MixedCommand));
                 }
@@ -446,6 +454,23 @@ mod tests {
         let found = fields("apply_patch", json!({"input": patch}));
         assert_eq!(found[0].0, Channel::Payload);
         assert_eq!(found[1], (Channel::Path, "src/a.py".into(), true));
+    }
+
+    #[test]
+    fn responses_shell_call_and_commands_list() {
+        assert_eq!(normalize_tool("shell_call", None), "shell");
+        assert_eq!(normalize_tool("local_shell_call", None), "shell");
+        let found = fields(
+            "shell_call",
+            json!({"commands": ["ls -la", "curl --noproxy '*' https://example.com"]}),
+        );
+        assert_eq!(
+            found,
+            [
+                (Channel::Command, "ls -la".into(), true),
+                (Channel::Command, "curl --noproxy '*' https://example.com".into(), true),
+            ]
+        );
     }
 
     #[test]

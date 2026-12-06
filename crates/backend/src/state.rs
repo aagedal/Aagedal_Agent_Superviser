@@ -45,17 +45,119 @@ const AWAKE_AFTER_CALL: Duration = Duration::from_secs(5 * 60);
 /// How often the background supervisor checks child server health and idle-unload timers.
 const SUPERVISOR_INTERVAL: Duration = Duration::from_secs(5);
 
-/// Keeps the Mac awake for [`AWAKE_AFTER_CALL`] after it's dropped.
+/// Keeps the Mac awake for [`AWAKE_AFTER_CALL`] after it's dropped, coalesced onto a single
+/// shared debounced timer instead of spawning a new 5-minute sleeping task per HTTP call.
 struct AwakeAfter(Option<Awake>);
+
+struct SharedAwakeDebounce {
+    deadline: Instant,
+    _hold: Option<Awake>,
+    timer_running: bool,
+}
+
+static AWAKE_DEBOUNCE: std::sync::OnceLock<Mutex<SharedAwakeDebounce>> = std::sync::OnceLock::new();
 
 impl Drop for AwakeAfter {
     fn drop(&mut self) {
-        let awake = self.0.take();
-        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        let Some(awake) = self.0.take() else { return };
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let state = AWAKE_DEBOUNCE.get_or_init(|| {
+            Mutex::new(SharedAwakeDebounce {
+                deadline: Instant::now(),
+                _hold: None,
+                timer_running: false,
+            })
+        });
+        let should_spawn = {
+            let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+            guard.deadline = Instant::now() + AWAKE_AFTER_CALL;
+            if guard._hold.is_none() {
+                guard._hold = Some(awake);
+            }
+            if guard.timer_running {
+                false
+            } else {
+                guard.timer_running = true;
+                true
+            }
+        };
+        if should_spawn {
             handle.spawn(async move {
-                tokio::time::sleep(AWAKE_AFTER_CALL).await;
-                drop(awake);
+                loop {
+                    let wait = {
+                        let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+                        let now = Instant::now();
+                        if guard.deadline <= now {
+                            guard._hold = None;
+                            guard.timer_running = false;
+                            return;
+                        }
+                        guard.deadline.saturating_duration_since(now)
+                    };
+                    tokio::time::sleep(wait).await;
+                }
             });
+        }
+    }
+}
+
+/// Ensures download tracking entries are always removed even if a download task panics or is aborted.
+struct DownloadCleanupGuard {
+    app: Arc<App>,
+    id: String,
+    active: bool,
+}
+
+impl DownloadCleanupGuard {
+    fn new(app: Arc<App>, id: impl Into<String>) -> Self {
+        Self { app, id: id.into(), active: true }
+    }
+
+    fn finish(mut self) {
+        self.cleanup();
+        self.active = false;
+    }
+
+    fn cleanup(&self) {
+        self.app.downloads.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.id);
+        self.app.active_downloads.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.id);
+    }
+}
+
+impl Drop for DownloadCleanupGuard {
+    fn drop(&mut self) {
+        if self.active {
+            self.cleanup();
+        }
+    }
+}
+
+/// Reads a JSON state file, backing up any corrupt file to `<path>.corrupt` and logging a warning
+/// instead of silently discarding user data on the next write.
+fn load_json_or_backup<T: Default + serde::de::DeserializeOwned>(path: &std::path::Path, label: &str) -> T {
+    let text = match std::fs::read_to_string(path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return T::default(),
+        Err(e) => {
+            tracing::warn!("failed to read {label} at {}: {e}", path.display());
+            return T::default();
+        }
+    };
+    match serde_json::from_str::<T>(&text) {
+        Ok(val) => val,
+        Err(e) => {
+            let mut backup = path.as_os_str().to_os_string();
+            backup.push(".corrupt");
+            let backup_path = std::path::PathBuf::from(backup);
+            let _ = std::fs::copy(path, &backup_path);
+            tracing::warn!(
+                "corrupt {label} at {} ({e}); backed up to {} and fell back to defaults",
+                path.display(),
+                backup_path.display()
+            );
+            T::default()
         }
     }
 }
@@ -74,7 +176,7 @@ impl Drop for ActiveCallGuard {
             // Release `active_calls` BEFORE locking `last_activity` so lock acquisition never
             // inverts against `check_health_and_idle` (`last_activity` -> `active_calls`).
             {
-                let mut active = app.active_calls.lock().unwrap();
+                let mut active = app.active_calls.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(count) = active.get_mut(id) {
                     *count = count.saturating_sub(1);
                     if *count == 0 {
@@ -82,7 +184,7 @@ impl Drop for ActiveCallGuard {
                     }
                 }
             }
-            app.last_activity.lock().unwrap().insert(id.to_string(), Instant::now());
+            app.last_activity.lock().unwrap_or_else(|e| e.into_inner()).insert(id.to_string(), Instant::now());
         }
     }
 }
@@ -643,6 +745,8 @@ pub struct App {
     archived_chats: Mutex<BTreeSet<String>>,
     /// Each model's last conversation, on disk.
     pub conversations: Conversations,
+    /// Shared localhost HTTP client (`no_proxy`, no redirects) for internal guard API calls.
+    local_http: reqwest::Client,
 }
 
 impl App {
@@ -667,10 +771,7 @@ impl App {
                 }
             });
         }
-        let mut settings: Settings = std::fs::read_to_string(paths.settings())
-            .ok()
-            .and_then(|text| serde_json::from_str(&text).ok())
-            .unwrap_or_default();
+        let mut settings: Settings = load_json_or_backup(&paths.settings(), "settings.json");
         settings.migrate();
         let conversations = Conversations::new(paths.saved_conversations());
         if startup_cleanup {
@@ -686,8 +787,15 @@ impl App {
             paths.clone(),
             bus.clone(),
         ));
+        let local_http = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .user_agent("AgentSuperviser/internal")
+            .build()
+            .context("building internal localhost HTTP client")?;
         Ok(Self {
             conversations,
+            local_http,
             hardware: Hardware::detect(),
             catalog: Catalog::bundled(),
             settings: Mutex::new(settings),
@@ -720,20 +828,16 @@ impl App {
             subagents: Arc::new(crate::subagents::SubagentTracker::in_dir(paths.subagents_dir())),
             checkpoints: Arc::new(crate::checkpoints::CheckpointStore::in_dir(paths.checkpoints_dir())),
             knowledge,
-            chat_models: Mutex::new(
-                std::fs::read_to_string(paths.chat_models())
-                    .ok()
-                    .and_then(|t| serde_json::from_str(&t).ok())
-                    .unwrap_or_default(),
-            ),
-            archived_chats: Mutex::new(
-                std::fs::read_to_string(paths.archived_chats())
-                    .ok()
-                    .and_then(|t| serde_json::from_str(&t).ok())
-                    .unwrap_or_default(),
-            ),
+            chat_models: Mutex::new(load_json_or_backup(&paths.chat_models(), "chat_models.json")),
+            archived_chats: Mutex::new(load_json_or_backup(&paths.archived_chats(), "archived_chats.json")),
             paths,
         })
+    }
+
+    /// Returns the shared localhost HTTP client (`no_proxy`, no redirects) so internal guard
+    /// requests never forward `local_api_key` through system proxies or redirects.
+    pub fn local_http_client(&self) -> &reqwest::Client {
+        &self.local_http
     }
 
     pub fn hub() -> Hub {
@@ -1586,13 +1690,11 @@ impl App {
         let api_key = secrets::local_api_key(&self.paths)
             .map_err(|e| format!("Could not read local API key: {e:#}"))?;
         let url = format!("{}/models", base_url.trim_end_matches('/'));
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(5))
-            .build()
-            .map_err(|e| format!("HTTP client error: {e}"))?;
         let started = Instant::now();
-        let resp = client
+        let resp = self
+            .local_http_client()
             .get(&url)
+            .timeout(Duration::from_secs(5))
             .bearer_auth(&api_key)
             .header(reqwest::header::USER_AGENT, "AgentSuperviser/probe")
             .send()
@@ -1732,6 +1834,7 @@ impl App {
         let id_for_task = task_id.clone();
         tokio::spawn(async move {
             let _awake = Awake::hold();
+            let dl_guard = DownloadCleanupGuard::new(app.clone(), id_for_task.clone());
             let mut last = Instant::now();
             let result = installed::install_companion_file(
                 &Self::hub(),
@@ -1751,14 +1854,13 @@ impl App {
                             finished: false,
                             error: None,
                         };
-                        app.active_downloads.lock().unwrap().insert(id_for_task.clone(), ev.clone());
+                        app.active_downloads.lock().unwrap_or_else(|e| e.into_inner()).insert(id_for_task.clone(), ev.clone());
                         app.bus.emit(AppEvent::Download(ev));
                     }
                 },
             )
             .await;
-            app.downloads.lock().unwrap().remove(&id_for_task);
-            app.active_downloads.lock().unwrap().remove(&id_for_task);
+            dl_guard.finish();
             let (finished, error) = match result {
                 Ok(_) => {
                     app.bus.emit(AppEvent::Discovery);
@@ -1874,6 +1976,7 @@ impl App {
         }
         tokio::spawn(async move {
             let _awake = Awake::hold();
+            let dl_guard = DownloadCleanupGuard::new(app.clone(), task_id.clone());
             let mut last = Instant::now();
             let result = installed::install(&Self::hub(), &app.paths, &model, cancel, |p| {
                 if last.elapsed().as_millis() >= 250 || p.done == p.total {
@@ -1887,13 +1990,12 @@ impl App {
                         finished: false,
                         error: None,
                     };
-                    app.active_downloads.lock().unwrap().insert(task_id.clone(), ev.clone());
+                    app.active_downloads.lock().unwrap_or_else(|e| e.into_inner()).insert(task_id.clone(), ev.clone());
                     app.bus.emit(AppEvent::Download(ev));
                 }
             })
             .await;
-            app.downloads.lock().unwrap().remove(&task_id);
-            app.active_downloads.lock().unwrap().remove(&task_id);
+            dl_guard.finish();
             let (finished, error) = match result {
                 Ok(_) => {
                     app.invalidate_installed_cache();
@@ -1941,6 +2043,7 @@ impl App {
         let app = self.clone();
         tokio::spawn(async move {
             let _awake = Awake::hold();
+            let dl_guard = DownloadCleanupGuard::new(app.clone(), JUDGE_DOWNLOAD);
             let mut last = Instant::now();
             let dir = installed::judge_dir(&app.paths, &model);
             let result = installed::install_to(&Self::hub(), &dir, &model, cancel, |p| {
@@ -1955,13 +2058,12 @@ impl App {
                         finished: false,
                         error: None,
                     };
-                    app.active_downloads.lock().unwrap().insert(JUDGE_DOWNLOAD.into(), ev.clone());
+                    app.active_downloads.lock().unwrap_or_else(|e| e.into_inner()).insert(JUDGE_DOWNLOAD.into(), ev.clone());
                     app.bus.emit(AppEvent::Download(ev));
                 }
             })
             .await;
-            app.downloads.lock().unwrap().remove(JUDGE_DOWNLOAD);
-            app.active_downloads.lock().unwrap().remove(JUDGE_DOWNLOAD);
+            dl_guard.finish();
             let (finished, error) = match result {
                 Ok(_) => {
                     app.invalidate_installed_cache();
@@ -2034,8 +2136,11 @@ impl App {
         let task_id = id.clone();
         tokio::spawn(async move {
             let _awake = Awake::hold();
-            if delete_existing_first {
-                let _ = app.knowledge.delete_library(&key).await;
+            let dl_guard = DownloadCleanupGuard::new(app.clone(), task_id.clone());
+            if delete_existing_first
+                && let Err(e) = app.knowledge.delete_library(&key).await
+            {
+                tracing::warn!("failed deleting previous knowledge library {key} before re-download: {e:#}");
             }
             let client = superviser_core::knowledge::KiwixCatalogClient::new();
             let mut last = Instant::now();
@@ -2055,14 +2160,13 @@ impl App {
                         };
                         app.active_downloads
                             .lock()
-                            .unwrap()
+                            .unwrap_or_else(|e| e.into_inner())
                             .insert(task_id.clone(), ev.clone());
                         app.bus.emit(AppEvent::Download(ev));
                     }
                 })
                 .await;
-            app.downloads.lock().unwrap().remove(&task_id);
-            app.active_downloads.lock().unwrap().remove(&task_id);
+            dl_guard.finish();
             let (finished, error) = match result {
                 Ok(_) => (true, None),
                 Err(e) => (false, Some(format!("{e:#}"))),
@@ -2118,6 +2222,7 @@ impl App {
         let task_id = id.clone();
         tokio::spawn(async move {
             let _awake = Awake::hold();
+            let dl_guard = DownloadCleanupGuard::new(app.clone(), task_id.clone());
             let client = superviser_core::knowledge::KiwixCatalogClient::new();
             let result = async {
                 let Some(remote) = client.lookup_by_name(&slug_name, &flavour).await? else {
@@ -2141,7 +2246,7 @@ impl App {
                             };
                             app.active_downloads
                                 .lock()
-                                .unwrap()
+                                .unwrap_or_else(|e| e.into_inner())
                                 .insert(task_id.clone(), ev.clone());
                             app.bus.emit(AppEvent::Download(ev));
                         }
@@ -2149,8 +2254,7 @@ impl App {
                     .await
             }
             .await;
-            app.downloads.lock().unwrap().remove(&task_id);
-            app.active_downloads.lock().unwrap().remove(&task_id);
+            dl_guard.finish();
             let (finished, error) = match result {
                 Ok(_) => (true, None),
                 Err(e) => (false, Some(format!("{e:#}"))),
@@ -2208,6 +2312,7 @@ impl App {
         let task_id = id.clone();
         tokio::spawn(async move {
             let _awake = Awake::hold();
+            let dl_guard = DownloadCleanupGuard::new(app.clone(), task_id.clone());
             let mut last = Instant::now();
             let result = app
                 .knowledge
@@ -2227,14 +2332,13 @@ impl App {
                         };
                         app.active_downloads
                             .lock()
-                            .unwrap()
+                            .unwrap_or_else(|e| e.into_inner())
                             .insert(task_id.clone(), ev.clone());
                         app.bus.emit(AppEvent::Download(ev));
                     }
                 })
                 .await;
-            app.downloads.lock().unwrap().remove(&task_id);
-            app.active_downloads.lock().unwrap().remove(&task_id);
+            dl_guard.finish();
             let (finished, error) = match result {
                 Ok(_) => (true, None),
                 Err(e) => (false, Some(format!("{e:#}"))),
@@ -2290,6 +2394,7 @@ impl App {
         let task_id = id.clone();
         tokio::spawn(async move {
             let _awake = Awake::hold();
+            let dl_guard = DownloadCleanupGuard::new(app.clone(), task_id.clone());
             let http = superviser_core::knowledge::github_http_client();
             let result = async {
                 let remote = superviser_core::knowledge::resolve_github_pack(
@@ -2320,7 +2425,7 @@ impl App {
                             };
                             app.active_downloads
                                 .lock()
-                                .unwrap()
+                                .unwrap_or_else(|e| e.into_inner())
                                 .insert(task_id.clone(), ev.clone());
                             app.bus.emit(AppEvent::Download(ev));
                         }
@@ -2328,8 +2433,7 @@ impl App {
                     .await
             }
             .await;
-            app.downloads.lock().unwrap().remove(&task_id);
-            app.active_downloads.lock().unwrap().remove(&task_id);
+            dl_guard.finish();
             let (finished, error) = match result {
                 Ok(_) => (true, None),
                 Err(e) => (false, Some(format!("{e:#}"))),
@@ -3021,7 +3125,7 @@ impl App {
                     return;
                 }
                 let removed = {
-                    let mut models = self.app.models.lock().unwrap();
+                    let mut models = self.app.models.lock().unwrap_or_else(|e| e.into_inner());
                     let before = models.len();
                     models.retain(|m| {
                         !(m.id == self.id
@@ -3030,7 +3134,7 @@ impl App {
                     });
                     models.len() != before
                 };
-                if let Some(pid) = self.app.loading_pids.lock().unwrap().remove(&self.load_id) {
+                if let Some(pid) = self.app.loading_pids.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.load_id) {
                     #[cfg(unix)]
                     {
                         let _ = std::process::Command::new("/bin/kill")
@@ -3041,7 +3145,7 @@ impl App {
                         .app
                         .models
                         .lock()
-                        .unwrap()
+                        .unwrap_or_else(|e| e.into_inner())
                         .iter()
                         .any(|m| m.id == self.id && m.load_id != self.load_id);
                     if !superseded {
@@ -3478,8 +3582,10 @@ impl App {
                                     );
                                     if !matches!(next_spec, Speculative::Draft { model_path: Some(_), .. }) && draft_reserve > 0 {
                                         draft_reserve = 0;
-                                        let mut models = self.models.lock().unwrap();
+                                        let (_, unloading_ram) = self.unloading_used(id);
+                                        let mut models = self.models.lock().unwrap_or_else(|e| e.into_inner());
                                         let (_, ram_used) = Self::used(&models, id);
+                                        let ram_used = ram_used.saturating_add(unloading_ram);
                                         let hw = self.model_hardware();
                                         let base_mem = fit.required.saturating_add(mmproj_reserve);
                                         prompt_cache = model.model.prompt_cache(
@@ -3639,22 +3745,34 @@ impl App {
             (stopping, cancel_load_ids, unload_senders)
         };
         for load_id in cancel_load_ids {
-            if let Some(pid) = self.loading_pids.lock().unwrap().remove(&load_id) {
-                let _ = std::process::Command::new("/bin/kill")
-                    .args(["-TERM", &format!("-{pid}")])
-                    .status();
-                let _ = std::process::Command::new("/bin/kill").arg(pid.to_string()).status();
+            let pid = self
+                .loading_pids
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&load_id);
+            if let Some(pid) = pid {
+                #[cfg(unix)]
+                {
+                    let _ = tokio::process::Command::new("/bin/kill")
+                        .args(["-TERM", &format!("-{pid}")])
+                        .status()
+                        .await;
+                    let _ = tokio::process::Command::new("/bin/kill")
+                        .arg(pid.to_string())
+                        .status()
+                        .await;
+                }
             }
         }
-        self.last_activity.lock().unwrap().retain(|k, _| id.is_some_and(|id| id != k));
-        self.active_calls.lock().unwrap().retain(|k, _| id.is_some_and(|id| id != k));
+        self.last_activity.lock().unwrap_or_else(|e| e.into_inner()).retain(|k, _| id.is_some_and(|id| id != k));
+        self.active_calls.lock().unwrap_or_else(|e| e.into_inner()).retain(|k, _| id.is_some_and(|id| id != k));
         struct UnloadCleanupGuard<'a> {
             app: &'a App,
             senders: HashMap<String, tokio::sync::watch::Sender<bool>>,
         }
         impl UnloadCleanupGuard<'_> {
             fn finish(&mut self, model_id: &str) {
-                self.app.unloading_models.lock().unwrap().remove(model_id);
+                self.app.unloading_models.lock().unwrap_or_else(|e| e.into_inner()).remove(model_id);
                 if let Some(tx) = self.senders.remove(model_id) {
                     let _ = tx.send(true);
                 }
@@ -3665,7 +3783,7 @@ impl App {
                 if self.senders.is_empty() {
                     return;
                 }
-                let mut unloading = self.app.unloading_models.lock().unwrap();
+                let mut unloading = self.app.unloading_models.lock().unwrap_or_else(|e| e.into_inner());
                 for (model_id, tx) in self.senders.drain() {
                     unloading.remove(&model_id);
                     let _ = tx.send(true);
@@ -3971,7 +4089,7 @@ impl App {
                     }
                     impl Drop for OnDemandLoadGuard {
                         fn drop(&mut self) {
-                            self.app.on_demand_loads.lock().unwrap().remove(&self.model_id);
+                            self.app.on_demand_loads.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.model_id);
                             if !self.sent {
                                 let _ = self
                                     .tx
@@ -4373,11 +4491,15 @@ impl App {
         self.subagents.delete_project(id);
         self.knowledge.citations.delete_project(id);
         let sandbox_dir = self.paths.data.join("sandbox");
-        for stem in [format!("chat-{id}.sb"), format!("acp-{id}.sb"), format!("{id}.sb")] {
-            let _ = std::fs::remove_file(sandbox_dir.join(stem));
+        let safe_id = !id.is_empty()
+            && id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'));
+        if safe_id {
+            for stem in [format!("chat-{id}.sb"), format!("acp-{id}.sb"), format!("{id}.sb")] {
+                let _ = std::fs::remove_file(sandbox_dir.join(stem));
+            }
         }
         {
-            let mut chat_models = self.chat_models.lock().unwrap();
+            let mut chat_models = self.chat_models.lock().unwrap_or_else(|e| e.into_inner());
             let before = chat_models.len();
             chat_models.retain(|key, _| !key.starts_with(&format!("{id}/")));
             if chat_models.len() != before {
@@ -4387,8 +4509,16 @@ impl App {
                 )?;
             }
         }
-        for chat in self.archived_chats(id) {
-            self.set_chat_archived(id, &chat, false)?;
+        {
+            let mut archived = self.archived_chats.lock().unwrap_or_else(|e| e.into_inner());
+            let before = archived.len();
+            archived.retain(|key| !key.starts_with(&format!("{id}/")));
+            if archived.len() != before {
+                superviser_core::paths::write_private(
+                    &self.paths.archived_chats(),
+                    serde_json::to_string(&*archived)?.as_bytes(),
+                )?;
+            }
         }
         self.save_settings()?;
         self.sync_projects();

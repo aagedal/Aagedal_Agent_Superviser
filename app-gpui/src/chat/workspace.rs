@@ -231,6 +231,7 @@ impl ChatWindow {
                                             this.queue_paused = false;
                                             if !this.queued_followups.is_empty() {
                                                 let next = this.queued_followups.remove(0);
+                                                let backup = next.clone();
                                                 if !this.send_or_prompt_room(
                                                     next.display_text,
                                                     next.prompt_text,
@@ -240,6 +241,9 @@ impl ChatWindow {
                                                     window,
                                                     cx,
                                                 ) {
+                                                    if this.pending_send.is_none() {
+                                                        this.queued_followups.insert(0, backup);
+                                                    }
                                                     this.queue_paused = true;
                                                 }
                                             }
@@ -338,6 +342,9 @@ impl ChatWindow {
             cx.notify();
             return;
         }
+        if self.checkpoint_busy {
+            return;
+        }
         let (Some(pid), Some(sid), Some(root)) = (
             self.selected_project.clone(),
             self.active_session.clone(),
@@ -350,27 +357,55 @@ impl ChatWindow {
             cx.notify();
             return;
         };
-        match self.backend.app.checkpoints.undo_latest(&root, &pid, &sid) {
-            Ok(_) => {
-                self.refresh_undo_redo_state();
-                self.refresh_git(true, cx);
-                if self.show_diff_drawer {
-                    self.refresh_diff_drawer(cx);
-                }
-                self.blocks.push(ChatBlock::StatusNote {
-                    text: "Undid workspace changes to the previous checkpoint (run `/redo` to re-apply).".into(),
-                    is_error: false,
-                });
-            }
-            Err(e) => {
-                self.blocks.push(ChatBlock::StatusNote {
-                    text: format!("{e:#}"),
-                    is_error: true,
-                });
-            }
-        }
-        self.scroll_if_following();
+        self.checkpoint_busy = true;
         cx.notify();
+        let mine = self.chat_gen;
+        let app = self.backend.app.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.backend.tokio.spawn(async move {
+            let res = tokio::task::spawn_blocking(move || {
+                app.checkpoints
+                    .undo_latest(&root, &pid, &sid)
+                    .map(|_| ())
+                    .map_err(|e| format!("{e:#}"))
+            })
+            .await
+            .unwrap_or_else(|e| Err(format!("Checkpoint undo task failed: {e}")));
+            let _ = tx.send(res);
+        });
+        cx.spawn(async move |this, cx| {
+            let res = rx.await;
+            let _ = this.update(cx, |this, cx| {
+                this.checkpoint_busy = false;
+                if this.chat_gen != mine {
+                    cx.notify();
+                    return;
+                }
+                match res {
+                    Ok(Ok(())) => {
+                        this.refresh_undo_redo_state();
+                        this.refresh_git(true, cx);
+                        if this.show_diff_drawer {
+                            this.refresh_diff_drawer(cx);
+                        }
+                        this.blocks.push(ChatBlock::StatusNote {
+                            text: "Undid workspace changes to the previous checkpoint (run `/redo` to re-apply).".into(),
+                            is_error: false,
+                        });
+                    }
+                    Ok(Err(err)) => {
+                        this.blocks.push(ChatBlock::StatusNote {
+                            text: err,
+                            is_error: true,
+                        });
+                    }
+                    Err(_) => {}
+                }
+                this.scroll_if_following();
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub(super) fn redo_checkpoint(&mut self, cx: &mut Context<Self>) {
@@ -390,6 +425,9 @@ impl ChatWindow {
             cx.notify();
             return;
         }
+        if self.checkpoint_busy {
+            return;
+        }
         let (Some(pid), Some(sid), Some(root)) = (
             self.selected_project.clone(),
             self.active_session.clone(),
@@ -402,27 +440,55 @@ impl ChatWindow {
             cx.notify();
             return;
         };
-        match self.backend.app.checkpoints.redo(&root, &pid, &sid) {
-            Ok(_) => {
-                self.refresh_undo_redo_state();
-                self.refresh_git(true, cx);
-                if self.show_diff_drawer {
-                    self.refresh_diff_drawer(cx);
-                }
-                self.blocks.push(ChatBlock::StatusNote {
-                    text: "Re-applied undone workspace changes (`/redo`).".into(),
-                    is_error: false,
-                });
-            }
-            Err(e) => {
-                self.blocks.push(ChatBlock::StatusNote {
-                    text: format!("{e:#}"),
-                    is_error: true,
-                });
-            }
-        }
-        self.scroll_if_following();
+        self.checkpoint_busy = true;
         cx.notify();
+        let mine = self.chat_gen;
+        let app = self.backend.app.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.backend.tokio.spawn(async move {
+            let res = tokio::task::spawn_blocking(move || {
+                app.checkpoints
+                    .redo(&root, &pid, &sid)
+                    .map(|_| ())
+                    .map_err(|e| format!("{e:#}"))
+            })
+            .await
+            .unwrap_or_else(|e| Err(format!("Checkpoint redo task failed: {e}")));
+            let _ = tx.send(res);
+        });
+        cx.spawn(async move |this, cx| {
+            let res = rx.await;
+            let _ = this.update(cx, |this, cx| {
+                this.checkpoint_busy = false;
+                if this.chat_gen != mine {
+                    cx.notify();
+                    return;
+                }
+                match res {
+                    Ok(Ok(())) => {
+                        this.refresh_undo_redo_state();
+                        this.refresh_git(true, cx);
+                        if this.show_diff_drawer {
+                            this.refresh_diff_drawer(cx);
+                        }
+                        this.blocks.push(ChatBlock::StatusNote {
+                            text: "Re-applied undone workspace changes (`/redo`).".into(),
+                            is_error: false,
+                        });
+                    }
+                    Ok(Err(err)) => {
+                        this.blocks.push(ChatBlock::StatusNote {
+                            text: err,
+                            is_error: true,
+                        });
+                    }
+                    Err(_) => {}
+                }
+                this.scroll_if_following();
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub(super) fn rewind_to_checkpoint(
@@ -442,6 +508,9 @@ impl ChatWindow {
             cx.notify();
             return;
         }
+        if self.checkpoint_busy {
+            return;
+        }
         let (Some(pid), Some(sid)) = (self.selected_project.clone(), self.active_session.clone())
         else {
             return;
@@ -450,19 +519,73 @@ impl ChatWindow {
             let Some(root) = self.project_root() else {
                 return;
             };
-            if let Err(e) = self.backend.app.checkpoints.restore(&root, &pid, &sid, msg_index) {
-                self.blocks.push(ChatBlock::StatusNote {
-                    text: format!("Couldn't restore workspace checkpoint: {e:#}"),
-                    is_error: true,
+            self.checkpoint_busy = true;
+            cx.notify();
+            let mine = self.chat_gen;
+            let app = self.backend.app.clone();
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            self.backend.tokio.spawn(async move {
+                let res = tokio::task::spawn_blocking(move || {
+                    app.checkpoints
+                        .restore(&root, &pid, &sid, msg_index)
+                        .map(|_| ())
+                        .map_err(|e| format!("{e:#}"))
+                })
+                .await
+                .unwrap_or_else(|e| Err(format!("Checkpoint restore task failed: {e}")));
+                let _ = tx.send(res);
+            });
+            cx.spawn_in(window, async move |this, cx| {
+                let res = rx.await;
+                let _ = this.update_in(cx, |this, window, cx| {
+                    this.checkpoint_busy = false;
+                    if this.chat_gen != mine {
+                        cx.notify();
+                        return;
+                    }
+                    match res {
+                        Ok(Ok(())) => {
+                            this.refresh_undo_redo_state();
+                            this.refresh_git(true, cx);
+                            if this.show_diff_drawer {
+                                this.refresh_diff_drawer(cx);
+                            }
+                            if branch_chat {
+                                if msg_index == 0 {
+                                    this.show_chat(None, window, cx);
+                                    this.draft_open = true;
+                                    this.blocks.push(ChatBlock::StatusNote {
+                                        text: "Restored workspace files to before turn 1 and started a fresh chat.".into(),
+                                        is_error: false,
+                                    });
+                                    cx.notify();
+                                } else {
+                                    this.fork_at(msg_index, window, cx);
+                                }
+                            } else {
+                                this.blocks.push(ChatBlock::StatusNote {
+                                    text: "Restored workspace files to this turn's checkpoint (chat history kept; run `/redo` to revert).".into(),
+                                    is_error: false,
+                                });
+                                this.scroll_if_following();
+                                cx.notify();
+                            }
+                        }
+                        Ok(Err(err)) => {
+                            this.blocks.push(ChatBlock::StatusNote {
+                                text: format!("Couldn't restore workspace checkpoint: {err}"),
+                                is_error: true,
+                            });
+                            cx.notify();
+                        }
+                        Err(_) => {
+                            cx.notify();
+                        }
+                    }
                 });
-                cx.notify();
-                return;
-            }
-            self.refresh_undo_redo_state();
-            self.refresh_git(true, cx);
-            if self.show_diff_drawer {
-                self.refresh_diff_drawer(cx);
-            }
+            })
+            .detach();
+            return;
         }
         if branch_chat {
             if msg_index == 0 {
@@ -470,20 +593,13 @@ impl ChatWindow {
                 self.show_chat(None, window, cx);
                 self.draft_open = true;
                 self.blocks.push(ChatBlock::StatusNote {
-                    text: "Restored workspace files to before turn 1 and started a fresh chat.".into(),
+                    text: "Started a fresh chat.".into(),
                     is_error: false,
                 });
                 cx.notify();
             } else {
                 self.fork_at(msg_index, window, cx);
             }
-        } else if restore_code {
-            self.blocks.push(ChatBlock::StatusNote {
-                text: "Restored workspace files to this turn's checkpoint (chat history kept; run `/redo` to revert).".into(),
-                is_error: false,
-            });
-            self.scroll_if_following();
-            cx.notify();
         }
     }
 

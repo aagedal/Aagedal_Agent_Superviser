@@ -102,8 +102,8 @@ curl --fail --location --silent --show-error --output "$UV_ARCHIVE" "$UV_URL_ARM
 if [ -n "${UV_SHA256:-}" ]; then
   EXPECTED_UV_SHA="$(printf '%s' "$UV_SHA256" | tr '[:upper:]' '[:lower:]' | tr -d '\r\n')"
 else
-  curl --fail --location --silent --show-error --output "$UV_SHA_FILE" "$UV_SHA256_URL"
-  EXPECTED_UV_SHA="$(awk 'NF {print tolower($1); exit}' "$UV_SHA_FILE" | tr -d '\r')"
+  echo "Refusing to download uv ${UV_VERSION} without an explicit UV_SHA256 pin." >&2
+  exit 1
 fi
 if [ "${#EXPECTED_UV_SHA}" -ne 64 ]; then
   echo "Invalid or missing SHA-256 checksum for uv ${UV_VERSION}: '$EXPECTED_UV_SHA'" >&2

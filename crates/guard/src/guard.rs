@@ -146,12 +146,33 @@ pub fn summary(args: &str) -> String {
         .and_then(Value::as_object)
         .and_then(|o| SUMMARY_KEYS.iter().find_map(|k| o.get(*k).and_then(Value::as_str).filter(|s| !s.is_empty())))
         .unwrap_or(args);
-    let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    if text.chars().count() > MAX_SUMMARY {
-        text.chars().take(MAX_SUMMARY - 1).chain(['~']).collect()
-    } else {
-        text
+    let mut out = String::with_capacity(MAX_SUMMARY.min(text.len()));
+    let mut chars_written = 0usize;
+    let mut in_space = true;
+    for ch in text.chars() {
+        if ch.is_whitespace() {
+            in_space = true;
+            continue;
+        }
+        if in_space && chars_written > 0 {
+            if chars_written == MAX_SUMMARY - 1 {
+                out.push('~');
+                return out;
+            }
+            out.push(' ');
+            chars_written += 1;
+        }
+        in_space = false;
+        if chars_written == MAX_SUMMARY {
+            // Replace the last written char with '~' to indicate truncation.
+            out.pop();
+            out.push('~');
+            return out;
+        }
+        out.push(ch);
+        chars_written += 1;
     }
+    out
 }
 
 /// User turns kept for the judge and the journal, in characters.
@@ -296,8 +317,8 @@ impl Guard {
         let signals = match tokio::task::spawn_blocking(move || scanner.signals(&request, &calls)).await {
             Ok(signals) => signals,
             Err(e) => {
-                tracing::warn!("guard scanner task: {e}");
-                Vec::new()
+                tracing::warn!("guard scanner task failed: {e}");
+                return Review::blocked("scan: internal scanner error".to_string());
             }
         };
         let severe: Vec<String> = signals.iter().filter(|s| s.severity >= self.config.block_severity).map(Signal::to_string).collect();

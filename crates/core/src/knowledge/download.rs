@@ -109,10 +109,25 @@ async fn download_zim_inner(
         bytes_total: metalink.size_bytes,
     });
 
-    if metalink.size_bytes == 0 || have < metalink.size_bytes {
-        let mut last_err: Option<anyhow::Error> = None;
-        let mut completed = false;
+    let mut last_err: Option<anyhow::Error> = None;
+    let mut verified_size: Option<u64> = None;
 
+    // Fast path: an already-complete `.part` on disk that matches size and SHA-256.
+    if metalink.size_bytes > 0 && have == metalink.size_bytes {
+        let actual = sha256_file(&part, cancel).await?;
+        if actual.eq_ignore_ascii_case(expected_sha) {
+            verified_size = Some(have);
+        } else {
+            tracing::warn!(
+                "existing partial download for {} failed SHA-256 (got {actual}, expected {expected_sha}); restarting",
+                metalink.filename
+            );
+            tokio::fs::remove_file(&part).await.ok();
+            have = 0;
+        }
+    }
+
+    if verified_size.is_none() {
         for (idx, url) in metalink.urls.iter().enumerate() {
             if cancel.load(Ordering::Relaxed) {
                 bail!("download cancelled");
@@ -133,7 +148,42 @@ async fn download_zim_inner(
             .await
             {
                 Ok(()) => {
-                    completed = true;
+                    let on_disk = tokio::fs::metadata(&part).await?.len();
+                    if metalink.size_bytes > 0 && on_disk != metalink.size_bytes {
+                        let err = anyhow::anyhow!(
+                            "{} ended after {on_disk} of {} bytes",
+                            metalink.filename,
+                            metalink.size_bytes
+                        );
+                        tracing::warn!(
+                            "kiwix mirror {}/{} ({url}) size mismatch for {}: {err:#}",
+                            idx + 1,
+                            metalink.urls.len(),
+                            metalink.filename
+                        );
+                        tokio::fs::remove_file(&part).await.ok();
+                        have = 0;
+                        last_err = Some(err);
+                        continue;
+                    }
+                    let actual = sha256_file(&part, cancel).await?;
+                    if !actual.eq_ignore_ascii_case(expected_sha) {
+                        let err = anyhow::anyhow!(
+                            "{} failed its SHA-256 check (got {actual}, expected {expected_sha})",
+                            metalink.filename
+                        );
+                        tracing::warn!(
+                            "kiwix mirror {}/{} ({url}) checksum mismatch for {}: {err:#}",
+                            idx + 1,
+                            metalink.urls.len(),
+                            metalink.filename
+                        );
+                        tokio::fs::remove_file(&part).await.ok();
+                        have = 0;
+                        last_err = Some(err);
+                        continue;
+                    }
+                    verified_size = Some(on_disk);
                     break;
                 }
                 Err(err) => {
@@ -150,31 +200,13 @@ async fn download_zim_inner(
                 }
             }
         }
-
-        if !completed {
-            return Err(last_err.unwrap_or_else(|| {
-                anyhow::anyhow!("all download mirrors failed for {}", metalink.filename)
-            }));
-        }
     }
 
-    let on_disk = tokio::fs::metadata(&part).await?.len();
-    if metalink.size_bytes > 0 && on_disk != metalink.size_bytes {
-        bail!(
-            "{} ended after {on_disk} of {} bytes",
-            metalink.filename,
-            metalink.size_bytes
-        );
-    }
-
-    let actual = sha256_file(&part, cancel).await?;
-    if !actual.eq_ignore_ascii_case(expected_sha) {
-        tokio::fs::remove_file(&part).await.ok();
-        bail!(
-            "{} failed its SHA-256 check (got {actual}, expected {expected_sha})",
-            metalink.filename
-        );
-    }
+    let on_disk = verified_size.ok_or_else(|| {
+        last_err.unwrap_or_else(|| {
+            anyhow::anyhow!("all download mirrors failed for {}", metalink.filename)
+        })
+    })?;
 
     tokio::fs::rename(&part, dest)
         .await

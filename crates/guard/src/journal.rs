@@ -82,7 +82,7 @@ impl Journal {
     /// Appends `entry` with the next id, rotating when the journal exceeds `max_bytes`,
     /// and returns that id.
     pub fn append(&self, entry: Map<String, Value>) -> std::io::Result<u64> {
-        let mut next = self.next_id.lock().unwrap();
+        let mut next = self.next_id.lock().unwrap_or_else(|e| e.into_inner());
         let id = match *next {
             Some(id) => id,
             None => {
@@ -112,9 +112,12 @@ impl Journal {
             && meta.len().saturating_add(encoded.len() as u64) > self.max_bytes
         {
             let backup = rotated_path(&self.path);
-            let _ = std::fs::rename(&self.path, &backup);
-            #[cfg(unix)]
-            let _ = std::fs::set_permissions(&backup, std::os::unix::fs::PermissionsExt::from_mode(0o600));
+            if let Err(e) = std::fs::rename(&self.path, &backup) {
+                tracing::warn!("guard journal: failed to rotate {}: {e}", self.path.display());
+            } else {
+                #[cfg(unix)]
+                let _ = std::fs::set_permissions(&backup, std::os::unix::fs::PermissionsExt::from_mode(0o600));
+            }
         }
 
         let mut options = std::fs::OpenOptions::new();

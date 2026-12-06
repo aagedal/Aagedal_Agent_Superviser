@@ -976,11 +976,7 @@ pub fn is_configured(harness: AutoSetupHarness) -> bool {
                     let base = env.get("ANTHROPIC_BASE_URL")?.as_str()?;
                     let has_key = env.get("ANTHROPIC_AUTH_TOKEN").is_some()
                         || env.get("ANTHROPIC_API_KEY").is_some();
-                    Some(
-                        has_key
-                            && (base.starts_with("http://127.0.0.1")
-                                || base.starts_with("http://localhost")),
-                    )
+                    Some(has_key && crate::providers::is_localhost_url(base))
                 })
                 .unwrap_or(false)
         }

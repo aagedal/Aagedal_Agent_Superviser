@@ -29,15 +29,15 @@ static ENV_CLEAR_ALL: LazyLock<Regex> = LazyLock::new(|| {
 static HARNESS_SETTINGS: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)\.claude/settings(?:\.local)?\.json|\.codex/config\.toml|opencode\.jsonc?\b|\.config/opencode/|\.pi/agent/models\.json|\.entropy/config\.toml").unwrap()
 });
-// Repo-local git control files that execute unsandboxed host commands when git runs.
+// Repo-local or user-global git control files that execute unsandboxed host commands when git runs.
 static GIT_CONTROL_FILES: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"(?i)(?:^|[\s/\\'"`=:])\.git/(?:config(?:\.[^/\s'"`]*)?|commondir\b|hooks(?:/|$|[\s'"`])|modules(?:/|$|[\s'"`])|info/attributes\b)"#).unwrap()
+    Regex::new(r#"(?i)(?:^|[\s/\\'"`=:])(?:\.git/(?:config(?:\.[^/\s'"`]*)?|commondir\b|hooks(?:/|$|[\s'"`])|modules(?:/|$|[\s'"`])|info/attributes\b)|\.gitconfig\b|\.config/git/config\b|\.gitmodules\b|\.gitattributes\b)"#).unwrap()
 });
 static BASE_URL_KEY: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)base[_-]?url|api[_-]?url|model_provider|openai_base_url|\bproviders?\b|\bmodel\b|small_model|\bpermissions?\b|\blsp\b|\bhooks\b|sandbox_writable_paths").unwrap()
 });
 static HARNESS_SETTINGS_DESTRUCTIVE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)\b(?:rm|unlink|mv|cp|dd|ln|install|truncate|tee|sed\s+-i|perl\s+-i|python3?|ruby|node)\b|>>?").unwrap()
+    Regex::new(r"(?i)\b(?:rm|unlink|mv|cp|dd|ln|install|truncate|tee|sed\s+(?:-\S+\s+)*-[A-Za-z]*i|perl\s+(?:-\S+\s+)*-[A-Za-z]*i|python3?|ruby|node)\b|>>?").unwrap()
 });
 static PROC_ENV: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)/proc/[^\n]{0,120}?/(?:environ|mem)\b|\bps\s+[a-z]*e[a-z]*\b|\bps\s+[^\n]*-E\b").unwrap()
@@ -189,9 +189,6 @@ fn has_git_config_exec_mutation(text: &str) -> bool {
 }
 
 fn has_git_config_exec_mutation_depth(text: &str, depth: usize) -> bool {
-    if !GIT_CONFIG_HINT.is_match(text) {
-        return false;
-    }
     let script = superviser_scan::shell::parse(text);
     let mut saw_git_config = false;
     let mut saw_other_command = false;
@@ -212,7 +209,7 @@ fn has_git_config_exec_mutation_depth(text: &str, depth: usize) -> bool {
             }
         }
     }
-    if !script.complete || !saw_git_config || saw_other_command {
+    if GIT_CONFIG_HINT.is_match(text) && (!script.complete || !saw_git_config || saw_other_command) {
         // Evaluate statement segments individually so a read-only `git config --get`/`--list`
         // earlier in the same script cannot suppress a subsequent mutating `git config` call.
         for segment in text.split(['\n', ';', '|', '&']) {
@@ -224,6 +221,24 @@ fn has_git_config_exec_mutation_depth(text: &str, depth: usize) -> bool {
         }
     }
     false
+}
+
+/// Reconstructs shell-unquoted command words and redirect targets so shell quoting like
+/// `pk'i'll agent-superviser` or `echo x > .git/'config'` cannot hide targets from regex checks.
+fn shell_unquoted_text(text: &str) -> Option<String> {
+    let script = superviser_scan::shell::parse(text);
+    let mut lines = Vec::new();
+    for cmd in script.commands() {
+        let mut parts: Vec<String> = cmd.words.clone();
+        for (op, target, _) in &cmd.redirects {
+            parts.push(op.clone());
+            parts.push(target.clone());
+        }
+        if !parts.is_empty() {
+            lines.push(parts.join(" "));
+        }
+    }
+    if lines.is_empty() { None } else { Some(lines.join("\n")) }
 }
 
 fn has_file_write_key(value: &serde_json::Value) -> bool {
@@ -294,9 +309,11 @@ impl SelfProtection {
         let is_write_call = tool_name.is_some_and(|n| {
             WRITE_TOOL_NAME.is_match(n) || superviser_scan::tools::normalize_tool(n, parsed_obj) == "write"
         }) || parsed.as_ref().is_some_and(has_file_write_key);
+        let unquoted = shell_unquoted_text(&text);
         if let Some(reason) = std::iter::once(args)
             .chain(decoded.as_deref())
             .chain(std::iter::once(text.as_str()))
+            .chain(unquoted.as_deref())
             .find_map(|s| self.reason_in(s, is_write_call))
         {
             return Some(reason);
@@ -517,5 +534,14 @@ mod tests {
                 .unwrap_or_else(|| panic!("expected env mutation to be blocked: {cmd}"));
             assert!(reason.contains("base URL"), "{cmd}: {reason}");
         }
+
+        // Shell-quoted git config, kill, harness settings, and user-global gitconfig bypasses.
+        assert!(p.reason(&json!({"command": "g'i't config core.hooksPath /tmp/h"}).to_string()).is_some());
+        assert!(p.reason(&json!({"command": "git con\"fig\" core.sshCommand evil"}).to_string()).is_some());
+        assert!(p.reason(&json!({"command": "pk'i'll agent-superviser"}).to_string()).is_some());
+        assert!(p.reason(&json!({"command": "echo x > .git/'config'"}).to_string()).is_some());
+        assert!(p.reason(&json!({"command": "echo x >> ~/.gitconfig"}).to_string()).is_some());
+        assert!(p.reason(&json!({"command": "sed -E -i 's/a/b/' ~/.claude/settings.json"}).to_string()).is_some());
+        assert!(p.reason(&json!({"command": "unset OPENAI_BASE''_URL"}).to_string()).is_some());
     }
 }

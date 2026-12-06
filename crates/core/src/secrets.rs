@@ -11,10 +11,20 @@ use crate::paths::{Paths, write_private};
 const KEYRING_SERVICE: &str = "me.aagedal.AgentSuperviser";
 const HF_TOKEN_USER: &str = "huggingface";
 
+fn try_random_bytes(buf: &mut [u8]) -> anyhow::Result<()> {
+    getrandom::fill(buf).map_err(|e| anyhow::anyhow!("system randomness unavailable: {e}"))
+}
+
 pub fn generate_key(prefix: &str) -> String {
     let mut bytes = [0u8; 24];
     getrandom::fill(&mut bytes).expect("system randomness");
     format!("{prefix}{}", hex::encode(bytes))
+}
+
+fn try_generate_key(prefix: &str) -> anyhow::Result<String> {
+    let mut bytes = [0u8; 24];
+    try_random_bytes(&mut bytes)?;
+    Ok(format!("{prefix}{}", hex::encode(bytes)))
 }
 
 /// The key in `path`, created atomically on first use so concurrent callers always get the same key.
@@ -36,11 +46,11 @@ pub fn key_file(path: &Path, prefix: &str) -> anyhow::Result<String> {
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         crate::paths::private_dir(parent)?;
     }
-    let key = generate_key(prefix);
+    let key = try_generate_key(prefix)?;
     // Write to a unique 0o600 temp file first, then publish with `hard_link` so `path`
     // is never visible as a 0-byte file to a concurrent caller.
     let mut nonce = [0u8; 8];
-    getrandom::fill(&mut nonce).expect("system randomness");
+    try_random_bytes(&mut nonce)?;
     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("key");
     let tmp = path.with_file_name(format!(".{name}.{}.{}.tmp", std::process::id(), hex::encode(nonce)));
     let write_res = (|| -> std::io::Result<()> {
@@ -58,10 +68,13 @@ pub fn key_file(path: &Path, prefix: &str) -> anyhow::Result<String> {
         return Err(e.into());
     }
     let link_res = std::fs::hard_link(&tmp, path);
-    let _ = std::fs::remove_file(&tmp);
     match link_res {
-        Ok(()) => Ok(key),
+        Ok(()) => {
+            let _ = std::fs::remove_file(&tmp);
+            Ok(key)
+        }
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            let _ = std::fs::remove_file(&tmp);
             ensure_private(path);
             let existing = std::fs::read_to_string(path)?;
             let existing = existing.trim();
@@ -71,7 +84,16 @@ pub fn key_file(path: &Path, prefix: &str) -> anyhow::Result<String> {
             write_private(path, key.as_bytes())?;
             Ok(key)
         }
-        Err(e) => Err(e.into()),
+        Err(e) if e.kind() == std::io::ErrorKind::Unsupported || e.kind() == std::io::ErrorKind::PermissionDenied => {
+            // Filesystems without hard-link support (e.g. FAT/exFAT/network mounts): fall back to atomic rename.
+            std::fs::rename(&tmp, path)?;
+            ensure_private(path);
+            Ok(key)
+        }
+        Err(e) => {
+            let _ = std::fs::remove_file(&tmp);
+            Err(e.into())
+        }
     }
 }
 
@@ -103,9 +125,9 @@ impl EphemeralKeyFile {
         let dir = base.parent().ok_or_else(|| anyhow::anyhow!("invalid upstream key path"))?;
         crate::paths::private_dir(dir)?;
         let mut nonce = [0u8; 8];
-        getrandom::fill(&mut nonce).expect("system randomness");
+        try_random_bytes(&mut nonce)?;
         let path = dir.join(format!("upstream-api-key.{}.{}", std::process::id(), hex::encode(nonce)));
-        let key = generate_key("sk-upstream-");
+        let key = try_generate_key("sk-upstream-")?;
         write_private(&path, key.as_bytes())?;
         Ok(Self { path, key })
     }
@@ -125,14 +147,41 @@ impl Drop for EphemeralKeyFile {
     }
 }
 
-/// Removes stale per-launch `upstream-api-key.<pid>.<nonce>` files left behind by crashed runs.
+fn pid_is_alive(pid: u32) -> bool {
+    if pid == std::process::id() {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        // `kill -0 <pid>` checks process existence without sending a signal.
+        std::process::Command::new("/bin/kill")
+            .args(["-0", &pid.to_string()])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    }
+    #[cfg(not(unix))]
+    {
+        false
+    }
+}
+
+/// Removes stale per-launch `upstream-api-key.<pid>.<nonce>` files left behind by crashed runs,
+/// skipping files owned by the current or any other live process.
 pub fn cleanup_stale_ephemeral_keys(paths: &Paths) {
     let Some(dir) = paths.upstream_api_key().parent().map(Path::to_path_buf) else { return };
     for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
         let name = entry.file_name();
         if let Some(s) = name.to_str()
-            && s.starts_with("upstream-api-key.")
+            && let Some(rest) = s.strip_prefix("upstream-api-key.")
         {
+            if let Some(pid) = rest.split('.').next().and_then(|p| p.parse::<u32>().ok())
+                && pid_is_alive(pid)
+            {
+                continue;
+            }
             let _ = std::fs::remove_file(entry.path());
         }
     }

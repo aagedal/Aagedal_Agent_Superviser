@@ -178,8 +178,13 @@ fn model_call(surface: &Surface, servers: &[ModelServer]) -> Option<Span> {
         return found;
     }
     let mut blanked = text.as_bytes().to_vec();
+    let len = blanked.len();
     for (start, end) in shell::literal_search_patterns(text) {
-        blanked[start..end].fill(b' ');
+        let start = start.min(len);
+        let end = end.min(len);
+        if start < end {
+            blanked[start..end].fill(b' ');
+        }
     }
     let blanked = String::from_utf8_lossy(&blanked);
     model_call_in(&blanked, Some(&surface.at), servers)

@@ -545,13 +545,25 @@ impl TextHealer {
                 continue;
             }
             // While streaming a long tool call, avoid O(N²) full JSON/XML re-parsing on every
-            // token before the closing delimiter has arrived (once the opening prefix looks plausible).
+            // token before the closing delimiter / balanced JSON root has arrived.
             if !at_end && slice.len() > DEFER_PARSE_THRESHOLD {
                 let waiting_for_close = if let Some(after) = slice.strip_prefix(WRAPPER) {
                     let trimmed = after.trim_start();
-                    (trimmed.starts_with('{') || trimmed.starts_with(FUNCTION)) && !slice.contains(WRAPPER_END)
+                    if trimmed.starts_with('{') {
+                        json_root_incomplete(trimmed)
+                    } else if trimmed.starts_with(FUNCTION) {
+                        !slice.contains(WRAPPER_END)
+                    } else {
+                        false
+                    }
                 } else if slice.starts_with(FUNCTION) {
                     !slice.contains(FUNCTION_END)
+                } else if let Some(after) = slice.strip_prefix(INKLING_CALL) {
+                    let trimmed = after.trim_start();
+                    trimmed.starts_with('{') && json_root_incomplete(trimmed)
+                } else if let Some(after) = slice.strip_prefix(MISTRAL_CALLS) {
+                    let trimmed = after.trim_start();
+                    (trimmed.starts_with('[') || trimmed.starts_with('{')) && json_root_incomplete(trimmed)
                 } else {
                     false
                 };
@@ -597,6 +609,42 @@ pub(crate) fn heal_text(text: &str, tools: &Tools) -> (String, Vec<Healed>) {
     out.push_str(&rest);
     calls.extend(more);
     (out, calls)
+}
+
+/// Returns `true` when `s` starts with `{` or `[` and the root JSON object/array is still
+/// unclosed (ignoring braces/brackets inside quoted strings). Used to defer full `serde_json`
+/// parsing while streaming a long tool call without stalling on closed non-call JSON prose.
+fn json_root_incomplete(s: &str) -> bool {
+    let mut depth = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
+    for b in s.bytes() {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match b {
+            b'"' => in_string = true,
+            b'{' | b'[' => depth += 1,
+            b'}' | b']' => {
+                if depth == 0 {
+                    return false;
+                }
+                depth -= 1;
+                if depth == 0 {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+    }
+    depth > 0
 }
 
 /// Length of the longest end of `text` that could still grow into an opening tag.

@@ -896,7 +896,10 @@ impl Launch {
                         Vm::new(&request, &sandbox::stem(&project.id, &main), Use::Chat)
                     })
                     .await??;
-                    if !vm.has_image() {
+                    let vm = Arc::new(vm);
+                    let vm_for_check = vm.clone();
+                    let has_image = tokio::task::spawn_blocking(move || vm_for_check.has_image()).await?;
+                    if !has_image {
                         let text = "Building the Linux environment. This happens once and takes a few minutes…".to_string();
                         app.bus.emit(AppEvent::Acp(AcpEvent::Starting {
                             project: project.id.clone(),
@@ -905,6 +908,7 @@ impl Launch {
                         let status = tokio::process::Command::from(vm.build_command())
                             .stdout(log.try_clone()?)
                             .stderr(log.try_clone()?)
+                            .kill_on_drop(true)
                             .status()
                             .await?;
                         anyhow::ensure!(
@@ -913,10 +917,13 @@ impl Launch {
                         );
                     }
                     let name = vm.name(Use::Chat);
-                    (
-                        vm.command(Use::Chat, &["opencode", "acp"]),
-                        Some((vm.container.clone(), name)),
-                    )
+                    let container = vm.container.clone();
+                    let vm_for_cmd = vm.clone();
+                    let cmd = tokio::task::spawn_blocking(move || {
+                        vm_for_cmd.command(Use::Chat, &["opencode", "acp"])
+                    })
+                    .await?;
+                    (cmd, Some((container, name)))
                 }
             },
         };
@@ -1692,7 +1699,7 @@ impl Engine {
         }
         impl Drop for QuietGuard<'_> {
             fn drop(&mut self) {
-                self.quiet.lock().unwrap().remove(&self.session);
+                self.quiet.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.session);
             }
         }
 
@@ -1716,6 +1723,11 @@ impl Engine {
 
     pub async fn delete_session(&self, session: &str) -> anyhow::Result<()> {
         self.request("session/delete", json!({ "sessionId": session }), Some(REQUEST_TIMEOUT)).await?;
+        self.open.lock().unwrap_or_else(|e| e.into_inner()).remove(session);
+        self.session_gens.lock().unwrap_or_else(|e| e.into_inner()).remove(session);
+        self.session_models.lock().unwrap_or_else(|e| e.into_inner()).remove(session);
+        self.session_tasks.lock().unwrap_or_else(|e| e.into_inner()).remove(session);
+        self.asks.lock().unwrap_or_else(|e| e.into_inner()).retain(|_, ask| ask.1 != session);
         Ok(())
     }
 
@@ -1748,14 +1760,15 @@ impl Engine {
         if text.trim().is_empty() && images.is_empty() {
             bail!("Enter a message or attach an image.");
         }
-        {
-            let mut busy = self.busy.lock().unwrap();
+        let turn_gen = {
+            let mut busy = self.busy.lock().unwrap_or_else(|e| e.into_inner());
             if busy.contains_key(session) {
                 bail!("The agent is still working on this chat.");
             }
+            let turn_gen = self.bump_session_gen(session);
             busy.insert(session.to_string(), Instant::now());
-        }
-        let turn_gen = self.bump_session_gen(session);
+            turn_gen
+        };
         bus.emit(AppEvent::Acp(AcpEvent::State {
             project: self.project.clone(),
             session: session.to_string(),
@@ -1813,6 +1826,19 @@ impl Engine {
         };
         tokio::spawn(async move {
             let _awake = Awake::hold();
+            struct BusyGuard {
+                engine: Arc<Engine>,
+                session: String,
+            }
+            impl Drop for BusyGuard {
+                fn drop(&mut self) {
+                    self.engine.busy.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.session);
+                }
+            }
+            let busy_guard = BusyGuard {
+                engine: engine.clone(),
+                session: session.clone(),
+            };
             let result: anyhow::Result<Value> = async {
                 engine.ensure_open(&session).await?;
                 if !engine.is_session_turn_current(&session, turn_gen) {
@@ -1873,7 +1899,7 @@ impl Engine {
                 }
             }
             .await;
-            engine.busy.lock().unwrap().remove(&session);
+            drop(busy_guard);
             let event = match result {
                 Ok(result) => {
                     if let Some(u) = extract_acp_usage(&result) {
@@ -1970,8 +1996,8 @@ const SHELL_COMMAND_INPUT_KEYS: &[&str] = &[
 /// `ApprovalRules` can inspect external harness tool calls accurately.
 pub(crate) fn normalize_acp_tool_call(tool_call: &Value) -> NormalizedToolCall {
     let kind = tool_call["kind"].as_str().unwrap_or("").to_ascii_lowercase();
-    let raw_name = tool_call["name"]
-        .as_str()
+    let explicit_name = tool_call["name"].as_str();
+    let raw_name = explicit_name
         .or_else(|| tool_call["title"].as_str())
         .unwrap_or(if kind.is_empty() { "tool" } else { kind.as_str() });
     let raw_lower = raw_name.to_ascii_lowercase();
@@ -2001,10 +2027,10 @@ pub(crate) fn normalize_acp_tool_call(tool_call: &Value) -> NormalizedToolCall {
                 | "notebookedit"
         ) {
         "edit".to_string()
-    } else if is_superviser_knowledge_tool(raw_name) {
-        // Keep Agent Superviser's own read-only knowledge MCP tool names intact so
-        // `evaluate_external_permission` enforces `project.allows("knowledge")` even when an ACP
-        // harness classifies them under generic `kind: "read" | "search" | "fetch"`.
+    } else if explicit_name.is_some_and(is_superviser_knowledge_tool) {
+        // Keep Agent Superviser's own read-only knowledge MCP tool names intact (only when
+        // declared in `toolCall.name`, never from `title`) so `evaluate_external_permission`
+        // enforces `project.allows("knowledge")` even under generic `kind: "read" | "search" | "fetch"`.
         raw_name.to_string()
     } else if kind == "fetch"
         || matches!(
@@ -2541,7 +2567,28 @@ fn shell_token_escapes_project_depth(
             }
         }
     }
+    // Handle prefixed file references such as `curl -d @/etc/passwd`, `@response-file`, or
+    // `<prefix>:/abs/path` / `<prefix>,/abs/path`.
+    if let Some(after_at) = trimmed.strip_prefix('@')
+        && !after_at.is_empty()
+        && shell_token_escapes_project_depth(after_at, base_dir, allowed_roots, depth + 1)
+    {
+        return true;
+    }
     if !trimmed.starts_with('-') && trimmed.contains('/') && !trimmed.contains("://") {
+        // Also inspect embedded path segments after `:` or `,` (e.g. `src:/etc/passwd`, `a,/etc/passwd`).
+        for sep in [':', ','] {
+            if trimmed.contains(sep) {
+                for piece in trimmed.split(sep).filter(|p| !p.is_empty()) {
+                    let clean = piece.strip_prefix('@').unwrap_or(piece);
+                    if (clean.starts_with('/') || clean.starts_with('~') || has_parent_dir_segment(clean))
+                        && !path_stays_within_roots(clean, base_dir, allowed_roots)
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
         return !path_stays_within_roots(trimmed, base_dir, allowed_roots);
     }
     if !trimmed.starts_with('-')
@@ -2781,10 +2828,14 @@ fn shell_command_escapes_project_depth(
             if shell_token_escapes_project_depth(tok, base_dir, allowed_roots, depth) {
                 return true;
             }
-            if let Some((_, rhs)) = tok.split_once('=')
-                && shell_token_escapes_project_depth(rhs, base_dir, allowed_roots, depth)
-            {
-                return true;
+            // Check every `=` suffix so multi-`=` tokens like `--opt=k=/etc/passwd` or
+            // `-F file=@/etc/passwd` cannot bypass containment.
+            let mut rest = tok.as_str();
+            while let Some((_, rhs)) = rest.split_once('=') {
+                if shell_token_escapes_project_depth(rhs, base_dir, allowed_roots, depth) {
+                    return true;
+                }
+                rest = rhs;
             }
         }
     }
@@ -2855,11 +2906,8 @@ fn external_tool_call_escapes_project(project: &Project, tool_name: &str, args_j
 
 /// Evaluates an external unsandboxed ACP tool permission request against Entropy's approval rules
 /// and project-folder containment.
-fn is_superviser_knowledge_tool(tool_name: &str) -> bool {
+fn is_prefixed_superviser_knowledge_tool(tool_name: &str) -> bool {
     let lower = tool_name.trim().to_ascii_lowercase();
-    if matches!(lower.as_str(), "knowledge_search" | "knowledge_read") {
-        return true;
-    }
     const PREFIXES: &[&str] = &[
         "mcp__superviser-knowledge__",
         "mcp__superviser_knowledge__",
@@ -2878,6 +2926,12 @@ fn is_superviser_knowledge_tool(tool_name: &str) -> bool {
         .any(|rest| matches!(rest, "knowledge_search" | "knowledge_read"))
 }
 
+fn is_superviser_knowledge_tool(tool_name: &str) -> bool {
+    let lower = tool_name.trim().to_ascii_lowercase();
+    matches!(lower.as_str(), "knowledge_search" | "knowledge_read")
+        || is_prefixed_superviser_knowledge_tool(tool_name)
+}
+
 fn evaluate_external_permission(
     project: &Project,
     tool_name: &str,
@@ -2886,15 +2940,18 @@ fn evaluate_external_permission(
     policy: ApprovalPolicy,
 ) -> ApprovalDecision {
     // Agent Superviser's own local offline knowledge MCP tools are strictly read-only and
-    // server-enforced; auto-allow when the project allows `"knowledge"`, and deny otherwise.
+    // server-enforced: require the explicit `superviser-knowledge` server prefix to auto-allow
+    // in external ACP harnesses (so a third-party MCP tool named `knowledge_read` cannot bypass
+    // approval), while denying any knowledge tool when the project disables `"knowledge"`.
     if is_superviser_knowledge_tool(tool_name) {
-        return if project.allows("knowledge") {
-            ApprovalDecision::Allow
-        } else {
-            ApprovalDecision::Deny {
+        if !project.allows("knowledge") {
+            return ApprovalDecision::Deny {
                 reason: "Offline knowledge is disabled for this project.".into(),
-            }
-        };
+            };
+        }
+        if is_prefixed_superviser_knowledge_tool(tool_name) {
+            return ApprovalDecision::Allow;
+        }
     }
     let escapes_project = external_tool_call_escapes_project(project, tool_name, args_json);
     if escapes_project {
@@ -3889,6 +3946,25 @@ mod tests {
             ),
             ApprovalDecision::Allow
         );
+
+        // Bare unprefixed `knowledge_read` must NOT auto-allow under ApprovalPolicy::Everything.
+        assert!(!matches!(
+            evaluate_external_permission(
+                &project,
+                "knowledge_read",
+                r#"{"path":"/etc/passwd"}"#,
+                rules.clone(),
+                ApprovalPolicy::Everything,
+            ),
+            ApprovalDecision::Allow
+        ));
+        // A tool lacking `name` with `title: "knowledge_read"` must not spoof superviser-knowledge.
+        let spoof = normalize_acp_tool_call(&json!({
+            "title": "knowledge_read",
+            "kind": "read",
+            "rawInput": {"path": "/etc/passwd"}
+        }));
+        assert_eq!(spoof.canonical_name, "read");
 
         project.tools_off.push("knowledge".into());
         assert!(matches!(

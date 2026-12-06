@@ -68,7 +68,7 @@ pub fn ram_budget(total: u64, unified: bool) -> u64 {
 fn macos_wired_limit() -> Option<u64> {
     let out = std::process::Command::new("/usr/sbin/sysctl").args(["-n", "iogpu.wired_limit_mb"]).output().ok()?;
     let mb: u64 = String::from_utf8_lossy(&out.stdout).trim().parse().ok()?;
-    (mb > 0).then_some(mb * 1024 * 1024)
+    (mb > 0).then(|| mb.checked_mul(1024 * 1024)).flatten()
 }
 
 #[cfg(test)]

@@ -2100,7 +2100,11 @@ impl ChatWindow {
                 let status_copy_id = 900_000 + status_idx;
                 let copied_status = self.copied_block == Some(status_copy_id);
                 let copy_text = text.clone();
-                let escaped_md = escape_markdown_literal(text);
+                let status_md = if *is_error {
+                    escape_markdown_literal(text)
+                } else {
+                    text.clone()
+                };
                 h_flex()
                     .w_full()
                     .flex_shrink_0()
@@ -2122,7 +2126,7 @@ impl ChatWindow {
                             .flex_1()
                             .min_w_0()
                             .child(
-                                TextView::markdown(("status-note", status_idx), escaped_md)
+                                TextView::markdown(("status-note", status_idx), status_md)
                                     .selectable(true),
                             ),
                     )

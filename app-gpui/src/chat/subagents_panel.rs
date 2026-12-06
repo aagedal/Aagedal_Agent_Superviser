@@ -335,11 +335,7 @@ impl ChatWindow {
     }
 
     pub(super) fn format_tokens_short(tokens: u64) -> String {
-        if tokens >= 1000 {
-            format!("{:.1}k tok", tokens as f64 / 1000.0)
-        } else {
-            format!("{tokens} tok")
-        }
+        format!("{} tok", format_tokens(tokens))
     }
 
     pub(super) fn subagent_elapsed(rec: &SubagentRecord) -> String {

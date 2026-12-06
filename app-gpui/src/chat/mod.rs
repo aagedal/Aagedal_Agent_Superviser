@@ -77,7 +77,7 @@ mod workspace;
 use helpers::*;
 use types::*;
 
-type MentionedFilesCache = HashMap<(String, usize, usize), Vec<(String, files::FileInfo)>>;
+type MentionedFilesCache = HashMap<(String, usize, usize, u64), Vec<(String, files::FileInfo)>>;
 type ProjectFileCache = HashMap<(String, String), Option<files::FileInfo>>;
 
 pub struct ChatWindow {
@@ -178,6 +178,8 @@ pub struct ChatWindow {
     /// Per-dispatch cancellation flag for the currently viewed chat's pre-turn send so sending
     /// or stopping in another chat never aborts an earlier chat's in-flight dispatch.
     active_send_cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
+    /// Model ID whose pre-turn `load_model` was triggered by the active send (so Stop can abort it).
+    active_send_loading_model: Option<String>,
     next_block_id: usize,
     model_explanations: HashMap<String, ModelExplainState>,
     skills: Vec<Skill>,
@@ -232,6 +234,7 @@ pub struct ChatWindow {
     // Turn checkpoints, Rewind menu, and inverse /undo /redo state
     checkpoints: HashSet<usize>,
     can_redo: bool,
+    checkpoint_busy: bool,
     rewind_menu_msg: Option<usize>,
     // Deterministic offline knowledge citations recorded per assistant turn
     citations_by_msg: HashMap<usize, superviser_backend::TurnCitations>,
@@ -259,9 +262,11 @@ pub struct ChatWindow {
     show_shortcuts_help: bool,
     // Streaming UI coalesce flag (prevents per-token full-window re-renders)
     stream_notify_pending: bool,
-    // Render-time caches for filesystem `stat` lookups (cleared on turn end / session switch)
+    initial_probes_started: bool,
+    // Render-time caches for filesystem `stat` lookups and context breakdown (cleared on turn end / session switch)
     mentioned_files_cache: std::cell::RefCell<MentionedFilesCache>,
     project_file_cache: std::cell::RefCell<ProjectFileCache>,
+    context_breakdown_cache: std::cell::RefCell<Option<(ContextBreakdownKey, ContextBreakdown)>>,
     _composer_sub: Subscription,
     _keystroke_sub: Subscription,
 }
@@ -276,6 +281,7 @@ impl ChatWindow {
     pub fn new(
         backend: Arc<Backend>,
         initial_project: Option<String>,
+        eager_init: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -429,8 +435,9 @@ impl ChatWindow {
                         let items = this.slash_menu_items(&query);
                         if !items.is_empty() {
                             let idx = this.slash_selected.min(items.len() - 1);
-                            let chosen = items.into_iter().nth(idx).unwrap();
-                            this.activate_slash_item(chosen, window, cx);
+                            if let Some(chosen) = items.into_iter().nth(idx) {
+                                this.activate_slash_item(chosen, window, cx);
+                            }
                             return;
                         }
                     }
@@ -625,6 +632,7 @@ impl ChatWindow {
             send_gen: 0,
             last_dispatch_gen: 0,
             active_send_cancel: None,
+            active_send_loading_model: None,
             next_block_id: 1,
             model_explanations: HashMap::new(),
             skills: Vec::new(),
@@ -673,6 +681,7 @@ impl ChatWindow {
             queue_paused: false,
             checkpoints: HashSet::new(),
             can_redo: false,
+            checkpoint_busy: false,
             rewind_menu_msg: None,
             citations_by_msg: HashMap::new(),
             expanded_citation: None,
@@ -694,24 +703,38 @@ impl ChatWindow {
             expanded_cli_groups: HashSet::new(),
             show_shortcuts_help: false,
             stream_notify_pending: false,
+            initial_probes_started: false,
             mentioned_files_cache: std::cell::RefCell::new(HashMap::new()),
             project_file_cache: std::cell::RefCell::new(HashMap::new()),
+            context_breakdown_cache: std::cell::RefCell::new(None),
             _composer_sub: composer_sub,
             _keystroke_sub: keystroke_sub,
         };
 
-        this.refresh_workspace_trust();
-        this.refresh_skills();
-        this.refresh_post_edit_check();
-        this.refresh_persistent_shell();
-        this.refresh_project_memory();
-        this.probe_subscription_providers(cx);
-        if selected_project.is_some() {
-            this.refresh_workspace_files(cx);
-            this.refresh_sessions(cx);
-            this.refresh_git(true, cx);
+        if eager_init {
+            this.ensure_initialized(cx);
         }
         this
+    }
+
+    /// Runs initial workspace, provider, session, and Git probes once when the Chat view first
+    /// becomes active, avoiding unnecessary startup work while launching in Server Mode.
+    pub fn ensure_initialized(&mut self, cx: &mut Context<Self>) {
+        if self.initial_probes_started {
+            return;
+        }
+        self.initial_probes_started = true;
+        self.refresh_workspace_trust();
+        self.refresh_skills();
+        self.refresh_post_edit_check();
+        self.refresh_persistent_shell();
+        self.refresh_project_memory();
+        self.probe_subscription_providers(cx);
+        if self.selected_project.is_some() {
+            self.refresh_workspace_files(cx);
+            self.refresh_sessions(cx);
+            self.refresh_git(true, cx);
+        }
     }
 
     pub(super) fn probe_subscription_providers(&mut self, cx: &mut Context<Self>) {
@@ -2573,17 +2596,20 @@ impl Render for ChatWindow {
                                         .small()
                                         .label("Cancel")
                                         .on_click(cx.listener(|this, _, _, cx| {
-                                            this.pending_send = None;
+                                            if let Some(pending) = this.pending_send.take() {
+                                                this.restore_pending_send_if_queued(pending);
+                                            }
                                             cx.notify();
                                         })),
                                 ),
                         )
                     })
-                    .when(is_long_chat, |col| {
-                        let pct = (usage_ratio.unwrap_or(0.0) * 100.0).round() as u64;
-                        let pid = self.selected_project.clone().unwrap_or_default();
-                        let sid = self.active_session.clone().unwrap();
-                        let can_compact = self.engine == ChatEngine::Builtin && selected_is_running;
+                    .when_some(
+                        is_long_chat.then(|| self.active_session.clone()).flatten(),
+                        |col, sid| {
+                            let pct = (usage_ratio.unwrap_or(0.0) * 100.0).round() as u64;
+                            let pid = self.selected_project.clone().unwrap_or_default();
+                            let can_compact = self.engine == ChatEngine::Builtin && selected_is_running;
                         col.child(
                             h_flex()
                                 .flex_shrink_0()

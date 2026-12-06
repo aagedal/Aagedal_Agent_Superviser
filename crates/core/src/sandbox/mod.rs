@@ -254,7 +254,13 @@ pub fn launch_script_for(
     network: Network,
     prepared: &Prepared,
 ) -> String {
-    let name = project.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let name: String = project
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default()
+        .chars()
+        .filter(|c| !c.is_control())
+        .collect();
     let harness_label = harness.label();
     let network = match network {
         Network::Internet => "Internet: on (the guard still checks every call).",
@@ -288,6 +294,10 @@ fn checked_folder(path: &Path) -> anyhow::Result<PathBuf> {
 fn checked_folder_against_home(path: &Path, home: Option<&Path>) -> anyhow::Result<PathBuf> {
     anyhow::ensure!(path.is_dir(), "{} is not a folder", path.display());
     let path = std::fs::canonicalize(path)?;
+    anyhow::ensure!(
+        !path.to_string_lossy().chars().any(|c| matches!(c, '\n' | '\r' | '\0')),
+        "folder path contains unsupported control characters"
+    );
     if let Some(home) = home {
         let home = std::fs::canonicalize(home).unwrap_or_else(|_| home.to_path_buf());
         anyhow::ensure!(!home.starts_with(&path), "{} contains your home folder; pick a project folder inside it", path.display());
@@ -327,7 +337,12 @@ pub fn launch(paths: &Paths, launch: &Launch) -> anyhow::Result<Launched> {
         harness: launch.harness,
     };
     let mut prepared = backend.prepare(&request, &stem)?;
-    prepared.banner.extend(rules_banner(&related, &project.blocked_programs));
+    let banner_blocked = if project.isolation == Isolation::LinuxVm && launch.harness == ExternalHarness::Shell {
+        &[][..]
+    } else {
+        project.blocked_programs.as_slice()
+    };
+    prepared.banner.extend(rules_banner(&related, banner_blocked));
     let script_name = match launch.harness {
         ExternalHarness::OpenCode => format!("open-{stem}.command"),
         other => format!("open-{}-{stem}.command", other.slug()),

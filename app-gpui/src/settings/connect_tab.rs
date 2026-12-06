@@ -754,21 +754,7 @@ impl SettingsWindow {
                                             .small()
                                             .label("Confirm")
                                             .on_click(cx.listener(|this, _, _, cx| {
-                                                this.confirm_regen_key = false;
-                                                this.connection_probe = None;
-                                                match this.backend.app.regenerate_api_key() {
-                                                    Ok(new_key) => {
-                                                        this.connect_info.api_key = new_key;
-                                                        this.set_notice(
-                                                            "Generated a new local API key. OpenCode updates automatically; re-run Auto-setup for Pi, Codex CLI, or Claude Code if configured.",
-                                                            false,
-                                                            cx,
-                                                        );
-                                                    }
-                                                    Err(e) => {
-                                                        this.set_notice(format!("{e:#}"), true, cx);
-                                                    }
-                                                }
+                                                this.regenerate_api_key_async(cx);
                                             })),
                                     )
                                     .child(

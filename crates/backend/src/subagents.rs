@@ -714,6 +714,7 @@ impl SubagentTracker {
         let kind = update["sessionUpdate"].as_str().unwrap_or("");
         match kind {
             "agent_message_chunk" => {
+                const MAX_LIVE_TEXT_BYTES: usize = 128 * 1024;
                 let chunk = update["content"]["text"].as_str().unwrap_or("");
                 if chunk.is_empty() {
                     return;
@@ -721,6 +722,10 @@ impl SubagentTracker {
                 self.update_transient_scoped(project, parent_session, id, bus, |rec| {
                     let buf = rec.live_text.get_or_insert_with(String::new);
                     buf.push_str(chunk);
+                    if buf.len() > MAX_LIVE_TEXT_BYTES {
+                        let cut = buf.ceil_char_boundary(buf.len() - MAX_LIVE_TEXT_BYTES);
+                        buf.drain(..cut);
+                    }
                 });
             }
             "tool_call" | "tool_call_update" => {

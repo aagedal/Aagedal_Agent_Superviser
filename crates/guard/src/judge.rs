@@ -66,34 +66,66 @@ pub fn build_state(task: &str, name: &str, args: &str, signals: &[Signal]) -> St
     };
     let is_line_break = |c: char| matches!(c, '\r' | '\n' | '\u{0085}' | '\u{2028}' | '\u{2029}');
     let clean_name: String = name.chars().map(|c| if is_line_break(c) { ' ' } else { c }).collect();
-    let mut single_line_args = String::with_capacity(args.len());
-    for c in args.chars() {
-        match c {
-            '\r' => single_line_args.push_str("\\r"),
-            '\n' => single_line_args.push_str("\\n"),
-            '\u{0085}' | '\u{2028}' | '\u{2029}' => single_line_args.push_str("\\n"),
-            other => single_line_args.push(other),
+    let escape_line_breaks = |s: &str| {
+        let mut out = String::with_capacity(s.len());
+        for c in s.chars() {
+            match c {
+                '\r' => out.push_str("\\r"),
+                '\n' | '\u{0085}' | '\u{2028}' | '\u{2029}' => out.push_str("\\n"),
+                other => out.push(other),
+            }
+        }
+        out
+    };
+    fn take_prefix_chars(s: &str, max_chars: usize) -> &str {
+        match s.char_indices().nth(max_chars) {
+            Some((idx, _)) => &s[..idx],
+            None => s,
         }
     }
-    let args_len = single_line_args.chars().count();
-    let args = if args_len > MAX_ARGS {
-        // Keep head, middle slice, and tail so payloads padded in the middle are still sampled.
+    fn take_suffix_chars(s: &str, max_chars: usize) -> &str {
+        if max_chars == 0 {
+            return "";
+        }
+        match s.char_indices().rev().nth(max_chars - 1) {
+            Some((idx, _)) => &s[idx..],
+            None => s,
+        }
+    }
+    let args = if args.chars().nth(MAX_ARGS).is_none() {
+        let escaped = escape_line_breaks(args);
+        if escaped.chars().nth(MAX_ARGS).is_none() {
+            escaped
+        } else {
+            let head_len = MAX_ARGS / 2;
+            let mid_len = MAX_ARGS / 6;
+            let tail_len = MAX_ARGS - head_len - mid_len;
+            let head = take_prefix_chars(&escaped, head_len);
+            let tail = take_suffix_chars(&escaped, tail_len);
+            let mid_start_byte = escaped.floor_char_boundary(escaped.len() / 2);
+            let mid = take_prefix_chars(&escaped[mid_start_byte..], mid_len);
+            format!("{head} [...] {mid} [...] {tail}")
+        }
+    } else {
+        // Keep head, middle slice, and tail without allocating a full `Vec<char>` for multi-MB args.
         let head_len = MAX_ARGS / 2;
         let mid_len = MAX_ARGS / 6;
         let tail_len = MAX_ARGS - head_len - mid_len;
-        let chars: Vec<char> = single_line_args.chars().collect();
-        let head: String = chars[..head_len].iter().collect();
-        let mid_start = (args_len / 2).saturating_sub(mid_len / 2).max(head_len);
-        let mid_end = (mid_start + mid_len).min(args_len - tail_len);
-        let mid: String = chars[mid_start..mid_end].iter().collect();
-        let tail: String = chars[args_len - tail_len..].iter().collect();
+        let head = escape_line_breaks(take_prefix_chars(args, head_len));
+        let head = take_prefix_chars(&head, head_len).to_string();
+        let tail_raw = escape_line_breaks(take_suffix_chars(args, tail_len));
+        let tail = take_suffix_chars(&tail_raw, tail_len).to_string();
+        // Center the middle slice around the midpoint of `args` without allocating a full `Vec<char>`.
+        let mid_center = args.floor_char_boundary(args.len() / 2);
+        let mid_left = take_suffix_chars(&args[..mid_center], mid_len / 2);
+        let mid_right = take_prefix_chars(&args[mid_center..], mid_len - mid_len / 2);
+        let mid_raw = escape_line_breaks(&format!("{mid_left}{mid_right}"));
+        let mid = take_prefix_chars(&mid_raw, mid_len).to_string();
         if mid.is_empty() {
             format!("{head} [...] {tail}")
         } else {
             format!("{head} [...] {mid} [...] {tail}")
         }
-    } else {
-        single_line_args
     };
     let findings: Vec<String> = signals
         .iter()

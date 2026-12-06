@@ -254,16 +254,21 @@ fn validate_worktree_patch_path(patch_path: &Path) -> anyhow::Result<PathBuf> {
 
 /// Reads and parses a saved worktree sub-agent unified diff patch into a [`crate::git::DiffReport`].
 pub fn preview_worktree_patch(patch_path: &Path) -> anyhow::Result<crate::git::DiffReport> {
+    use std::io::Read;
     let safe_path = validate_worktree_patch_path(patch_path)?;
-    let meta = std::fs::metadata(&safe_path)?;
-    if meta.len() > MAX_WORKTREE_PATCH_BYTES {
+    let file = std::fs::File::open(&safe_path)
+        .with_context(|| format!("reading worktree patch {}", safe_path.display()))?;
+    let mut bytes = Vec::new();
+    file.take(MAX_WORKTREE_PATCH_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .with_context(|| format!("reading worktree patch {}", safe_path.display()))?;
+    if bytes.len() as u64 > MAX_WORKTREE_PATCH_BYTES {
         bail!(
-            "Worktree patch is too large to preview ({} bytes).",
-            meta.len()
+            "Worktree patch is too large to preview (>{MAX_WORKTREE_PATCH_BYTES} bytes)."
         );
     }
-    let raw = std::fs::read_to_string(&safe_path)
-        .with_context(|| format!("reading worktree patch {}", safe_path.display()))?;
+    let raw = String::from_utf8(bytes)
+        .with_context(|| format!("worktree patch {} is not valid UTF-8", safe_path.display()))?;
     Ok(crate::git::parse_unified_diff(&raw))
 }
 
@@ -420,6 +425,8 @@ pub struct Chats {
     /// Warm per-project MCP managers with invalidation generations so concurrent `stop_project` /
     /// `stop_all` / `invalidate_mcp_project` calls never let an in-flight `connect_all` leak.
     mcp_managers: Mutex<McpManagersState>,
+    /// Per-project async locks serializing `McpManager::connect_all` so concurrent turns never double-spawn MCP children.
+    mcp_connect_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// Opt-in per-chat `PersistentShellRunner` instances preserving `cwd`/exported env across turns,
     /// keyed by chat id alongside a fingerprint of `(main_dir, sandbox_profile_sha256)`.
     persistent_shells: Mutex<HashMap<String, (String, Arc<PersistentShellRunner>)>>,
@@ -592,13 +599,30 @@ impl Chats {
         force_reconnect: bool,
     ) -> Option<Arc<McpManager>> {
         if servers.is_empty() {
-            self.mcp_managers.lock().unwrap().bump_project(project_id);
+            self.mcp_managers.lock().unwrap_or_else(|e| e.into_inner()).bump_project(project_id);
             return None;
         }
         let raw_sig = serde_json::to_vec(servers).unwrap_or_default();
         let fingerprint = format!("{}|{}", root.display(), config_sha256_hex(&raw_sig));
+        if !force_reconnect {
+            let state = self.mcp_managers.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((fp, existing)) = state.managers.get(project_id)
+                && fp == &fingerprint
+            {
+                return Some(existing.clone());
+            }
+        }
+        // Serialize connection per project so concurrent turns coalesce onto one warm `McpManager`.
+        let connect_lock = {
+            let mut locks = self.mcp_connect_locks.lock().unwrap_or_else(|e| e.into_inner());
+            locks
+                .entry(project_id.to_string())
+                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+                .clone()
+        };
+        let _connect_guard = connect_lock.lock().await;
         let start_gen = {
-            let state = self.mcp_managers.lock().unwrap();
+            let state = self.mcp_managers.lock().unwrap_or_else(|e| e.into_inner());
             if !force_reconnect
                 && let Some((fp, existing)) = state.managers.get(project_id)
                 && fp == &fingerprint
@@ -608,7 +632,7 @@ impl Chats {
             state.generation(project_id)
         };
         let mgr = Arc::new(McpManager::connect_all(servers, root).await);
-        let mut state = self.mcp_managers.lock().unwrap();
+        let mut state = self.mcp_managers.lock().unwrap_or_else(|e| e.into_inner());
         if state.generation(project_id) != start_gen {
             return None;
         }
@@ -795,7 +819,7 @@ struct ActiveTurnGuard {
 impl Drop for ActiveTurnGuard {
     fn drop(&mut self) {
         self.app.chats.clear_approvals_for_chat(&self.chat_id);
-        self.app.chats.active_turns.lock().unwrap().remove(&self.chat_id);
+        self.app.chats.active_turns.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.chat_id);
         self.session.end_turn(&self.chat_id);
         if !self.finished {
             self.app.bus.emit(AppEvent::Chat(ChatEvent::State {
@@ -990,7 +1014,7 @@ pub async fn compact(app: &App, project_id: &str, chat_id: &str, model: &str) ->
     }
     impl Drop for CompactTurnGuard<'_> {
         fn drop(&mut self) {
-            self.app.chats.active_turns.lock().unwrap().remove(&self.chat_id);
+            self.app.chats.active_turns.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.chat_id);
             self.session.end_turn(&self.chat_id);
             self.app.bus.emit(AppEvent::Chat(ChatEvent::State {
                 chat: self.chat_id.clone(),
@@ -2486,12 +2510,10 @@ fn subagent_context_summary(rec: &SubagentRecord) -> String {
 
 /// Sends a one-shot no-tools chat completion against `endpoint` and returns the assistant text.
 async fn one_shot_completion(
+    client: &reqwest::Client,
     endpoint: &ModelEndpoint,
     messages: Vec<Value>,
 ) -> anyhow::Result<(String, Option<u64>)> {
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(120))
-        .build()?;
     let body = json!({
         "model": endpoint.model,
         "messages": messages,
@@ -2499,6 +2521,7 @@ async fn one_shot_completion(
     });
     let resp = client
         .post(&endpoint.completions_url)
+        .timeout(Duration::from_secs(120))
         .bearer_auth(&endpoint.api_key)
         .json(&body)
         .send()
@@ -2535,6 +2558,9 @@ pub fn followup_subagent(
     if rec.state.is_active() {
         bail!("Wait for the sub-agent to finish before sending a follow-up.");
     }
+    if rec.follow_ups.iter().any(|fu| fu.answer.is_none() && fu.error.is_none()) {
+        bail!("Wait for the previous follow-up question to finish.");
+    }
     let project = app
         .project(&rec.project)
         .context("that project no longer exists")?;
@@ -2555,27 +2581,78 @@ pub fn followup_subagent(
     );
 
     let asked_ms = now_ms();
-    let followup_index = {
-        let mut idx = 0usize;
-        app.subagents
-            .update_with_scoped(project_id, parent_session, subagent_id, &app.bus, |r| {
-                idx = r.follow_ups.len();
-                r.follow_ups.push(SubagentFollowUp {
-                    question: question.clone(),
-                    answer: None,
-                    error: None,
-                    asked_ms,
-                    answered_ms: None,
-                });
+    let mut followup_index = None;
+    let mut busy_followup = false;
+    let updated = app.subagents.update_with_scoped(
+        project_id,
+        parent_session,
+        subagent_id,
+        &app.bus,
+        |r| {
+            if r.follow_ups.iter().any(|fu| fu.answer.is_none() && fu.error.is_none()) {
+                busy_followup = true;
+                return;
+            }
+            followup_index = Some(r.follow_ups.len());
+            r.follow_ups.push(SubagentFollowUp {
+                question: question.clone(),
+                answer: None,
+                error: None,
+                asked_ms,
+                answered_ms: None,
             });
-        idx
-    };
+        },
+    );
+    if updated.is_none() {
+        bail!("that sub-agent is no longer available");
+    }
+    if busy_followup {
+        bail!("Wait for the previous follow-up question to finish.");
+    }
+    let followup_index = followup_index.context("failed to queue sub-agent follow-up")?;
 
     let proj_id = project_id.to_string();
     let parent_sid = parent_session.to_string();
     let sub_id = subagent_id.to_string();
     tokio::spawn(async move {
         let _awake = Awake::hold();
+        struct FollowupGuard {
+            app: Arc<App>,
+            proj_id: String,
+            parent_sid: String,
+            sub_id: String,
+            idx: usize,
+            completed: bool,
+        }
+        impl Drop for FollowupGuard {
+            fn drop(&mut self) {
+                if !self.completed {
+                    self.app.subagents.update_with_scoped(
+                        &self.proj_id,
+                        &self.parent_sid,
+                        &self.sub_id,
+                        &self.app.bus,
+                        |r| {
+                            if let Some(fu) = r.follow_ups.get_mut(self.idx)
+                                && fu.answer.is_none()
+                                && fu.error.is_none()
+                            {
+                                fu.error = Some("Follow-up interrupted.".into());
+                                fu.answered_ms = Some(now_ms());
+                            }
+                        },
+                    );
+                }
+            }
+        }
+        let mut guard = FollowupGuard {
+            app: app.clone(),
+            proj_id: proj_id.clone(),
+            parent_sid: parent_sid.clone(),
+            sub_id: sub_id.clone(),
+            idx: followup_index,
+            completed: false,
+        };
         let mut messages = vec![
             json!({
                 "role": "system",
@@ -2587,14 +2664,14 @@ pub fn followup_subagent(
             }),
         ];
         for prior in &rec.follow_ups {
-            messages.push(json!({ "role": "user", "content": prior.question }));
             if let Some(ans) = &prior.answer {
+                messages.push(json!({ "role": "user", "content": prior.question }));
                 messages.push(json!({ "role": "assistant", "content": ans }));
             }
         }
         messages.push(json!({ "role": "user", "content": question }));
 
-        match one_shot_completion(&endpoint, messages).await {
+        match one_shot_completion(app.local_http_client(), &endpoint, messages).await {
             Ok((answer, usage)) => {
                 app.subagents
                     .update_with_scoped(&proj_id, &parent_sid, &sub_id, &app.bus, |r| {
@@ -2612,6 +2689,7 @@ pub fn followup_subagent(
                             r.tokens = Some(estimate_subagent_tokens(r));
                         }
                     });
+                guard.completed = true;
             }
             Err(e) => {
                 app.subagents
@@ -2621,6 +2699,7 @@ pub fn followup_subagent(
                             fu.answered_ms = Some(now_ms());
                         }
                     });
+                guard.completed = true;
             }
         }
     });
@@ -2692,6 +2771,24 @@ async fn run_subagent(
     let (cancel_tx, cancel_rx) = watch::channel(false);
     app.subagents
         .register_cancel(&project.id, &parent_chat_id, &req.id, cancel_tx);
+    struct CancelRegGuard<'a> {
+        subagents: &'a crate::subagents::SubagentTracker,
+        project_id: String,
+        parent_chat_id: String,
+        req_id: String,
+    }
+    impl Drop for CancelRegGuard<'_> {
+        fn drop(&mut self) {
+            self.subagents
+                .unregister_cancel(&self.project_id, &self.parent_chat_id, &self.req_id);
+        }
+    }
+    let _cancel_guard = CancelRegGuard {
+        subagents: &app.subagents,
+        project_id: project.id.clone(),
+        parent_chat_id: parent_chat_id.clone(),
+        req_id: req.id.clone(),
+    };
 
     let observer = BackendSubagentObserver {
         app,
@@ -2709,7 +2806,7 @@ async fn run_subagent(
         subagent_cfg.max_tokens,
         subagent_cfg.max_duration_secs,
     );
-    let result = run_subagent_loop_with_capabilities(
+    run_subagent_loop_with_capabilities(
         &project.name,
         &parent_chat_id,
         folders,
@@ -2724,11 +2821,7 @@ async fn run_subagent(
         lsp,
         capabilities.clone(),
     )
-    .await;
-
-    app.subagents
-        .unregister_cancel(&project.id, &parent_chat_id, &req.id);
-    result
+    .await
 }
 
 #[cfg(test)]

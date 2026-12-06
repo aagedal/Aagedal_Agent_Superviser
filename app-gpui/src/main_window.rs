@@ -126,9 +126,20 @@ impl MainWindow {
         let mode = backend.app.mode();
         let settings_overlay_open = mode == AppMode::Chat && open_settings_overlay;
 
-        let chat = cx.new(|cx| ChatWindow::new(backend.clone(), initial_project, window, cx));
-        let settings =
-            cx.new(|cx| SettingsWindow::new(backend.clone(), initial_settings_tab, window, cx));
+        let chat_visible = mode == AppMode::Chat;
+        let settings_visible = mode == AppMode::Server || settings_overlay_open;
+        let chat = cx.new(|cx| {
+            ChatWindow::new(backend.clone(), initial_project, chat_visible, window, cx)
+        });
+        let settings = cx.new(|cx| {
+            SettingsWindow::new(
+                backend.clone(),
+                initial_settings_tab,
+                settings_visible,
+                window,
+                cx,
+            )
+        });
 
         if mode == AppMode::Chat && !settings_overlay_open {
             chat.update(cx, |view, cx| view.focus_composer(window, cx));
@@ -137,9 +148,15 @@ impl MainWindow {
         }
 
         // Keep the unified toolbar (model status, guard blocks, mode) live with backend events.
+        // Uses trailing-edge coalescing so fast (<100ms) ProxyStats / LoadProgress completions
+        // are never dropped.
         let mut rx = backend.app.bus.subscribe();
+        let tokio_handle = backend.tokio.handle().clone();
         cx.spawn(async move |this, cx| {
-            let mut last_progress = std::time::Instant::now();
+            let mut last_progress = std::time::Instant::now()
+                .checked_sub(std::time::Duration::from_millis(100))
+                .unwrap_or_else(std::time::Instant::now);
+            let mut trailing_pending = false;
             while let Some(event) = rx.recv().await {
                 if this.upgrade().is_none() {
                     break;
@@ -150,6 +167,21 @@ impl MainWindow {
                             last_progress = std::time::Instant::now();
                             true
                         } else {
+                            if !trailing_pending {
+                                trailing_pending = true;
+                                let this_delayed = this.clone();
+                                let (tx, delayed_rx) = tokio::sync::oneshot::channel();
+                                tokio_handle.spawn(async move {
+                                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                                    let _ = tx.send(());
+                                });
+                                cx.spawn(async move |cx| {
+                                    if delayed_rx.await.is_ok() {
+                                        let _ = this_delayed.update(cx, |_, cx| cx.notify());
+                                    }
+                                })
+                                .detach();
+                            }
                             false
                         }
                     }
@@ -172,13 +204,20 @@ impl MainWindow {
                     _ => false,
                 };
                 if notify {
+                    trailing_pending = false;
                     let alive = this
                         .update(cx, |this, cx| {
                             if let AppEvent::Mode(mode) = event {
                                 if mode == AppMode::Server {
                                     this.settings_overlay_open = false;
+                                    this.settings.update(cx, |view, cx| {
+                                        view.ensure_initialized(cx);
+                                    });
                                 } else {
                                     this.show_server_model_popover = false;
+                                    this.chat.update(cx, |view, cx| {
+                                        view.ensure_initialized(cx);
+                                    });
                                 }
                                 this.copied_url = false;
                             }
@@ -203,6 +242,12 @@ impl MainWindow {
         }
     }
 
+    pub fn show_settings_notice(&mut self, message: String, is_error: bool, cx: &mut Context<Self>) {
+        self.settings
+            .update(cx, |view, cx| view.show_notice(message, is_error, cx));
+        cx.notify();
+    }
+
     pub fn open_chat_view(
         &mut self,
         project_id: Option<String>,
@@ -211,6 +256,7 @@ impl MainWindow {
     ) {
         self.settings_overlay_open = false;
         self.chat.update(cx, |view, cx| {
+            view.ensure_initialized(cx);
             if let Some(pid) = project_id {
                 view.select_project(pid, window, cx);
             } else {
@@ -228,6 +274,7 @@ impl MainWindow {
     ) {
         self.settings_overlay_open = false;
         self.chat.update(cx, |view, cx| {
+            view.ensure_initialized(cx);
             view.use_subscription(provider, window, cx);
         });
         cx.notify();
@@ -256,10 +303,13 @@ impl MainWindow {
             self.settings_overlay_open = true;
         }
         self.settings.update(cx, |view, cx| {
+            let initialized_now = view.ensure_initialized(cx);
             if let Some(t) = tab {
                 view.set_tab(t, cx);
             }
-            view.refresh_subscription_providers(cx);
+            if !initialized_now {
+                view.refresh_subscription_providers(cx);
+            }
             view.focus(window, cx);
         });
         cx.notify();
@@ -276,7 +326,9 @@ impl MainWindow {
         } else {
             self.settings_overlay_open = true;
             self.settings.update(cx, |view, cx| {
-                view.refresh_subscription_providers(cx);
+                if !view.ensure_initialized(cx) {
+                    view.refresh_subscription_providers(cx);
+                }
                 view.focus(window, cx);
             });
             cx.notify();
@@ -288,8 +340,10 @@ impl MainWindow {
             return;
         }
         self.settings_overlay_open = false;
-        self.chat
-            .update(cx, |view, cx| view.focus_composer(window, cx));
+        self.chat.update(cx, |view, cx| {
+            view.ensure_initialized(cx);
+            view.focus_composer(window, cx);
+        });
         cx.notify();
     }
 
@@ -329,11 +383,16 @@ impl MainWindow {
         });
         match mode {
             AppMode::Chat => {
-                self.chat
-                    .update(cx, |view, cx| view.focus_composer(window, cx));
+                self.chat.update(cx, |view, cx| {
+                    view.ensure_initialized(cx);
+                    view.focus_composer(window, cx);
+                });
             }
             AppMode::Server => {
-                self.settings.update(cx, |view, cx| view.focus(window, cx));
+                self.settings.update(cx, |view, cx| {
+                    view.ensure_initialized(cx);
+                    view.focus(window, cx);
+                });
             }
         }
         cx.notify();

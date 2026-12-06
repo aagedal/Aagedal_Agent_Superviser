@@ -112,10 +112,21 @@ impl CheckpointStore {
     }
 
     fn load_unlocked(&self, project_id: &str, chat_id: &str) -> ChatCheckpoints {
-        std::fs::read_to_string(self.path(project_id, chat_id))
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default()
+        let path = self.path(project_id, chat_id);
+        match std::fs::read_to_string(&path) {
+            Ok(s) => match serde_json::from_str(&s) {
+                Ok(parsed) => parsed,
+                Err(e) => {
+                    tracing::warn!("corrupt checkpoints file {}: {e}", path.display());
+                    ChatCheckpoints::default()
+                }
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => ChatCheckpoints::default(),
+            Err(e) => {
+                tracing::warn!("failed reading checkpoints {}: {e}", path.display());
+                ChatCheckpoints::default()
+            }
+        }
     }
 
     fn save_unlocked(&self, project_id: &str, chat_id: &str, data: &ChatCheckpoints) -> anyhow::Result<()> {
@@ -524,10 +535,11 @@ impl CheckpointStore {
         if !add.status.success() {
             bail!("checkpoint diff add failed: {}", String::from_utf8_lossy(&add.stderr).trim());
         }
+        validate_tree_sha(&base_tree)?;
         const MAX_DIFF_BYTES: usize = 8 * 1024 * 1024;
         let mut child = git_cmd(project_root)
             .env("GIT_INDEX_FILE", tmp_index.path())
-            .args(["diff", "--no-ext-diff", "--no-textconv", "--no-color", "--cached", &base_tree])
+            .args(["diff", "--no-ext-diff", "--no-textconv", "--no-color", "--cached", &base_tree, "--"])
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .spawn()
@@ -625,12 +637,42 @@ fn git_cmd(root: &Path) -> Command {
     cmd
 }
 
+fn validate_tree_sha(sha: &str) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        (40..=64).contains(&sha.len()) && sha.bytes().all(|b| b.is_ascii_hexdigit()),
+        "invalid checkpoint tree SHA: `{sha}`"
+    );
+    Ok(())
+}
+
 fn pin_git_ref(root: &Path, refname: &str, tree_sha: &str) {
-    let _ = git_cmd(root).args(["update-ref", refname, tree_sha]).output();
+    if validate_tree_sha(tree_sha).is_err() {
+        tracing::warn!("refusing to pin invalid checkpoint tree SHA `{tree_sha}`");
+        return;
+    }
+    match git_cmd(root).args(["update-ref", "--", refname, tree_sha]).output() {
+        Ok(out) if !out.status.success() => {
+            tracing::warn!(
+                "git update-ref {refname} failed: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+        }
+        Err(e) => tracing::warn!("git update-ref {refname} error: {e}"),
+        _ => {}
+    }
 }
 
 fn delete_git_ref(root: &Path, refname: &str) {
-    let _ = git_cmd(root).args(["update-ref", "-d", refname]).output();
+    match git_cmd(root).args(["update-ref", "-d", "--", refname]).output() {
+        Ok(out) if !out.status.success() => {
+            tracing::debug!(
+                "git update-ref -d {refname} failed: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+        }
+        Err(e) => tracing::debug!("git update-ref -d {refname} error: {e}"),
+        _ => {}
+    }
 }
 
 /// Returns `true` only when `root` IS the Git repository toplevel (not a subdirectory of a
@@ -744,6 +786,7 @@ fn restore_git_tree(root: &Path, tree_sha: &str) -> anyhow::Result<()> {
         .map(str::to_string)
         .collect();
 
+    validate_tree_sha(tree_sha)?;
     // 2. Collect paths present in `tree_sha`.
     let tree_out = git_cmd(root)
         .args(["ls-tree", "-r", "-z", "--name-only", tree_sha])

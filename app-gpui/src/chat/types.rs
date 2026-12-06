@@ -85,7 +85,7 @@ pub(super) struct ContextSlice {
     pub(super) color: Hsla,
 }
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct UsageTelemetry {
     pub(super) used: u64,
     pub(super) size: u64,
@@ -101,6 +101,16 @@ pub(super) struct UsageTelemetry {
     pub(super) session_cached: u64,
     /// Number of real server responses observed in this chat session.
     pub(super) session_turns: u32,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct ContextBreakdownKey {
+    pub(super) chat_gen: u64,
+    pub(super) blocks_len: usize,
+    pub(super) blocks_fingerprint: u64,
+    pub(super) usage: Option<UsageTelemetry>,
+    pub(super) size: u64,
+    pub(super) model_name: Option<String>,
 }
 
 #[derive(Clone)]

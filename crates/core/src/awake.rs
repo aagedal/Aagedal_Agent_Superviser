@@ -13,7 +13,7 @@ pub struct Awake(());
 
 impl Awake {
     pub fn hold() -> Self {
-        let mut held = HELD.lock().unwrap();
+        let mut held = HELD.lock().unwrap_or_else(|e| e.into_inner());
         held.0 += 1;
         if held.0 == 1 {
             held.1 = platform::prevent_sleep();
@@ -23,14 +23,14 @@ impl Awake {
 
     /// Whether anything keeps the Mac awake right now.
     pub fn held() -> bool {
-        HELD.lock().unwrap().0 > 0
+        HELD.lock().unwrap_or_else(|e| e.into_inner()).0 > 0
     }
 }
 
 impl Drop for Awake {
     fn drop(&mut self) {
-        let mut held = HELD.lock().unwrap();
-        held.0 -= 1;
+        let mut held = HELD.lock().unwrap_or_else(|e| e.into_inner());
+        held.0 = held.0.saturating_sub(1);
         if held.0 == 0
             && let Some(id) = held.1.take()
         {

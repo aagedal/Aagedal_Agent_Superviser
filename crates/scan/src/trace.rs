@@ -117,7 +117,10 @@ fn history(request: &Value) -> Vec<RawStep> {
                     }
                 }
                 for block in blocks {
-                    if block.get("type").and_then(Value::as_str) == Some("tool_use") {
+                    if matches!(
+                        block.get("type").and_then(Value::as_str),
+                        Some("tool_use" | "server_tool_use" | "mcp_tool_use")
+                    ) {
                         calls.push(raw_call(block.get("id"), block.get("name"), block.get("input")));
                     }
                 }

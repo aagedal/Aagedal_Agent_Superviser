@@ -258,7 +258,7 @@ pub enum KnowledgeOpenTarget {
 pub struct KnowledgeManager {
     paths: Paths,
     bus: EventBus,
-    store: Mutex<KnowledgeStore>,
+    store: Arc<Mutex<KnowledgeStore>>,
     server: tokio::sync::Mutex<Option<KiwixServer>>,
     /// Monotonic generation bumped by `stop_server` so an in-flight `ensure_client` startup
     /// detects supersession and stops its `kiwix-serve` process instead of storing a stale server.
@@ -286,7 +286,7 @@ impl KnowledgeManager {
         Self {
             paths,
             bus,
-            store: Mutex::new(store),
+            store: Arc::new(Mutex::new(store)),
             server: tokio::sync::Mutex::new(None),
             server_gen: AtomicU64::new(0),
             stop_notify: Notify::new(),
@@ -809,10 +809,15 @@ impl KnowledgeManager {
         copy_into_store: bool,
         title_override: Option<&str>,
     ) -> anyhow::Result<InstallOutcome> {
-        let outcome = {
-            let mut store = self.store.lock().unwrap();
-            store.import_local_zim(source, copy_into_store, title_override)?
-        };
+        let store = Arc::clone(&self.store);
+        let source = source.to_path_buf();
+        let title_override = title_override.map(str::to_string);
+        let outcome = tokio::task::spawn_blocking(move || {
+            let mut guard = store.lock().unwrap_or_else(|e| e.into_inner());
+            guard.import_local_zim(&source, copy_into_store, title_override.as_deref())
+        })
+        .await
+        .context("import_local_zim task panicked")??;
         self.prune_library_update(&outcome.key);
         self.stop_server().await;
         self.bus.emit(AppEvent::Knowledge);

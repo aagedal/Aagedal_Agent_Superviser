@@ -588,6 +588,7 @@ pub fn is_newer_version(candidate: &str, current: &str) -> bool {
 fn read_mlx_version_in_site_packages(py_root: &Path) -> Option<String> {
     let lib = py_root.join("lib");
     let entries = std::fs::read_dir(&lib).ok()?;
+    let mut best: Option<String> = None;
     for entry in entries.flatten() {
         let site = entry.path().join("site-packages");
         let Ok(pkgs) = std::fs::read_dir(&site) else { continue };
@@ -596,12 +597,13 @@ fn read_mlx_version_in_site_packages(py_root: &Path) -> Option<String> {
             let Some(name_str) = name.to_str() else { continue };
             if let Some(rest) = name_str.strip_prefix("mlx_lm-").and_then(|s| s.strip_suffix(".dist-info"))
                 && !rest.is_empty()
+                && best.as_deref().is_none_or(|cur| is_newer_version(rest, cur))
             {
-                return Some(rest.to_string());
+                best = Some(rest.to_string());
             }
         }
     }
-    None
+    best
 }
 
 /// Reads the installed `mlx-lm` version from a `VERSION` marker file or `site-packages/*.dist-info`.
@@ -1206,56 +1208,6 @@ where
     Ok(())
 }
 
-async fn run_in_place_upgrade(paths: &Paths, venv: &Path, py: &Path, spec: &str) -> anyhow::Result<()> {
-    let uv = match find_uv(paths) {
-        Some(uv) => Ok(uv),
-        None => ensure_uv(paths).await,
-    };
-    match uv {
-        Ok(uv) => {
-            tracing::info!("upgrading {spec} in {} via uv ({})", venv.display(), uv.display());
-            let out = tokio::process::Command::new(&uv)
-                .args(["pip", "install", "--python"])
-                .arg(py)
-                .args(["--upgrade", spec])
-                .env("PATH", crate::sandbox::seatbelt::login_path())
-                .kill_on_drop(true)
-                .output()
-                .await
-                .context("upgrading mlx-lm with uv")?;
-            if !out.status.success() {
-                bail!(
-                    "uv pip install --upgrade {spec} failed: {}",
-                    String::from_utf8_lossy(&out.stderr).trim()
-                );
-            }
-            Ok(())
-        }
-        Err(uv_err) => {
-            // Invoke `python -m pip` directly rather than `<venv>/bin/pip`, whose `#!` shebang
-            // may point at a removed staging directory after `swap_dir_atomically`.
-            let out = tokio::process::Command::new(py)
-                .args(["-m", "pip", "install", "--upgrade", spec])
-                .env("PATH", crate::sandbox::seatbelt::login_path())
-                .kill_on_drop(true)
-                .output()
-                .await
-                .with_context(|| {
-                    format!(
-                        "upgrading mlx-lm with pip (after `uv` bootstrap failed: {uv_err:#})"
-                    )
-                })?;
-            if !out.status.success() {
-                bail!(
-                    "pip install --upgrade {spec} failed: {}",
-                    String::from_utf8_lossy(&out.stderr).trim()
-                );
-            }
-            Ok(())
-        }
-    }
-}
-
 /// Same as [`install_managed_runtime`], reporting stage-by-stage progress fractions (`0.0..=0.4`)
 /// suitable for surfacing inside model-loading UI banners.
 pub async fn install_managed_runtime_with_progress<F>(
@@ -1283,46 +1235,16 @@ where
         .context("mlx-lm installed, but no mlx_lm.server executable was found in the venv")
 }
 
-/// Upgrades `mlx-lm` in the app-managed venv (`paths.mlx_venv()`), creating the venv if the app
-/// was previously running from the bundled MLX runtime. Never deletes an existing working venv
-/// when an in-place upgrade fails. Caller should avoid running while an MLX model server is
-/// actively serving from `paths.mlx_venv()`.
+/// Upgrades `mlx-lm` in the app-managed venv (`paths.mlx_venv()`) atomically by building a
+/// staged fresh venv and swapping it into place so an existing working venv is never corrupted
+/// if the upgrade fails mid-flight.
 pub async fn upgrade_managed_runtime(paths: &Paths) -> anyhow::Result<MlxRuntime> {
     if !is_supported_platform() {
         bail!("MLX requires a Mac with Apple Silicon.");
     }
     let _guard = install_lock().lock().await;
 
-    let venv = paths.mlx_venv();
-    let py = venv.join("bin").join("python");
-    let spec = preferred_mlx_lm_spec().await;
-    if py.is_file() && python_supports_mlx(&py).await {
-        if let Err(err) = run_in_place_upgrade(paths, &venv, &py, spec).await {
-            if spec != "mlx-lm" {
-                tracing::warn!(
-                    "in-place git mlx-lm upgrade failed ({err:#}); trying PyPI mlx-lm in place"
-                );
-                run_in_place_upgrade(paths, &venv, &py, "mlx-lm")
-                    .await
-                    .with_context(|| {
-                        format!(
-                            "in-place mlx-lm upgrade failed (existing venv at {} preserved)",
-                            venv.display()
-                        )
-                    })?;
-            } else {
-                return Err(err).with_context(|| {
-                    format!(
-                        "in-place mlx-lm upgrade failed (existing venv at {} preserved)",
-                        venv.display()
-                    )
-                });
-            }
-        }
-        let _ = write_version_marker(&venv);
-    } else {
-        install_venv_fresh(paths, &mut |_, _| {}).await?;
-    }
+    install_venv_fresh(paths, &mut |_, _| {}).await?;
 
     find_managed_venv_runtime(paths)
         .context("mlx-lm upgraded, but no mlx_lm.server executable was found in the venv")
@@ -1576,14 +1498,14 @@ fn shebang_python(script: &Path) -> Option<PathBuf> {
         // `#!/usr/bin/env [-S] python3` — ignore flags and resolve binary on PATH if present.
         let bin = parts.find(|p| !p.starts_with('-'))?;
         if bin == "sh" {
-            parse_polyglot_exec_python(&mut reader)?
+            parse_polyglot_exec_python(&mut reader, script)?
         } else if bin.contains('/') {
             PathBuf::from(bin)
         } else {
             crate::paths::find_program(bin)?
         }
     } else if interp == "/bin/sh" || interp.ends_with("/sh") {
-        parse_polyglot_exec_python(&mut reader)?
+        parse_polyglot_exec_python(&mut reader, script)?
     } else {
         PathBuf::from(interp)
     };
@@ -1592,8 +1514,9 @@ fn shebang_python(script: &Path) -> Option<PathBuf> {
 }
 
 /// Parses pip/`uv`'s space-safe polyglot wrapper line 2:
-/// `'''exec' '/path/with spaces/bin/python' "$0" "$@"` (or double-quoted / plain `exec`).
-fn parse_polyglot_exec_python<R: std::io::BufRead>(reader: &mut R) -> Option<PathBuf> {
+/// `'''exec' '/path/with spaces/bin/python' "$0" "$@"` or `uv venv --relocatable`'s
+/// `'''exec' "$(dirname -- "$(realpath -- "$0")")/python3" "$0" "$@"`.
+fn parse_polyglot_exec_python<R: std::io::BufRead>(reader: &mut R, script: &Path) -> Option<PathBuf> {
     let mut second = String::new();
     if reader.read_line(&mut second).ok()? == 0 {
         return None;
@@ -1621,6 +1544,20 @@ fn parse_polyglot_exec_python<R: std::io::BufRead>(reader: &mut R) -> Option<Pat
         }
         parsed
     } else if let Some(rest) = after_exec.strip_prefix('"') {
+        // Handle `uv venv --relocatable` nested `$(dirname ...)/python*` expressions.
+        if rest.starts_with("$(dirname ")
+            && let Some(rel_idx) = rest.find(")/")
+        {
+            let after_slash = &rest[rel_idx + 2..];
+            if let Some(end_q) = after_slash.find('"') {
+                let bin_name = &after_slash[..end_q];
+                let script_dir = std::fs::canonicalize(script)
+                    .ok()
+                    .and_then(|p| p.parent().map(Path::to_path_buf))
+                    .or_else(|| script.parent().map(Path::to_path_buf))?;
+                return Some(script_dir.join(bin_name));
+            }
+        }
         let end = rest.find('"')?;
         rest[..end].to_string()
     } else {
