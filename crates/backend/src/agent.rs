@@ -1459,13 +1459,15 @@ pub fn fork(app: &App, project_id: &str, chat_id: &str, keep_messages: usize) ->
     let store = ChatStore::in_data_dir(&app.paths.data);
     let forked = store.fork(project_id, chat_id, keep_messages)?;
     let root = app.project(project_id).map(|p| p.main().to_path_buf());
-    app.checkpoints.copy_for_fork_and_pin(
-        root.as_deref(),
-        project_id,
-        chat_id,
-        &forked.id,
-        keep_messages,
-    );
+    if let Some(last_kept_idx) = keep_messages.checked_sub(1) {
+        app.checkpoints.copy_for_fork_and_pin(
+            root.as_deref(),
+            project_id,
+            chat_id,
+            &forked.id,
+            last_kept_idx,
+        );
+    }
     app.knowledge
         .citations
         .copy_for_fork(project_id, chat_id, &forked.id, keep_messages);

@@ -1503,9 +1503,16 @@ impl ToolProvider for KnowledgeToolProvider {
                 return "Cancelled.".into();
             }
             let work = self.execute_call(&name, &arguments);
+            let cancelled = async move {
+                let _ = cancel.wait_for(|&c| c).await;
+                if *cancel.borrow() {
+                    return;
+                }
+                std::future::pending::<()>().await;
+            };
             tokio::select! {
                 res = work => res,
-                _ = cancel.changed() => "Cancelled.".into(),
+                _ = cancelled => "Cancelled.".into(),
             }
         })
     }
@@ -1670,14 +1677,22 @@ pub fn extract_cited_ref_ids(text: &str, valid_ids: &[u32]) -> Vec<u32> {
         }
         let bytes = line.as_bytes();
         let mut i = 0usize;
-        let mut in_code = false;
+        let mut code_ticks: Option<usize> = None;
         while i < bytes.len() {
             if bytes[i] == b'`' {
-                in_code = !in_code;
-                i += 1;
+                let mut run = 0usize;
+                while i + run < bytes.len() && bytes[i + run] == b'`' {
+                    run += 1;
+                }
+                match code_ticks {
+                    None => code_ticks = Some(run),
+                    Some(open) if open == run => code_ticks = None,
+                    Some(_) => {}
+                }
+                i += run;
                 continue;
             }
-            if !in_code && bytes[i] == b'[' {
+            if code_ticks.is_none() && bytes[i] == b'[' {
                 // Skip array indexing like `items[1]` (preceded directly by identifier char or `)`).
                 let prev_is_ident = i > 0
                     && (bytes[i - 1].is_ascii_alphanumeric()

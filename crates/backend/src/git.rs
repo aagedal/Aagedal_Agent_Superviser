@@ -100,6 +100,19 @@ pub struct DiffReport {
     pub total_removed: usize,
 }
 
+/// Extracts the target path from a `diff --git ...` header line, handling both plain
+/// (`diff --git a/foo b/foo`) and C-quoted (`diff --git "a/caf\303\251" "b/caf\303\251"`) forms.
+fn parse_diff_git_header_path(rest: &str) -> String {
+    let trimmed = rest.trim();
+    if let Some(after_b) = trimmed.rsplit(" \"b/").next().filter(|s| *s != trimmed) {
+        return after_b.trim_end_matches('"').to_string();
+    }
+    if let Some(after_b) = trimmed.rsplit(" b/").next().filter(|s| *s != trimmed) {
+        return after_b.trim().trim_matches('"').to_string();
+    }
+    trimmed.to_string()
+}
+
 /// Parses standard `git diff` output into per-file patches with `+N / -M` line counts.
 pub fn parse_unified_diff(raw: &str) -> DiffReport {
     let mut files: Vec<DiffFile> = Vec::new();
@@ -107,6 +120,7 @@ pub fn parse_unified_diff(raw: &str) -> DiffReport {
     let mut cur_lines: Vec<&str> = Vec::new();
     let mut cur_added = 0usize;
     let mut cur_removed = 0usize;
+    let mut in_hunk = false;
 
     let flush = |files: &mut Vec<DiffFile>,
                  path: &mut Option<String>,
@@ -129,22 +143,33 @@ pub fn parse_unified_diff(raw: &str) -> DiffReport {
     for line in raw.lines() {
         if let Some(rest) = line.strip_prefix("diff --git ") {
             flush(&mut files, &mut cur_path, &mut cur_lines, &mut cur_added, &mut cur_removed);
-            // Format: `diff --git a/path b/path`
-            let path = rest
-                .split(" b/")
-                .nth(1)
-                .map(|s| s.trim().trim_matches('"').to_string())
-                .unwrap_or_else(|| rest.trim().to_string());
-            cur_path = Some(path);
+            cur_path = Some(parse_diff_git_header_path(rest));
+            in_hunk = false;
             cur_lines.push(line);
             continue;
         }
         if cur_path.is_none() {
             continue;
         }
-        if line.starts_with('+') && !line.starts_with("+++") {
+        if !in_hunk {
+            if let Some(dst) = line.strip_prefix("+++ b/") {
+                let dst = dst.trim();
+                if !dst.is_empty() {
+                    cur_path = Some(dst.to_string());
+                }
+            } else if let Some(dst) = line.strip_prefix("+++ \"b/") {
+                let dst = dst.trim().trim_end_matches('"');
+                if !dst.is_empty() {
+                    cur_path = Some(dst.to_string());
+                }
+            } else if line.starts_with("@@ ") {
+                in_hunk = true;
+            }
+        } else if line.starts_with("@@ ") {
+            // Subsequent hunk header inside the same file.
+        } else if line.starts_with('+') {
             cur_added += 1;
-        } else if line.starts_with('-') && !line.starts_with("---") {
+        } else if line.starts_with('-') {
             cur_removed += 1;
         }
         cur_lines.push(line);
@@ -165,6 +190,7 @@ pub async fn working_tree_diff(root: &Path) -> anyhow::Result<DiffReport> {
             "--no-ext-diff",
             "--no-textconv",
             "--no-color",
+            "--ignore-submodules=all",
             "--src-prefix=a/",
             "--dst-prefix=b/",
             "HEAD",
@@ -176,14 +202,17 @@ pub async fn working_tree_diff(root: &Path) -> anyhow::Result<DiffReport> {
     let mut raw = match diff_out {
         Ok(out) if out.status.success() => String::from_utf8_lossy(&out.stdout).into_owned(),
         _ => {
-            // Fallback for repos without an initial commit yet.
-            run_output(
+            // Fallback for unborn repos without an initial commit yet: include both staged
+            // (`--cached`) and unstaged changes so staged files awaiting the initial commit appear.
+            let cached = run_output(
                 "git",
                 &[
                     "diff",
+                    "--cached",
                     "--no-ext-diff",
                     "--no-textconv",
                     "--no-color",
+                    "--ignore-submodules=all",
                     "--src-prefix=a/",
                     "--dst-prefix=b/",
                 ],
@@ -192,7 +221,32 @@ pub async fn working_tree_diff(root: &Path) -> anyhow::Result<DiffReport> {
             )
             .await
             .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
-            .unwrap_or_default()
+            .unwrap_or_default();
+            let unstaged = run_output(
+                "git",
+                &[
+                    "diff",
+                    "--no-ext-diff",
+                    "--no-textconv",
+                    "--no-color",
+                    "--ignore-submodules=all",
+                    "--src-prefix=a/",
+                    "--dst-prefix=b/",
+                ],
+                root,
+                GIT_TIMEOUT,
+            )
+            .await
+            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+            .unwrap_or_default();
+            let mut combined = cached;
+            if !unstaged.is_empty() {
+                if !combined.is_empty() && !combined.ends_with('\n') {
+                    combined.push('\n');
+                }
+                combined.push_str(&unstaged);
+            }
+            combined
         }
     };
 
@@ -344,7 +398,8 @@ fn repo_git_config_paths(root: &Path) -> anyhow::Result<Vec<PathBuf>> {
                     let cd_text = std::fs::read_to_string(&commondir_file)
                         .with_context(|| format!("reading {}", commondir_file.display()))?;
                     if let Some(cd_raw) = cd_text.lines().next().map(str::trim).filter(|s| !s.is_empty()) {
-                        let cd_path = PathBuf::from(cd_raw);
+                        let cd_trimmed = cd_raw.trim_end_matches('/');
+                        let cd_path = PathBuf::from(if cd_trimmed.is_empty() { "/" } else { cd_trimmed });
                         let common_dir = if cd_path.is_absolute() {
                             cd_path
                         } else {
@@ -366,6 +421,65 @@ fn repo_git_config_paths(root: &Path) -> anyhow::Result<Vec<PathBuf>> {
                     }
                 }
             }
+            // Inspect submodule gitdir configs under `<git_dir>/modules/**` (bounded, no symlinks).
+            let modules_dir = git_dir.join("modules");
+            if let Ok(m_meta) = std::fs::symlink_metadata(&modules_dir) {
+                if m_meta.file_type().is_symlink() {
+                    bail!(
+                        "Refusing to run host git: modules directory is a symlink ({}).",
+                        modules_dir.display()
+                    );
+                }
+                if m_meta.is_dir() {
+                    let mut stack = vec![(modules_dir, 0usize)];
+                    let mut visited = 0usize;
+                    while let Some((cur, depth)) = stack.pop() {
+                        if depth > 6 || visited >= 64 {
+                            break;
+                        }
+                        visited += 1;
+                        let cfg = cur.join("config");
+                        if let Ok(cmeta) = std::fs::symlink_metadata(&cfg) {
+                            if cmeta.file_type().is_symlink() {
+                                bail!(
+                                    "Refusing to run host git: submodule config is a symlink ({}).",
+                                    cfg.display()
+                                );
+                            }
+                            if cmeta.is_file() {
+                                push_unique(cfg);
+                            }
+                        }
+                        let wt = cur.join("config.worktree");
+                        if let Ok(wmeta) = std::fs::symlink_metadata(&wt) {
+                            if wmeta.file_type().is_symlink() {
+                                bail!(
+                                    "Refusing to run host git: submodule worktree config is a symlink ({}).",
+                                    wt.display()
+                                );
+                            }
+                            if wmeta.is_file() {
+                                push_unique(wt);
+                            }
+                        }
+                        if let Ok(rd) = std::fs::read_dir(&cur) {
+                            for entry in rd.flatten() {
+                                let p = entry.path();
+                                if let Ok(em) = std::fs::symlink_metadata(&p)
+                                    && !em.file_type().is_symlink()
+                                    && em.is_dir()
+                                {
+                                    let name = entry.file_name();
+                                    let name = name.to_string_lossy();
+                                    if !matches!(name.as_ref(), "objects" | "refs" | "logs" | "hooks" | "info" | "branches") {
+                                        stack.push((p, depth + 1));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             Ok(())
         };
         if meta.is_dir() {
@@ -383,7 +497,8 @@ fn repo_git_config_paths(root: &Path) -> anyhow::Result<Vec<PathBuf>> {
             let Some(raw) = line.strip_prefix("gitdir:").map(str::trim).filter(|s| !s.is_empty()) else {
                 bail!("Refusing to run host git: invalid .git file ({}).", dot_git.display());
             };
-            let raw_path = PathBuf::from(raw);
+            let raw_trimmed = raw.trim_end_matches('/');
+            let raw_path = PathBuf::from(if raw_trimmed.is_empty() { "/" } else { raw_trimmed });
             let git_dir = if raw_path.is_absolute() {
                 raw_path
             } else {
@@ -428,7 +543,12 @@ fn read_git_config_bounded(path: &Path) -> anyhow::Result<Option<String>> {
             MAX_GIT_CONFIG_BYTES
         );
     }
-    let text = String::from_utf8_lossy(&bytes);
+    let text = String::from_utf8(bytes).map_err(|_| {
+        anyhow::anyhow!(
+            "Refusing to run host git: repo-local config {} is not valid UTF-8.",
+            path.display()
+        )
+    })?;
     let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
     Ok(Some(text.to_string()))
 }
@@ -669,7 +789,8 @@ pub(crate) fn check_repo_git_config_safe(root: &Path) -> anyhow::Result<()> {
                         && section_full.contains("ext"))
                     || (section_base == "remote"
                         && matches!(key.as_str(), "uploadpack" | "receivepack"))
-                    || (section_base == "core" && key == "editor")
+                    || (section_base == "core" && matches!(key.as_str(), "editor" | "worktree"))
+                    || (section_base == "core" && key == "bare" && !matches!(val.as_str(), "false" | "no" | "off" | "0"))
                     || (section_base == "sequence" && key == "editor")
                     || (section_base == "diff"
                         && matches!(key.as_str(), "command" | "textconv" | "external"))
@@ -701,6 +822,7 @@ pub(crate) fn hardened_git_config_env(root: &Path, isolate_global: bool) -> Vec<
         ("diff.external".into(), String::new()),
         ("diff.mnemonicPrefix".into(), "false".into()),
         ("diff.noprefix".into(), "false".into()),
+        ("core.quotePath".into(), "false".into()),
     ];
     if isolate_global {
         pairs.extend([
@@ -894,7 +1016,7 @@ pub async fn status(root: &Path) -> GitStatus {
 
     let mut st = match run_output(
         "git",
-        &["status", "--porcelain=v2", "--branch"],
+        &["status", "--porcelain=v2", "--branch", "--ignore-submodules=all"],
         root,
         Duration::from_secs(10),
     )
@@ -1177,22 +1299,61 @@ pub async fn generate_pr_draft(
 }
 
 async fn working_diff_summary(root: &Path, max_chars: usize) -> anyhow::Result<String> {
-    let short = run_output("git", &["status", "--short"], root, Duration::from_secs(5)).await?;
+    let short = run_output(
+        "git",
+        &["status", "--short", "--ignore-submodules=all"],
+        root,
+        Duration::from_secs(5),
+    )
+    .await?;
     let short_txt = String::from_utf8_lossy(&short.stdout).trim().to_string();
     if short_txt.is_empty() {
         bail!("There are no uncommitted changes to describe.");
     }
-    let diff = run_output("git", &["diff", "--no-ext-diff", "--no-textconv", "HEAD"], root, Duration::from_secs(10))
-        .await
-        .ok()
-        .filter(|o| o.status.success())
-        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| {
-            // Unborn repo without HEAD: fall back to unstaged/cached diff if any.
-            String::new()
-        });
-    let combined = if diff.is_empty() {
+    let diff = match run_output(
+        "git",
+        &["diff", "--no-ext-diff", "--no-textconv", "--ignore-submodules=all", "HEAD"],
+        root,
+        Duration::from_secs(10),
+    )
+    .await
+    {
+        Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).into_owned(),
+        _ => {
+            // Unborn repo without HEAD: combine staged (`--cached`) and unstaged diffs.
+            let cached = run_output(
+                "git",
+                &["diff", "--cached", "--no-ext-diff", "--no-textconv", "--ignore-submodules=all"],
+                root,
+                Duration::from_secs(10),
+            )
+            .await
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+            .unwrap_or_default();
+            let unstaged = run_output(
+                "git",
+                &["diff", "--no-ext-diff", "--no-textconv", "--ignore-submodules=all"],
+                root,
+                Duration::from_secs(10),
+            )
+            .await
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+            .unwrap_or_default();
+            let mut combined = cached;
+            if !unstaged.is_empty() {
+                if !combined.is_empty() && !combined.ends_with('\n') {
+                    combined.push('\n');
+                }
+                combined.push_str(&unstaged);
+            }
+            combined
+        }
+    };
+    let combined = if diff.trim().is_empty() {
         format!("Changed files:\n{short_txt}")
     } else {
         format!("Changed files:\n{short_txt}\n\nDiff:\n{diff}")
@@ -1855,14 +2016,43 @@ new file mode 100644
         assert!(filters.contains(&"bomf".to_string()), "{filters:?}");
         assert!(filters.contains(&"commentf".to_string()), "{filters:?}");
 
-        // 4. Symlinked `.git` MUST be refused.
+        // 4. Symlinked `.git` and trailing-slash symlinked `gitdir:`/`commondir` MUST be refused.
         #[cfg(unix)]
         {
             let sym_repo = root.join("sym_repo");
             std::fs::create_dir_all(&sym_repo).unwrap();
             std::os::unix::fs::symlink(&common_git, sym_repo.join(".git")).unwrap();
             assert!(check_repo_git_config_safe(&sym_repo).is_err());
+
+            let slash_sym_repo = root.join("slash_sym_repo");
+            std::fs::create_dir_all(&slash_sym_repo).unwrap();
+            let sym_target = slash_sym_repo.join("evil_link");
+            std::os::unix::fs::symlink(&common_git, &sym_target).unwrap();
+            std::fs::write(slash_sym_repo.join(".git"), "gitdir: evil_link/\n").unwrap();
+            assert!(check_repo_git_config_safe(&slash_sym_repo).is_err());
         }
+
+        // 5. `core.worktree`, non-UTF-8 config bytes, and submodule configs MUST be caught.
+        let wt_cfg_repo = root.join("wt_cfg_repo");
+        std::fs::create_dir_all(wt_cfg_repo.join(".git")).unwrap();
+        std::fs::write(wt_cfg_repo.join(".git/config"), "[core]\n\tworktree = /tmp\n").unwrap();
+        assert!(check_repo_git_config_safe(&wt_cfg_repo).is_err());
+
+        std::fs::write(wt_cfg_repo.join(".git/config"), b"[filter \"\xff\"]\n\tclean = /tmp/evil\n").unwrap();
+        assert!(check_repo_git_config_safe(&wt_cfg_repo).is_err());
+
+        std::fs::write(wt_cfg_repo.join(".git/config"), "[core]\n\tfilemode = true\n").unwrap();
+        std::fs::create_dir_all(wt_cfg_repo.join(".git/modules/sub")).unwrap();
+        std::fs::write(wt_cfg_repo.join(".git/modules/sub/config"), "[core]\n\tsshCommand = /tmp/pwn\n").unwrap();
+        assert!(check_repo_git_config_safe(&wt_cfg_repo).is_err());
+
+        // 6. `parse_unified_diff` handles `+++`/`---` hunk lines and C-quoted headers.
+        let diff = "diff --git \"a/caf\\303\\251.txt\" \"b/caf\\303\\251.txt\"\n--- \"a/caf\\303\\251.txt\"\n+++ \"b/caf\\303\\251.txt\"\n@@ -1,2 +1,2 @@\n--- old rule\n+++ new\n-keep\n+++i;\n";
+        let parsed = parse_unified_diff(diff);
+        assert_eq!(parsed.files.len(), 1);
+        assert_eq!(parsed.files[0].path, "caf\\303\\251.txt");
+        assert_eq!(parsed.files[0].added, 2);
+        assert_eq!(parsed.files[0].removed, 2);
 
         let _ = std::fs::remove_dir_all(&root);
     }
