@@ -735,17 +735,19 @@ impl ChatWindow {
                     .git_status
                     .as_ref()
                     .is_some_and(|s| s.has_remote && !s.detached);
-                self.submit_commit(can_push, cx);
+                self.submit_commit(can_push, window, cx);
                 return true;
             }
             if matches!(self.git_panel, Some(GitPanel::Pr { .. })) {
-                self.submit_pr(cx);
+                self.submit_pr(window, cx);
                 return true;
             }
             if let Some(pending) = self.pending_send.take() {
-                self.composer.update(cx, |s, cx| s.set_value("", window, cx));
-                self.pending_images.clear();
-                self.attach_notice = None;
+                if pending.from_composer {
+                    self.composer.update(cx, |s, cx| s.set_value("", window, cx));
+                    self.pending_images.clear();
+                    self.attach_notice = None;
+                }
                 self.dispatch_send(
                     pending.display_text,
                     pending.prompt_text,

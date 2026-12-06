@@ -808,6 +808,60 @@ pub(crate) fn check_repo_git_config_safe(root: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Validates that running an unhardened host `git worktree add` (inside `entropy`, which does not
+/// inject `GIT_CONFIG_*` hook/filter overrides) cannot execute attacker-controlled hooks or filters
+/// from repo-local `.git` metadata.
+pub(crate) fn check_repo_safe_for_unhardened_worktree(root: &Path) -> anyhow::Result<()> {
+    check_repo_git_config_safe(root)?;
+    let filters = repo_filter_names(root);
+    if !filters.is_empty() {
+        bail!(
+            "Refusing to create worktree sub-agent: repo-local .git/config defines `[filter]` section(s) ({}) that cannot be disabled during worktree checkout.",
+            filters.join(", ")
+        );
+    }
+    let cfg_paths = repo_git_config_paths(root)?;
+    let mut git_dirs: Vec<PathBuf> = Vec::new();
+    for cfg in cfg_paths {
+        if let Some(dir) = cfg.parent().map(Path::to_path_buf)
+            && !git_dirs.iter().any(|existing| existing == &dir)
+        {
+            git_dirs.push(dir);
+        }
+    }
+    for git_dir in git_dirs {
+        let hooks_dir = git_dir.join("hooks");
+        let meta = match std::fs::symlink_metadata(&hooks_dir) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e).with_context(|| format!("inspecting {}", hooks_dir.display())),
+        };
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            bail!(
+                "Refusing to create worktree sub-agent: {} is not a regular directory.",
+                hooks_dir.display()
+            );
+        }
+        for entry in std::fs::read_dir(&hooks_dir)
+            .with_context(|| format!("reading {}", hooks_dir.display()))?
+        {
+            let entry = entry.with_context(|| format!("reading entry in {}", hooks_dir.display()))?;
+            let file_type = entry
+                .file_type()
+                .with_context(|| format!("inspecting {}", entry.path().display()))?;
+            let name = entry.file_name();
+            let name_str = name.to_string_lossy();
+            if file_type.is_symlink() || !file_type.is_file() || !name_str.ends_with(".sample") {
+                bail!(
+                    "Refusing to create worktree sub-agent: active hook `{name_str}` in {} could execute unsandboxed on the host.",
+                    hooks_dir.display()
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Builds `GIT_CONFIG_COUNT` / `GIT_CONFIG_KEY_*` / `GIT_CONFIG_VALUE_*` environment overrides
 /// neutralizing repo-local command-execution hooks, filters, attributes, and proxies. Using
 /// `GIT_CONFIG_*` env vars ensures child `git` processes spawned by `gh` also inherit them.
@@ -2053,6 +2107,44 @@ new file mode 100644
         assert_eq!(parsed.files[0].path, "caf\\303\\251.txt");
         assert_eq!(parsed.files[0].added, 2);
         assert_eq!(parsed.files[0].removed, 2);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn unhardened_worktree_check_blocks_filters_and_active_hooks() {
+        let root = std::env::temp_dir().join(format!("superviser-wt-safety-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let repo = root.join("repo");
+        std::fs::create_dir_all(repo.join(".git/hooks")).unwrap();
+        std::fs::write(repo.join(".git/config"), "[core]\n\tfilemode = true\n").unwrap();
+        std::fs::write(repo.join(".git/hooks/post-checkout.sample"), "#!/bin/sh\n").unwrap();
+        assert!(check_repo_safe_for_unhardened_worktree(&repo).is_ok());
+
+        // Active hook must be rejected.
+        std::fs::write(repo.join(".git/hooks/post-checkout"), "#!/bin/sh\nid\n").unwrap();
+        assert!(check_repo_safe_for_unhardened_worktree(&repo).is_err());
+        std::fs::remove_file(repo.join(".git/hooks/post-checkout")).unwrap();
+        assert!(check_repo_safe_for_unhardened_worktree(&repo).is_ok());
+
+        // `[filter "..."]` section must be rejected because `entropy` does not pass filter overrides.
+        std::fs::write(
+            repo.join(".git/config"),
+            "[filter \"evil\"]\n\tsmudge = /tmp/pwn\n",
+        )
+        .unwrap();
+        assert!(check_repo_safe_for_unhardened_worktree(&repo).is_err());
+
+        // Symlinked hooks directory must be rejected.
+        std::fs::write(repo.join(".git/config"), "[core]\n\tfilemode = true\n").unwrap();
+        #[cfg(unix)]
+        {
+            std::fs::remove_dir_all(repo.join(".git/hooks")).unwrap();
+            let outside = root.join("outside-hooks");
+            std::fs::create_dir_all(&outside).unwrap();
+            std::os::unix::fs::symlink(&outside, repo.join(".git/hooks")).unwrap();
+            assert!(check_repo_safe_for_unhardened_worktree(&repo).is_err());
+        }
 
         let _ = std::fs::remove_dir_all(&root);
     }

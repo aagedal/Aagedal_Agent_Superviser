@@ -487,8 +487,8 @@ impl SettingsWindow {
                                             .primary()
                                             .small()
                                             .label("Save changes")
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.save_editing_project(cx);
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.save_editing_project(window, cx);
                                             })),
                                     ),
                             ),

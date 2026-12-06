@@ -42,6 +42,10 @@ impl ChatWindow {
             return;
         };
 
+        if self.model_explanations.len() >= 64 {
+            self.model_explanations
+                .retain(|_, v| matches!(v, ModelExplainState::Loading { .. }));
+        }
         self.model_explanations.insert(
             cache_key.clone(),
             ModelExplainState::Loading {
@@ -65,8 +69,9 @@ impl ChatWindow {
         });
 
         cx.spawn(async move |this, cx| {
-            let Ok(result) = rx.await else {
-                return;
+            let result = match rx.await {
+                Ok(res) => res,
+                Err(_) => Err("Explanation request was interrupted.".into()),
             };
             let _ = this.update(cx, |this, cx| {
                 let state = match result {
@@ -2946,9 +2951,11 @@ fn make_code_block_actions(
        + Send
        + Sync
        + 'static {
-    let block_ordinal = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     move |code_block, _window, cx| {
-        let ordinal = block_ordinal.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        // Use the code block's byte offset in the Markdown source rather than a mutable counter:
+        // `TextViewState` re-invokes this closure on independent re-renders (e.g. when opening the
+        // Explain popover), so a mutating counter would change the Popover ElementId and close it.
+        let ordinal = code_block.span.map(|s| s.start).unwrap_or(0);
         let lang_owned = code_block
             .lang()
             .map(|l| l.trim().to_string())

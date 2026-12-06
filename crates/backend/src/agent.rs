@@ -1790,7 +1790,7 @@ async fn run_project_turn(
         runner: runner_for_subagents,
         sandbox: SandboxMode::Off,
         sandbox_writable_paths: Vec::new(),
-        allow_worktree: edits && !options.plan_mode,
+        allow_worktree: edits && !options.plan_mode && project.isolation == Isolation::MacosSandbox,
         rules: approval_rules.clone(),
     };
 
@@ -2646,6 +2646,15 @@ async fn run_subagent(
         Ok(req) => req,
         Err(msg) => return msg,
     };
+
+    if req.mode == SubagentMode::Worktree {
+        if project.isolation != Isolation::MacosSandbox {
+            return "Sub-agent error: `worktree` mode is disabled for Linux VM projects.".into();
+        }
+        if let Err(e) = crate::git::check_repo_safe_for_unhardened_worktree(project.main()) {
+            return format!("Sub-agent error: {e:#}");
+        }
+    }
 
     let (model_id, model_alias, model_name, context_window) =
         pick_subagent_model(app, parent_model_alias, subagent_cfg.model.as_deref());

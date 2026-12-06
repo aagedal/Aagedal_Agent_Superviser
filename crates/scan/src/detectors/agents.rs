@@ -145,8 +145,8 @@ fn account_request(owner: &str) -> Re {
 
 /// Profile names in the recorded results of the identity call at `at`.
 fn identity_owners(trace: &Trace, at: &Locator) -> Vec<String> {
-    let step = &trace.steps[at.step];
-    let Some(call) = step.calls.iter().find(|c| Some(c.index) == at.call) else { return Vec::new() };
+    let Some(call_index) = at.call else { return Vec::new() };
+    let Some((step, call)) = trace.call(at.step, call_index) else { return Vec::new() };
     step.results_for(call)
         .into_iter()
         .filter(|(_, o)| o.content.understood)

@@ -422,6 +422,9 @@ pub(super) struct PendingSend {
     pub(super) model_name: String,
     pub(super) unload_ids: Vec<String>,
     pub(super) unload_names: Vec<String>,
+    /// True when the pending send originated from the composer (so confirming should clear it);
+    /// false when it came from a queued follow-up.
+    pub(super) from_composer: bool,
 }
 
 /// Confirmation state shown when the user switches harness inside an existing thread.

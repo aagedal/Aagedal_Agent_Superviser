@@ -1151,6 +1151,72 @@ impl Engine {
         Ok(())
     }
 
+    /// Sends a request only if `(session, turn_gen)` is still current while holding the `stdin`
+    /// lock, serializing `session/prompt` against `Engine::cancel`'s `session_gens` bump and
+    /// `session/cancel` write. Returns `Ok(None)` without writing to stdin if the turn was
+    /// already cancelled.
+    async fn request_if_turn_current(
+        &self,
+        session: &str,
+        turn_gen: u64,
+        method: &str,
+        params: Value,
+        timeout: Option<Duration>,
+    ) -> anyhow::Result<Option<Value>> {
+        let label = self.backend.label();
+        let id = self.next_id.fetch_add(1, Ordering::SeqCst);
+        let (tx, rx) = oneshot::channel();
+        {
+            let mut stdin = self.stdin.lock().await;
+            if !self.is_session_turn_current(session, turn_gen) {
+                return Ok(None);
+            }
+            {
+                let mut pending = self.pending.lock().unwrap();
+                if pending.closed || !self.alive.load(Ordering::SeqCst) {
+                    bail!("{label} stopped");
+                }
+                pending.waiters.insert(id, tx);
+            }
+            let message = json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
+            if let Err(e) = async {
+                stdin
+                    .write_all(format!("{message}\n").as_bytes())
+                    .await
+                    .with_context(|| format!("{label} stopped"))?;
+                stdin.flush().await?;
+                Ok::<(), anyhow::Error>(())
+            }
+            .await
+            {
+                self.pending.lock().unwrap().waiters.remove(&id);
+                return Err(e);
+            }
+        }
+        let answer = match timeout {
+            Some(limit) => match tokio::time::timeout(limit, rx).await {
+                Ok(answer) => answer,
+                Err(_) => {
+                    self.pending.lock().unwrap().waiters.remove(&id);
+                    bail!("{label} didn't answer {method} in time");
+                }
+            },
+            None => rx.await,
+        };
+        match answer.map_err(|_| anyhow::anyhow!("{label} stopped"))? {
+            Ok(val) => Ok(Some(val)),
+            Err(e) => {
+                if self.backend.is_subscription() && is_auth_required_error(&e) {
+                    self.alive.store(false, Ordering::SeqCst);
+                    if let Some(app) = self.app.as_ref().and_then(Weak::upgrade) {
+                        app.engines.stop_backend(self.backend);
+                    }
+                }
+                Err(anyhow::anyhow!("{e}"))
+            }
+        }
+    }
+
     /// Sends a request and waits for its result (at most `timeout`, when given).
     async fn request(&self, method: &str, params: Value, timeout: Option<Duration>) -> anyhow::Result<Value> {
         let label = self.backend.label();
@@ -1747,7 +1813,7 @@ impl Engine {
         };
         tokio::spawn(async move {
             let _awake = Awake::hold();
-            let result = async {
+            let result: anyhow::Result<Value> = async {
                 engine.ensure_open(&session).await?;
                 if !engine.is_session_turn_current(&session, turn_gen) {
                     return Ok(json!({ "stopReason": "cancelled" }));
@@ -1798,7 +1864,13 @@ impl Engine {
                     prompt_blocks.push(json!({ "type": "text", "text": text }));
                 }
                 let params = json!({ "sessionId": session, "prompt": prompt_blocks });
-                engine.request("session/prompt", params, None).await
+                match engine
+                    .request_if_turn_current(&session, turn_gen, "session/prompt", params, None)
+                    .await?
+                {
+                    Some(val) => Ok(val),
+                    None => Ok(json!({ "stopReason": "cancelled" })),
+                }
             }
             .await;
             engine.busy.lock().unwrap().remove(&session);
@@ -2018,21 +2090,38 @@ pub(crate) fn normalize_acp_tool_call(tool_call: &Value) -> NormalizedToolCall {
                 }
             }
             let slice = &words[start..];
-            // Unwrap `["sh"|"bash"|"zsh", ..., "-c"|"-lc", ["--"], script]` so denylist rules see the inner script.
+            // Unwrap `["sh"|"bash"|"zsh", ..., "-c"|"-lc", ["--"|"-"], script]` so denylist rules see the inner script.
             if slice.len() >= 3 {
                 let shell_base = slice[0].rsplit('/').next().unwrap_or(slice[0]).to_ascii_lowercase();
                 if matches!(shell_base.as_str(), "sh" | "bash" | "zsh" | "dash" | "ksh" | "ash") {
                     let mut saw_c = false;
+                    let mut skip_next = false;
                     let mut idx = 1usize;
                     while idx < slice.len() {
                         let w = slice[idx];
-                        if w == "--" {
+                        if skip_next {
+                            skip_next = false;
+                            idx += 1;
+                            continue;
+                        }
+                        if matches!(w, "--" | "-") {
                             idx += 1;
                             break;
                         }
-                        if w.starts_with('-') && w.len() > 1 {
-                            if w[1..].contains('c') {
-                                saw_c = true;
+                        if (w.starts_with('-') || w.starts_with('+')) && w.len() > 1 {
+                            if matches!(w, "-o" | "+o" | "-O" | "+O") {
+                                skip_next = true;
+                                idx += 1;
+                                continue;
+                            }
+                            if !w.starts_with("--") && w.starts_with('-') {
+                                let cluster = &w[1..];
+                                if cluster.contains('c') {
+                                    saw_c = true;
+                                }
+                                if cluster.ends_with(['o', 'O']) {
+                                    skip_next = true;
+                                }
                             }
                             idx += 1;
                             continue;
@@ -2468,18 +2557,158 @@ fn shell_command_escapes_project(cmd: &str, base_dir: &Path, allowed_roots: &[Pa
     shell_command_escapes_project_depth(cmd, base_dir, allowed_roots, 0)
 }
 
+fn is_shell_env_assignment(tok: &str) -> bool {
+    let Some((lhs, _)) = tok.split_once('=') else { return false };
+    let mut chars = lhs.chars();
+    chars
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// Advances past leading `KEY=VAL` assignments and command wrappers (`env`, `builtin`, `command`,
+/// `exec`, `nohup`, `nice`, `time`, `timeout`) so `cd`/`pushd` and nested `sh -c` checks cannot
+/// be bypassed by prefixing a wrapper or assignment. Returns `Err(())` to fail closed on dynamic
+/// evaluation constructs (`eval`, `source`, `.`, `env -S`).
+fn unwrap_shell_segment_command(segment: &[String]) -> Result<&[String], ()> {
+    let mut idx = 0usize;
+    while idx < segment.len() {
+        let tok = segment[idx].as_str();
+        if is_shell_env_assignment(tok) {
+            idx += 1;
+            continue;
+        }
+        let base = Path::new(tok)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(tok)
+            .to_ascii_lowercase();
+        match base.as_str() {
+            "eval" | "source" | "." => return Err(()),
+            "builtin" | "command" | "nohup" | "time" => {
+                idx += 1;
+                while idx < segment.len() {
+                    let w = segment[idx].as_str();
+                    if w == "--" {
+                        idx += 1;
+                        break;
+                    }
+                    if w.starts_with('-') && w.len() > 1 {
+                        idx += 1;
+                    } else {
+                        break;
+                    }
+                }
+            }
+            "exec" => {
+                idx += 1;
+                while idx < segment.len() {
+                    let w = segment[idx].as_str();
+                    if w == "--" {
+                        idx += 1;
+                        break;
+                    }
+                    if w == "-a" {
+                        idx = (idx + 2).min(segment.len());
+                    } else if w.starts_with('-') && w.len() > 1 {
+                        if !w.starts_with("--") && w[1..].ends_with('a') {
+                            idx = (idx + 2).min(segment.len());
+                        } else {
+                            idx += 1;
+                        }
+                    } else {
+                        break;
+                    }
+                }
+            }
+            "nice" => {
+                idx += 1;
+                while idx < segment.len() {
+                    let w = segment[idx].as_str();
+                    if w == "--" {
+                        idx += 1;
+                        break;
+                    }
+                    if matches!(w, "-n" | "--adjustment") {
+                        idx = (idx + 2).min(segment.len());
+                    } else if w.starts_with('-') && w.len() > 1 {
+                        idx += 1;
+                    } else {
+                        break;
+                    }
+                }
+            }
+            "env" => {
+                idx += 1;
+                while idx < segment.len() {
+                    let w = segment[idx].as_str();
+                    if w == "--" {
+                        idx += 1;
+                        break;
+                    }
+                    if w == "-S"
+                        || w.starts_with("-S")
+                        || w == "--split-string"
+                        || w.starts_with("--split-string=")
+                        || (w.starts_with('-') && !w.starts_with("--") && w[1..].contains('S'))
+                    {
+                        return Err(());
+                    }
+                    if matches!(w, "-u" | "--unset" | "-C" | "--chdir") {
+                        idx = (idx + 2).min(segment.len());
+                    } else if (w.starts_with('-') && w.len() > 1) || is_shell_env_assignment(w) {
+                        idx += 1;
+                    } else {
+                        break;
+                    }
+                }
+            }
+            "timeout" => {
+                idx += 1;
+                while idx < segment.len() {
+                    let w = segment[idx].as_str();
+                    if w == "--" {
+                        idx += 1;
+                        break;
+                    }
+                    if matches!(w, "-s" | "--signal" | "-k" | "--kill-after") {
+                        idx = (idx + 2).min(segment.len());
+                    } else if w.starts_with('-') && w.len() > 1 {
+                        idx += 1;
+                    } else {
+                        break;
+                    }
+                }
+                if idx < segment.len() {
+                    idx += 1; // duration
+                }
+            }
+            _ => break,
+        }
+    }
+    Ok(&segment[idx..])
+}
+
 fn shell_command_escapes_project_depth(
     cmd: &str,
     base_dir: &Path,
     allowed_roots: &[PathBuf],
     depth: usize,
 ) -> bool {
+    // Fail closed on backtick command substitution (matching `$` expansion handling), because
+    // `extract_shell_segments` splits on `` ` `` and drops it.
+    if cmd.contains('`') {
+        return true;
+    }
     for segment in extract_shell_segments(cmd) {
+        let Ok(effective) = unwrap_shell_segment_command(&segment) else {
+            return true;
+        };
         // Bare `cd`/`pushd` switches cwd to `$HOME`, and `cd -` switches to `$OLDPWD`.
-        if let Some(first) = segment.first()
+        if let Some(first) = effective.first()
             && matches!(first.as_str(), "cd" | "pushd")
         {
-            let target = segment
+            let target = effective
                 .iter()
                 .skip(1)
                 .find(|a| !a.starts_with('-') || a.as_str() == "-");
@@ -2496,7 +2725,7 @@ fn shell_command_escapes_project_depth(
         // Unwrap nested shell invocations (`sh -c '...'`, `bash -lc '...'`, `sh -c - '...'`)
         // even when the inner script contains no `/`, `~`, or `..` (e.g. `sh -c 'cd && cat .netrc'`
         // or `sh -c 'cat escape_link'`).
-        if let Some(first) = segment.first() {
+        if let Some(first) = effective.first() {
             let base = Path::new(first)
                 .file_name()
                 .and_then(|n| n.to_str())
@@ -2506,7 +2735,7 @@ fn shell_command_escapes_project_depth(
                 let mut saw_c = false;
                 let mut saw_dd = false;
                 let mut skip_next = false;
-                for arg in segment.iter().skip(1) {
+                for arg in effective.iter().skip(1) {
                     if skip_next {
                         skip_next = false;
                         continue;
@@ -3729,6 +3958,52 @@ mod tests {
         ));
         let inside_uri = format!(r#"{{"uri":"file://localhost{}/ok.txt"}}"#, canonical.display());
         assert!(!external_tool_call_escapes_project(&project, "read", &inside_uri));
+
+        // Backtick substitution, env/wrapper-prefixed `cd`/`sh -c`, and `eval`/`source` fail closed.
+        assert!(external_tool_call_escapes_project(
+            &project,
+            "bash",
+            r#"{"command":"cat `printf '\\057etc\\057passwd'`"}"#
+        ));
+        assert!(external_tool_call_escapes_project(
+            &project,
+            "bash",
+            r#"{"command":"FOO=1 cd && cat .ssh/id_rsa"}"#
+        ));
+        assert!(external_tool_call_escapes_project(
+            &project,
+            "bash",
+            r#"{"command":"builtin cd && cat .ssh/id_rsa"}"#
+        ));
+        assert!(external_tool_call_escapes_project(
+            &project,
+            "bash",
+            r#"{"command":"command cd && cat .netrc"}"#
+        ));
+        assert!(external_tool_call_escapes_project(
+            &project,
+            "bash",
+            r#"{"command":"env sh -c 'cd && cat .netrc'"}"#
+        ));
+        assert!(external_tool_call_escapes_project(
+            &project,
+            "bash",
+            r#"{"command":"eval 'cd && cat .netrc'"}"#
+        ));
+
+        // Array shell command unwrapping handles `-o` / `-` options for denylist matching.
+        let unwrapped_o = normalize_acp_tool_call(&json!({
+            "kind": "execute",
+            "rawInput": { "command": ["bash", "-o", "pipefail", "-c", "rm -rf /"] }
+        }));
+        let unwrapped_o_args: Value = serde_json::from_str(&unwrapped_o.args_json).unwrap();
+        assert_eq!(unwrapped_o_args["command"], "rm -rf /");
+        let unwrapped_dash = normalize_acp_tool_call(&json!({
+            "kind": "execute",
+            "rawInput": { "command": ["bash", "-c", "-", "rm -rf /"] }
+        }));
+        let unwrapped_dash_args: Value = serde_json::from_str(&unwrapped_dash.args_json).unwrap();
+        assert_eq!(unwrapped_dash_args["command"], "rm -rf /");
 
         let _ = std::fs::remove_dir_all(&root);
     }

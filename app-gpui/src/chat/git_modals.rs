@@ -85,14 +85,14 @@ impl ChatWindow {
         let sub = cx.subscribe_in(
             &message_input,
             window,
-            |this, _, event: &InputEvent, _window, cx| {
+            |this, _, event: &InputEvent, window, cx| {
                 if let InputEvent::PressEnter { secondary, .. } = event {
                     let can_push = *secondary
                         && this
                             .git_status
                             .as_ref()
                             .is_some_and(|s| s.has_remote && !s.detached);
-                    this.submit_commit(can_push, cx);
+                    this.submit_commit(can_push, window, cx);
                 }
             },
         );
@@ -263,7 +263,12 @@ impl ChatWindow {
         .detach();
     }
 
-    pub(super) fn submit_commit(&mut self, also_push: bool, cx: &mut Context<Self>) {
+    pub(super) fn submit_commit(
+        &mut self,
+        also_push: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.git_busy.is_some() {
             return;
         }
@@ -310,15 +315,16 @@ impl ChatWindow {
             let _ = tx.send(res);
         });
         let origin_project = self.selected_project.clone();
-        cx.spawn(async move |this, cx| {
+        cx.spawn_in(window, async move |this, cx| {
             let res = rx.await;
-            let _ = this.update(cx, |this, cx| {
+            let _ = this.update_in(cx, |this, window, cx| {
                 this.git_busy = None;
                 let same_project = this.selected_project == origin_project;
                 match res {
                     Ok(Ok(text)) => {
                         if same_project {
                             this.git_panel = None;
+                            this.focus_composer(window, cx);
                             this.git_notice = Some(GitNotice {
                                 text,
                                 url: None,
@@ -413,7 +419,7 @@ impl ChatWindow {
         .detach();
     }
 
-    pub(super) fn submit_pr(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn submit_pr(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.git_busy.is_some() {
             return;
         }
@@ -454,15 +460,16 @@ impl ChatWindow {
                 .map_err(|e| format!("{e:#}"));
             let _ = tx.send(res);
         });
-        cx.spawn(async move |this, cx| {
+        cx.spawn_in(window, async move |this, cx| {
             let res = rx.await;
-            let _ = this.update(cx, |this, cx| {
+            let _ = this.update_in(cx, |this, window, cx| {
                 this.git_busy = None;
                 let same_project = this.selected_project == origin_project;
                 match res {
                     Ok(Ok(pr)) => {
                         if same_project {
                             this.git_panel = None;
+                            this.focus_composer(window, cx);
                             let label = if pr.number > 0 {
                                 format!("Created PR #{}: {}", pr.number, pr.title)
                             } else {
@@ -807,8 +814,8 @@ impl ChatWindow {
                                     .small()
                                     .disabled(busy)
                                     .label("Commit")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.submit_commit(false, cx);
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.submit_commit(false, window, cx);
                                     })),
                             )
                             .when(can_push, |row| {
@@ -818,8 +825,8 @@ impl ChatWindow {
                                         .primary()
                                         .disabled(busy)
                                         .label("Commit & Push")
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.submit_commit(true, cx);
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.submit_commit(true, window, cx);
                                         })),
                                 )
                             }),
@@ -941,8 +948,8 @@ impl ChatWindow {
                                             } else {
                                                 "Create PR"
                                             })
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.submit_pr(cx);
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.submit_pr(window, cx);
                                             })),
                                     ),
                             ),

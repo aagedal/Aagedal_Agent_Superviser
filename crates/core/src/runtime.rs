@@ -1293,7 +1293,7 @@ pub fn stop_leftovers(dir: &Path, marker: &str) {
         let expected_port = lines.next().and_then(|t| t.parse::<u16>().ok());
         let matches_server = |pid: u32| {
             std::process::Command::new("/bin/ps")
-                .args(["-o", "command=", "-p", &pid.to_string()])
+                .args(["-ww", "-o", "command=", "-p", &pid.to_string()])
                 .output()
                 .is_ok_and(|out| {
                     let command = String::from_utf8_lossy(&out.stdout);

@@ -12,6 +12,7 @@ impl ChatWindow {
         if project_id.is_empty() {
             return;
         }
+        self.stash_busy_acp_blocks();
         self.selected_project = Some(project_id);
         self.post_edit_check_override = None;
         self.draft_persistent_shell_override = None;
@@ -40,6 +41,7 @@ impl ChatWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.stash_busy_acp_blocks();
         self.done_sessions.remove(&session_id);
         let engine_changed = self.engine != session_engine;
         if engine_changed {
@@ -354,7 +356,7 @@ impl ChatWindow {
             let Ok((
                 sessions,
                 archived,
-                busy_map,
+                _snapshot_busy_map,
                 pending_map,
                 provider_auth_errors,
                 active_engine_error,
@@ -387,6 +389,24 @@ impl ChatWindow {
                     }
                 }
                 this.sessions_error = active_engine_error;
+                // Read live busy state synchronously on the UI thread rather than applying
+                // Tokio's earlier snapshot, which can resurrect finished spinners or drop newly
+                // started turns.
+                let mut busy_map = this.backend.app.engines.all_busy();
+                for s in &this.sessions {
+                    if s.engine == ChatEngine::Builtin
+                        && let Some(since) = this.backend.app.chats.busy_since(&s.id)
+                    {
+                        busy_map.insert(s.id.clone(), since);
+                    }
+                }
+                this.sessions.sort_by(|a, b| {
+                    let a_busy = busy_map.contains_key(&a.id);
+                    let b_busy = busy_map.contains_key(&b.id);
+                    b_busy
+                        .cmp(&a_busy)
+                        .then_with(|| b.updated_at.unwrap_or(0).cmp(&a.updated_at.unwrap_or(0)))
+                });
                 let pre_turn_sid = this
                     .sending_pre_turn
                     .then(|| this.active_session.clone())
@@ -515,11 +535,17 @@ impl ChatWindow {
         };
         self.expanded_citation = None;
         self.expanded_consulted_msgs.clear();
+        self.model_explanations
+            .retain(|_, v| matches!(v, ModelExplainState::Loading { .. }));
         // Switching chats detaches from any pending draft session creation so buffered events
-        // never get stuck intercepting all live updates across chats.
+        // never get stuck intercepting live updates; replay any queued events now that
+        // `creating_session` is cleared.
         self.creating_session = false;
         self.sending_pre_turn = false;
-        self.buffered_events.clear();
+        let drained = std::mem::take(&mut self.buffered_events);
+        for ev in drained {
+            self.handle_app_event(ev, window, cx);
+        }
 
         // Immediately restore known busy state for this session before async load returns.
         if let Some(sid) = session_id.as_deref()
@@ -607,6 +633,16 @@ impl ChatWindow {
         cx.notify();
         cx.spawn_in(window, async move |this, cx| {
             let Ok(result) = rx.await else {
+                let _ = this.update_in(cx, |this, window, cx| {
+                    if this.chat_gen == mine {
+                        this.loading_chat_gen = None;
+                        let queued = std::mem::take(&mut this.loading_chat_events);
+                        for ev in queued {
+                            this.handle_app_event(ev, window, cx);
+                        }
+                        cx.notify();
+                    }
+                });
                 return;
             };
             let _ = this.update_in(cx, |this, window, cx| {
@@ -629,7 +665,17 @@ impl ChatWindow {
                         if let Some(provider) = this.engine.subscription() {
                             this.provider_auth_needed.insert(provider, false);
                         }
-                        if let Some(since) = busy_since {
+                        // Re-check live busy state on the UI thread so a turn that finished
+                        // between Tokio's snapshot and this callback cannot stick `busy = true`.
+                        let live_busy = this.is_backend_session_busy(engine, &sid_for_ui);
+                        let effective_busy_since = if live_busy {
+                            busy_since
+                                .or_else(|| this.working_since_by_session.get(&sid_for_ui).copied())
+                                .or_else(|| Some(Instant::now()))
+                        } else {
+                            None
+                        };
+                        if let Some(since) = effective_busy_since {
                             let remembered = this
                                 .working_since_by_session
                                 .entry(sid_for_ui.clone())
@@ -678,9 +724,28 @@ impl ChatWindow {
                             this.busy = false;
                             this.working_since = None;
                         }
-                        if let Some(chat) = maybe_chat {
-                            this.replay_builtin_chat(&chat);
-                        }
+                        let skip_messages = if let Some(chat) = maybe_chat.as_ref() {
+                            this.replay_builtin_chat(chat);
+                            let buffered_msgs: Vec<&Value> = queued_during_load
+                                .iter()
+                                .filter_map(|ev| match ev {
+                                    AppEvent::Chat(ChatEvent::Message { message, .. }) => Some(message),
+                                    _ => None,
+                                })
+                                .collect();
+                            let max_k = buffered_msgs.len().min(chat.messages.len());
+                            let mut matched = 0usize;
+                            for k in (1..=max_k).rev() {
+                                let tail = &chat.messages[chat.messages.len() - k..];
+                                if tail.iter().zip(buffered_msgs[..k].iter()).all(|(a, b)| a == *b) {
+                                    matched = k;
+                                    break;
+                                }
+                            }
+                            matched
+                        } else {
+                            0
+                        };
                         if !reconcile.is_empty() {
                             let mut parts = Vec::new();
                             if reconcile.repaired_calls > 0 {
@@ -705,7 +770,14 @@ impl ChatWindow {
                                 is_error: false,
                             });
                         }
+                        let mut skipped_msgs = 0usize;
                         for ev in queued_during_load {
+                            if matches!(ev, AppEvent::Chat(ChatEvent::Message { .. }))
+                                && skipped_msgs < skip_messages
+                            {
+                                skipped_msgs += 1;
+                                continue;
+                            }
                             this.handle_app_event(ev, window, cx);
                         }
                         this.reapply_pending_approvals(&sid_for_ui);
@@ -1159,6 +1231,23 @@ impl ChatWindow {
             return;
         }
 
+        let images = self.pending_images.clone();
+        self.send_or_prompt_room(display_text, prompt_text, images, model_id, true, window, cx);
+    }
+
+    /// Checks whether a local model needs memory room before dispatching a turn; returns `true`
+    /// if the send was dispatched immediately or `false` if it paused on `pending_send` / error.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn send_or_prompt_room(
+        &mut self,
+        display_text: String,
+        prompt_text: String,
+        images: Vec<AttachedImage>,
+        model_id: String,
+        from_composer: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
         // Check if a local model needs room before clearing composer / sending.
         if !self.engine.is_subscription() {
             let loaded = self.backend.app.models();
@@ -1187,14 +1276,15 @@ impl ChatWindow {
                         self.pending_send = Some(PendingSend {
                             display_text,
                             prompt_text,
-                            images: self.pending_images.clone(),
+                            images,
                             model_id,
                             model_name,
                             unload_ids: room.unload,
                             unload_names,
+                            from_composer,
                         });
                         cx.notify();
-                        return;
+                        return false;
                     }
                     Err(e) => {
                         self.blocks.push(ChatBlock::StatusNote {
@@ -1202,20 +1292,25 @@ impl ChatWindow {
                             is_error: true,
                         });
                         cx.notify();
-                        return;
+                        return false;
                     }
                     Ok(_) => {}
                 }
             }
         }
 
-        self.active_skill = None;
-        self.show_slash_menu = false;
-        self.attach_notice = None;
-        let images = std::mem::take(&mut self.pending_images);
-        self.composer
-            .update(cx, |state, cx| state.set_value("", window, cx));
+        let images = if from_composer {
+            self.active_skill = None;
+            self.show_slash_menu = false;
+            self.attach_notice = None;
+            self.composer
+                .update(cx, |state, cx| state.set_value("", window, cx));
+            std::mem::take(&mut self.pending_images)
+        } else {
+            images
+        };
         self.dispatch_send(display_text, prompt_text, images, model_id, Vec::new(), window, cx);
+        true
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1458,12 +1553,12 @@ impl ChatWindow {
             let result = match rx.await {
                 Ok(result) => result,
                 Err(_) => {
-                    let _ = this.update_in(cx, |this, _window, cx| {
+                    let _ = this.update_in(cx, |this, window, cx| {
                         if this.chat_gen == my_chat && this.last_dispatch_gen == my_send {
                             this.active_send_cancel = None;
                             this.creating_session = false;
                             this.sending_pre_turn = false;
-                            this.buffered_events.clear();
+                            let drained = std::mem::take(&mut this.buffered_events);
                             if let Some(sid) = this
                                 .active_session
                                 .as_ref()
@@ -1474,6 +1569,9 @@ impl ChatWindow {
                             }
                             this.busy = false;
                             this.working_since = None;
+                            for ev in drained {
+                                this.handle_app_event(ev, window, cx);
+                            }
                             cx.notify();
                         } else if let Some(sid) = &start_session_for_cb {
                             this.working_since_by_session.remove(sid);
@@ -1490,7 +1588,10 @@ impl ChatWindow {
                     if this.last_dispatch_gen == my_send {
                         this.creating_session = false;
                         this.sending_pre_turn = false;
-                        this.buffered_events.clear();
+                        let drained = std::mem::take(&mut this.buffered_events);
+                        for ev in drained {
+                            this.handle_app_event(ev, window, cx);
+                        }
                     }
                     match result {
                         Ok(target_session) => {
@@ -1543,7 +1644,10 @@ impl ChatWindow {
                                 this.working_phase_by_session.remove(&target_session);
                                 this.busy = false;
                                 this.working_since = None;
-                                this.buffered_events.clear();
+                                let drained = std::mem::take(&mut this.buffered_events);
+                                for ev in drained {
+                                    this.handle_app_event(ev, window, cx);
+                                }
                                 cx.notify();
                             }
                             return;
@@ -1595,7 +1699,10 @@ impl ChatWindow {
                                 }
                                 this.busy = false;
                                 this.working_since = None;
-                                this.buffered_events.clear();
+                                let drained = std::mem::take(&mut this.buffered_events);
+                                for ev in drained {
+                                    this.handle_app_event(ev, window, cx);
+                                }
                                 cx.notify();
                             }
                             return;
@@ -1608,7 +1715,10 @@ impl ChatWindow {
                         {
                             this.provider_auth_needed.insert(provider, true);
                         }
-                        this.buffered_events.clear();
+                        let drained = std::mem::take(&mut this.buffered_events);
+                        for ev in drained {
+                            this.handle_app_event(ev, window, cx);
+                        }
                         // Remove optimistic user bubble and restore unsent text & handoff.
                         if handoff_prefix.is_some() && this.pending_handoff.is_none() {
                             this.pending_handoff = handoff_prefix;
@@ -1980,7 +2090,10 @@ impl ChatWindow {
         self.working_since = None;
         self.creating_session = false;
         self.sending_pre_turn = false;
-        self.buffered_events.clear();
+        let drained = std::mem::take(&mut self.buffered_events);
+        for ev in drained {
+            self.handle_app_event(ev, window, cx);
+        }
         self.usage = None;
         self.sessions_error = None;
         self.pending_send = None;

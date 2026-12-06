@@ -233,7 +233,11 @@ fn pairs(value: &Lit, role: Role, depth: usize) -> Result<Vec<Carrier>> {
         Lit::List(items) if items.len() <= MAX_ITEMS => {
             let mut out = Vec::new();
             for item in items {
-                out.extend(pairs(item, role, depth + 1)?);
+                match item {
+                    Lit::Dict(_) | Lit::List(_) => out.extend(pairs(item, role, depth + 1)?),
+                    Lit::Str(_) | Lit::Bytes(_) => out.push(Carrier { role, name: String::new(), value: scalar(item)? }),
+                    Lit::Scalar => {}
+                }
             }
             Ok(out)
         }
@@ -367,30 +371,30 @@ fn scope_supported(script: &shell::Script, text: &str) -> bool {
 }
 
 /// One option of a curl/wget command: (kind, value, next index).
-fn option(words: &[String], index: usize) -> Result<(&'static str, String, usize)> {
-    let word = &words[index];
+fn option(prog: &str, args: &[&str], index: usize) -> Result<(&'static str, String, usize)> {
+    let word = args[index];
     let (name, sep, value) = if word.starts_with("--") {
         match word.split_once('=') {
             Some((n, v)) => (n, true, v.to_string()),
-            None => (word.as_str(), false, String::new()),
+            None => (word, false, String::new()),
         }
     } else {
-        (word.as_str(), false, String::new())
+        (word, false, String::new())
     };
-    if NO_VALUE.contains(&name) && (words[0] == "curl" || ["-q", "-S", "-v"].contains(&name)) {
+    if NO_VALUE.contains(&name) && (prog == "curl" || ["-q", "-S", "-v"].contains(&name)) {
         return Ok(("ignore", String::new(), index + 1));
     }
-    if words[0] == "curl" && ["-I", "--head", "-O"].contains(&name) {
+    if prog == "curl" && ["-I", "--head", "-O"].contains(&name) {
         return Ok(if name == "-O" { ("ignore", String::new(), index + 1) } else { ("method", "HEAD".into(), index + 1) });
     }
-    let allowed = if words[0] == "curl" { CURL_OPTIONS } else { WGET_OPTIONS };
+    let allowed = if prog == "curl" { CURL_OPTIONS } else { WGET_OPTIONS };
     if !allowed.contains(&name) {
         return Err(Unsupported);
     }
     let value = if sep {
         value
     } else {
-        words.get(index + 1).cloned().ok_or(Unsupported)?
+        args.get(index + 1).copied().map(str::to_string).ok_or(Unsupported)?
     };
     if name == "--data-urlencode" && value.contains('@') && !value.split('@').next().unwrap_or("").contains('=') {
         return Err(Unsupported);
@@ -410,10 +414,13 @@ fn http_command(command: &shell::Command, at: Locator) -> Result<Option<Request>
     if !command.redirects.is_empty() || command.words.len() > MAX_ITEMS {
         return Ok(None);
     }
+    let Some(prog) = command.name() else { return Ok(None) };
+    let argv: Vec<&str> = command.argv().into_iter().map(|(w, _)| w).collect();
+    let args = argv.get(1..).unwrap_or(&[]);
     let (mut targets, mut methods, mut headers, mut bodies) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
-    let mut index = 1;
-    while index < command.words.len() {
-        let (kind, value, next) = if command.words[index].starts_with('-') { option(&command.words, index)? } else { ("target", str_scalar(&command.words[index])?, index + 1) };
+    let mut index = 0;
+    while index < args.len() {
+        let (kind, value, next) = if args[index].starts_with('-') { option(prog, args, index)? } else { ("target", str_scalar(args[index])?, index + 1) };
         match kind {
             "target" => targets.push(value),
             "method" => methods.push(value),
@@ -442,7 +449,8 @@ fn python_candidate(id: shell::Id, command: &shell::Command, script: &shell::Scr
     if !command.name().is_some_and(|n| PYTHON.contains(&n)) {
         return false;
     }
-    let words = command.words[1..].join(" ");
+    let argv: Vec<&str> = command.argv().into_iter().map(|(w, _)| w).collect();
+    let words = argv.get(1..).unwrap_or(&[]).join(" ");
     if PYTHON_HTTP.is_match(&words) || words.contains('$') || words.contains('`') {
         return true;
     }
@@ -450,9 +458,10 @@ fn python_candidate(id: shell::Id, command: &shell::Command, script: &shell::Scr
 }
 
 fn python_command(id: shell::Id, command: &shell::Command, script: &shell::Script, text: &str, at: Locator) -> Result<Vec<Request>> {
-    let args = &command.words[1..];
+    let argv: Vec<&str> = command.argv().into_iter().map(|(w, _)| w).collect();
+    let args = argv.get(1..).unwrap_or(&[]);
     if args.len() == 2 && args[0] == "-c" && command.redirects.is_empty() {
-        return python_requests(&str_scalar(&args[1])?, at);
+        return python_requests(&str_scalar(args[1])?, at);
     }
     let bodies: Vec<(usize, usize)> = script.bodies.iter().zip(&script.body_commands).filter(|(_, owner)| **owner == id).map(|(s, _)| *s).collect();
     if (args.is_empty() || args == ["-"]) && bodies.len() == 1 && command.redirects.len() == 1 {
