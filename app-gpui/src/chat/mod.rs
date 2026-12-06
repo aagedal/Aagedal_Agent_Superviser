@@ -162,6 +162,15 @@ pub struct ChatWindow {
     creating_session: bool,
     sending_pre_turn: bool,
     buffered_events: Vec<AppEvent>,
+    /// Tracks an in-flight `show_chat` load so live streaming deltas arriving during disk/ACP
+    /// load are buffered and replayed rather than wiped by `replay_builtin_chat`.
+    loading_chat_gen: Option<u64>,
+    loading_chat_events: Vec<AppEvent>,
+    /// Preserves live transcripts and background `session/update` deltas for busy ACP /
+    /// Subscription sessions while the user views another chat, since `eng.load_session` is
+    /// skipped while busy.
+    acp_live_blocks: HashMap<(String, String), Vec<ChatBlock>>,
+    acp_bg_updates: HashMap<(String, String), Vec<Value>>,
     chat_gen: u64,
     list_gen: u64,
     send_gen: u64,
@@ -254,6 +263,7 @@ pub struct ChatWindow {
     mentioned_files_cache: std::cell::RefCell<MentionedFilesCache>,
     project_file_cache: std::cell::RefCell<ProjectFileCache>,
     _composer_sub: Subscription,
+    _keystroke_sub: Subscription,
 }
 
 impl Focusable for ChatWindow {
@@ -402,6 +412,7 @@ impl ChatWindow {
                 .placeholder("Ask the agent… Type @ for files, / for commands & skills, ⌥↵ to queue while busy")
                 .rows(2)
                 .auto_grow(2, 6)
+                .submit_on_enter(true)
         });
         composer.update(cx, |s, cx| s.focus(window, cx));
 
@@ -409,7 +420,29 @@ impl ChatWindow {
             &composer,
             window,
             |this, _, event: &InputEvent, window, cx| match event {
-                InputEvent::PressEnter { shift: false, .. } => {
+                InputEvent::PressEnter {
+                    shift: false,
+                    secondary: false,
+                } => {
+                    // Defense in depth: if autocomplete is open, apply selection rather than sending.
+                    if let Some(query) = this.active_slash_query(cx) {
+                        let items = this.slash_menu_items(&query);
+                        if !items.is_empty() {
+                            let idx = this.slash_selected.min(items.len() - 1);
+                            let chosen = items.into_iter().nth(idx).unwrap();
+                            this.activate_slash_item(chosen, window, cx);
+                            return;
+                        }
+                    }
+                    if let Some((start_byte, token)) = this.active_at_query(cx) {
+                        let matches = this.at_file_matches(&token);
+                        if !matches.is_empty() {
+                            let idx = this.at_file_selected.min(matches.len() - 1);
+                            let chosen = matches[idx].clone();
+                            this.apply_at_file(start_byte, &chosen, window, cx);
+                            return;
+                        }
+                    }
                     this.send_current(window, cx);
                 }
                 InputEvent::Change => {
@@ -474,6 +507,25 @@ impl ChatWindow {
             }
         })
         .detach();
+
+        let weak_self = cx.entity().downgrade();
+        let my_window_id = window.window_handle().window_id();
+        let keystroke_sub = cx.intercept_keystrokes(move |event, window, cx| {
+            if window.window_handle().window_id() != my_window_id {
+                return;
+            }
+            let handled = weak_self
+                .update(cx, |this, cx| {
+                    if !this.focus_handle.contains_focused(window, cx) {
+                        return false;
+                    }
+                    this.handle_intercept_keystroke(&event.keystroke, window, cx)
+                })
+                .unwrap_or(false);
+            if handled {
+                cx.stop_propagation();
+            }
+        });
 
         let provider_selected_model: HashMap<SubscriptionProvider, String> =
             SubscriptionProvider::ALL
@@ -564,6 +616,10 @@ impl ChatWindow {
             creating_session: false,
             sending_pre_turn: false,
             buffered_events: Vec::new(),
+            loading_chat_gen: None,
+            loading_chat_events: Vec::new(),
+            acp_live_blocks: HashMap::new(),
+            acp_bg_updates: HashMap::new(),
             chat_gen: 0,
             list_gen: 0,
             send_gen: 0,
@@ -641,6 +697,7 @@ impl ChatWindow {
             mentioned_files_cache: std::cell::RefCell::new(HashMap::new()),
             project_file_cache: std::cell::RefCell::new(HashMap::new()),
             _composer_sub: composer_sub,
+            _keystroke_sub: keystroke_sub,
         };
 
         this.refresh_workspace_trust();
@@ -1343,9 +1400,6 @@ impl Render for ChatWindow {
             }))
             .on_action(cx.listener(|this, _: &Dismiss, window, cx| {
                 this.handle_dismiss(window, cx);
-            }))
-            .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
-                this.handle_capture_key_down(ev, window, cx);
             }))
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
                 this.handle_key_down(ev, window, cx);

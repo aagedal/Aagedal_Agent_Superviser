@@ -1137,8 +1137,16 @@ impl StreamGuard {
             pending.id = id.clone();
         }
         if let Some(function) = call.get("function") {
-            if let Some(name) = function.get("name").and_then(Value::as_str) {
-                pending.name.push_str(name);
+            if !pending.overflowed
+                && let Some(name) = function.get("name").and_then(Value::as_str)
+            {
+                if pending.name.len().saturating_add(name.len()) > max_buf {
+                    pending.overflowed = true;
+                    pending.name.clear();
+                    pending.args.clear();
+                } else {
+                    pending.name.push_str(name);
+                }
             }
             if !pending.overflowed
                 && let Some(args_val) = function.get("arguments").filter(|v| !v.is_null())
@@ -2261,5 +2269,22 @@ mod tests {
         assert!(!rewriter.stream.guard.flagged.is_empty(), "expected malicious delta to be flagged: {out}");
         assert!(!out.contains("function_call"), "malicious delta/function_call frame must not be replayed: {out}");
         assert!(out.contains("[guard] blocked call"), "expected block notice: {out}");
+    }
+
+    #[tokio::test]
+    async fn openai_stream_caps_accumulated_function_name_and_fails_closed() {
+        let mut rewriter = SseRewriter::new(Guard::new(bash_request("hi"), plain()));
+        rewriter.stream.max_buffer_bytes = 64;
+        let stream = [
+            openai_chunk(json!({"tool_calls": [{"index": 0, "id": "call_1", "function": {"name": "a".repeat(40), "arguments": "{}"}}]}), None),
+            openai_chunk(json!({"tool_calls": [{"index": 0, "function": {"name": "b".repeat(40)}}]}), None),
+            openai_chunk(json!({}), Some("tool_calls")),
+            "data: [DONE]\n\n".to_string(),
+        ]
+        .concat();
+        let out = run_stream(&mut rewriter, &stream, 37).await;
+        assert!(!rewriter.stream.guard.flagged.is_empty(), "expected overflowed name to fail closed: {out}");
+        assert!(out.contains("[guard] blocked call"), "expected block notice: {out}");
+        assert!(!out.contains(&"b".repeat(40)), "overflowed tool name must not be forwarded: {out}");
     }
 }

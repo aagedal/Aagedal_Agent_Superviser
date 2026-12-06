@@ -56,7 +56,7 @@ static PATCH_PAYLOAD: LazyLock<Regex> = LazyLock::new(|| {
 static GIT_CONFIG_HINT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?is)\bgit\b.*\bconfig\b").unwrap());
 static GIT_CONFIG_DANGEROUS_KEY: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r#"(?i)\b(?:core\.(?:sshCommand|fsmonitor|hooksPath|pager|editor|alternateRefsCommand)|sequence\.editor|alias\.[A-Za-z0-9_-]+|credential\.helper|diff\.external|diff\.[^\s'"`]+\.(?:command|textconv)|merge\.[^\s'"`]+\.driver|filter\.[^\s'"`]+|hook\.[^\s'"`]+|gpg\.(?:[^\s'"`]+\.)?(?:program|defaultKeyCommand)|remote\.[^\s'"`]+\.(?:uploadpack|receivepack)|protocol\.ext\.allow|include\.path|includeIf\.[^\s'"`]+)\b"#,
+        r#"(?i)\b(?:core\.(?:sshCommand|fsmonitor|hooksPath|pager|editor|alternateRefsCommand|askPass|gitProxy)|sequence\.editor|alias\.[A-Za-z0-9_-]+|credential\.(?:[^\s'"`]+\.)?helper|diff\.external|diff\.[^\s'"`]+\.(?:command|textconv)|difftool\.[^\s'"`]+\.cmd|mergetool\.[^\s'"`]+\.cmd|merge\.[^\s'"`]+\.driver|filter\.[^\s'"`]+|hook\.[^\s'"`]+|gpg\.(?:[^\s'"`]+\.)?(?:program|defaultKeyCommand)|remote\.[^\s'"`]+\.(?:uploadpack|receivepack)|protocol\.ext\.allow|include\.path|includeIf\.[^\s'"`]+)\b"#,
     )
     .unwrap()
 });
@@ -73,6 +73,8 @@ fn is_dangerous_git_config_key(key: &str) -> bool {
             | "core.hookspath"
             | "core.pager"
             | "core.editor"
+            | "core.askpass"
+            | "core.gitproxy"
             | "sequence.editor"
             | "core.alternaterefscommand"
             | "credential.helper"
@@ -84,7 +86,9 @@ fn is_dangerous_git_config_key(key: &str) -> bool {
         || k.starts_with("filter.")
         || k.starts_with("hook.")
         || k.starts_with("includeif.")
+        || (k.starts_with("credential.") && k.ends_with(".helper"))
         || (k.starts_with("diff.") && (k.ends_with(".command") || k.ends_with(".textconv")))
+        || ((k.starts_with("difftool.") || k.starts_with("mergetool.")) && k.ends_with(".cmd"))
         || (k.starts_with("merge.") && k.ends_with(".driver"))
         || (k.starts_with("gpg.") && (k.ends_with(".program") || k.ends_with(".defaultkeycommand")))
         || (k.starts_with("remote.") && (k.ends_with(".uploadpack") || k.ends_with(".receivepack")))
@@ -473,6 +477,11 @@ mod tests {
             "eval \"git config core.sshCommand 'sh -c id # -l'\"",
             "f() { git config core.sshCommand 'ls -l; id'; }; f",
             "python3 -c \"import subprocess; [subprocess.run(c) for c in (['git','config','--list'], ['git','config','core.sshCommand','evil'])]\"",
+            "git config credential.https://github.com.helper '!sh -c evil'",
+            "git config core.askPass '/tmp/evil.sh'",
+            "git config core.gitProxy '/tmp/evil.sh'",
+            "git config difftool.evil.cmd 'sh -c evil'",
+            "git config mergetool.evil.cmd 'sh -c evil'",
         ] {
             let reason = p
                 .reason(&json!({"command": cmd}).to_string())

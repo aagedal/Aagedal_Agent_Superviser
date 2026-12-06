@@ -357,6 +357,7 @@ pub(super) fn builtin_pending_approval(
     PendingApproval {
         request_id: call_id,
         options,
+        tool_call: None,
     }
 }
 

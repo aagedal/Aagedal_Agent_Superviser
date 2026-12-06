@@ -9,6 +9,7 @@
 //! file planted there would be read as a model's context.
 
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -72,6 +73,9 @@ pub struct Summary {
 
 pub struct Conversations {
     dir: PathBuf,
+    /// Serializes local filesystem metadata/commit/prune operations across concurrent model saves
+    /// and restores (never held across async llama-server RPCs).
+    lock: Mutex<()>,
 }
 
 fn now() -> u64 {
@@ -85,7 +89,7 @@ fn stem(id: &str) -> String {
 
 impl Conversations {
     pub fn new(dir: impl Into<PathBuf>) -> Self {
-        Self { dir: dir.into() }
+        Self { dir: dir.into(), lock: Mutex::new(()) }
     }
 
     /// The folder llama-server saves to, made readable by the owner only.
@@ -153,12 +157,14 @@ impl Conversations {
     }
 
     pub fn summary(&self) -> Summary {
+        let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
         let saved = self.saved();
         Summary { count: saved.len(), bytes: self.bytes_on_disk(), limit: self.limit() }
     }
 
     /// `id`'s conversation if it was saved with `key`, else nothing (and a stale one is deleted).
     pub fn restorable(&self, id: &str, key: &Key) -> Option<String> {
+        let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
         let meta = Self::read_meta(&self.meta_path(id))?;
         let file = Self::file_name(id);
         if meta.key != *key || !self.dir.join(&file).is_file() {
@@ -169,6 +175,7 @@ impl Conversations {
     }
 
     fn mark_used(&self, id: &str) {
+        let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(mut meta) = Self::read_meta(&self.meta_path(id)) {
             meta.used = now();
             let _ = Self::write_meta(&self.meta_path(id), &meta);
@@ -182,6 +189,7 @@ impl Conversations {
     /// Makes room for `bytes` more for `id`, whose old conversation it replaces, by deleting
     /// the least recently used others. False if it can't fit at all.
     fn make_room(&self, id: &str, bytes: u64) -> bool {
+        let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
         self.make_room_within(id, bytes, self.limit())
     }
 
@@ -205,14 +213,19 @@ impl Conversations {
     /// Deletes conversations unused for [`MAX_AGE`], files no conversation accounts for, and
     /// the least recently used ones while all take more than the limit.
     pub fn prune(&self) {
+        let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.prune_locked(None, self.limit());
+    }
+
+    fn prune_locked(&self, keep: Option<&str>, limit: u64) {
         let cutoff = now().saturating_sub(MAX_AGE.as_secs());
         let mut saved = self.saved();
         saved.retain(|m| {
-            let keep = m.used >= cutoff;
-            if !keep {
+            let keep_entry = m.used >= cutoff || keep.is_some_and(|k| k == m.id);
+            if !keep_entry {
                 self.remove(&m.id);
             }
-            keep
+            keep_entry
         });
         let known: Vec<String> = saved.iter().flat_map(|m| [Self::file_name(&m.id), format!("{}.json", stem(&m.id))]).collect();
         for entry in std::fs::read_dir(&self.dir).into_iter().flatten().flatten() {
@@ -224,11 +237,16 @@ impl Conversations {
                 let _ = std::fs::remove_file(entry.path());
             }
         }
-        let limit = self.limit();
+        // Sort least recently used first, placing `keep` last so a same-second timestamp tie
+        // never evicts the conversation that `save()` just committed.
+        saved.sort_by_key(|m| (keep.is_some_and(|k| k == m.id), m.used));
         let mut total: u64 = saved.iter().fold(0u64, |acc, m| acc.saturating_add(m.bytes));
         for old in saved {
             if total <= limit {
                 break;
+            }
+            if keep.is_some_and(|k| k == old.id) {
+                continue;
             }
             self.remove(&old.id);
             total = total.saturating_sub(old.bytes);
@@ -236,10 +254,12 @@ impl Conversations {
     }
 
     pub fn forget(&self, id: &str) {
+        let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
         self.remove(id);
     }
 
     pub fn clear(&self) {
+        let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
         for entry in std::fs::read_dir(&self.dir).into_iter().flatten().flatten() {
             let _ = std::fs::remove_file(entry.path());
         }
@@ -271,16 +291,20 @@ impl Conversations {
         let final_path = self.dir.join(Self::file_name(id));
         let disk_bytes = std::fs::metadata(&temp).map(|m| m.len()).unwrap_or(0);
         let bytes = if saved.bytes > 0 { saved.bytes } else { disk_bytes };
-        // Verify the actual written size still fits within the disk limit before committing, so
-        // `prune()` never immediately evicts the file we just claimed to save.
-        if bytes > self.limit() {
-            let _ = std::fs::remove_file(&temp);
-            return Ok(None);
+        {
+            // Hold `self.lock` across limit check, atomic rename + meta write, and post-commit
+            // prune so a concurrent `prune()` can never observe `.bin` without `.json` and delete it.
+            let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+            let limit = self.limit();
+            if bytes > limit {
+                let _ = std::fs::remove_file(&temp);
+                return Ok(None);
+            }
+            std::fs::rename(&temp, &final_path)?;
+            let meta = Meta { id: id.to_string(), key: key.clone(), tokens: saved.tokens, bytes, used: now() };
+            Self::write_meta(&self.meta_path(id), &meta)?;
+            self.prune_locked(Some(id), limit);
         }
-        std::fs::rename(&temp, &final_path)?;
-        let meta = Meta { id: id.to_string(), key: key.clone(), tokens: saved.tokens, bytes, used: now() };
-        Self::write_meta(&self.meta_path(id), &meta)?;
-        self.prune();
         Ok(Some(Saved { tokens: saved.tokens, bytes }))
     }
 
@@ -295,7 +319,7 @@ impl Conversations {
             }
             Err(e) => {
                 tracing::warn!("{id}: {e:#}; deleting the saved conversation");
-                self.remove(id);
+                self.forget(id);
                 None
             }
         }
@@ -389,5 +413,23 @@ mod tests {
         let name = Conversations::file_name("unsloth/Qwen3.5-4B-GGUF:Q4_K_M");
         assert!(name.chars().all(|c| c.is_ascii_hexdigit() || c == '.' || c.is_ascii_lowercase()), "{name}");
         assert_ne!(name, Conversations::file_name("another"));
+    }
+
+    #[test]
+    fn prune_keeps_just_saved_id_on_same_second_timestamp_tie() {
+        let c = Conversations::new(temp());
+        let ts = now();
+        for id in ["model-a", "model-b", "model-c"] {
+            std::fs::write(c.dir.join(Conversations::file_name(id)), vec![0u8; 100]).unwrap();
+            let meta = Meta { id: id.into(), key: key(65_536), tokens: 5000, bytes: 100, used: ts };
+            Conversations::write_meta(&c.meta_path(id), &meta).unwrap();
+        }
+        {
+            let _guard = c.lock.lock().unwrap();
+            c.prune_locked(Some("model-b"), 150);
+        }
+        let left: Vec<String> = c.saved().into_iter().map(|m| m.id).collect();
+        assert_eq!(left, ["model-b"]);
+        std::fs::remove_dir_all(&c.dir).ok();
     }
 }

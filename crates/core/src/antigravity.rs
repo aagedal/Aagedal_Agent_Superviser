@@ -190,12 +190,12 @@ pub fn login_script(agy_binary: &Path) -> String {
          echo 'Signing in to Antigravity (Google account)...'\n\
          echo\n\
          {} acp --login\n\
-         status=$?\n\
+         rc=$?\n\
          echo\n\
-         if [ $status -eq 0 ]; then\n\
+         if [ \"$rc\" -eq 0 ]; then\n\
            echo 'Signed in. You can close this window and return to Agent Superviser.'\n\
          else\n\
-           echo \"Sign-in exited with code $status.\"\n\
+           echo \"Sign-in exited with code $rc.\"\n\
          fi\n",
         shell_quote(&agy_binary.display().to_string())
     )
@@ -229,6 +229,33 @@ mod tests {
         assert!(script.starts_with("#!/bin/zsh -l\n"));
         assert!(script.contains("unset AGY_ACP_FORCE_FILE_STORAGE"));
         assert!(script.contains("'/Users/a/my '\\''bin'\\''/agy' acp --login"));
+        assert!(!script.contains("status=$?"), "zsh treats `status` as read-only: {script}");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn login_script_runs_cleanly_under_zsh_without_readonly_status_error() {
+        let dir = std::env::temp_dir().join(format!("superviser-agy-zsh-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let fake = dir.join("fake-agy");
+        std::fs::write(&fake, "#!/bin/sh\nexit 0\n").unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let script = login_script(&fake);
+        let out = Command::new("/bin/zsh")
+            .args(["-f", "-c", &script])
+            .output()
+            .expect("run /bin/zsh");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            out.status.success(),
+            "zsh login script failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr),
+        );
+        assert!(String::from_utf8_lossy(&out.stdout).contains("Signed in."));
     }
 
     #[test]

@@ -199,6 +199,7 @@ impl KiwixServer {
         match self.child.try_wait() {
             Ok(None) => true,
             Ok(Some(_)) => {
+                self.cleanup_pid_file();
                 self.stopped = true;
                 self.pgid = None;
                 false
@@ -213,6 +214,7 @@ impl KiwixServer {
         let start = Instant::now();
         loop {
             if let Some(status) = self.child.try_wait()? {
+                self.cleanup_pid_file();
                 self.stopped = true;
                 self.pgid = None;
                 let tail = runtime::read_log_tail(&self.log_file, 4096).unwrap_or_default();
@@ -233,6 +235,12 @@ impl KiwixServer {
         }
     }
 
+    fn cleanup_pid_file(&mut self) {
+        if let Some(pid_path) = self.pid_file.take() {
+            Self::remove_owned_pid_file(&pid_path, self.pgid);
+        }
+    }
+
     fn remove_owned_pid_file(pid_path: &Path, expected_pid: Option<u32>) {
         let Some(expected) = expected_pid else {
             return;
@@ -248,9 +256,7 @@ impl KiwixServer {
 
     pub async fn stop(&mut self) {
         runtime::stop_child_group(&mut self.child, self.pgid).await;
-        if let Some(pid_path) = self.pid_file.take() {
-            Self::remove_owned_pid_file(&pid_path, self.pgid);
-        }
+        self.cleanup_pid_file();
         self.stopped = true;
         self.pgid = None;
     }
@@ -261,11 +267,7 @@ impl Drop for KiwixServer {
         if !self.stopped && self.child.id().is_some() {
             runtime::kill_process_group_sync(self.pgid);
         }
-        if !self.stopped
-            && let Some(pid_path) = self.pid_file.take()
-        {
-            Self::remove_owned_pid_file(&pid_path, self.pgid);
-        }
+        self.cleanup_pid_file();
     }
 }
 
@@ -563,5 +565,33 @@ mod tests {
         // Percent-encoded traversal is rejected by both split_content_link and sanitize_article_path.
         assert!(super::opds::split_content_link("/content/wiki_en/A/%2e%2e/secret").is_none());
         assert!(sanitize_article_path("A/%2e%2e/secret").is_err());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn early_exit_cleans_up_owned_pid_file() {
+        let dir = std::env::temp_dir().join(format!("superviser-kiwix-pid-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let fake = dir.join("fake-kiwix");
+        std::fs::write(&fake, "#!/bin/sh\nexit 1\n").unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let pid_file = dir.join("kiwix.pid");
+        let cfg = KiwixServerConfig {
+            binary: fake,
+            zim_files: vec![dir.join("dummy.zim")],
+            port: 19235,
+            log_file: dir.join("kiwix.log"),
+            pid_file: Some(pid_file.clone()),
+            threads: 1,
+        };
+        let mut srv = KiwixServer::spawn(cfg).unwrap();
+        assert!(pid_file.is_file(), "spawn should create pid file");
+        let err = srv.wait_ready(Duration::from_secs(2)).await;
+        assert!(err.is_err());
+        assert!(!pid_file.exists(), "early exit must clean up owned kiwix.pid");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

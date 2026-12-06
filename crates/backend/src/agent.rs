@@ -846,17 +846,32 @@ pub fn send_with_options(
     app.touch(&loaded_model.id);
 
     let store = ChatStore::in_data_dir(&app.paths.data);
-    let mut chat = match chat {
+    // Acquire the turn lock BEFORE loading from disk so a concurrent finishing turn or
+    // compaction cannot save between `store.load()` and `begin_turn()` and get overwritten.
+    let (session, stopped, steer_rx, follow_up_rx, mut chat) = match chat {
         Some(id) => {
-            let mut loaded = store.load(&project.id, id)?;
-            loaded.reconcile_interrupted();
-            store.reconcile_orphaned_subagents(&project.id, id);
-            loaded
+            let session = app.chats.session_for(id);
+            let (stopped, steer_rx, follow_up_rx) = session.begin_turn(id, &project.id)?;
+            let loaded = match store.load(&project.id, id) {
+                Ok(mut loaded) => {
+                    loaded.reconcile_interrupted();
+                    store.reconcile_orphaned_subagents(&project.id, id);
+                    loaded
+                }
+                Err(e) => {
+                    session.end_turn(id);
+                    return Err(e);
+                }
+            };
+            (session, stopped, steer_rx, follow_up_rx, loaded)
         }
-        None => Chat::new(&project.id),
+        None => {
+            let created = Chat::new(&project.id);
+            let session = app.chats.session_for(&created.id);
+            let (stopped, steer_rx, follow_up_rx) = session.begin_turn(&created.id, &project.id)?;
+            (session, stopped, steer_rx, follow_up_rx, created)
+        }
     };
-    let session = app.chats.session_for(&chat.id);
-    let (stopped, steer_rx, follow_up_rx) = session.begin_turn(&chat.id, &project.id)?;
     app.chats
         .chat_projects
         .lock()

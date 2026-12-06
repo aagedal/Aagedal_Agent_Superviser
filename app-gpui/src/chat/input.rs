@@ -473,14 +473,18 @@ impl ChatWindow {
         }
     }
 
-    pub(super) fn handle_capture_key_down(
+    /// Runs inside `App::intercept_keystrokes` (before GPUI action dispatch and `Input`/`Textarea`
+    /// bindings) so modal/popout navigation, `/slash` & `@file` autocomplete, sidebar search `↓`,
+    /// follow-up queueing, panel/approval `⌘↵`, and `⌘⌫` permission deny work even when an input
+    /// has focus. Returns `true` when the keystroke was handled and propagation should stop.
+    pub(super) fn handle_intercept_keystroke(
         &mut self,
-        event: &KeyDownEvent,
+        keystroke: &gpui_kit::Keystroke,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
-        let key = event.keystroke.key.as_str();
-        let mods = &event.keystroke.modifiers;
+    ) -> bool {
+        let key = keystroke.key.as_str();
+        let mods = &keystroke.modifiers;
 
         // -2. New Chat project-picker modal navigation.
         if self.show_new_chat_modal {
@@ -494,18 +498,16 @@ impl ChatWindow {
             {
                 let idx = (digit as usize) - ('1' as usize);
                 if let Some(proj) = projects.get(idx) {
-                    cx.stop_propagation();
                     self.start_new_chat_in_project(proj.id.clone(), window, cx);
-                    return;
+                    return true;
                 }
             }
             if !mods.platform && !mods.control && !mods.alt {
                 match key {
                     "down" if total > 0 => {
                         self.new_chat_selected = (self.new_chat_selected + 1) % total;
-                        cx.stop_propagation();
                         cx.notify();
-                        return;
+                        return true;
                     }
                     "up" if total > 0 => {
                         self.new_chat_selected = if self.new_chat_selected == 0 {
@@ -513,19 +515,16 @@ impl ChatWindow {
                         } else {
                             self.new_chat_selected - 1
                         };
-                        cx.stop_propagation();
                         cx.notify();
-                        return;
+                        return true;
                     }
                     "enter" => {
-                        cx.stop_propagation();
                         self.confirm_new_chat_selection(window, cx);
-                        return;
+                        return true;
                     }
                     "escape" => {
-                        cx.stop_propagation();
                         self.close_new_chat_modal(window, cx);
-                        return;
+                        return true;
                     }
                     _ => {}
                 }
@@ -542,9 +541,8 @@ impl ChatWindow {
                     "down" if total > 0 => {
                         self.projects_popout_selected =
                             (self.projects_popout_selected + 1) % total;
-                        cx.stop_propagation();
                         cx.notify();
-                        return;
+                        return true;
                     }
                     "up" if total > 0 => {
                         self.projects_popout_selected = if self.projects_popout_selected == 0 {
@@ -552,19 +550,16 @@ impl ChatWindow {
                         } else {
                             self.projects_popout_selected - 1
                         };
-                        cx.stop_propagation();
                         cx.notify();
-                        return;
+                        return true;
                     }
                     "enter" => {
-                        cx.stop_propagation();
                         self.confirm_projects_popout_selection(window, cx);
-                        return;
+                        return true;
                     }
                     "escape" => {
-                        cx.stop_propagation();
                         self.close_projects_popout(window, cx);
-                        return;
+                        return true;
                     }
                     _ => {}
                 }
@@ -583,8 +578,7 @@ impl ChatWindow {
                 .is_focused(window)
         {
             self.focus_edge_session_row(true, window, cx);
-            cx.stop_propagation();
-            return;
+            return true;
         }
 
         let composer_focused = self.composer.read(cx).focus_handle(cx).is_focused(window);
@@ -596,9 +590,8 @@ impl ChatWindow {
                 match key {
                     "down" if !items.is_empty() => {
                         self.slash_selected = (self.slash_selected + 1) % items.len();
-                        cx.stop_propagation();
                         cx.notify();
-                        return;
+                        return true;
                     }
                     "up" if !items.is_empty() => {
                         self.slash_selected = if self.slash_selected == 0 {
@@ -606,23 +599,20 @@ impl ChatWindow {
                         } else {
                             self.slash_selected - 1
                         };
-                        cx.stop_propagation();
                         cx.notify();
-                        return;
+                        return true;
                     }
                     "tab" | "enter" if !mods.shift && !items.is_empty() => {
                         let idx = self.slash_selected.min(items.len() - 1);
                         let chosen = items.into_iter().nth(idx).unwrap();
-                        cx.stop_propagation();
                         self.activate_slash_item(chosen, window, cx);
-                        return;
+                        return true;
                     }
                     "escape" => {
                         self.show_slash_menu = false;
                         self.slash_dismissed_query = Some(query);
-                        cx.stop_propagation();
                         cx.notify();
-                        return;
+                        return true;
                     }
                     _ => {}
                 }
@@ -636,9 +626,8 @@ impl ChatWindow {
                 match key {
                     "down" if !matches.is_empty() => {
                         self.at_file_selected = (self.at_file_selected + 1) % matches.len();
-                        cx.stop_propagation();
                         cx.notify();
-                        return;
+                        return true;
                     }
                     "up" if !matches.is_empty() => {
                         self.at_file_selected = if self.at_file_selected == 0 {
@@ -646,22 +635,19 @@ impl ChatWindow {
                         } else {
                             self.at_file_selected - 1
                         };
-                        cx.stop_propagation();
                         cx.notify();
-                        return;
+                        return true;
                     }
                     "tab" | "enter" if !mods.shift && !matches.is_empty() => {
                         let idx = self.at_file_selected.min(matches.len() - 1);
                         let chosen = matches[idx].clone();
-                        cx.stop_propagation();
                         self.apply_at_file(start_byte, &chosen, window, cx);
-                        return;
+                        return true;
                     }
                     "escape" => {
                         self.at_file_dismissed_token = Some(token);
-                        cx.stop_propagation();
                         cx.notify();
-                        return;
+                        return true;
                     }
                     _ => {}
                 }
@@ -676,9 +662,8 @@ impl ChatWindow {
             && ((mods.alt && !mods.platform && !mods.control && key == "enter")
                 || (!mods.platform && !mods.control && !mods.alt && !mods.shift && key == "tab"))
         {
-            cx.stop_propagation();
             self.queue_followup_current(window, cx);
-            return;
+            return true;
         }
 
         // 1d. Sub-agent sibling cycling & transcript find (keep ⌘⌥↑ / ⌘⌥↓ dedicated to PrevChat / NextChat):
@@ -686,19 +671,16 @@ impl ChatWindow {
         if (mods.platform || mods.control) && mods.alt && !mods.shift {
             match key {
                 "[" if !self.subagents.is_empty() => {
-                    cx.stop_propagation();
                     self.cycle_subagent(-1, cx);
-                    return;
+                    return true;
                 }
                 "]" if !self.subagents.is_empty() => {
-                    cx.stop_propagation();
                     self.cycle_subagent(1, cx);
-                    return;
+                    return true;
                 }
                 "f" => {
-                    cx.stop_propagation();
                     self.toggle_transcript_find(window, cx);
-                    return;
+                    return true;
                 }
                 _ => {}
             }
@@ -709,29 +691,24 @@ impl ChatWindow {
         if (mods.platform || mods.control) && mods.shift && !mods.alt {
             match key {
                 "down" if !self.subagents.is_empty() => {
-                    cx.stop_propagation();
                     self.open_or_focus_subagent(cx);
-                    return;
+                    return true;
                 }
                 "up" if self.inspected_subagent.is_some() => {
-                    cx.stop_propagation();
                     self.step_back_subagent(window, cx);
-                    return;
+                    return true;
                 }
                 "d" => {
-                    cx.stop_propagation();
                     self.toggle_diff_drawer(None, cx);
-                    return;
+                    return true;
                 }
                 "e" => {
-                    cx.stop_propagation();
                     self.toggle_all_tools(cx);
-                    return;
+                    return true;
                 }
                 "t" => {
-                    cx.stop_propagation();
                     self.toggle_all_thinking(cx);
-                    return;
+                    return true;
                 }
                 "k" => {
                     if let Some(id) = self
@@ -739,9 +716,8 @@ impl ChatWindow {
                         .clone()
                         .filter(|id| self.subagents.iter().any(|s| &s.id == id && s.state.is_active() && s.cancellable))
                     {
-                        cx.stop_propagation();
                         self.cancel_subagent(id, cx);
-                        return;
+                        return true;
                     }
                 }
                 _ => {}
@@ -751,26 +727,22 @@ impl ChatWindow {
         // 2. Cmd+Enter / Ctrl+Enter panel & confirmation submission shortcuts.
         if (mods.platform || mods.control) && key == "enter" {
             if self.skill_editor.is_some() {
-                cx.stop_propagation();
                 self.save_skill_editor(window, cx);
-                return;
+                return true;
             }
             if matches!(self.git_panel, Some(GitPanel::Commit { .. })) {
                 let can_push = self
                     .git_status
                     .as_ref()
                     .is_some_and(|s| s.has_remote && !s.detached);
-                cx.stop_propagation();
                 self.submit_commit(can_push, cx);
-                return;
+                return true;
             }
             if matches!(self.git_panel, Some(GitPanel::Pr { .. })) {
-                cx.stop_propagation();
                 self.submit_pr(cx);
-                return;
+                return true;
             }
             if let Some(pending) = self.pending_send.take() {
-                cx.stop_propagation();
                 self.composer.update(cx, |s, cx| s.set_value("", window, cx));
                 self.pending_images.clear();
                 self.attach_notice = None;
@@ -783,31 +755,40 @@ impl ChatWindow {
                     window,
                     cx,
                 );
-                return;
+                return true;
             }
             if self.skill_editor.is_none()
                 && self.git_panel.is_none()
                 && self.composer.read(cx).value().trim().is_empty()
                 && self.respond_pending_permission(true, cx)
             {
-                cx.stop_propagation();
-                return;
+                return true;
             }
         }
 
         // 3. Cmd+Backspace denies a pending permission prompt when composer is empty.
-        if (mods.platform || mods.control)
+        (mods.platform || mods.control)
             && key == "backspace"
             && self.skill_editor.is_none()
             && self.git_panel.is_none()
             && self.composer.read(cx).value().trim().is_empty()
             && self.respond_pending_permission(false, cx)
-        {
-            cx.stop_propagation();
-        }
     }
 
     pub(super) fn handle_dismiss(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.composer.read(cx).focus_handle(cx).is_focused(window) {
+            if let Some(query) = self.active_slash_query(cx) {
+                self.show_slash_menu = false;
+                self.slash_dismissed_query = Some(query);
+                cx.notify();
+                return;
+            }
+            if let Some((_, token)) = self.active_at_query(cx) {
+                self.at_file_dismissed_token = Some(token);
+                cx.notify();
+                return;
+            }
+        }
         if self.inspected_image.is_some() {
             self.inspected_image = None;
             self.focus_composer(window, cx);

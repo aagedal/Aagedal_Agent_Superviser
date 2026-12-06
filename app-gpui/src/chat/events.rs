@@ -29,6 +29,38 @@ impl ChatWindow {
             }
         }
 
+        // While `show_chat` is asynchronously reading the selected session, buffer live streaming
+        // deltas / tool outputs / ACP updates for that session so they replay after snapshot load
+        // instead of being wiped by `replay_builtin_chat`.
+        if self.loading_chat_gen.is_some()
+            && let Some(active_sid) = self.active_session.as_deref()
+        {
+            let for_loading_session = match &event {
+                AppEvent::Chat(
+                    ChatEvent::Delta { chat, .. }
+                    | ChatEvent::ToolOutput { chat, .. }
+                    | ChatEvent::Usage { chat, .. }
+                    | ChatEvent::Metrics { chat, .. }
+                    | ChatEvent::Approval { chat, .. },
+                ) => self.engine == ChatEngine::Builtin && chat == active_sid,
+                AppEvent::Acp(
+                    AcpEvent::Update { project, session, .. }
+                    | AcpEvent::Permission { project, session, .. }
+                    | AcpEvent::GuardBlocked { project, session, .. }
+                    | AcpEvent::Usage { project, session, .. },
+                ) => {
+                    self.engine.acp_backend().is_some()
+                        && self.selected_project.as_deref() == Some(project.as_str())
+                        && session == active_sid
+                }
+                _ => false,
+            };
+            if for_loading_session {
+                self.loading_chat_events.push(event);
+                return;
+            }
+        }
+
         match event {
             AppEvent::Status(_) | AppEvent::Discovery | AppEvent::Judge => {
                 self.sync_selected_model();
@@ -96,6 +128,15 @@ impl ChatWindow {
                     || self.selected_project.as_deref() != Some(project.as_str())
                     || self.active_session.as_deref() != Some(session.as_str())
                 {
+                    let key = (project, session.clone());
+                    if self.working_since_by_session.contains_key(&session)
+                        || self.acp_live_blocks.contains_key(&key)
+                    {
+                        let queue = self.acp_bg_updates.entry(key).or_default();
+                        if queue.len() < 2000 {
+                            queue.push(update);
+                        }
+                    }
                     return;
                 }
                 self.apply_acp_update(&update);
@@ -114,6 +155,7 @@ impl ChatWindow {
                 let pending = PendingApproval {
                     request_id: request.clone(),
                     options: parsed_opts,
+                    tool_call: Some(tool_call.clone()),
                 };
                 self.record_pending_approval(&session, call_id.clone(), pending);
                 if self.selected_project.as_deref() != Some(project.as_str())
@@ -240,6 +282,9 @@ impl ChatWindow {
                     self.working_since_by_session.remove(&session);
                     self.working_phase_by_session.remove(&session);
                     self.clear_session_approvals(&session);
+                    let acp_key = (project.clone(), session.clone());
+                    self.acp_live_blocks.remove(&acp_key);
+                    self.acp_bg_updates.remove(&acp_key);
                     if error.is_none() && stop_reason.as_deref() != Some("cancelled") {
                         self.done_sessions.insert(session.clone());
                     }
@@ -833,7 +878,6 @@ impl ChatWindow {
                     && let Some(ChatBlock::User { msg_index: slot, .. }) = self
                         .blocks
                         .iter_mut()
-                        .rev()
                         .find(|b| matches!(b, ChatBlock::User { msg_index: None, .. }))
                 {
                     *slot = Some(idx);

@@ -1554,8 +1554,9 @@ sys.argv = ["mlx_lm.server"] + sys.argv[1:]
 s.main()
 "#;
 
-/// Parses a `#!` Python shebang from an entrypoint script (e.g. Homebrew, pipx, or uv tool
-/// `mlx_lm.server` shims) so we invoke the exact virtualenv Python that has `mlx_lm` installed.
+/// Parses a `#!` Python shebang (including pip/`uv`'s polyglot `#!/bin/sh\n'''exec' '<python>' ...`
+/// shims for paths with spaces) from an entrypoint script so we invoke the exact virtualenv Python
+/// that has `mlx_lm` installed.
 fn shebang_python(script: &Path) -> Option<PathBuf> {
     use std::io::BufRead;
     let file = std::fs::File::open(script).ok()?;
@@ -1574,16 +1575,58 @@ fn shebang_python(script: &Path) -> Option<PathBuf> {
     let candidate = if interp.ends_with("/env") {
         // `#!/usr/bin/env [-S] python3` — ignore flags and resolve binary on PATH if present.
         let bin = parts.find(|p| !p.starts_with('-'))?;
-        if bin.contains('/') {
+        if bin == "sh" {
+            parse_polyglot_exec_python(&mut reader)?
+        } else if bin.contains('/') {
             PathBuf::from(bin)
         } else {
             crate::paths::find_program(bin)?
         }
+    } else if interp == "/bin/sh" || interp.ends_with("/sh") {
+        parse_polyglot_exec_python(&mut reader)?
     } else {
         PathBuf::from(interp)
     };
     let name = candidate.file_name().and_then(|n| n.to_str()).unwrap_or("");
     (name.starts_with("python") && candidate.is_file()).then_some(candidate)
+}
+
+/// Parses pip/`uv`'s space-safe polyglot wrapper line 2:
+/// `'''exec' '/path/with spaces/bin/python' "$0" "$@"` (or double-quoted / plain `exec`).
+fn parse_polyglot_exec_python<R: std::io::BufRead>(reader: &mut R) -> Option<PathBuf> {
+    let mut second = String::new();
+    if reader.read_line(&mut second).ok()? == 0 {
+        return None;
+    }
+    let trimmed = second.trim();
+    let after_exec = trimmed
+        .strip_prefix("'''exec'")
+        .or_else(|| trimmed.strip_prefix("\"\"\"exec\""))
+        .or_else(|| trimmed.strip_prefix("exec"))?
+        .trim_start();
+    let path_str = if let Some(rest) = after_exec.strip_prefix('\'') {
+        // Proper single-quote shell unquoting up to first unescaped closing `'`.
+        let mut parsed = String::new();
+        let mut s = rest;
+        loop {
+            let idx = s.find('\'')?;
+            parsed.push_str(&s[..idx]);
+            let tail = &s[idx + 1..];
+            if let Some(after_esc) = tail.strip_prefix("\\''") {
+                parsed.push('\'');
+                s = after_esc;
+            } else {
+                break;
+            }
+        }
+        parsed
+    } else if let Some(rest) = after_exec.strip_prefix('"') {
+        let end = rest.find('"')?;
+        rest[..end].to_string()
+    } else {
+        after_exec.split_whitespace().next()?.to_string()
+    };
+    (!path_str.is_empty()).then(|| PathBuf::from(path_str))
 }
 
 /// Locates the Python interpreter backing an `MlxLm` runtime so we can launch `mlx_lm.server`
@@ -1601,6 +1644,12 @@ fn mlx_lm_python(runtime: &MlxRuntime) -> Option<PathBuf> {
     }
     for path in [canonical.as_deref(), Some(runtime.program.as_path())].into_iter().flatten() {
         if let Some(dir) = path.parent() {
+            // Only pick a sibling `python3`/`python` when its parent venv actually has `mlx_lm`,
+            // preventing a wrapper script in `/opt/homebrew/bin` or `/usr/local/bin` from picking
+            // an unrelated global Python interpreter.
+            if !dir.parent().is_some_and(venv_has_mlx_lm) {
+                continue;
+            }
             for name in ["python3", "python"] {
                 let candidate = dir.join(name);
                 if candidate.is_file() {
@@ -2245,6 +2294,42 @@ mod tests {
         let missing_staging = root.join("does-not-exist");
         assert!(swap_dir_atomically(&missing_staging, &target).is_err());
         assert_eq!(std::fs::read_to_string(target.join("VERSION")).unwrap(), "0.33.0\n");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn shebang_python_parses_uv_polyglot_shim_and_avoids_unrelated_sibling_python() {
+        let root = std::env::temp_dir().join(format!("superviser-mlx-shim-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let venv_bin = root.join("Jane Doe/venv/bin");
+        let shared_bin = root.join("shared/bin");
+        std::fs::create_dir_all(&venv_bin).unwrap();
+        std::fs::create_dir_all(&shared_bin).unwrap();
+
+        let venv_py = venv_bin.join("python3");
+        std::fs::write(&venv_py, "#!/bin/sh\n").unwrap();
+        let shim = shared_bin.join("mlx_lm.server");
+        std::fs::write(
+            &shim,
+            format!("#!/bin/sh\n'''exec' '{}' \"$0\" \"$@\"\n", venv_py.display()),
+        )
+        .unwrap();
+        assert_eq!(shebang_python(&shim), Some(venv_py.clone()));
+
+        // A wrapper in a shared bin dir without mlx_lm in `../lib` must NOT pick an unrelated sibling python3.
+        let unrelated_py = shared_bin.join("python3");
+        std::fs::write(&unrelated_py, "#!/bin/sh\n").unwrap();
+        let opaque_wrapper = shared_bin.join("opaque-mlx");
+        std::fs::write(&opaque_wrapper, "#!/bin/sh\necho hi\n").unwrap();
+        let rt = MlxRuntime {
+            kind: MlxBackendKind::MlxLm,
+            program: opaque_wrapper,
+            prefix_args: Vec::new(),
+            source: "test".into(),
+            version: None,
+        };
+        assert_eq!(mlx_lm_python(&rt), None);
 
         let _ = std::fs::remove_dir_all(&root);
     }
