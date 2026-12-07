@@ -39,6 +39,7 @@ impl ChatWindow {
                     | ChatEvent::Usage { chat, .. }
                     | ChatEvent::Metrics { chat, .. }
                     | ChatEvent::Notice { chat, .. }
+                    | ChatEvent::Tasks { chat, .. }
                     | ChatEvent::Sources { chat, .. }
                     | ChatEvent::State { chat, .. },
                 ) => is_known_session(chat),
@@ -66,6 +67,7 @@ impl ChatWindow {
                     | ChatEvent::Metrics { chat, .. }
                     | ChatEvent::Approval { chat, .. }
                     | ChatEvent::Notice { chat, .. }
+                    | ChatEvent::Tasks { chat, .. }
                     | ChatEvent::Sources { chat, .. }
                     | ChatEvent::State { chat, .. },
                 ) => self.engine == ChatEngine::Builtin && chat == active_sid,
@@ -100,6 +102,7 @@ impl ChatWindow {
                 self.rebuild_project_select(window, cx);
                 self.refresh_post_edit_check();
                 self.refresh_persistent_shell();
+                self.refresh_web_search();
                 self.refresh_sessions(cx);
                 cx.notify();
             }
@@ -402,6 +405,22 @@ impl ChatWindow {
                 {
                     return;
                 }
+                if content.is_empty() && reasoning.is_empty() {
+                    // Entropy v0.8.1 emits an empty delta before re-streaming after a mid-stream
+                    // disconnect or transient HTTP 200 error so partial text is cleanly cleared.
+                    self.blocks.retain(|b| {
+                        !matches!(
+                            b,
+                            ChatBlock::Thinking { key, .. } if key == "live-thought"
+                        ) && !matches!(
+                            b,
+                            ChatBlock::Assistant { key, .. } if key == "live-text"
+                        )
+                    });
+                    self.working_phase = WorkingPhase::ReadingPrompt;
+                    self.schedule_stream_notify(cx);
+                    return;
+                }
                 if !reasoning.is_empty() {
                     self.upsert_thought("live-thought", &reasoning, true);
                 }
@@ -511,6 +530,18 @@ impl ChatWindow {
                         is_error: false,
                     });
                     self.scroll_if_following();
+                    cx.notify();
+                }
+            }
+            ChatEvent::Tasks { chat, tasks } => {
+                if self.active_session.as_deref() == Some(chat.as_str()) {
+                    let was_empty = self.tasks.is_empty();
+                    self.tasks = tasks;
+                    if self.tasks.is_empty() {
+                        self.tasks_expanded = false;
+                    } else if was_empty {
+                        self.tasks_expanded = true;
+                    }
                     cx.notify();
                 }
             }
@@ -955,8 +986,8 @@ impl ChatWindow {
                         serde_json::from_str(args_str).unwrap_or_else(|_| Value::Object(Default::default()));
                     let kind = match name {
                         "read" | "knowledge_read" => "read",
-                        "glob" | "grep" | "lsp" | "knowledge_search" | "mcp_discover"
-                        | "mcp_resource" | "mcp_prompt" => "search",
+                        "glob" | "grep" | "lsp" | "knowledge_search" | "web_search"
+                        | "mcp_discover" | "mcp_resource" | "mcp_prompt" => "search",
                         "web_fetch" => "fetch",
                         "write" | "edit" => "edit",
                         "bash" => "execute",

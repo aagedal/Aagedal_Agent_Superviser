@@ -477,6 +477,8 @@ pub(super) enum SlashMenuItem {
     Plan,
     Check,
     Shell,
+    WebSearch,
+    Tasks,
     Memory,
     Learn,
     Undo,

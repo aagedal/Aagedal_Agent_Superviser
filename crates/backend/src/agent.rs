@@ -17,17 +17,18 @@ use superviser_core::sandbox::{Isolation, Network, seatbelt};
 use superviser_core::secrets;
 use entropy::{
     ApprovalPolicy, Chat, ChatSearchHit, ChatStore, CommandOutput, CommandRunner,
-    CustomToolRegistry, EntropyConfig, EventSink, HarnessEvent, HookRunner, ImportSource,
-    LearnMemoryResult, LoadedConfig, LspManager, LspServerConfig, MAX_STEPS,
-    MCP_STATELESS_PROTOCOL_VERSION, McpAuthOutcome, McpManager, McpServerConfig, McpServerStatus,
-    ModelEndpoint, OutputCallback, PathMapper, PersistentShellRunner, PromptConfig,
-    ReasoningEffort, ReconcileReport, SandboxMode, SessionManager, SubagentBudget,
-    SubagentCapabilities, SubagentEvent, SubagentHandler, SubagentMode, SubagentObserver,
-    SubagentPersistence, SubagentRequest, ToolCall, ToolProvider, TurnConfig, WebFetchProvider,
-    Workspace, WorkspaceFolder, WorkspaceTrustStatus, WorkspaceTrustStore, apply_imports_to_config,
+    CustomToolRegistry, DEFAULT_WEB_SEARCH_MAX_CHARS, EntropyConfig, EventSink, HarnessEvent,
+    HookRunner, ImportSource, LearnMemoryResult, LoadedConfig, LspManager, LspServerConfig,
+    MAX_STEPS, MCP_STATELESS_PROTOCOL_VERSION, McpAuthOutcome, McpManager, McpServerConfig,
+    McpServerStatus, ModelEndpoint, OutputCallback, PathMapper, PersistentShellRunner,
+    PromptConfig, ReasoningEffort, ReconcileReport, RuntimeProfile, SandboxMode, SessionManager,
+    SubagentBudget, SubagentCapabilities, SubagentEvent, SubagentHandler, SubagentMode,
+    SubagentObserver, SubagentPersistence, SubagentRequest, ToolCall, ToolProvider, TurnConfig,
+    WebFetchProvider, WebSearchConfig, WebSearchProvider, WebSearchProviderKind, Workspace,
+    WorkspaceFolder, WorkspaceTrustStatus, WorkspaceTrustStore, apply_imports_to_config,
     authorize_mcp_oauth, compact_chat, config_sha256_hex, detect_post_edit_check, discover_imports,
     distill_project_memory, extract_worktree_patch_path, is_lsp_post_edit_mode,
-    resolve_post_edit_check, run_process, run_process_streaming,
+    probe_host_memory, resolve_post_edit_check, run_process, run_process_streaming,
     run_subagent_loop_with_capabilities, run_turn,
 };
 use tokio::sync::watch;
@@ -57,6 +58,12 @@ pub struct TurnOptions {
     /// and exported env vars across `bash` turns on macOS Seatbelt projects). When `None`, falls
     /// back to `persistent_shell` in global or trusted `.entropy/config.toml`.
     pub persistent_shell: Option<bool>,
+    /// Optional per-chat override for Entropy's zero-idle-cost `web_search` tool (still requires
+    /// project `Network::Internet` and the `web` tool group). When `None`, falls back to
+    /// `[web_search].enabled` in global or trusted `.entropy/config.toml`.
+    pub web_search: Option<bool>,
+    /// Optional per-chat provider override for `web_search` (switched via `/web-search <provider>`).
+    pub web_search_provider: Option<WebSearchProviderKind>,
 }
 
 /// Scope for an interactive approval grant in the built-in Entropy harness.
@@ -141,6 +148,40 @@ pub fn configured_persistent_shell(project_root: &Path) -> bool {
         .config
         .persistent_shell
         == Some(true)
+}
+
+/// Returns the resolved `[web_search]` configuration from global or trusted project Entropy config.
+pub fn configured_web_search(project_root: &Path) -> WebSearchConfig {
+    load_project_entropy_config(project_root).config.web_search
+}
+
+/// Resolves the effective `[web_search]` configuration by layering optional per-chat UI overrides
+/// on top of global/trusted project config.
+pub fn effective_web_search_config(
+    base: &WebSearchConfig,
+    enabled_override: Option<bool>,
+    provider_override: Option<WebSearchProviderKind>,
+) -> WebSearchConfig {
+    let mut cfg = base.clone();
+    if let Some(enabled) = enabled_override {
+        cfg.enabled = Some(enabled);
+    }
+    if let Some(provider) = provider_override {
+        if cfg.provider != Some(provider) {
+            // Avoid leaking another provider's custom URL or raw API key when switching mid-chat.
+            cfg.url = None;
+            cfg.api_key = None;
+            cfg.api_key_env = None;
+        }
+        cfg.provider = Some(provider);
+    }
+    cfg
+}
+
+/// Probes live host RAM and computes Entropy's adaptive local [`RuntimeProfile`] for a given
+/// context window (used in turn setup and the Chat context popover).
+pub fn detect_local_runtime_profile(context_window: u64) -> RuntimeProfile {
+    RuntimeProfile::from_signals(true, context_window, probe_host_memory())
 }
 
 /// Applies trusted Entropy v0.7 endpoint options (`reasoning_summary`, `stream_idle_timeout_secs`)
@@ -1751,10 +1792,27 @@ async fn run_project_turn(
     if *stopped.borrow() || session.is_deleted(&chat.id) {
         return Ok(());
     }
+    let guard = app.guard_url().context("the guard is not running")?;
+    let mut endpoint = apply_entropy_endpoint_config(
+        ModelEndpoint::new(
+            format!("{}{}/v1/chat/completions", guard.trim_end_matches("/v1"), project.guard_path()),
+            secrets::local_api_key(&app.paths)?,
+            model_alias.to_string(),
+            context_window,
+        ),
+        &entropy_cfg,
+    );
+    endpoint.reasoning_effort = reasoning_effort;
+
+    let runtime_profile = RuntimeProfile::detect(&endpoint);
+    let read_tracker = session.file_tracker();
+    read_tracker.set_dedup_window(runtime_profile.read_dedup_window);
+
     let runner_for_extras = stateless_runner.clone();
     let runner_for_subagents = stateless_runner;
     let mut workspace = Workspace::new(&ws_folders, runner, edits)?
-        .with_read_tracker(session.file_tracker())
+        .with_read_tracker(read_tracker)
+        .with_block_anchor_threshold(runtime_profile.block_anchor_threshold as f32)
         .with_allowed_read_files(prompt_cfg.skills.iter().map(|s| s.path.clone()));
     if let Some(mapper) = path_mapper {
         workspace = workspace.with_path_mapper(mapper);
@@ -1786,18 +1844,6 @@ async fn run_project_turn(
             .clamp(1, 120);
         workspace = workspace.with_post_edit_check(check_cmd, Duration::from_secs(timeout_secs));
     }
-
-    let guard = app.guard_url().context("the guard is not running")?;
-    let mut endpoint = apply_entropy_endpoint_config(
-        ModelEndpoint::new(
-            format!("{}{}/v1/chat/completions", guard.trim_end_matches("/v1"), project.guard_path()),
-            secrets::local_api_key(&app.paths)?,
-            model_alias.to_string(),
-            context_window,
-        ),
-        &entropy_cfg,
-    );
-    endpoint.reasoning_effort = reasoning_effort;
 
     let mut approval_rules = entropy_cfg.permissions.clone();
     for cmd in &project.allowed_commands {
@@ -1854,13 +1900,27 @@ async fn run_project_turn(
         }
     }
 
-    // Opt-in zero-idle-cost `web_fetch` tool: exposed only when internet access and the `web`
-    // tool group are enabled for this project (0 schema tokens when offline or disabled).
-    if project.network == Network::Internet
-        && project.allows("web")
-        && entropy_cfg.web_fetch != Some(false)
-    {
-        extra_tools.push(Arc::new(WebFetchProvider::default()));
+    // Opt-in zero-idle-cost `web_fetch` & `web_search` tools: exposed only when internet access
+    // and the `web` tool group are enabled for this project (0 schema tokens when offline/off).
+    if project.network == Network::Internet && project.allows("web") {
+        if entropy_cfg.web_fetch != Some(false) {
+            let mut fetch = WebFetchProvider::default();
+            if let Some((fc_url, fc_key)) = entropy_cfg.web_search.firecrawl_scrape_target() {
+                fetch = fetch.with_firecrawl(fc_url, fc_key);
+            }
+            extra_tools.push(Arc::new(fetch));
+        }
+        let web_search_cfg = effective_web_search_config(
+            &entropy_cfg.web_search,
+            options.web_search,
+            options.web_search_provider,
+        );
+        if web_search_cfg.is_enabled() {
+            extra_tools.push(Arc::new(WebSearchProvider::from_config(
+                &web_search_cfg,
+                DEFAULT_WEB_SEARCH_MAX_CHARS,
+            )));
+        }
     }
 
     // Configured Entropy MCP servers (global or SHA-256-trusted project `.entropy/config.toml`),
@@ -2043,6 +2103,7 @@ impl EventSink for BusEventSink {
             },
             HarnessEvent::Metrics { chat, metrics } => ChatEvent::Metrics { chat, metrics },
             HarnessEvent::Notice { chat, text } => ChatEvent::Notice { chat, text },
+            HarnessEvent::Tasks { chat, tasks } => ChatEvent::Tasks { chat, tasks },
             HarnessEvent::State { chat, busy, error } => {
                 if !busy {
                     self.pending_approvals
@@ -2800,12 +2861,19 @@ async fn run_subagent(
         store: ChatStore::in_data_dir(&app.paths.data),
         project_id: project.id.clone(),
     };
+    let sub_profile = RuntimeProfile::detect(&endpoint);
     let max_steps = subagent_cfg.max_steps.map(|s| s.clamp(1, MAX_STEPS));
-    let budget = SubagentBudget::for_endpoint(&endpoint).with_overrides(
+    let mut budget = SubagentBudget::for_profile(&sub_profile, req.mode).with_overrides(
         max_steps,
         subagent_cfg.max_tokens,
         subagent_cfg.max_duration_secs,
     );
+    if let Some(req_steps) = req.max_steps {
+        let ceiling = max_steps
+            .unwrap_or(sub_profile.subagent_max_steps_ceiling)
+            .max(1);
+        budget.max_steps = req_steps.clamp(1, ceiling);
+    }
     run_subagent_loop_with_capabilities(
         &project.name,
         &parent_chat_id,
@@ -3587,5 +3655,75 @@ background = false
         assert!(!saved_proj.mcp.contains_key("global-docs"));
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn bus_event_sink_forwards_tasks_updates() {
+        let bus = EventBus::new();
+        let mut rx = bus.subscribe();
+        let chats = Chats::default();
+        let sink = BusEventSink {
+            bus,
+            pending_approvals: chats.pending_approvals.clone(),
+        };
+        let items = vec![
+            entropy::TaskItem {
+                id: "1".into(),
+                title: "Inspect workspace".into(),
+                status: entropy::TaskStatus::Done,
+            },
+            entropy::TaskItem {
+                id: "2".into(),
+                title: "Implement fix".into(),
+                status: entropy::TaskStatus::InProgress,
+            },
+        ];
+        sink.emit(HarnessEvent::Tasks {
+            chat: "chat-tasks".into(),
+            tasks: items.clone(),
+        });
+        match rx.try_recv() {
+            Ok(AppEvent::Chat(ChatEvent::Tasks { chat, tasks })) => {
+                assert_eq!(chat, "chat-tasks");
+                assert_eq!(tasks, items);
+            }
+            other => panic!("expected ChatEvent::Tasks, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn effective_web_search_config_overrides_cleanly_without_key_leak() {
+        let base = WebSearchConfig {
+            enabled: Some(false),
+            provider: Some(WebSearchProviderKind::Firecrawl),
+            url: Some("http://127.0.0.1:3002".into()),
+            api_key: Some("fc-secret".into()),
+            api_key_env: Some("CUSTOM_FC_KEY".into()),
+            max_results: Some(7),
+            scrape_with_firecrawl: Some(true),
+        };
+        // Toggling enabled without changing provider keeps provider URL & key intact.
+        let same_provider = effective_web_search_config(&base, Some(true), None);
+        assert!(same_provider.is_enabled());
+        assert_eq!(same_provider.effective_provider(), WebSearchProviderKind::Firecrawl);
+        assert_eq!(same_provider.url.as_deref(), Some("http://127.0.0.1:3002"));
+        assert_eq!(same_provider.api_key.as_deref(), Some("fc-secret"));
+
+        // Switching provider clears prior provider's custom URL and API key.
+        let switched =
+            effective_web_search_config(&base, Some(true), Some(WebSearchProviderKind::DuckDuckGo));
+        assert!(switched.is_enabled());
+        assert_eq!(switched.effective_provider(), WebSearchProviderKind::DuckDuckGo);
+        assert!(switched.url.is_none());
+        assert!(switched.api_key.is_none());
+        assert!(switched.api_key_env.is_none());
+    }
+
+    #[test]
+    fn detect_local_runtime_profile_returns_local_tier() {
+        let profile = detect_local_runtime_profile(32_768);
+        assert!(profile.tier.is_local());
+        assert_eq!(profile.context_window, 32_768);
+        assert!(profile.subagent_steps_readonly >= 8);
     }
 }

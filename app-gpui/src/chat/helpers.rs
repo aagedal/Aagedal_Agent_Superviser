@@ -239,8 +239,16 @@ pub(super) fn compute_tool_diff_preview(
             return Vec::new();
         };
         let old = existing.as_deref().unwrap_or("");
+        let append = raw_input["append"].as_bool().unwrap_or(false);
         let display_path = if rel_path.is_empty() { "file" } else { rel_path };
-        let unified = entropy::unified_diff(display_path, old, new_content, 2, 120);
+        let combined;
+        let next = if append && !old.is_empty() {
+            combined = format!("{old}{new_content}");
+            combined.as_str()
+        } else {
+            new_content
+        };
+        let unified = entropy::unified_diff(display_path, old, next, 2, 120);
         return parse_unified_diff_lines(&unified);
     }
 
@@ -1286,6 +1294,17 @@ mod work_group_tests {
         let wlines = compute_tool_diff_preview(Some(&dir), "write", &write_in);
         assert!(wlines.iter().any(|l| l.kind == DiffKind::Add && l.text == "hello"));
         assert!(wlines.iter().any(|l| l.kind == DiffKind::Add && l.text == "world"));
+
+        // Write tool with `append: true` previews only appended lines without deleting existing content.
+        std::fs::write(dir.join("log.txt"), "line 1\nline 2\n").unwrap();
+        let append_in = serde_json::json!({
+            "path": "log.txt",
+            "content": "line 3\n",
+            "append": true
+        });
+        let alines = compute_tool_diff_preview(Some(&dir), "write", &append_in);
+        assert!(alines.iter().any(|l| l.kind == DiffKind::Add && l.text == "line 3"));
+        assert!(!alines.iter().any(|l| l.kind == DiffKind::Del && l.text == "line 1"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -507,6 +507,99 @@ impl ChatWindow {
                             )
                             .into_any_element()
                     }
+                    SlashMenuItem::WebSearch => {
+                        let avail = self.web_search_available();
+                        let ws_on = avail && self.web_search_enabled();
+                        let provider = self.effective_web_search_provider().as_str();
+                        let desc = if !avail {
+                            "Requires Internet & web tools enabled in Project settings".to_string()
+                        } else if ws_on {
+                            format!(
+                                "Web search ON ({provider}) · `/web-search off` or switch provider (duckduckgo, searxng, firecrawl, kagi, brave, tavily, exa)"
+                            )
+                        } else {
+                            format!(
+                                "Enable opt-in web search ({provider}, 0 idle tokens when off)"
+                            )
+                        };
+                        h_flex()
+                            .id(("slash-item", i))
+                            .cursor_pointer()
+                            .px_2()
+                            .py(px(5.0))
+                            .gap_2()
+                            .items_center()
+                            .rounded(px(6.0))
+                            .border_1()
+                            .border_color(if is_selected { p.accent } else { p.panel })
+                            .when(is_selected, move |d| d.bg(p.chip))
+                            .hover(move |d| d.bg(p.chip))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.activate_slash_item(SlashMenuItem::WebSearch, window, cx);
+                            }))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                    .text_color(if ws_on { p.accent } else { p.text })
+                                    .child("/web-search"),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_xs()
+                                    .text_color(p.muted)
+                                    .truncate()
+                                    .child(desc),
+                            )
+                            .into_any_element()
+                    }
+                    SlashMenuItem::Tasks => {
+                        let done = self
+                            .tasks
+                            .iter()
+                            .filter(|t| t.status == TaskStatus::Done)
+                            .count();
+                        let total = self.tasks.len();
+                        let desc = if total > 0 {
+                            format!("Toggle shared task checklist ({done}/{total} done)")
+                        } else {
+                            "Show the chat's shared task checklist (populated by Entropy's `tasks` tool)".to_string()
+                        };
+                        h_flex()
+                            .id(("slash-item", i))
+                            .cursor_pointer()
+                            .px_2()
+                            .py(px(5.0))
+                            .gap_2()
+                            .items_center()
+                            .rounded(px(6.0))
+                            .border_1()
+                            .border_color(if is_selected { p.accent } else { p.panel })
+                            .when(is_selected, move |d| d.bg(p.chip))
+                            .hover(move |d| d.bg(p.chip))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.activate_slash_item(SlashMenuItem::Tasks, window, cx);
+                            }))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                    .text_color(if total > 0 { p.accent } else { p.text })
+                                    .child("/tasks"),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_xs()
+                                    .text_color(p.muted)
+                                    .truncate()
+                                    .child(desc),
+                            )
+                            .into_any_element()
+                    }
                     SlashMenuItem::Memory => {
                         let count = self.project_memory_note_count();
                         let desc = if count > 0 {

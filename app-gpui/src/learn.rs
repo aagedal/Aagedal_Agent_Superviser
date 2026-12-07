@@ -373,7 +373,7 @@ pub const LSP_CONCEPT: ConceptGuide = ConceptGuide {
     summary: "LSP lets the coding agent ask the same background language servers your IDE uses (`rust-analyzer`, `typescript-language-server`, `pyright`, `gopls`) for instant type errors and symbol definitions.",
     details: &[
         "Fast post-edit diagnostics (`/check lsp`): right after the agent edits a file, LSP returns exact compiler/type diagnostics in milliseconds without waiting for a full project build.",
-        "Smarter navigation: warm language servers also power symbol lookup, definitions, and references so smaller local models read only the exact lines they need instead of scanning huge files.",
+        "Smarter navigation: warm language servers power `workspace_symbol`, `diagnostics`, symbol definitions, and references so smaller local models read only the exact lines they need instead of scanning huge files.",
         "Zero-config auto-detection: Entropy auto-detects installed language servers by file extension, or uses trusted `[lsp.*]` overrides in `.entropy/config.toml`.",
     ],
     tip: Some("Tip: Type `/check lsp` in Chat to switch post-edit verification to fast LSP diagnostics."),
@@ -389,7 +389,7 @@ pub const SUBAGENTS_CONCEPT: ConceptGuide = ConceptGuide {
     summary: "Sub-agents are focused helper runs spawned by the main agent to search code, run tests, or draft edits in an isolated Git worktree without crowding the main conversation's context window.",
     details: &[
         "Three modes: `read_only` explores files safely, `verify` runs tests/linters on a stateless shell runner, and `worktree` edits code in a temporary linked Git worktree and saves a reviewable unified patch.",
-        "Parallel & lighter-model routing: Entropy can run isolated sub-agents in parallel, route them to a lighter secondary loaded model (protecting your main model's KV cache), and apply overlapping worktree patches with `git apply --3way` fallback.",
+        "Adaptive budgets & resumption: Entropy probes live host RAM (`RuntimeProfile`) to scale sub-agent step/token budgets automatically, supports resuming completed sub-agents or applying checkpointed worktree patches (`git apply --3way` fallback), and routes to a lighter secondary loaded model when available.",
         "Inspectable with token rollups: the Sub-agents bar above Chat tracks live steps, cumulative tokens, diff previews, and follow-up Q&A for every sub-agent.",
     ],
     tip: Some("Tip: Worktree sub-agent changes never touch your working tree until you review the diff and click Apply."),
@@ -405,7 +405,7 @@ pub const COMPACTION_CONCEPT: ConceptGuide = ConceptGuide {
     summary: "Two-stage context management keeps long coding sessions well inside the model's context window without losing critical file definitions or architectural decisions.",
     details: &[
         "Stage 1 — fact-preserving pruning: stale bulky tool outputs are shrunk into compact stubs while deterministically keeping key symbol definitions (`Key defs`) so the agent still knows what it read.",
-        "Stage 2 — rolling & background compaction: when history approaches the configured `[compaction]` buffer headroom, Entropy summarizes older turns into a non-destructive checkpoint (and can pre-compute summaries asynchronously in the background so turns don't stall).",
+        "Stage 2 — rolling & background compaction: when history approaches the configured `[compaction]` buffer headroom, Entropy summarizes older turns into a non-destructive checkpoint (preserving active `tasks` checklists across compactions and pre-computing summaries asynchronously in the background).",
         "Manual control (`/compact`): compact an idle chat on demand anytime, or click any compaction divider in Chat to inspect the saved summary.",
     ],
     tip: Some("Tip: You can tune `[compaction]` `buffer` (e.g. `\"20%\"` or `\"32k\"`) and `background = true` in `~/.config/entropy/config.toml`."),

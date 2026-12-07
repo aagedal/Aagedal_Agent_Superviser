@@ -4,7 +4,7 @@ use super::*;
 
 impl ChatWindow {
     pub fn focus_composer(&self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.active_session.is_some() || self.draft_open {
+        if self.active_session.is_some() || self.draft_open || self.selected_project.is_some() {
             self.composer.update(cx, |s, cx| s.focus(window, cx));
         } else {
             self.focus_handle.focus(window, cx);
@@ -242,6 +242,23 @@ impl ChatWindow {
                 items.push(SlashMenuItem::Shell);
             }
             if self.selected_project.is_some()
+                && (q.is_empty()
+                    || "web-search".contains(&q)
+                    || "websearch".contains(&q)
+                    || "search".contains(&q)
+                    || "web".contains(&q))
+            {
+                items.push(SlashMenuItem::WebSearch);
+            }
+            if (!self.tasks.is_empty() || !q.is_empty())
+                && (q.is_empty()
+                    || "tasks".contains(&q)
+                    || "todo".contains(&q)
+                    || "checklist".contains(&q))
+            {
+                items.push(SlashMenuItem::Tasks);
+            }
+            if self.selected_project.is_some()
                 && (q.is_empty() || "memory".contains(&q) || "remember".contains(&q))
             {
                 items.push(SlashMenuItem::Memory);
@@ -321,6 +338,14 @@ impl ChatWindow {
             }
             SlashMenuItem::Shell => {
                 self.toggle_persistent_shell(cx);
+                self.focus_composer(window, cx);
+            }
+            SlashMenuItem::WebSearch => {
+                self.toggle_web_search(cx);
+                self.focus_composer(window, cx);
+            }
+            SlashMenuItem::Tasks => {
+                self.handle_tasks_command(cx);
                 self.focus_composer(window, cx);
             }
             SlashMenuItem::Memory => {

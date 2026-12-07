@@ -39,13 +39,14 @@ use superviser_backend::skills::{self, Skill, SkillScope};
 use superviser_backend::subagents::{self, SubagentRecord, SubagentState};
 use superviser_backend::{
     AcpBackend, AcpEvent, AcpModelOption, AppEvent, ApprovalScope, ChatEvent, ChatSearchHit,
-    JudgeStatus, LoadState, ReasoningLevel, TurnMetrics, TurnOptions,
+    JudgeStatus, LoadState, ReasoningLevel, TaskItem, TaskStatus, TurnMetrics, TurnOptions,
+    WebSearchConfig, WebSearchProviderKind,
 };
 use superviser_core::project::Approvals;
 use superviser_core::providers::{
     self, AuthState as ProviderAuthState, ProviderProbe, ProviderUsageLimits, SubscriptionProvider,
 };
-use superviser_core::sandbox::Isolation;
+use superviser_core::sandbox::{Isolation, Network};
 use entropy::Chat;
 
 use crate::backend::{Backend, MutexExt};
@@ -137,6 +138,13 @@ pub struct ChatWindow {
     persistent_shell_overrides: HashMap<String, bool>,
     draft_persistent_shell_override: Option<bool>,
     cached_persistent_shell_configured: bool,
+    web_search_overrides: HashMap<String, bool>,
+    draft_web_search_override: Option<bool>,
+    web_search_provider_overrides: HashMap<String, WebSearchProviderKind>,
+    draft_web_search_provider_override: Option<WebSearchProviderKind>,
+    cached_web_search_cfg: WebSearchConfig,
+    tasks: Vec<TaskItem>,
+    tasks_expanded: bool,
     starting_note: Option<String>,
     sessions_error: Option<String>,
     pending_send: Option<PendingSend>,
@@ -415,7 +423,7 @@ impl ChatWindow {
 
         let composer = cx.new(|cx| {
             TextareaState::new(window, cx)
-                .placeholder("Ask the agent… Type @ for files, / for commands & skills, ⌥↵ to queue while busy")
+                .placeholder("Ask anything… Type @ for files, / for commands & skills")
                 .rows(2)
                 .auto_grow(2, 6)
                 .submit_on_enter(true)
@@ -598,6 +606,13 @@ impl ChatWindow {
             persistent_shell_overrides: HashMap::new(),
             draft_persistent_shell_override: None,
             cached_persistent_shell_configured: false,
+            web_search_overrides: HashMap::new(),
+            draft_web_search_override: None,
+            web_search_provider_overrides: HashMap::new(),
+            draft_web_search_provider_override: None,
+            cached_web_search_cfg: WebSearchConfig::default(),
+            tasks: Vec::new(),
+            tasks_expanded: false,
             starting_note: None,
             sessions_error: None,
             pending_send: None,
@@ -728,6 +743,7 @@ impl ChatWindow {
         self.refresh_skills();
         self.refresh_post_edit_check();
         self.refresh_persistent_shell();
+        self.refresh_web_search();
         self.refresh_project_memory();
         self.probe_subscription_providers(cx);
         if self.selected_project.is_some() {
@@ -1105,6 +1121,859 @@ impl ChatWindow {
             })
             .into_any_element()
     }
+    /// Renders the unified composer card (plus any attached autocomplete menus, drawers,
+    /// active skill pill, image strip, and shared task checklist). Used both centered in an
+    /// empty thread (T3 Code / Unsloth Desktop style) and docked at the bottom of active chats.
+    #[allow(clippy::too_many_arguments)]
+    fn render_composer_dock(
+        &self,
+        centered: bool,
+        can_send: bool,
+        slash_query: &Option<String>,
+        pending_images_snapshot: &[AttachedImage],
+        p: crate::theme::Palette,
+        is_dark: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let view_for_paste = cx.entity().downgrade();
+        let composer_val = self.composer.read(cx).value();
+        let min_rows = if centered { 3 } else { 2 };
+        let line_count = composer_val.split('\n').count().clamp(min_rows, 6) as f32;
+        let composer_h = px(line_count * 21.0 + 6.0);
+        let composer_focused = self
+            .composer
+            .read(cx)
+            .focus_handle(cx)
+            .is_focused(window);
+        let steer_supported = self.busy
+            && self.engine == ChatEngine::Builtin
+            && self.active_session.is_some()
+            && !self.creating_session
+            && !self.sending_pre_turn
+            && !self.compacting;
+        let has_draft = !composer_val.trim().is_empty()
+            || !self.pending_images.is_empty()
+            || self.active_skill.is_some();
+        let can_steer = steer_supported && has_draft;
+        let is_builtin = self.engine == ChatEngine::Builtin;
+        let (check_enabled, check_cmd) = if is_builtin {
+            self.post_edit_check_state()
+        } else {
+            (false, None)
+        };
+        let web_search_avail = self.web_search_available();
+        let web_search_on = web_search_avail && self.web_search_enabled();
+        let web_search_provider = self.effective_web_search_provider();
+        let mem_count = if is_builtin && self.selected_project.is_some() {
+            self.project_memory_note_count()
+        } else {
+            0
+        };
+        let active_chat_id = self.active_session.as_deref();
+        let session_auto_allow = is_builtin
+            && active_chat_id
+                .is_some_and(|cid| self.backend.app.chats.is_auto_allow_session_for(cid));
+        let session_prefixes = if is_builtin {
+            active_chat_id
+                .map(|cid| self.backend.app.chats.session_allowed_prefixes_for(cid))
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let session_tools = if is_builtin {
+            active_chat_id
+                .map(|cid| self.backend.app.chats.session_allowed_tools_for(cid))
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let session_override_count = session_prefixes.len() + session_tools.len();
+        let has_session_overrides = session_auto_allow || session_override_count > 0;
+        let session_override_label = if session_auto_allow {
+            "Auto-allow ×".to_string()
+        } else {
+            format!("{session_override_count} allowed ×")
+        };
+        let session_override_tip = {
+            let mut parts = Vec::new();
+            if session_auto_allow {
+                parts.push("Auto-allow session active (hard denylist still enforced)".to_string());
+            }
+            if !session_prefixes.is_empty() {
+                parts.push(format!("Commands: {}", session_prefixes.join(", ")));
+            }
+            if !session_tools.is_empty() {
+                parts.push(format!("Tools: {}", session_tools.join(", ")));
+            }
+            parts.push("Click to reset session approval overrides".to_string());
+            parts.join(" · ")
+        };
+        let build_color: Hsla = rgb(if is_dark { 0x60a5fa } else { 0x2563eb }).into();
+        let card_border = if self.busy {
+            p.bad.opacity(0.55)
+        } else if is_builtin && self.plan_mode {
+            if composer_focused {
+                p.warn
+            } else {
+                p.warn.opacity(0.65)
+            }
+        } else if composer_focused {
+            p.accent.opacity(0.75)
+        } else {
+            p.line
+        };
+        let card_bg = if is_dark { p.panel } else { p.bg };
+        let metrics_pill = (!self.busy && is_builtin)
+            .then(|| {
+                self.last_turn_metrics
+                    .as_ref()
+                    .and_then(format_turn_metrics_pill)
+            })
+            .flatten();
+        let stop_fg: Hsla = rgb(if is_dark { 0x1a0706 } else { 0xffffff }).into();
+
+        // Compact inline model + reasoning label (T3 Code-style quick model badge).
+        let model_chip_label: Option<String> = self.selected_model_name().map(|name| {
+            if self.engine.is_subscription() {
+                name
+            } else {
+                let reasoning = self
+                    .selected_model
+                    .as_deref()
+                    .map(|id| self.backend.app.model_reasoning(id))
+                    .unwrap_or_default();
+                let suffix = match reasoning {
+                    ReasoningLevel::Default => "",
+                    ReasoningLevel::Off => " · Off",
+                    ReasoningLevel::Low => " · Low",
+                    ReasoningLevel::Medium => " · Med",
+                    ReasoningLevel::High => " · High",
+                };
+                format!("{name}{suffix}")
+            }
+        });
+
+        let mut dock = v_flex().w_full().flex_shrink_0().gap_2();
+
+        // Collapsible shared task checklist above the docked composer.
+        if !centered && !self.tasks.is_empty() {
+            dock = dock.child(self.render_tasks_strip(p, cx));
+        }
+
+        // Keyboard shortcuts help panel (⌘/)
+        if self.show_shortcuts_help {
+            dock = dock.child(self.render_shortcuts_help(p, cx));
+        }
+
+        // Slash autocomplete, @file autocomplete, follow-up queue, skills, memory, trust banner
+        if let Some(q) = slash_query {
+            dock = dock.child(self.render_slash_menu(q, p, cx));
+        }
+        if let Some(menu) = self
+            .active_at_query(cx)
+            .and_then(|(start, tok)| self.render_at_file_menu(start, &tok, p, cx))
+        {
+            dock = dock.child(menu);
+        }
+        if !self.queued_followups.is_empty() {
+            dock = dock.child(self.render_followup_queue(p, cx));
+        }
+        if self.show_skills_panel {
+            dock = dock.child(self.render_skills_panel(p, cx));
+        }
+        if self.show_memory_panel {
+            dock = dock.child(self.render_memory_panel(p, cx));
+        }
+        if self.engine == ChatEngine::Builtin
+            && self.workspace_trust_dismissed_project != self.selected_project
+            && let Some(banner) = self.render_workspace_trust_banner(p, cx)
+        {
+            dock = dock.child(banner);
+        }
+        if let Some(editor) = self.skill_editor.as_ref() {
+            dock = dock.child(self.render_skill_editor(editor, p, cx));
+        }
+
+        // Main softly-rounded composer card (T3 Code + Unsloth Desktop unified input surface).
+        let card = v_flex()
+            .w_full()
+            .rounded(px(14.0))
+            .bg(card_bg)
+            .border_1()
+            .border_color(card_border)
+            .when(centered, |c| c.shadow_md())
+            .overflow_hidden()
+            // Active skill pill inside top of card
+            .when_some(self.active_skill.as_ref(), |card, skill| {
+                card.child(
+                    h_flex()
+                        .flex_shrink_0()
+                        .px_3p5()
+                        .py_1p5()
+                        .gap_2()
+                        .items_center()
+                        .bg(p.chip.opacity(0.6))
+                        .border_b_1()
+                        .border_color(p.line.opacity(0.7))
+                        .child(Tag::secondary().small().child(format!("Skill: /{}", skill.name)))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_xs()
+                                .text_color(p.muted)
+                                .truncate()
+                                .child(skill.description.clone()),
+                        )
+                        .child(
+                            Button::new("clear-active-skill")
+                                .ghost()
+                                .xsmall()
+                                .label("×")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.active_skill = None;
+                                    cx.notify();
+                                })),
+                        ),
+                )
+            })
+            // Attached images preview strip & attachment warnings inside top of card
+            .when(
+                !pending_images_snapshot.is_empty() || self.attach_notice.is_some(),
+                |card| {
+                    card.child(
+                        v_flex()
+                            .flex_shrink_0()
+                            .px_3p5()
+                            .py_2()
+                            .gap_2()
+                            .border_b_1()
+                            .border_color(p.line.opacity(0.7))
+                            .when_some(self.attach_notice.clone(), |strip, notice| {
+                                strip.child(
+                                    h_flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .text_xs()
+                                                .text_color(p.warn)
+                                                .child(notice),
+                                        )
+                                        .child(
+                                            Button::new("dismiss-attach-notice")
+                                                .ghost()
+                                                .xsmall()
+                                                .label("×")
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.attach_notice = None;
+                                                    cx.notify();
+                                                })),
+                                        ),
+                                )
+                            })
+                            .when(!pending_images_snapshot.is_empty(), |strip| {
+                                let count = pending_images_snapshot.len();
+                                let share_paths = self
+                                    .backend
+                                    .app
+                                    .settings
+                                    .lock_or_recover()
+                                    .include_image_paths;
+                                strip.child(
+                                    h_flex()
+                                        .w_full()
+                                        .flex_wrap()
+                                        .gap_2()
+                                        .items_center()
+                                        .children(pending_images_snapshot.iter().map(|attached| {
+                                            let img_id = attached.id;
+                                            let mut size_label = attachments::format_bytes(
+                                                attached.attachment.size_bytes,
+                                            );
+                                            if share_paths
+                                                && attached.attachment.source_path.is_some()
+                                            {
+                                                size_label.push_str(" · path");
+                                            }
+                                            h_flex()
+                                                .items_center()
+                                                .gap_2()
+                                                .p_1p5()
+                                                .rounded(px(8.0))
+                                                .bg(p.bg)
+                                                .border_1()
+                                                .border_color(p.line)
+                                                .when_some(
+                                                    attached.preview.clone(),
+                                                    |thumb, preview| {
+                                                        let to_inspect = attached.clone();
+                                                        let tip = format!(
+                                                            "Click to preview {} larger",
+                                                            attached.attachment.name
+                                                        );
+                                                        thumb.child(
+                                                            div()
+                                                                .id((
+                                                                    "preview-pending-img",
+                                                                    img_id,
+                                                                ))
+                                                                .cursor_pointer()
+                                                                .rounded(px(5.0))
+                                                                .flex_shrink_0()
+                                                                .tooltip(move |w, cx| {
+                                                                    Tooltip::new(tip.clone())
+                                                                        .build(w, cx)
+                                                                })
+                                                                .on_click(cx.listener(
+                                                                    move |this, _, _, cx| {
+                                                                        this.inspected_image =
+                                                                            Some(to_inspect.clone());
+                                                                        cx.notify();
+                                                                    },
+                                                                ))
+                                                                .child(
+                                                                    img(preview)
+                                                                        .size(px(40.0))
+                                                                        .object_fit(
+                                                                            ObjectFit::Cover,
+                                                                        )
+                                                                        .rounded(px(5.0)),
+                                                                ),
+                                                        )
+                                                    },
+                                                )
+                                                .child(
+                                                    v_flex()
+                                                        .max_w(px(140.0))
+                                                        .min_w_0()
+                                                        .child(
+                                                            div()
+                                                                .text_xs()
+                                                                .font_weight(
+                                                                    gpui_kit::FontWeight::MEDIUM,
+                                                                )
+                                                                .truncate()
+                                                                .child(
+                                                                    attached
+                                                                        .attachment
+                                                                        .name
+                                                                        .clone(),
+                                                                ),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .text_size(px(10.0))
+                                                                .text_color(p.muted)
+                                                                .child(size_label),
+                                                        ),
+                                                )
+                                                .child(
+                                                    Button::new(("remove-pending-img", img_id))
+                                                        .ghost()
+                                                        .xsmall()
+                                                        .label("×")
+                                                        .on_click(cx.listener(
+                                                            move |this, _, _, cx| {
+                                                                this.remove_pending_image(
+                                                                    img_id, cx,
+                                                                );
+                                                            },
+                                                        )),
+                                                )
+                                        }))
+                                        .when(count > 1, |row| {
+                                            row.child(
+                                                Button::new("clear-pending-imgs")
+                                                    .ghost()
+                                                    .xsmall()
+                                                    .label("Clear all")
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.pending_images.clear();
+                                                        this.attach_notice = None;
+                                                        cx.notify();
+                                                    })),
+                                            )
+                                        }),
+                                )
+                            }),
+                    )
+                },
+            )
+            // Borderless auto-growing textarea
+            .child(
+                div().w_full().min_w_0().px_3p5().pt_3().pb_1().child(
+                    Textarea::new(&self.composer)
+                        .appearance(false)
+                        .bordered(false)
+                        .h(composer_h)
+                        .on_paste(move |item, window, cx| {
+                            let Some(view) = view_for_paste.upgrade() else {
+                                return false;
+                            };
+                            view.update(cx, |this, cx| {
+                                this.attach_clipboard_item(item, window, cx)
+                            })
+                        }),
+                ),
+            )
+            // Unified bottom action row (Left: attach + mode/tool pills · Right: meta + model + send/stop)
+            .child(
+                h_flex()
+                    .w_full()
+                    .px_3()
+                    .pb_2p5()
+                    .pt_1()
+                    .gap_2()
+                    .items_center()
+                    .justify_between()
+                    // Left controls
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .flex_wrap()
+                            .gap_1()
+                            .child(
+                                Button::new("attach-image-btn")
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(IconName::Paperclip)
+                                    .tooltip("Attach image (⌘⇧I, or drag & drop / ⌘V)")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.choose_images(window, cx);
+                                    })),
+                            )
+                            // Compact Build / Plan pill toggle
+                            .when(is_builtin, |row| {
+                                let (pill_bg, pill_hover, pill_fg, pill_border) = if self.plan_mode {
+                                    (
+                                        p.warn.opacity(0.16),
+                                        p.warn.opacity(0.26),
+                                        p.warn,
+                                        p.warn.opacity(0.45),
+                                    )
+                                } else {
+                                    (
+                                        build_color.opacity(0.14),
+                                        build_color.opacity(0.24),
+                                        build_color,
+                                        build_color.opacity(0.35),
+                                    )
+                                };
+                                let (tip_title, tip_body, tip_hint) = if self.plan_mode {
+                                    (
+                                        "Plan mode · Read-only (safer)",
+                                        "Write tools and shell commands are hard-disabled, so the agent cannot modify files or run commands. Safer when you only want to think through an approach or explore code.",
+                                        "Click or type /plan to switch to Build mode",
+                                    )
+                                } else {
+                                    (
+                                        "Build mode · Can edit files & run commands",
+                                        "Use Build mode when you want the agent to make changes. Switch to Plan mode for a safer read-only session.",
+                                        "Click or type /plan to switch to Plan mode",
+                                    )
+                                };
+                                row.child(
+                                    h_flex()
+                                        .id("toggle-plan-mode-btn")
+                                        .cursor_pointer()
+                                        .px_2()
+                                        .py(px(3.0))
+                                        .gap_1()
+                                        .items_center()
+                                        .rounded(px(7.0))
+                                        .bg(pill_bg)
+                                        .border_1()
+                                        .border_color(pill_border)
+                                        .hover(move |d| d.bg(pill_hover))
+                                        .text_xs()
+                                        .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                        .text_color(pill_fg)
+                                        .tooltip(move |w, cx| {
+                                            build_info_tooltip(
+                                                tip_title,
+                                                tip_body,
+                                                Vec::new(),
+                                                tip_hint,
+                                                w,
+                                                cx,
+                                            )
+                                        })
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.toggle_plan_mode(cx);
+                                        }))
+                                        .child(
+                                            div()
+                                                .size(px(6.0))
+                                                .rounded_full()
+                                                .bg(pill_fg),
+                                        )
+                                        .child(if self.plan_mode { "Plan" } else { "Build" }),
+                                )
+                            })
+                            // Unsloth-style quick Web Search toggle pill (Entropy v0.8 zero-idle-cost web_search)
+                            .when(web_search_avail, |row| {
+                                let prov_label = web_search_provider.as_str();
+                                let ws_title = if web_search_on {
+                                    format!("Web search · ON ({prov_label})")
+                                } else {
+                                    format!("Web search · OFF ({prov_label})")
+                                };
+                                let ws_body = "Opt-in web search tool for the built-in Entropy agent. Uses 0 schema tokens when turned off.";
+                                let ws_hint = if web_search_on {
+                                    "Click or type /web-search off to disable · /web-search <provider> to switch"
+                                } else {
+                                    "Click or type /web-search on to enable · /web-search <provider> to switch"
+                                };
+                                let ws_bg = if web_search_on {
+                                    p.accent.opacity(0.16)
+                                } else {
+                                    p.panel.opacity(0.0)
+                                };
+                                let ws_fg = if web_search_on { p.accent } else { p.muted };
+                                let ws_border = if web_search_on {
+                                    p.accent.opacity(0.4)
+                                } else {
+                                    p.line.opacity(0.0)
+                                };
+                                row.child(
+                                    h_flex()
+                                        .id("toggle-web-search-btn")
+                                        .cursor_pointer()
+                                        .px_2()
+                                        .py(px(3.0))
+                                        .gap_1()
+                                        .items_center()
+                                        .rounded(px(7.0))
+                                        .bg(ws_bg)
+                                        .border_1()
+                                        .border_color(ws_border)
+                                        .hover(move |d| d.bg(p.chip))
+                                        .text_xs()
+                                        .font_weight(if web_search_on {
+                                            gpui_kit::FontWeight::MEDIUM
+                                        } else {
+                                            gpui_kit::FontWeight::NORMAL
+                                        })
+                                        .text_color(ws_fg)
+                                        .tooltip(move |w, cx| {
+                                            build_info_tooltip(
+                                                ws_title.clone(),
+                                                ws_body,
+                                                Vec::new(),
+                                                ws_hint,
+                                                w,
+                                                cx,
+                                            )
+                                        })
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.toggle_web_search(cx);
+                                        }))
+                                        .child(
+                                            Icon::new(IconName::Globe)
+                                                .size(px(12.0))
+                                                .text_color(ws_fg),
+                                        )
+                                        .child("Search"),
+                                )
+                            })
+                            // Auto-check toggle button
+                            .when(is_builtin && check_cmd.is_some(), |row| {
+                                let cmd_label = check_cmd.clone().unwrap_or_default();
+                                let is_lsp = cmd_label == "lsp";
+                                let in_plan = self.plan_mode;
+                                let active = !in_plan && check_enabled;
+                                let (check_title, check_body, check_points, check_hint) =
+                                    if in_plan {
+                                        (
+                                            "Auto-check · Unavailable in Plan mode",
+                                            "Plan mode is read-only so no files are edited. Switch to Build mode to automatically check code for errors after each edit.".to_string(),
+                                            Vec::new(),
+                                            "Switch to Build mode to enable · /check",
+                                        )
+                                    } else {
+                                        let checker_desc = if is_lsp {
+                                            "fast language-server (LSP) diagnostics".to_string()
+                                        } else {
+                                            format!("`{cmd_label}`")
+                                        };
+                                        let title = if check_enabled {
+                                            if is_lsp {
+                                                "Auto-check · ON (LSP)"
+                                            } else {
+                                                "Auto-check · ON"
+                                            }
+                                        } else {
+                                            "Auto-check · OFF"
+                                        };
+                                        let body = format!(
+                                            "Automatically runs {checker_desc} right after the agent edits a file so it can spot and fix compiler or syntax errors on its own."
+                                        );
+                                        let points = vec![
+                                            (
+                                                SharedString::from("Why turn ON"),
+                                                SharedString::from("Catches broken code immediately and lets the agent self-correct without back-and-forth."),
+                                            ),
+                                            (
+                                                SharedString::from("Why leave OFF"),
+                                                SharedString::from("Keeps turns faster on slow builds or while making quick rough drafts."),
+                                            ),
+                                        ];
+                                        let hint = if check_enabled {
+                                            "Click or type /check to turn off"
+                                        } else {
+                                            "Click or type /check to turn on"
+                                        };
+                                        (title, body, points, hint)
+                                    };
+                                row.child(
+                                    div()
+                                        .id("toggle-post-edit-check-wrap")
+                                        .tooltip(move |w, cx| {
+                                            build_info_tooltip(
+                                                check_title,
+                                                check_body.clone(),
+                                                check_points.clone(),
+                                                check_hint,
+                                                w,
+                                                cx,
+                                            )
+                                        })
+                                        .child(
+                                            Button::new("toggle-post-edit-check-btn")
+                                                .when(active, |b| b.primary())
+                                                .when(!active, |b| b.ghost())
+                                                .disabled(in_plan)
+                                                .xsmall()
+                                                .icon(IconName::Check)
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.toggle_post_edit_check(cx);
+                                                })),
+                                        ),
+                                )
+                            })
+                            // Project memory toggle button
+                            .when(is_builtin && self.selected_project.is_some(), |row| {
+                                let mem_title = if mem_count == 1 {
+                                    "Project memory · 1 note active".to_string()
+                                } else if mem_count > 1 {
+                                    format!("Project memory · {mem_count} notes active")
+                                } else {
+                                    "Project memory · Empty".to_string()
+                                };
+                                let mem_body = "Short notes saved in .entropy/MEMORY.md that are automatically included in every chat for this project.";
+                                let mem_hint = if self.show_memory_panel {
+                                    "Click or type /memory to hide notes"
+                                } else {
+                                    "Click or type /memory to view or edit notes"
+                                };
+                                row.child(
+                                    div()
+                                        .id("toggle-project-memory-wrap")
+                                        .tooltip(move |w, cx| {
+                                            build_info_tooltip(
+                                                mem_title.clone(),
+                                                mem_body,
+                                                Vec::new(),
+                                                mem_hint,
+                                                w,
+                                                cx,
+                                            )
+                                        })
+                                        .child(
+                                            Button::new("toggle-project-memory-btn")
+                                                .when(
+                                                    self.show_memory_panel || mem_count > 0,
+                                                    |b| b.primary(),
+                                                )
+                                                .when(
+                                                    !self.show_memory_panel && mem_count == 0,
+                                                    |b| b.ghost(),
+                                                )
+                                                .xsmall()
+                                                .icon(IconName::Brain)
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.toggle_memory_panel(window, cx);
+                                                })),
+                                        ),
+                                )
+                            })
+                            .when(steer_supported, |row| {
+                                row.child(
+                                    div()
+                                        .pl_1()
+                                        .text_xs()
+                                        .text_color(p.muted)
+                                        .child("Enter steers · ⌥↵ queues"),
+                                )
+                            }),
+                    )
+                    // Right controls: session overrides, metrics, model badge, Send/Stop
+                    .child(
+                        h_flex()
+                            .flex_shrink_0()
+                            .items_center()
+                            .gap_1p5()
+                            .when(has_session_overrides, |row| {
+                                row.child(
+                                    Button::new("reset-session-approvals-btn")
+                                        .ghost()
+                                        .xsmall()
+                                        .label(session_override_label.clone())
+                                        .tooltip(session_override_tip.clone())
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            if let Some(cid) = this.active_session.as_deref() {
+                                                this.backend
+                                                    .app
+                                                    .chats
+                                                    .clear_session_approvals_for(cid);
+                                            }
+                                            cx.notify();
+                                        })),
+                                )
+                            })
+                            .when_some(metrics_pill, |row, pill| {
+                                row.child(
+                                    Button::new("last-turn-metrics-pill")
+                                        .ghost()
+                                        .xsmall()
+                                        .label(pill)
+                                        .tooltip("Last turn throughput, latency & cost — click to inspect context & telemetry")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.show_context_popover = !this.show_context_popover;
+                                            this.show_model_popover = false;
+                                            this.show_spec_popover = false;
+                                            cx.notify();
+                                        })),
+                                )
+                            })
+                            .when_some(model_chip_label, |row, label| {
+                                row.child(
+                                    h_flex()
+                                        .id("composer-model-chip")
+                                        .cursor_pointer()
+                                        .px_2()
+                                        .py(px(3.0))
+                                        .gap_1()
+                                        .items_center()
+                                        .rounded(px(7.0))
+                                        .hover(move |d| d.bg(p.chip))
+                                        .text_xs()
+                                        .text_color(p.muted)
+                                        .tooltip(|w, cx| {
+                                            Tooltip::new("Switch model, harness, or thinking effort (⌘M)")
+                                                .build(w, cx)
+                                        })
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.show_model_popover = !this.show_model_popover;
+                                            if this.show_model_popover {
+                                                this.show_context_popover = false;
+                                                this.show_spec_popover = false;
+                                            }
+                                            cx.notify();
+                                        }))
+                                        .child(
+                                            div()
+                                                .max_w(px(190.0))
+                                                .truncate()
+                                                .child(label),
+                                        ),
+                                )
+                            })
+                            .child(if self.busy {
+                                if can_steer {
+                                    h_flex()
+                                        .items_center()
+                                        .gap_1()
+                                        .child(
+                                            Button::new("steer-btn")
+                                                .primary()
+                                                .xsmall()
+                                                .label("Steer")
+                                                .tooltip("Guide the running agent mid-turn (Enter)")
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.send_current(window, cx);
+                                                })),
+                                        )
+                                        .child(
+                                            Button::new("queue-btn")
+                                                .xsmall()
+                                                .label("Queue")
+                                                .tooltip("Queue follow-up for after this turn finishes (⌥↵)")
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.queue_followup_current(window, cx);
+                                                })),
+                                        )
+                                        .child(
+                                            Button::new("stop-btn")
+                                                .danger()
+                                                .xsmall()
+                                                .label("Stop")
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.stop_current(cx);
+                                                })),
+                                        )
+                                        .into_any_element()
+                                } else {
+                                    h_flex()
+                                        .id("stop-btn")
+                                        .h(px(28.0))
+                                        .px_3()
+                                        .cursor_pointer()
+                                        .items_center()
+                                        .justify_center()
+                                        .gap_1()
+                                        .rounded_full()
+                                        .bg(p.bad)
+                                        .hover(move |d| d.bg(p.bad.opacity(0.88)))
+                                        .text_xs()
+                                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                        .text_color(stop_fg)
+                                        .tooltip(|w, cx| Tooltip::new("Stop generation (⌘.)").build(w, cx))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.stop_current(cx);
+                                        }))
+                                        .child("■")
+                                        .child("Stop")
+                                        .into_any_element()
+                                }
+                            } else {
+                                let send_bg = if can_send { p.accent } else { p.chip };
+                                let send_fg = if can_send {
+                                    p.accent_text
+                                } else {
+                                    p.muted.opacity(0.65)
+                                };
+                                h_flex()
+                                    .id("send-btn")
+                                    .size(px(30.0))
+                                    .flex_shrink_0()
+                                    .items_center()
+                                    .justify_center()
+                                    .rounded_full()
+                                    .bg(send_bg)
+                                    .text_sm()
+                                    .font_weight(gpui_kit::FontWeight::BOLD)
+                                    .text_color(send_fg)
+                                    .when(can_send, |el| {
+                                        el.cursor_pointer()
+                                            .hover(move |d| d.bg(p.accent.opacity(0.88)))
+                                            .tooltip(|w, cx| Tooltip::new("Send message (Enter)").build(w, cx))
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.send_current(window, cx);
+                                            }))
+                                    })
+                                    .child("↑")
+                                    .into_any_element()
+                            }),
+                    ),
+            );
+
+        dock.child(card)
+    }
 }
 
 impl Render for ChatWindow {
@@ -1128,12 +1997,13 @@ impl Render for ChatWindow {
         });
 
         let has_open_chat = self.active_session.is_some() || self.draft_open;
+        let show_header = has_open_chat || proj.is_some();
         let active_title = self
             .active_session
             .as_deref()
             .and_then(|id| self.sessions.iter().find(|s| s.id == id))
             .map(|s| s.title.clone())
-            .unwrap_or_else(|| "New chat".into());
+            .unwrap_or_else(|| "New thread".into());
 
         let usage_ratio = self
             .usage
@@ -1261,6 +2131,7 @@ impl Render for ChatWindow {
         };
 
         let is_empty = self.blocks.is_empty();
+        let centered_empty = is_empty && proj.is_some();
         let mut rendered_blocks: Vec<gpui_kit::AnyElement> = Vec::new();
         let mut bi = 0;
         while bi < self.blocks.len() {
@@ -1306,7 +2177,6 @@ impl Render for ChatWindow {
         });
 
         let drop_accent = p.accent;
-        let view_for_paste = cx.entity().downgrade();
         let pending_images_snapshot = self.pending_images.clone();
         let filter_proj_badge = self.filter_project.as_deref().and_then(|fid| {
             let pr = self.backend.app.project(fid)?;
@@ -1921,8 +2791,8 @@ impl Render for ChatWindow {
                     .h_full()
                     .min_w_0()
                     .min_h_0()
-                    // Header (only when a chat tab or explicit new-chat draft is open)
-                    .when(has_open_chat, |col| {
+                    // Header (shown whenever a project or chat is open — T3 Code breadcrumb style)
+                    .when(show_header, |col| {
                         col.child(
                             h_flex()
                                 .flex_shrink_0()
@@ -2097,7 +2967,7 @@ impl Render for ChatWindow {
                         },
                     )
                     // Git bar (Commit, Push, PR) — runs on host outside the sandbox
-                    .when(has_open_chat, |col| {
+                    .when(!centered_empty || self.git_panel.is_some(), |col| {
                         col.when_some(self.git_status.as_ref().filter(|s| s.is_repo), |col, st| {
                             col.child(self.render_git_bar(st, p, window, cx))
                         })
@@ -2655,8 +3525,11 @@ impl Render for ChatWindow {
                                 ),
                         )
                     })
-                    // Main content area: message stream + right-side Split Sub-Agent Inspector / Diff Drawer,
-                    // OR Level 3 Full Sub-Agent Transcript View with Breadcrumb.
+                    // Main content area:
+                    // - When a thread is empty & a project is selected: vertically & horizontally
+                    //   centered hero + modern composer card + quiet footer + starters (T3 Code & Unsloth style).
+                    // - When messages exist: readable centered message stream + right-side Split Sub-Agent
+                    //   Inspector / Diff Drawer, OR Level 3 Full Sub-Agent Transcript View.
                     .child({
                         let inspected_rec = self
                             .inspected_subagent
@@ -2664,6 +3537,20 @@ impl Render for ChatWindow {
                             .and_then(|id| self.subagents.iter().find(|s| s.id == id))
                             .cloned();
                         let full_sub = self.subagent_full_view && inspected_rec.is_some();
+                        let empty_composer_dock = centered_empty.then(|| {
+                            self.render_composer_dock(
+                                true,
+                                can_send,
+                                &slash_query,
+                                &pending_images_snapshot,
+                                p,
+                                is_dark,
+                                window,
+                                cx,
+                            )
+                        });
+                        let centered_project = proj.clone();
+                        let centered_git = self.git_status.as_ref().filter(|s| s.is_repo).cloned();
                         h_flex()
                             .flex_1()
                             .min_h_0()
@@ -2677,7 +3564,269 @@ impl Render for ChatWindow {
                                         .min_h_0()
                                         .min_w_0()
                                         .h_full()
-                                        .child(
+                                        .child(if centered_empty {
+                                            div()
+                                                .id("chat-empty-centered")
+                                                .size_full()
+                                                .overflow_y_scroll()
+                                                .child(
+                                                    v_flex()
+                                                        .w_full()
+                                                        .min_h_full()
+                                                        .items_center()
+                                                        .justify_center()
+                                                        .px_6()
+                                                        .pt_6()
+                                                        .pb_10()
+                                                        .child(
+                                                            v_flex()
+                                                                .w_full()
+                                                                .max_w(px(740.0))
+                                                                .items_center()
+                                                                .gap_4()
+                                                                .when_some(
+                                                                    centered_project,
+                                                                    |hero, pr| {
+                                                                        let pid_settings =
+                                                                            pr.id.clone();
+                                                                        let iso_icon = match pr.isolation {
+                                                                            Isolation::MacosSandbox => {
+                                                                                IconName::ShieldCheck
+                                                                            }
+                                                                            Isolation::LinuxVm => {
+                                                                                IconName::Container
+                                                                            }
+                                                                        };
+                                                                        let iso_label = match pr.isolation {
+                                                                            Isolation::MacosSandbox => {
+                                                                                "macOS sandbox"
+                                                                            }
+                                                                            Isolation::LinuxVm => {
+                                                                                "Linux VM"
+                                                                            }
+                                                                        };
+                                                                        let approvals_label = match pr.approvals {
+                                                                            Approvals::Commands => {
+                                                                                "Ask before commands"
+                                                                            }
+                                                                            Approvals::Everything => {
+                                                                                "Ask on commands & edits"
+                                                                            }
+                                                                            Approvals::Never => {
+                                                                                "Auto (guarded)"
+                                                                            }
+                                                                        };
+                                                                        let net_label = if pr.network
+                                                                            == Network::Internet
+                                                                        {
+                                                                            "Internet"
+                                                                        } else {
+                                                                            "Offline"
+                                                                        };
+                                                                        let pid_approvals =
+                                                                            pid_settings.clone();
+                                                                        let pid_net =
+                                                                            pid_settings.clone();
+                                                                        hero
+                                                                            // Hero title & quick project switcher
+                                                                            .child(
+                                                                                v_flex()
+                                                                                    .items_center()
+                                                                                    .gap_1p5()
+                                                                                    .mb_1()
+                                                                                    .child(
+                                                                                        h_flex()
+                                                                                            .flex_wrap()
+                                                                                            .justify_center()
+                                                                                            .items_baseline()
+                                                                                            .gap_1p5()
+                                                                                            .child(
+                                                                                                div()
+                                                                                                    .text_size(px(26.0))
+                                                                                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                                                                    .text_color(p.text)
+                                                                                                    .child("What should we build in"),
+                                                                                            )
+                                                                                            .child(
+                                                                                                div()
+                                                                                                    .text_size(px(26.0))
+                                                                                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                                                                    .text_color(p.accent)
+                                                                                                    .child(format!("{}?", pr.name)),
+                                                                                            ),
+                                                                                    )
+                                                                                    .child(
+                                                                                        h_flex()
+                                                                                            .items_center()
+                                                                                            .gap_1()
+                                                                                            .child(
+                                                                                                Button::new("hero-switch-project")
+                                                                                                    .ghost()
+                                                                                                    .xsmall()
+                                                                                                    .label("Switch project")
+                                                                                                    .on_click(cx.listener(|this, _, window, cx| {
+                                                                                                        this.open_new_chat_modal(window, cx);
+                                                                                                    })),
+                                                                                            )
+                                                                                            .child(
+                                                                                                div()
+                                                                                                    .text_xs()
+                                                                                                    .text_color(p.muted.opacity(0.6))
+                                                                                                    .child("·"),
+                                                                                            )
+                                                                                            .child(
+                                                                                                Button::new("hero-add-project")
+                                                                                                    .ghost()
+                                                                                                    .xsmall()
+                                                                                                    .label("Add project…")
+                                                                                                    .on_click(|_, _, cx| {
+                                                                                                        choose_project_folder(
+                                                                                                            "Choose a folder for the agent to work in",
+                                                                                                            true,
+                                                                                                            cx,
+                                                                                                        );
+                                                                                                    }),
+                                                                                            ),
+                                                                                    ),
+                                                                            )
+                                                                            // Centered composer card
+                                                                            .when_some(
+                                                                                empty_composer_dock,
+                                                                                |hero, dock| {
+                                                                                    hero.child(dock)
+                                                                                },
+                                                                            )
+                                                                            // Quiet contextual footer bar directly under composer (T3 Code style)
+                                                                            .child(
+                                                                                h_flex()
+                                                                                    .w_full()
+                                                                                    .px_2()
+                                                                                    .items_center()
+                                                                                    .justify_between()
+                                                                                    .flex_wrap()
+                                                                                    .gap_2()
+                                                                                    .child(
+                                                                                        h_flex()
+                                                                                            .items_center()
+                                                                                            .gap_3()
+                                                                                            .child(
+                                                                                                h_flex()
+                                                                                                    .items_center()
+                                                                                                    .gap_1()
+                                                                                                    .text_xs()
+                                                                                                    .text_color(p.muted)
+                                                                                                    .child(
+                                                                                                        Icon::new(iso_icon)
+                                                                                                            .size(px(12.0))
+                                                                                                            .text_color(p.muted),
+                                                                                                    )
+                                                                                                    .child(iso_label),
+                                                                                            )
+                                                                                            .when_some(
+                                                                                                centered_git,
+                                                                                                |left, st| {
+                                                                                                    let dirty = st.dirty_count();
+                                                                                                    let branch_name = st
+                                                                                                        .branch
+                                                                                                        .as_deref()
+                                                                                                        .unwrap_or("HEAD");
+                                                                                                    let branch_txt = if dirty > 0 {
+                                                                                                        format!("{branch_name} · {dirty} changed")
+                                                                                                    } else {
+                                                                                                        branch_name.to_string()
+                                                                                                    };
+                                                                                                    left.child(
+                                                                                                        h_flex()
+                                                                                                            .id("hero-git-branch")
+                                                                                                            .cursor_pointer()
+                                                                                                            .px_1p5()
+                                                                                                            .py(px(2.0))
+                                                                                                            .rounded(px(5.0))
+                                                                                                            .hover(move |d| d.bg(p.chip))
+                                                                                                            .items_center()
+                                                                                                            .gap_1()
+                                                                                                            .text_xs()
+                                                                                                            .text_color(if dirty > 0 { p.text } else { p.muted })
+                                                                                                            .tooltip(|w, cx| {
+                                                                                                                Tooltip::new("Inspect Git diff & changes (⌘⇧D)")
+                                                                                                                    .build(w, cx)
+                                                                                                            })
+                                                                                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                                                                                this.toggle_diff_drawer(None, cx);
+                                                                                                            }))
+                                                                                                            .child("⎇")
+                                                                                                            .child(branch_txt),
+                                                                                                    )
+                                                                                                },
+                                                                                            ),
+                                                                                    )
+                                                                                    .child(
+                                                                                        h_flex()
+                                                                                            .items_center()
+                                                                                            .gap_2()
+                                                                                            .child(
+                                                                                                div()
+                                                                                                    .id("hero-network-pill")
+                                                                                                    .cursor_pointer()
+                                                                                                    .px_1p5()
+                                                                                                    .py(px(2.0))
+                                                                                                    .rounded(px(5.0))
+                                                                                                    .hover(move |d| d.bg(p.chip))
+                                                                                                    .text_xs()
+                                                                                                    .text_color(p.muted)
+                                                                                                    .on_click(move |_, _, cx| {
+                                                                                                        open_project_settings(pid_net.clone(), cx);
+                                                                                                    })
+                                                                                                    .child(net_label),
+                                                                                            )
+                                                                                            .child(
+                                                                                                div()
+                                                                                                    .id("hero-approvals-pill")
+                                                                                                    .cursor_pointer()
+                                                                                                    .px_1p5()
+                                                                                                    .py(px(2.0))
+                                                                                                    .rounded(px(5.0))
+                                                                                                    .hover(move |d| d.bg(p.chip))
+                                                                                                    .text_xs()
+                                                                                                    .text_color(p.muted)
+                                                                                                    .on_click(move |_, _, cx| {
+                                                                                                        open_project_settings(pid_approvals.clone(), cx);
+                                                                                                    })
+                                                                                                    .child(approvals_label),
+                                                                                            ),
+                                                                                    ),
+                                                                            )
+                                                                            // Starter prompt chips
+                                                                            .child(
+                                                                                h_flex()
+                                                                                    .flex_wrap()
+                                                                                    .justify_center()
+                                                                                    .gap_2()
+                                                                                    .pt_2()
+                                                                                    .children(STARTERS.iter().enumerate().map(
+                                                                                        |(i, (label, prompt))| {
+                                                                                            let prompt = (*prompt).to_string();
+                                                                                            Button::new(("starter", i))
+                                                                                                .ghost()
+                                                                                                .small()
+                                                                                                .label(*label)
+                                                                                                .on_click(cx.listener(
+                                                                                                    move |this, _, window, cx| {
+                                                                                                        this.composer.update(cx, |state, cx| {
+                                                                                                            state.set_value(prompt.clone(), window, cx);
+                                                                                                            state.focus(window, cx);
+                                                                                                        });
+                                                                                                    },
+                                                                                                ))
+                                                                                        },
+                                                                                    )),
+                                                                            )
+                                                                    },
+                                                                ),
+                                                        ),
+                                                )
+                                                .into_any_element()
+                                        } else {
                                             div()
                                                 .id("chat-messages")
                                                 .track_scroll(&self.scroll_handle)
@@ -2686,16 +3835,28 @@ impl Render for ChatWindow {
                                                 .child(
                                                     v_flex()
                                                         .w_full()
-                                                        .px_5()
-                                                        .py_4()
-                                                        .gap_3()
                                                         .when(is_empty, |box_| {
-                                                            box_.child(self.render_empty_state(cx))
+                                                            box_.min_h_full()
+                                                                .items_center()
+                                                                .justify_center()
+                                                                .px_6()
+                                                                .py_8()
+                                                                .child(self.render_empty_state(cx))
                                                         })
-                                                        .children(rendered_blocks),
-                                                ),
-                                        )
-                                        .vertical_scrollbar(&self.scroll_handle),
+                                                        .when(!is_empty, |box_| {
+                                                            box_.max_w(px(860.0))
+                                                                .mx_auto()
+                                                                .px_5()
+                                                                .py_4()
+                                                                .gap_3()
+                                                                .children(rendered_blocks)
+                                                        }),
+                                                )
+                                                .into_any_element()
+                                        })
+                                        .when(!centered_empty, |wrap| {
+                                            wrap.vertical_scrollbar(&self.scroll_handle)
+                                        }),
                                 )
                             })
                             .when_some(inspected_rec, |row, rec| {
@@ -2710,6 +3871,9 @@ impl Render for ChatWindow {
                         col.child(
                             h_flex()
                                 .flex_shrink_0()
+                                .w_full()
+                                .max_w(px(860.0))
+                                .mx_auto()
                                 .px_5()
                                 .py_1()
                                 .gap_2()
@@ -2756,856 +3920,32 @@ impl Render for ChatWindow {
                                 }),
                         )
                     })
-                    // Keyboard shortcuts help panel (⌘/)
-                    .when(self.show_shortcuts_help, |col| {
-                        col.child(self.render_shortcuts_help(p, cx))
-                    })
-                    // Slash autocomplete, @file autocomplete, Skills Manager, or Skill Creator drawer above composer
-                    .when_some(slash_query, |col, q| {
-                        col.child(self.render_slash_menu(&q, p, cx))
-                    })
-                    .when_some(
-                        self.active_at_query(cx)
-                            .and_then(|(start, tok)| self.render_at_file_menu(start, &tok, p, cx)),
-                        |col, menu| col.child(menu),
-                    )
-                    .when(!self.queued_followups.is_empty(), |col| {
-                        col.child(self.render_followup_queue(p, cx))
-                    })
-                    .when(self.show_skills_panel, |col| {
-                        col.child(self.render_skills_panel(p, cx))
-                    })
-                    .when(self.show_memory_panel, |col| {
-                        col.child(self.render_memory_panel(p, cx))
-                    })
-                    .when_some(
-                        (self.engine == ChatEngine::Builtin
-                            && self.workspace_trust_dismissed_project != self.selected_project)
-                            .then(|| self.render_workspace_trust_banner(p, cx))
-                            .flatten(),
-                        |col, banner| col.child(banner),
-                    )
-                    .when_some(self.skill_editor.as_ref(), |col, editor| {
-                        col.child(self.render_skill_editor(editor, p, cx))
-                    })
-                    // Active skill pill (if a skill is armed for the next message)
-                    .when_some(self.active_skill.as_ref(), |col, skill| {
+                    // Docked bottom composer (when thread has messages or a subagent full-view is active)
+                    .when(!centered_empty && (has_open_chat || proj.is_some()), |col| {
                         col.child(
-                            h_flex()
+                            div()
+                                .w_full()
                                 .flex_shrink_0()
                                 .px_4()
-                                .py_1()
-                                .gap_2()
-                                .items_center()
-                                .bg(p.panel)
-                                .border_t_1()
-                                .border_color(p.line)
-                                .child(
-                                    Tag::secondary()
-                                        .small()
-                                        .child(format!("Skill: /{}", skill.name)),
-                                )
+                                .pt_1p5()
+                                .pb_3()
                                 .child(
                                     div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .text_xs()
-                                        .text_color(p.muted)
-                                        .truncate()
-                                        .child(skill.description.clone()),
-                                )
-                                .child(
-                                    Button::new("clear-active-skill")
-                                        .ghost()
-                                        .xsmall()
-                                        .label("×")
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.active_skill = None;
-                                            cx.notify();
-                                        })),
+                                        .w_full()
+                                        .max_w(px(860.0))
+                                        .mx_auto()
+                                        .child(self.render_composer_dock(
+                                            false,
+                                            can_send,
+                                            &slash_query,
+                                            &pending_images_snapshot,
+                                            p,
+                                            is_dark,
+                                            window,
+                                            cx,
+                                        )),
                                 ),
                         )
-                    })
-                    // Attached images preview strip & attachment warnings above composer
-                    .when(
-                        !pending_images_snapshot.is_empty() || self.attach_notice.is_some(),
-                        |col| {
-                            col.child(
-                                v_flex()
-                                    .flex_shrink_0()
-                                    .px_4()
-                                    .py_2()
-                                    .gap_2()
-                                    .bg(p.panel)
-                                    .border_t_1()
-                                    .border_color(p.line)
-                                    .when_some(self.attach_notice.clone(), |strip, notice| {
-                                        strip.child(
-                                            h_flex()
-                                                .items_center()
-                                                .justify_between()
-                                                .gap_2()
-                                                .child(
-                                                    div()
-                                                        .flex_1()
-                                                        .text_xs()
-                                                        .text_color(p.warn)
-                                                        .child(notice),
-                                                )
-                                                .child(
-                                                    Button::new("dismiss-attach-notice")
-                                                        .ghost()
-                                                        .xsmall()
-                                                        .label("×")
-                                                        .on_click(cx.listener(|this, _, _, cx| {
-                                                            this.attach_notice = None;
-                                                            cx.notify();
-                                                        })),
-                                                ),
-                                        )
-                                    })
-                                    .when(!pending_images_snapshot.is_empty(), |strip| {
-                                        let count = pending_images_snapshot.len();
-                                        let share_paths = self
-                                            .backend
-                                            .app
-                                            .settings
-                                            .lock_or_recover()
-                                            .include_image_paths;
-                                        strip.child(
-                                            h_flex()
-                                                .w_full()
-                                                .flex_wrap()
-                                                .gap_2()
-                                                .items_center()
-                                                .children(pending_images_snapshot.iter().map(
-                                                    |attached| {
-                                                        let img_id = attached.id;
-                                                        let mut size_label =
-                                                            attachments::format_bytes(
-                                                                attached.attachment.size_bytes,
-                                                            );
-                                                        if share_paths
-                                                            && attached
-                                                                .attachment
-                                                                .source_path
-                                                                .is_some()
-                                                        {
-                                                            size_label.push_str(" · path");
-                                                        }
-                                                        h_flex()
-                                                            .items_center()
-                                                            .gap_2()
-                                                            .p_1p5()
-                                                            .rounded(px(8.0))
-                                                            .bg(p.bg)
-                                                            .border_1()
-                                                            .border_color(p.line)
-                                                            .when_some(
-                                                                attached.preview.clone(),
-                                                                |card, preview| {
-                                                                    let to_inspect = attached.clone();
-                                                                    let tip = format!(
-                                                                        "Click to preview {} larger",
-                                                                        attached.attachment.name
-                                                                    );
-                                                                    card.child(
-                                                                        div()
-                                                                            .id((
-                                                                                "preview-pending-img",
-                                                                                img_id,
-                                                                            ))
-                                                                            .cursor_pointer()
-                                                                            .rounded(px(5.0))
-                                                                            .flex_shrink_0()
-                                                                            .tooltip(move |w, cx| {
-                                                                                Tooltip::new(
-                                                                                    tip.clone(),
-                                                                                )
-                                                                                .build(w, cx)
-                                                                            })
-                                                                            .on_click(cx.listener(
-                                                                                move |this, _, _, cx| {
-                                                                                    this.inspected_image = Some(to_inspect.clone());
-                                                                                    cx.notify();
-                                                                                },
-                                                                            ))
-                                                                            .child(
-                                                                                img(preview)
-                                                                                    .size(px(44.0))
-                                                                                    .object_fit(
-                                                                                        ObjectFit::Cover,
-                                                                                    )
-                                                                                    .rounded(px(5.0)),
-                                                                            ),
-                                                                    )
-                                                                },
-                                                            )
-                                                            .child(
-                                                                v_flex()
-                                                                    .max_w(px(140.0))
-                                                                    .min_w_0()
-                                                                    .child(
-                                                                        div()
-                                                                            .text_xs()
-                                                                            .font_weight(
-                                                                                gpui_kit::FontWeight::MEDIUM,
-                                                                            )
-                                                                            .truncate()
-                                                                            .child(
-                                                                                attached
-                                                                                    .attachment
-                                                                                    .name
-                                                                                    .clone(),
-                                                                            ),
-                                                                    )
-                                                                    .child(
-                                                                        div()
-                                                                            .text_size(px(10.0))
-                                                                            .text_color(p.muted)
-                                                                            .child(size_label),
-                                                                    ),
-                                                            )
-                                                            .child(
-                                                                Button::new((
-                                                                    "remove-pending-img",
-                                                                    img_id,
-                                                                ))
-                                                                .ghost()
-                                                                .xsmall()
-                                                                .label("×")
-                                                                .on_click(cx.listener(
-                                                                    move |this, _, _, cx| {
-                                                                        this.remove_pending_image(
-                                                                            img_id, cx,
-                                                                        );
-                                                                    },
-                                                                )),
-                                                            )
-                                                    },
-                                                ))
-                                                .when(count > 1, |row| {
-                                                    row.child(
-                                                        Button::new("clear-pending-imgs")
-                                                            .ghost()
-                                                            .xsmall()
-                                                            .label("Clear all")
-                                                            .on_click(cx.listener(
-                                                                |this, _, _, cx| {
-                                                                    this.pending_images.clear();
-                                                                    this.attach_notice = None;
-                                                                    cx.notify();
-                                                                },
-                                                            )),
-                                                    )
-                                                }),
-                                        )
-                                    }),
-                            )
-                        },
-                    )
-                    // Composer: compact left control rail (Build/Plan + icon toggles) beside the
-                    // bordered text input whose border color reflects Build vs. Plan mode.
-                    .when(has_open_chat, |col| {
-                        col.child({
-                        let composer_val = self.composer.read(cx).value();
-                        let line_count = composer_val.split('\n').count().clamp(2, 6) as f32;
-                        let composer_h = px(line_count * 20.0 + 10.0);
-                        let composer_focused = self
-                            .composer
-                            .read(cx)
-                            .focus_handle(cx)
-                            .is_focused(window);
-                        let steer_supported = self.busy
-                            && self.engine == ChatEngine::Builtin
-                            && self.active_session.is_some()
-                            && !self.creating_session
-                            && !self.sending_pre_turn
-                            && !self.compacting;
-                        let has_draft = !composer_val.trim().is_empty()
-                            || !self.pending_images.is_empty()
-                            || self.active_skill.is_some();
-                        let can_steer = steer_supported && has_draft;
-                        let is_builtin = self.engine == ChatEngine::Builtin;
-                        let (check_enabled, check_cmd) = if is_builtin {
-                            self.post_edit_check_state()
-                        } else {
-                            (false, None)
-                        };
-                        let mem_count = if is_builtin && self.selected_project.is_some() {
-                            self.project_memory_note_count()
-                        } else {
-                            0
-                        };
-                        let active_chat_id = self.active_session.as_deref();
-                        let session_auto_allow = is_builtin
-                            && active_chat_id
-                                .is_some_and(|cid| self.backend.app.chats.is_auto_allow_session_for(cid));
-                        let session_prefixes = if is_builtin {
-                            active_chat_id
-                                .map(|cid| self.backend.app.chats.session_allowed_prefixes_for(cid))
-                                .unwrap_or_default()
-                        } else {
-                            Vec::new()
-                        };
-                        let session_tools = if is_builtin {
-                            active_chat_id
-                                .map(|cid| self.backend.app.chats.session_allowed_tools_for(cid))
-                                .unwrap_or_default()
-                        } else {
-                            Vec::new()
-                        };
-                        let session_override_count =
-                            session_prefixes.len() + session_tools.len();
-                        let has_session_overrides =
-                            session_auto_allow || session_override_count > 0;
-                        let session_override_label = if session_auto_allow {
-                            "Auto-allow ×".to_string()
-                        } else {
-                            format!("{session_override_count} allowed ×")
-                        };
-                        let session_override_tip = {
-                            let mut parts = Vec::new();
-                            if session_auto_allow {
-                                parts.push("Auto-allow session active (hard denylist still enforced)".to_string());
-                            }
-                            if !session_prefixes.is_empty() {
-                                parts.push(format!("Commands: {}", session_prefixes.join(", ")));
-                            }
-                            if !session_tools.is_empty() {
-                                parts.push(format!("Tools: {}", session_tools.join(", ")));
-                            }
-                            parts.push("Click to reset session approval overrides".to_string());
-                            parts.join(" · ")
-                        };
-                        let build_color: Hsla =
-                            rgb(if is_dark { 0x60a5fa } else { 0x2563eb }).into();
-                        let build_text: Hsla =
-                            rgb(if is_dark { 0x071324 } else { 0xffffff }).into();
-                        let input_border = if is_builtin {
-                            if self.plan_mode {
-                                if composer_focused {
-                                    p.warn
-                                } else {
-                                    p.warn.opacity(0.75)
-                                }
-                            } else if composer_focused {
-                                build_color
-                            } else {
-                                build_color.opacity(0.55)
-                            }
-                        } else if composer_focused {
-                            p.accent
-                        } else {
-                            p.line
-                        };
-
-                        h_flex()
-                            .w_full()
-                            .flex_shrink_0()
-                            .px_4()
-                            .py_3()
-                            .gap_2()
-                            .items_stretch()
-                            .bg(p.panel)
-                            .border_t_1()
-                            .border_color(p.line)
-                            // Left control rail: fixed width in built-in mode so toggling Build/Plan
-                            // never shifts the text input width, with a square mode tile on top and
-                            // icon buttons bottom-aligned with the text input.
-                            .child(
-                                v_flex()
-                                    .flex_shrink_0()
-                                    .when(is_builtin, |rail| {
-                                        rail.w(px(76.0)).justify_between()
-                                    })
-                                    .when(!is_builtin, |rail| rail.justify_end())
-                                    .items_center()
-                                    .gap_1p5()
-                                    .when(is_builtin, |rail| {
-                                        let (mode_bg, mode_fg) = if self.plan_mode {
-                                            (p.warn, p.accent_text)
-                                        } else {
-                                            (build_color, build_text)
-                                        };
-                                        let (tip_title, tip_body, tip_hint) = if self.plan_mode {
-                                            (
-                                                "Plan mode · Read-only (safer)",
-                                                "Write tools and shell commands are hard-disabled, so the agent cannot modify files or run commands. Safer when you only want to think through an approach, explore code, or find information.",
-                                                "Click or type /plan to switch to Build mode",
-                                            )
-                                        } else {
-                                            (
-                                                "Build mode · Can edit files & run commands",
-                                                "Use Build mode when you want the agent to make changes. Switch to Plan mode for a safer read-only session — write access is disabled, ideal for thinking through a task or finding information.",
-                                                "Click or type /plan to switch to Plan mode",
-                                            )
-                                        };
-                                        rail.child(
-                                            v_flex()
-                                                .id("toggle-plan-mode-btn")
-                                                .cursor_pointer()
-                                                .w_full()
-                                                .flex_1()
-                                                .min_h(px(58.0))
-                                                .max_h(px(76.0))
-                                                .items_center()
-                                                .justify_center()
-                                                .rounded(px(10.0))
-                                                .bg(mode_bg)
-                                                .hover(move |d| d.bg(mode_bg.opacity(0.88)))
-                                                .text_color(mode_fg)
-                                                .tooltip(move |w, cx| {
-                                                    build_info_tooltip(
-                                                        tip_title,
-                                                        tip_body,
-                                                        Vec::new(),
-                                                        tip_hint,
-                                                        w,
-                                                        cx,
-                                                    )
-                                                })
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.toggle_plan_mode(cx);
-                                                }))
-                                                .child(
-                                                    div()
-                                                        .text_sm()
-                                                        .line_height(px(16.0))
-                                                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                                        .child(if self.plan_mode {
-                                                            "Plan"
-                                                        } else {
-                                                            "Build"
-                                                        }),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .text_size(px(10.5))
-                                                        .line_height(px(13.0))
-                                                        .font_weight(gpui_kit::FontWeight::MEDIUM)
-                                                        .text_color(mode_fg.opacity(0.82))
-                                                        .child("mode"),
-                                                ),
-                                        )
-                                    })
-                                    .child(
-                                        h_flex()
-                                            .w_full()
-                                            .items_center()
-                                            .justify_center()
-                                            .gap_1()
-                                            .child(
-                                                Button::new("attach-image-btn")
-                                                    .ghost()
-                                                    .xsmall()
-                                                    .icon(IconName::Paperclip)
-                                                    .tooltip(
-                                                        "Attach image (⌘⇧I, or drag & drop / ⌘V)",
-                                                    )
-                                                    .on_click(cx.listener(
-                                                        |this, _, window, cx| {
-                                                            this.choose_images(window, cx);
-                                                        },
-                                                    )),
-                                            )
-                                            .when(
-                                                is_builtin && check_cmd.is_some(),
-                                                |row| {
-                                                    let cmd_label = check_cmd
-                                                        .clone()
-                                                        .unwrap_or_default();
-                                                    let is_lsp = cmd_label == "lsp";
-                                                    let in_plan = self.plan_mode;
-                                                    let active = !in_plan && check_enabled;
-                                                    let (check_title, check_body, check_points, check_hint) =
-                                                        if in_plan {
-                                                            (
-                                                                "Auto-check · Unavailable in Plan mode",
-                                                                "Plan mode is read-only so no files are edited. Switch to Build mode to automatically check code for errors after each edit.".to_string(),
-                                                                Vec::new(),
-                                                                "Switch to Build mode to enable · /check",
-                                                            )
-                                                        } else {
-                                                            let checker_desc = if is_lsp {
-                                                                "fast language-server (LSP) diagnostics".to_string()
-                                                            } else {
-                                                                format!("`{cmd_label}`")
-                                                            };
-                                                            let title = if check_enabled {
-                                                                if is_lsp {
-                                                                    "Auto-check · ON (LSP)"
-                                                                } else {
-                                                                    "Auto-check · ON"
-                                                                }
-                                                            } else {
-                                                                "Auto-check · OFF"
-                                                            };
-                                                            let body = format!(
-                                                                "Automatically runs {checker_desc} right after the agent edits a file so it can spot and fix compiler or syntax errors on its own."
-                                                            );
-                                                            let points = vec![
-                                                                (
-                                                                    SharedString::from("Why turn ON"),
-                                                                    SharedString::from("Catches broken code immediately and lets the agent self-correct without back-and-forth."),
-                                                                ),
-                                                                (
-                                                                    SharedString::from("Why leave OFF"),
-                                                                    SharedString::from("Keeps turns faster on slow builds or while making quick rough drafts and experiments."),
-                                                                ),
-                                                            ];
-                                                            let hint = if check_enabled {
-                                                                "Click or type /check to turn off"
-                                                            } else {
-                                                                "Click or type /check to turn on"
-                                                            };
-                                                            (title, body, points, hint)
-                                                        };
-                                                    row.child(
-                                                        div()
-                                                            .id("toggle-post-edit-check-wrap")
-                                                            .tooltip(move |w, cx| {
-                                                                build_info_tooltip(
-                                                                    check_title,
-                                                                    check_body.clone(),
-                                                                    check_points.clone(),
-                                                                    check_hint,
-                                                                    w,
-                                                                    cx,
-                                                                )
-                                                            })
-                                                            .child(
-                                                                Button::new(
-                                                                    "toggle-post-edit-check-btn",
-                                                                )
-                                                                .when(active, |b| b.primary())
-                                                                .when(!active, |b| b.ghost())
-                                                                .disabled(in_plan)
-                                                                .xsmall()
-                                                                .icon(IconName::Check)
-                                                                .on_click(cx.listener(
-                                                                    |this, _, _, cx| {
-                                                                        this.toggle_post_edit_check(
-                                                                            cx,
-                                                                        );
-                                                                    },
-                                                                )),
-                                                            ),
-                                                    )
-                                                },
-                                            )
-                                            .when(
-                                                is_builtin && self.selected_project.is_some(),
-                                                |row| {
-                                                    let mem_title = if mem_count == 1 {
-                                                        "Project memory · 1 note active".to_string()
-                                                    } else if mem_count > 1 {
-                                                        format!(
-                                                            "Project memory · {mem_count} notes active"
-                                                        )
-                                                    } else {
-                                                        "Project memory · Empty".to_string()
-                                                    };
-                                                    let mem_body = "Short notes saved in .entropy/MEMORY.md that are automatically included in every chat for this project (coding rules, preferences, or key facts).";
-                                                    let mem_points = vec![
-                                                        (
-                                                            SharedString::from("Why use it"),
-                                                            SharedString::from("Avoids repeating the same project rules and preferences in every new chat."),
-                                                        ),
-                                                        (
-                                                            SharedString::from("Why leave empty"),
-                                                            SharedString::from("Every note uses context window space, and outdated notes can steer the agent in the wrong direction."),
-                                                        ),
-                                                    ];
-                                                    let mem_hint = if self.show_memory_panel {
-                                                        "Click or type /memory to hide notes"
-                                                    } else {
-                                                        "Click or type /memory to view or edit notes"
-                                                    };
-                                                    row.child(
-                                                        div()
-                                                            .id("toggle-project-memory-wrap")
-                                                            .tooltip(move |w, cx| {
-                                                                build_info_tooltip(
-                                                                    mem_title.clone(),
-                                                                    mem_body,
-                                                                    mem_points.clone(),
-                                                                    mem_hint,
-                                                                    w,
-                                                                    cx,
-                                                                )
-                                                            })
-                                                            .child(
-                                                                Button::new(
-                                                                    "toggle-project-memory-btn",
-                                                                )
-                                                                .when(
-                                                                    self.show_memory_panel
-                                                                        || mem_count > 0,
-                                                                    |b| b.primary(),
-                                                                )
-                                                                .when(
-                                                                    !self.show_memory_panel
-                                                                        && mem_count == 0,
-                                                                    |b| b.ghost(),
-                                                                )
-                                                                .xsmall()
-                                                                .icon(IconName::Brain)
-                                                                .on_click(cx.listener(
-                                                                    |this, _, window, cx| {
-                                                                        this.toggle_memory_panel(
-                                                                            window, cx,
-                                                                        );
-                                                                    },
-                                                                )),
-                                                            ),
-                                                    )
-                                                },
-                                            ),
-                                    ),
-                            )
-                            // Right: double-bordered chat input card — outer border reflects
-                            // Build (blue) / Plan (amber), inner border matches Send (green) / Stop (red),
-                            // and Send / Stop fills the full height of the input box.
-                            .child({
-                                let inner_border = if self.busy {
-                                    p.bad.opacity(0.55)
-                                } else if can_send {
-                                    p.accent.opacity(0.65)
-                                } else {
-                                    p.accent.opacity(0.24)
-                                };
-                                let metrics_pill = (!self.busy && is_builtin)
-                                    .then(|| {
-                                        self.last_turn_metrics
-                                            .as_ref()
-                                            .and_then(format_turn_metrics_pill)
-                                    })
-                                    .flatten();
-                                let show_meta_row = has_session_overrides
-                                    || metrics_pill.is_some()
-                                    || steer_supported;
-                                let stop_fg: Hsla =
-                                    rgb(if is_dark { 0x1a0706 } else { 0xffffff }).into();
-
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .rounded(px(10.0))
-                                    .bg(p.bg)
-                                    .border_1()
-                                    .border_color(input_border)
-                                    .p(px(2.0))
-                                    .child(
-                                        h_flex()
-                                            .w_full()
-                                            .min_h(px(84.0))
-                                            .items_stretch()
-                                            .rounded(px(8.0))
-                                            .bg(p.bg)
-                                            .border_2()
-                                            .border_color(inner_border)
-                                            .p_1p5()
-                                            .gap_2()
-                                            .child(
-                                                v_flex()
-                                                    .flex_1()
-                                                    .min_w_0()
-                                                    .justify_between()
-                                                    .px_1()
-                                                    .py_0p5()
-                                                    .gap_1()
-                                                    .child(
-                                                        div().w_full().min_w_0().child(
-                                                            Textarea::new(&self.composer)
-                                                                .appearance(false)
-                                                                .bordered(false)
-                                                                .h(composer_h)
-                                                                .on_paste(move |item, window, cx| {
-                                                                    let Some(view) =
-                                                                        view_for_paste.upgrade()
-                                                                    else {
-                                                                        return false;
-                                                                    };
-                                                                    view.update(cx, |this, cx| {
-                                                                        this.attach_clipboard_item(
-                                                                            item, window, cx,
-                                                                        )
-                                                                    })
-                                                                }),
-                                                        ),
-                                                    )
-                                                    .when(show_meta_row, |col| {
-                                                        col.child(
-                                                            h_flex()
-                                                                .items_center()
-                                                                .flex_wrap()
-                                                                .gap_1p5()
-                                                                .when(
-                                                                    has_session_overrides,
-                                                                    |row| {
-                                                                        row.child(
-                                                                            Button::new("reset-session-approvals-btn")
-                                                                                .ghost()
-                                                                                .xsmall()
-                                                                                .label(session_override_label.clone())
-                                                                                .tooltip(session_override_tip.clone())
-                                                                                .on_click(cx.listener(
-                                                                                    |this, _, _, cx| {
-                                                                                        if let Some(cid) = this.active_session.as_deref() {
-                                                                                            this.backend
-                                                                                                .app
-                                                                                                .chats
-                                                                                                .clear_session_approvals_for(cid);
-                                                                                        }
-                                                                                        cx.notify();
-                                                                                    },
-                                                                                )),
-                                                                        )
-                                                                    },
-                                                                )
-                                                                .when_some(
-                                                                    metrics_pill,
-                                                                    |row, pill| {
-                                                                        row.child(
-                                                                            Button::new("last-turn-metrics-pill")
-                                                                                .ghost()
-                                                                                .xsmall()
-                                                                                .label(pill)
-                                                                                .tooltip("Last turn throughput, latency & cost — click to inspect context & telemetry")
-                                                                                .on_click(cx.listener(
-                                                                                    |this, _, _, cx| {
-                                                                                        this.show_context_popover =
-                                                                                            !this.show_context_popover;
-                                                                                        this.show_model_popover = false;
-                                                                                        this.show_spec_popover = false;
-                                                                                        cx.notify();
-                                                                                    },
-                                                                                )),
-                                                                        )
-                                                                    },
-                                                                )
-                                                                .when(steer_supported, |row| {
-                                                                    row.child(
-                                                                        div()
-                                                                            .text_xs()
-                                                                            .text_color(p.muted)
-                                                                            .child("Type to steer mid-turn (Enter)"),
-                                                                    )
-                                                                }),
-                                                        )
-                                                    }),
-                                            )
-                                            .child(if self.busy {
-                                                if can_steer {
-                                                    v_flex()
-                                                        .flex_shrink_0()
-                                                        .min_w(px(74.0))
-                                                        .justify_center()
-                                                        .gap_1()
-                                                        .child(
-                                                            Button::new("steer-btn")
-                                                                .primary()
-                                                                .xsmall()
-                                                                .w_full()
-                                                                .label("Steer")
-                                                                .tooltip("Guide the running agent mid-turn (Enter)")
-                                                                .on_click(cx.listener(
-                                                                    |this, _, window, cx| {
-                                                                        this.send_current(
-                                                                            window, cx,
-                                                                        );
-                                                                    },
-                                                                )),
-                                                        )
-                                                        .child(
-                                                            Button::new("queue-btn")
-                                                                .xsmall()
-                                                                .w_full()
-                                                                .label("Queue")
-                                                                .tooltip("Queue follow-up for after this turn finishes (⌥↵ or Tab)")
-                                                                .on_click(cx.listener(
-                                                                    |this, _, window, cx| {
-                                                                        this.queue_followup_current(
-                                                                            window, cx,
-                                                                        );
-                                                                    },
-                                                                )),
-                                                        )
-                                                        .child(
-                                                            Button::new("stop-btn")
-                                                                .danger()
-                                                                .xsmall()
-                                                                .w_full()
-                                                                .label("Stop")
-                                                                .on_click(cx.listener(
-                                                                    |this, _, _, cx| {
-                                                                        this.stop_current(cx);
-                                                                    },
-                                                                )),
-                                                        )
-                                                        .into_any_element()
-                                                } else {
-                                                    h_flex()
-                                                        .id("stop-btn")
-                                                        .flex_shrink_0()
-                                                        .min_w(px(74.0))
-                                                        .px_4()
-                                                        .cursor_pointer()
-                                                        .items_center()
-                                                        .justify_center()
-                                                        .rounded(px(7.0))
-                                                        .bg(p.bad)
-                                                        .hover(move |d| d.bg(p.bad.opacity(0.88)))
-                                                        .text_sm()
-                                                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                                        .text_color(stop_fg)
-                                                        .on_click(cx.listener(|this, _, _, cx| {
-                                                            this.stop_current(cx);
-                                                        }))
-                                                        .child("Stop")
-                                                        .into_any_element()
-                                                }
-                                            } else {
-                                                let send_bg = if can_send {
-                                                    p.accent
-                                                } else {
-                                                    p.accent.opacity(0.14)
-                                                };
-                                                let send_fg = if can_send {
-                                                    p.accent_text
-                                                } else {
-                                                    p.muted
-                                                };
-                                                h_flex()
-                                                    .id("send-btn")
-                                                    .flex_shrink_0()
-                                                    .min_w(px(74.0))
-                                                    .px_4()
-                                                    .items_center()
-                                                    .justify_center()
-                                                    .rounded(px(7.0))
-                                                    .bg(send_bg)
-                                                    .text_sm()
-                                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                                    .text_color(send_fg)
-                                                    .when(can_send, |el| {
-                                                        el.cursor_pointer()
-                                                            .hover(move |d| {
-                                                                d.bg(p.accent.opacity(0.88))
-                                                            })
-                                                            .on_click(cx.listener(
-                                                                |this, _, window, cx| {
-                                                                    this.send_current(window, cx);
-                                                                },
-                                                            ))
-                                                    })
-                                                    .child("Send")
-                                                    .into_any_element()
-                                            }),
-                                    )
-                            })
-                    })
                     }),
             )
             .when(self.show_projects_popout, |root| {
