@@ -514,6 +514,8 @@ impl ChatWindow {
             .blocks
             .iter()
             .any(|b| matches!(b, ChatBlock::Assistant { .. } | ChatBlock::ToolCall(_)));
+        let runtime_profile_line = (self.show_context_popover && self.engine == ChatEngine::Builtin)
+            .then(|| superviser_backend::agent::detect_local_runtime_profile(bd.size).summary());
         let view = cx.entity().downgrade();
         let view_for_open = view.clone();
 
@@ -898,6 +900,19 @@ impl ChatWindow {
                                                     .child(sl),
                                             )
                                         }),
+                                )
+                            })
+                            .when_some(runtime_profile_line.clone(), |col, summary| {
+                                col.child(
+                                    div()
+                                        .mt_0p5()
+                                        .px_2()
+                                        .py_1()
+                                        .rounded(px(6.0))
+                                        .bg(p.chip.opacity(0.45))
+                                        .text_size(px(10.5))
+                                        .text_color(p.muted)
+                                        .child(format!("Runtime profile: {summary}")),
                                 )
                             }),
                     )

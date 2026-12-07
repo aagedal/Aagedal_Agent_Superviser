@@ -7,6 +7,8 @@ impl ChatWindow {
         self.selected_project = Some(project_id);
         self.post_edit_check_override = None;
         self.draft_persistent_shell_override = None;
+        self.draft_web_search_override = None;
+        self.draft_web_search_provider_override = None;
         self.git_panel = None;
         self.git_notice = None;
         self.git_status = None;
@@ -16,6 +18,7 @@ impl ChatWindow {
         self.refresh_skills();
         self.refresh_post_edit_check();
         self.refresh_persistent_shell();
+        self.refresh_web_search();
         self.refresh_project_memory();
         self.refresh_workspace_files(cx);
     }
@@ -473,6 +476,10 @@ impl ChatWindow {
         self.copied_block = None;
         self.copied_code_key = None;
         self.draft_persistent_shell_override = None;
+        self.draft_web_search_override = None;
+        self.draft_web_search_provider_override = None;
+        self.tasks.clear();
+        self.tasks_expanded = false;
         self.usage = None;
         self.last_turn_metrics = None;
         self.session_metrics = TurnMetrics::default();
@@ -809,6 +816,8 @@ impl ChatWindow {
         self.expanded_work_groups.clear();
         self.expanded_cli_groups.clear();
         self.active_parent_id = chat.parent_id.clone();
+        self.tasks = chat.tasks.clone();
+        self.tasks_expanded = !self.tasks.is_empty();
         self.builtin_msg_count = chat.messages.len();
         let comp = chat.compaction.as_ref();
         let mut comp_inserted = false;
@@ -1127,6 +1136,8 @@ impl ChatWindow {
                 LocalSlashCommand::Plan => self.toggle_plan_mode(cx),
                 LocalSlashCommand::Check(mode) => self.handle_check_command(mode, cx),
                 LocalSlashCommand::Shell { arg } => self.handle_shell_command(&arg, cx),
+                LocalSlashCommand::WebSearch { arg } => self.handle_web_search_command(&arg, cx),
+                LocalSlashCommand::Tasks => self.handle_tasks_command(cx),
                 LocalSlashCommand::Memory { arg } => self.handle_memory_command(&arg, window, cx),
                 LocalSlashCommand::Learn { focus } => self.learn_memory_from_chat(focus, false, cx),
                 LocalSlashCommand::Undo => self.undo_latest_checkpoint(cx),
@@ -1185,7 +1196,7 @@ impl ChatWindow {
             let Some(skill) = matched else {
                 self.blocks.push(ChatBlock::StatusNote {
                     text: format!(
-                        "Unknown command `/{cmd_raw}`. Try `/plan`, `/check`, `/shell`, `/memory`, `/learn`, `/undo`, `/redo`, `/trust`, `/mcp`, `/import`, `/compact`, `/fork`, `/skills`, or `/new-skill`."
+                        "Unknown command `/{cmd_raw}`. Try `/plan`, `/check`, `/shell`, `/web-search`, `/tasks`, `/memory`, `/learn`, `/undo`, `/redo`, `/trust`, `/mcp`, `/import`, `/compact`, `/fork`, `/skills`, or `/new-skill`."
                     ),
                     is_error: false,
                 });
@@ -1685,6 +1696,14 @@ impl ChatWindow {
                         if let Some(ov) = this.draft_persistent_shell_override.take() {
                             this.persistent_shell_overrides
                                 .insert(target_session.clone(), ov);
+                        }
+                        if let Some(ov) = this.draft_web_search_override.take() {
+                            this.web_search_overrides
+                                .insert(target_session.clone(), ov);
+                        }
+                        if let Some(prov) = this.draft_web_search_provider_override.take() {
+                            this.web_search_provider_overrides
+                                .insert(target_session.clone(), prov);
                         }
                         this.active_session = Some(target_session.clone());
                         this.draft_open = false;
@@ -2462,11 +2481,199 @@ impl ChatWindow {
             .unwrap_or(self.cached_persistent_shell_configured)
     }
 
+    pub(super) fn refresh_web_search(&mut self) {
+        let Some(proj) = self
+            .selected_project
+            .as_deref()
+            .and_then(|id| self.backend.app.project(id))
+        else {
+            self.cached_web_search_cfg = WebSearchConfig::default();
+            return;
+        };
+        self.cached_web_search_cfg = superviser_backend::agent::configured_web_search(proj.main());
+    }
+
+    pub(super) fn web_search_available(&self) -> bool {
+        self.engine == ChatEngine::Builtin
+            && self
+                .selected_project
+                .as_deref()
+                .and_then(|id| self.backend.app.project(id))
+                .is_some_and(|p| p.network == Network::Internet && p.allows("web"))
+    }
+
+    pub(super) fn current_web_search_override(&self) -> Option<bool> {
+        if let Some(sid) = self.active_session.as_deref() {
+            self.web_search_overrides.get(sid).copied()
+        } else {
+            self.draft_web_search_override
+        }
+    }
+
+    pub(super) fn set_current_web_search_override(&mut self, value: bool) {
+        if let Some(sid) = self.active_session.clone() {
+            self.web_search_overrides.insert(sid, value);
+        } else {
+            self.draft_web_search_override = Some(value);
+        }
+    }
+
+    pub(super) fn current_web_search_provider_override(&self) -> Option<WebSearchProviderKind> {
+        if let Some(sid) = self.active_session.as_deref() {
+            self.web_search_provider_overrides.get(sid).copied()
+        } else {
+            self.draft_web_search_provider_override
+        }
+    }
+
+    pub(super) fn set_current_web_search_provider_override(&mut self, provider: WebSearchProviderKind) {
+        if let Some(sid) = self.active_session.clone() {
+            self.web_search_provider_overrides.insert(sid, provider);
+        } else {
+            self.draft_web_search_provider_override = Some(provider);
+        }
+    }
+
+    pub(super) fn web_search_enabled(&self) -> bool {
+        self.current_web_search_override()
+            .unwrap_or_else(|| self.cached_web_search_cfg.is_enabled())
+    }
+
+    pub(super) fn effective_web_search_provider(&self) -> WebSearchProviderKind {
+        self.current_web_search_provider_override()
+            .unwrap_or_else(|| self.cached_web_search_cfg.effective_provider())
+    }
+
+    pub(super) fn toggle_web_search(&mut self, cx: &mut Context<Self>) {
+        if !self.web_search_available() {
+            self.blocks.push(ChatBlock::StatusNote {
+                text: "Enable **Internet** access and the **Fetch and search web pages** tool group in Project settings to use `web_search`.".into(),
+                is_error: false,
+            });
+            self.scroll_if_following();
+            cx.notify();
+            return;
+        }
+        let next = !self.web_search_enabled();
+        self.set_current_web_search_override(next);
+        cx.notify();
+    }
+
+    pub(super) fn handle_web_search_command(&mut self, arg: &str, cx: &mut Context<Self>) {
+        if self.engine != ChatEngine::Builtin {
+            self.blocks.push(ChatBlock::StatusNote {
+                text: "`/web-search` is available in built-in Entropy chats.".into(),
+                is_error: false,
+            });
+            cx.notify();
+            return;
+        }
+        let sub = arg.trim().to_ascii_lowercase();
+        match sub.as_str() {
+            "" => {
+                if !self.web_search_available() {
+                    self.toggle_web_search(cx);
+                    return;
+                }
+                let next = !self.web_search_enabled();
+                self.set_current_web_search_override(next);
+                let prov = self.effective_web_search_provider().as_str();
+                self.blocks.push(ChatBlock::StatusNote {
+                    text: if next {
+                        format!("Web search **enabled** for this chat (provider: `{prov}`). Switch with `/web-search <duckduckgo|searxng|firecrawl|kagi|brave|tavily|exa>`.")
+                    } else {
+                        "Web search **disabled** for this chat (0 schema tokens).".into()
+                    },
+                    is_error: false,
+                });
+            }
+            "on" | "enable" | "true" => {
+                if !self.web_search_available() {
+                    self.toggle_web_search(cx);
+                    return;
+                }
+                self.set_current_web_search_override(true);
+                let prov = self.effective_web_search_provider().as_str();
+                self.blocks.push(ChatBlock::StatusNote {
+                    text: format!("Web search **enabled** for this chat (provider: `{prov}`)."),
+                    is_error: false,
+                });
+            }
+            "off" | "disable" | "false" => {
+                self.set_current_web_search_override(false);
+                self.blocks.push(ChatBlock::StatusNote {
+                    text: "Web search **disabled** for this chat (0 schema tokens).".into(),
+                    is_error: false,
+                });
+            }
+            "status" => {
+                let avail = self.web_search_available();
+                let enabled = avail && self.web_search_enabled();
+                let prov = self.effective_web_search_provider().as_str();
+                let note = if !avail {
+                    "Web search is **unavailable** because Internet access or the `web` tool group is disabled in Project settings.".to_string()
+                } else {
+                    format!(
+                        "Web search is **{}** (provider: `{prov}`). Usage: `/web-search [on | off | status | duckduckgo | searxng | firecrawl | kagi | brave | tavily | exa]`.",
+                        if enabled { "ON" } else { "OFF" }
+                    )
+                };
+                self.blocks.push(ChatBlock::StatusNote {
+                    text: note,
+                    is_error: false,
+                });
+            }
+            other => {
+                if let Some(provider) = WebSearchProviderKind::parse(other) {
+                    self.set_current_web_search_provider_override(provider);
+                    if self.web_search_available() {
+                        self.set_current_web_search_override(true);
+                    }
+                    let key_hint = provider
+                        .default_api_key_env()
+                        .map(|env| format!(" (uses `{env}` or `[web_search]` config)"))
+                        .unwrap_or_default();
+                    self.blocks.push(ChatBlock::StatusNote {
+                        text: format!(
+                            "Web search provider set to `{}`{key_hint}.",
+                            provider.as_str()
+                        ),
+                        is_error: false,
+                    });
+                } else {
+                    self.blocks.push(ChatBlock::StatusNote {
+                        text: format!(
+                            "Unknown `/web-search` option `{other}`. Try `on`, `off`, `status`, or a provider (`duckduckgo`, `searxng`, `firecrawl`, `kagi`, `brave`, `tavily`, `exa`)."
+                        ),
+                        is_error: false,
+                    });
+                }
+            }
+        }
+        self.scroll_if_following();
+        cx.notify();
+    }
+
+    pub(super) fn handle_tasks_command(&mut self, cx: &mut Context<Self>) {
+        if self.tasks.is_empty() {
+            self.blocks.push(ChatBlock::StatusNote {
+                text: "No tasks recorded in this chat yet. Entropy's `tasks` tool automatically populates a live checklist during multi-step work.".into(),
+                is_error: false,
+            });
+            self.scroll_if_following();
+        } else {
+            self.tasks_expanded = !self.tasks_expanded;
+        }
+        cx.notify();
+    }
+
     pub(super) fn current_turn_options(&self) -> TurnOptions {
         TurnOptions {
             plan_mode: self.plan_mode,
             post_edit_check: self.post_edit_check_override.clone(),
             persistent_shell: self.current_persistent_shell_override(),
+            web_search: self.current_web_search_override(),
+            web_search_provider: self.current_web_search_provider_override(),
         }
     }
 
@@ -2647,6 +2854,8 @@ pub(super) enum LocalSlashCommand {
     Plan,
     Check(Option<String>),
     Shell { arg: String },
+    WebSearch { arg: String },
+    Tasks,
     Memory { arg: String },
     Learn { focus: Option<String> },
     Undo,
@@ -2675,6 +2884,10 @@ pub(super) fn parse_local_slash_command(text: &str) -> Option<LocalSlashCommand>
         "shell" | "pshell" | "persistent-shell" => Some(LocalSlashCommand::Shell {
             arg: rest.to_string(),
         }),
+        "web-search" | "websearch" | "search" => Some(LocalSlashCommand::WebSearch {
+            arg: rest.to_string(),
+        }),
+        "tasks" | "todo" => Some(LocalSlashCommand::Tasks),
         "memory" | "remember" => Some(LocalSlashCommand::Memory {
             arg: rest.to_string(),
         }),
@@ -2768,6 +2981,13 @@ mod tests {
                 arg: "reset".into(),
             })
         );
+        assert_eq!(
+            parse_local_slash_command("/web-search brave"),
+            Some(LocalSlashCommand::WebSearch {
+                arg: "brave".into(),
+            })
+        );
+        assert_eq!(parse_local_slash_command("/tasks"), Some(LocalSlashCommand::Tasks));
         assert_eq!(
             parse_local_slash_command("/import claude --project --apply"),
             Some(LocalSlashCommand::Import {

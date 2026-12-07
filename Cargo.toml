@@ -3,14 +3,14 @@ resolver = "3"
 members = ["crates/core", "crates/guard", "crates/scan", "crates/backend", "app-gpui"]
 
 [workspace.package]
-version = "0.2.0-alpha1"
+version = "0.2.0-alpha2"
 edition = "2024"
 license = "GPL-3.0-or-later"
 repository = "https://github.com/aagedal/Aagedal_Agent_Superviser"
 
 [workspace.dependencies]
 superviser-core = { path = "crates/core" }
-entropy = { git = "https://github.com/aagedal/entropy", tag = "v0.7.0" }
+entropy = { git = "https://github.com/aagedal/entropy", tag = "v0.8.1" }
 superviser-guard = { path = "crates/guard" }
 superviser-scan = { path = "crates/scan" }
 superviser-backend = { path = "crates/backend" }

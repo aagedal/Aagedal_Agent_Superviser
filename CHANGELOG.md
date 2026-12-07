@@ -2,6 +2,26 @@
 
 All notable changes to **Agent Superviser** are documented in this file.
 
+## [0.2.0-alpha2] - 2026-12-07
+
+### Built-in Entropy (`v0.8.1`) Harness Upgrade
+- **Upgraded Entropy harness (`v0.6.0` → `v0.8.1`)**: Brings live host-RAM-aware `RuntimeProfile` (automatically scaling local sub-agent step/token budgets, fuzzy edit thresholds, and `read` deduplication windows, surfaced in the Context popover), streaming dual-channel repetition-loop guarding, mid-thought truncation recovery, schema-aware tool-call coercion & repair, `DoomLoopGuard` 2-/3-step ping-pong cycle detection, mid-stream disconnect & transient HTTP-200 error retries with clean UI delta resets, and configurable `[compaction]` headroom & async background pre-compaction.
+- **Shared task checklist (`tasks` tool & `/tasks`)**: Wires Entropy's persisted `tasks` tool into a collapsible **Tasks** checklist strip above the composer (surviving compaction and session reloads) plus `/tasks` slash toggling.
+- **Opt-in zero-idle-cost `web_search` (`/web-search`) & Firecrawl `/v2/scrape`**: Exposes Entropy's SSRF-protected `web_search` tool (DuckDuckGo zero-key default, SearXNG, Firecrawl, Kagi, Brave, Tavily, Exa) behind project Internet + `web` tool-group rules with zero schema tokens when off, a one-click **Search** pill in the composer, `/web-search [on | off | status | <provider>]` switching, and Firecrawl `/v2/scrape` integration for `web_fetch`.
+- **Blocking `stop` hook, `write(append)` & tool/sub-agent upgrades**: Supports `event = "stop"` verification hooks, `write` `append: true` (with accurate pre-approval unified diff previews and chunked-write clobber guard), `read(force)`, `grep` flags/pagination, `bash(cwd)`, indentation-safe `edit`, LSP `workspace_symbol` & `diagnostics`, resumable sub-agents, per-call `max_steps`, checkpointed `subagent(apply_patch)`, opt-in persistent shell (`/shell`), MCP `2026-07-28` stateless HTTP, and cross-harness MCP `/import` (#42, #43).
+
+### Chat UX Refresh (T3 Code & Unsloth Desktop Inspired)
+- **Centered empty-thread hero & immediate composer**: Empty threads and new chats open directly with a vertically & horizontally centered hero heading (`What should we build in <Project>?`), centered composer ready to type immediately, a quiet contextual footer (isolation, live Git branch/dirty count, network, and approvals), and quick starter prompt chips.
+- **Streamlined modern composer & readable transcript column**: Replaces the heavy side-rail/double-border input with a clean, softly-rounded single-border composer card featuring an inline action bar (attach image, compact Build/Plan pill, quick Web Search pill, Auto-check & Project Memory toggles, clickable Model & Thinking chip, and circular Send `↑` / Stop controls) aligned to a comfortable centered reading column.
+- **Code block actions & subscription usage limits**: Adds copy/save actions on fenced code blocks and live usage-limit visibility for external cloud subscription harnesses (#42, #43).
+
+### Models, Knowledge & Agent Guide Packs
+- **Qwen4-35B-A3B (GGUF & MLX) & Engram (`--ple`) add-on support**: Adds curated Qwen4-35B-A3B support with companion vision/Engram management in Settings, schema-aware JSON tool-argument repair in the guard, and streaming repetition-loop guarding (#38, #40).
+- **Agent Guide Packs**: Adds bundled/GitHub-updatable Agent Guide Packs with automatic ACP MCP wiring alongside offline Kiwix ZIM libraries (#44).
+
+### Security, Performance & Reliability Hardening
+- **Multi-pass workspace hardening & GPUI responsiveness**: Offloaded blocking UI I/O, coalesced `ProxyStats` and streaming repaints, fixed chat queue / stop-cancel / session-switch / keybinding races, hardened macOS Seatbelt & Linux VM sandboxes, guard host-policy & self-protection rules, ACP containment, Git config/worktree safety, and Hub/MLX download resilience (#41, #45–#50).
+
 ## [0.2.0-alpha1] - 2026-12-03
 
 ### Built-in Entropy (`v0.6.0`) Harness & Chat

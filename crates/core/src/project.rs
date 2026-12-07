@@ -35,7 +35,7 @@ pub struct ToolGroup {
 pub const TOOL_GROUPS: &[ToolGroup] = &[
     ToolGroup { key: "commands", label: "Run commands in a shell", permissions: &["bash"], names: &["bash", "shell"] },
     ToolGroup { key: "edits", label: "Change files", permissions: &["edit"], names: &["edit", "write", "patch", "apply_patch", "multiedit"] },
-    ToolGroup { key: "web", label: "Fetch and search web pages", permissions: &["webfetch", "websearch"], names: &["webfetch", "websearch", "web_fetch"] },
+    ToolGroup { key: "web", label: "Fetch and search web pages", permissions: &["webfetch", "websearch"], names: &["webfetch", "websearch", "web_fetch", "web_search"] },
     ToolGroup { key: "knowledge", label: "Search offline knowledge libraries", permissions: &[], names: &["knowledge_search", "knowledge_read"] },
     ToolGroup { key: "subagents", label: "Hand work to sub-agents", permissions: &["task"], names: &["task", "subagent"] },
 ];
@@ -354,7 +354,7 @@ mod tests {
         let config = project.opencode_config(&servers);
         assert_eq!(config["permission"], json!({"bash": "deny", "edit": "ask", "webfetch": "deny", "websearch": "deny"}));
         assert_eq!(config["mcp"], json!({"media": {"type": "local", "command": ["/usr/bin/false"], "enabled": false}}));
-        assert_eq!(project.blocked_tools(), ["bash", "shell", "webfetch", "websearch", "web_fetch"]);
+        assert_eq!(project.blocked_tools(), ["bash", "shell", "webfetch", "websearch", "web_fetch", "web_search"]);
         assert!(project.allows("knowledge"));
         project.tools_off.push("knowledge".into());
         assert!(!project.allows("knowledge"));

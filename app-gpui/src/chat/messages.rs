@@ -332,177 +332,161 @@ impl ChatWindow {
             }))
     }
 
+    /// Collapsible shared task checklist strip populated by Entropy v0.8's `tasks` tool.
+    pub(super) fn render_tasks_strip(
+        &self,
+        p: crate::theme::Palette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let total = self.tasks.len();
+        let done = self
+            .tasks
+            .iter()
+            .filter(|t| t.status == TaskStatus::Done)
+            .count();
+        let active_title = self
+            .tasks
+            .iter()
+            .find(|t| t.status == TaskStatus::InProgress)
+            .or_else(|| self.tasks.iter().find(|t| t.status == TaskStatus::Pending))
+            .map(|t| t.title.clone());
+        let expanded = self.tasks_expanded;
+        let all_done = total > 0 && done == total;
+
+        v_flex()
+            .w_full()
+            .rounded(px(10.0))
+            .bg(p.panel)
+            .border_1()
+            .border_color(if all_done { p.good.opacity(0.45) } else { p.line })
+            .overflow_hidden()
+            .child(
+                h_flex()
+                    .id("tasks-strip-header")
+                    .cursor_pointer()
+                    .px_3()
+                    .py_1p5()
+                    .gap_2()
+                    .items_center()
+                    .justify_between()
+                    .hover(move |d| d.bg(p.chip.opacity(0.6)))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.tasks_expanded = !this.tasks_expanded;
+                        cx.notify();
+                    }))
+                    .child(
+                        h_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_2()
+                            .items_center()
+                            .child(
+                                Icon::new(IconName::Check)
+                                    .size(px(12.0))
+                                    .text_color(if all_done { p.good } else { p.accent }),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                    .text_color(p.text)
+                                    .child(format!("Tasks · {done}/{total}")),
+                            )
+                            .when(!expanded, |row| {
+                                row.when_some(active_title, |row, title| {
+                                    row.child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .text_xs()
+                                            .text_color(p.muted)
+                                            .truncate()
+                                            .child(title),
+                                    )
+                                })
+                            }),
+                    )
+                    .child(
+                        Icon::new(if expanded {
+                            IconName::ChevronDown
+                        } else {
+                            IconName::ChevronRight
+                        })
+                        .size(px(12.0))
+                        .text_color(p.muted),
+                    ),
+            )
+            .when(expanded, |card| {
+                card.child(
+                    v_flex()
+                        .px_3()
+                        .pb_2()
+                        .pt_1()
+                        .gap_1()
+                        .border_t_1()
+                        .border_color(p.line.opacity(0.6))
+                        .children(self.tasks.iter().map(|item| {
+                            let (glyph, glyph_color, title_color) = match item.status {
+                                TaskStatus::Done => ("✓", p.good, p.muted),
+                                TaskStatus::InProgress => ("●", p.accent, p.text),
+                                TaskStatus::Blocked => ("!", p.warn, p.warn),
+                                TaskStatus::Pending => ("○", p.muted.opacity(0.75), p.text.opacity(0.85)),
+                            };
+                            h_flex()
+                                .w_full()
+                                .gap_2()
+                                .items_start()
+                                .child(
+                                    div()
+                                        .w(px(12.0))
+                                        .flex_shrink_0()
+                                        .text_xs()
+                                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                        .text_color(glyph_color)
+                                        .child(glyph),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .text_xs()
+                                        .when(item.status == TaskStatus::InProgress, |d| {
+                                            d.font_weight(gpui_kit::FontWeight::MEDIUM)
+                                        })
+                                        .text_color(title_color)
+                                        .child(item.title.clone()),
+                                )
+                        })),
+                )
+            })
+    }
+
     pub(super) fn render_empty_state(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let is_dark = cx.theme().mode == ThemeMode::Dark;
         let p = palette(is_dark);
-        let proj = self
-            .filter_project
-            .as_deref()
-            .or(self.selected_project.as_deref())
-            .and_then(|id| self.backend.app.project(id))
-            .or_else(|| {
-                self.selected_project
-                    .as_deref()
-                    .and_then(|id| self.backend.app.project(id))
-            });
-
-        // No chat tab open yet (startup, engine/model switch, or after closing a chat):
-        // ask the user whether to start a new chat in the current project or set up a new project.
-        if !self.draft_open && self.active_session.is_none() {
-            let has_proj = proj.is_some();
-            let has_existing_chats = !self.sessions.is_empty();
-            let title = if has_proj {
-                "Start a chat or open an existing one"
-            } else {
-                "Set up a project to get started"
-            };
-            let subtitle = match (&proj, has_existing_chats) {
-                (Some(pr), true) => format!(
-                    "Select a chat from the sidebar, start a new chat in {}, or set up a new project.",
-                    pr.name
-                ),
-                (Some(pr), false) => format!(
-                    "Start a new chat in {} or set up a new project folder.",
-                    pr.name
-                ),
-                (None, _) => {
-                    "Choose a project folder so the agent knows where it may work.".to_string()
-                }
-            };
-            return v_flex()
-                .mt(px(96.0))
-                .mx_auto()
-                .max_w(px(500.0))
-                .items_center()
-                .gap_3()
-                .child(
-                    div()
-                        .text_base()
-                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                        .child(title),
-                )
-                .child(
-                    div()
-                        .text_sm()
-                        .text_color(p.muted)
-                        .text_center()
-                        .child(subtitle),
-                )
-                .child(
-                    h_flex()
-                        .flex_wrap()
-                        .justify_center()
-                        .gap_2()
-                        .mt_2()
-                        .when_some(proj, |row, pr| {
-                            let pid = pr.id.clone();
-                            row.child(
-                                Button::new("empty-start-new-chat")
-                                    .primary()
-                                    .small()
-                                    .label(format!("New chat in {}", pr.name))
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.start_new_chat_in_project(pid.clone(), window, cx);
-                                    })),
-                            )
-                            .child(
-                                Button::new("empty-setup-new-proj")
-                                    .small()
-                                    .label("Set up a new project…")
-                                    .on_click(|_, _, cx| {
-                                        choose_project_folder(
-                                            "Choose a folder for the agent to work in",
-                                            true,
-                                            cx,
-                                        );
-                                    }),
-                            )
-                        })
-                        .when(!has_proj, |row| {
-                                row.child(
-                                    Button::new("empty-new-proj")
-                                        .primary()
-                                        .small()
-                                        .label("Set up a new project…")
-                                        .on_click(|_, _, cx| {
-                                            choose_project_folder(
-                                                "Choose a folder for the agent to work in",
-                                                true,
-                                                cx,
-                                            );
-                                        }),
-                                )
-                            },
-                        ),
-                );
-        }
-
-        let title = proj
-            .as_ref()
-            .map(|pr| format!("What should the agent do in {}?", pr.name))
-            .unwrap_or_else(|| "Pick a project to get started".into());
-        let subtitle = match &proj {
-            Some(pr) => {
-                let asks = match pr.approvals {
-                    Approvals::Commands => "You'll be asked before commands run.",
-                    Approvals::Everything => "You'll be asked before commands run and files change.",
-                    Approvals::Never => {
-                        "It won't ask before acting; the guard and sandbox still check everything."
-                    }
-                };
-                format!(
-                    "It can read and change files in {} and run commands in a sandbox. It can't see your passwords, keys, or other folders. {asks}",
-                    pr.name
-                )
-            }
-            None => "Choose a project folder so the agent knows where it may work.".into(),
-        };
 
         v_flex()
-            .mt(px(64.0))
             .mx_auto()
-            .max_w(px(500.0))
+            .max_w(px(480.0))
             .items_center()
             .gap_3()
             .child(
                 div()
-                    .text_base()
+                    .text_size(px(22.0))
                     .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                    .child(title),
+                    .child("Set up a project to get started"),
             )
             .child(
                 div()
                     .text_sm()
                     .text_color(p.muted)
                     .text_center()
-                    .child(subtitle),
+                    .child("Choose a project folder so the agent knows where it may work safely inside its sandbox."),
             )
-            .when(proj.is_some(), |box_| {
-                box_.child(
-                    h_flex()
-                        .flex_wrap()
-                        .justify_center()
-                        .gap_2()
-                        .mt_2()
-                        .children(STARTERS.iter().enumerate().map(|(i, (label, prompt))| {
-                            let prompt = (*prompt).to_string();
-                            Button::new(("starter", i))
-                                .label(*label)
-                                .small()
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.composer.update(cx, |state, cx| {
-                                        state.set_value(prompt.clone(), window, cx);
-                                        state.focus(window, cx);
-                                    });
-                                }))
-                        })),
-                )
-            })
-            .when(proj.is_none(), |box_| {
-                box_.child(
+            .child(
+                div().mt_2().child(
                     Button::new("empty-new-proj")
                         .primary()
-                        .small()
                         .label("Choose project folder…")
                         .on_click(|_, _, cx| {
                             choose_project_folder(
@@ -511,8 +495,8 @@ impl ChatWindow {
                                 cx,
                             );
                         }),
-                )
-            })
+                ),
+            )
     }
 
     pub(super) fn render_work_group(
