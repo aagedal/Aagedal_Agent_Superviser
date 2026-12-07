@@ -63,7 +63,55 @@ pub const HARNESS_CONCEPT: ConceptGuide = ConceptGuide {
         "Third-party harnesses on your local server (Server Mode → Connect): point Pi, OpenCode, Codex CLI, or Claude Code *at* Agent Superviser's localhost API so they run your downloaded local Mac models behind the safety guard.",
     ],
     tip: Some("Tip: Use Models → Subscriptions for cloud subscriptions in Chat, and Server → Connect to serve local Mac models to external CLIs."),
-    related: &["context-window", "mcp", "subagents", "runtime", "safety-guard"],
+    related: &["agent-tools", "context-window", "mcp", "subagents", "runtime", "safety-guard"],
+};
+
+pub const AGENT_TOOLS_CONCEPT: ConceptGuide = ConceptGuide {
+    id: "agent-tools",
+    short_name: "Agent Tools",
+    category: ConceptCategory::Core,
+    title: "How does an AI agent use tools?",
+    badge: "Tool calling",
+    summary: "A language model itself only reads and predicts text — it cannot touch your files, run commands, or browse the web on its own. Instead, it outputs a structured tool request, and the harness runs it on the model's behalf.",
+    details: &[
+        "The tool loop: (1) the harness advertises allowed tools and their schemas, (2) the model emits a tool call with arguments (like a file path or search query), and (3) Agent Superviser checks the call against your project rules and sandbox, executes it, and feeds the text result back so the model can continue.",
+        "Zero-idle-cost opt-ins: optional tools such as web search are completely hidden from the prompt until enabled, keeping your context window clean when you don't need them.",
+        "Inspectable in Chat: click any dashed-underlined tool label (Search, Read, Edit, Run, Fetch, Sub-agent, Thought) in a conversation to see exactly how that tool works and what boundaries apply.",
+    ],
+    tip: Some("Tip: Turn tool groups (shell commands, file edits, web search/fetch, offline knowledge, sub-agents) on or off per project in Settings → Projects → Capabilities."),
+    related: &["harness", "web-search", "offline-knowledge", "mcp", "lsp", "subagents", "safety-guard"],
+};
+
+pub const WEB_SEARCH_CONCEPT: ConceptGuide = ConceptGuide {
+    id: "web-search",
+    short_name: "Web Search & Fetch",
+    category: ConceptCategory::Core,
+    title: "How does the agent search & fetch the web?",
+    badge: "Internet tool",
+    summary: "The model itself has no live internet connection. When Web Search or Web Fetch is enabled, the harness queries a search engine or fetches a URL on the model's behalf and feeds clean text snippets back into the conversation.",
+    details: &[
+        "Web Search (`web_search`): sends the model's query to a search backend — DuckDuckGo by default (free, no API key needed), or SearXNG, Firecrawl, Kagi, Brave, Tavily, or Exa — and returns matching page titles, URLs, and short snippets.",
+        "Web Fetch (`web_fetch`): downloads a specific URL (or scrapes via Firecrawl `/v2/scrape` if configured), strips HTML clutter into readable text, and caps response length so huge pages don't fill the context window.",
+        "Privacy & safety boundaries: both tools stay hidden (0 schema tokens) unless the project enables both Internet access and the \"Fetch and search web pages\" tool group. Requests block private/local network addresses (SSRF protection) and pass through Superviser's guard.",
+    ],
+    tip: Some("Tip: Toggle Web Search with the Search pill in the composer or `/web-search`, and switch providers anytime with `/web-search <duckduckgo|searxng|firecrawl|kagi|brave|tavily|exa>`."),
+    related: &["agent-tools", "offline-knowledge", "safety-guard", "harness", "context-window"],
+};
+
+pub const THOUGHT_CONCEPT: ConceptGuide = ConceptGuide {
+    id: "thought",
+    short_name: "Thought",
+    category: ConceptCategory::Core,
+    title: "What is \"Thought\"?",
+    badge: "Reasoning tokens",
+    summary: "An intermediate scratchpad of tokens the model generates before replying or calling a tool — breaking a problem into steps, checking edge cases, and planning what to inspect next.",
+    details: &[
+        "Scratchpad, not mind-reading: reasoning models emit these tokens using the same next-token prediction process as the final reply. \"Thought\" is a convenient UI label for those working steps, not proof of human-like thinking.",
+        "Uncertain on subjective experience: we don't know for certain whether AI models have any form of subjective experience, so this label neither claims they do nor rules out the possibility — the printed \"thoughts\" simply aren't evidence either way.",
+        "Not always complete, and uses context: a reasoning trace can occasionally omit or rationalize how the model reached an answer, and every reasoning token counts toward your context window and turn time.",
+    ],
+    tip: Some("Tip: Adjust thinking effort (Off / Low / Medium / High) from the model chip in the composer — lower effort is faster for quick edits, higher effort helps on tricky debugging."),
+    related: &["reasoning-guards", "token", "context-window", "inference"],
 };
 
 pub const INFERENCE_CONCEPT: ConceptGuide = ConceptGuide {
@@ -457,7 +505,7 @@ pub const REASONING_GUARDS_CONCEPT: ConceptGuide = ConceptGuide {
         "Schema-aware tool repair: if a local model emits slightly malformed JSON arguments or text-embedded `<tool_call>` blocks, schema-aware repair heals them before execution and guard scanning.",
     ],
     tip: Some("Tip: Lower reasoning effort to Low or Medium on quick edits to save time and context window; raise to High for tricky debugging."),
-    related: &["inference", "token", "context-window", "safety-guard"],
+    related: &["thought", "inference", "token", "context-window", "safety-guard"],
 };
 
 pub const ENGRAM_CONCEPT: ConceptGuide = ConceptGuide {
@@ -504,7 +552,55 @@ pub const SAFETY_GUARD_CONCEPT: ConceptGuide = ConceptGuide {
         "Works for every harness: protects both the built-in Chat agent and external harnesses connected in Server Mode.",
     ],
     tip: Some("Tip: Review every scanned tool call and tweak per-project permissions under Settings → Projects and Safety."),
-    related: &["harness", "workspace-trust", "persistent-shell", "runtime"],
+    related: &["isolation-modes", "decision-judge", "allowed-hosts", "harness", "workspace-trust", "persistent-shell", "runtime"],
+};
+
+pub const ISOLATION_MODES_CONCEPT: ConceptGuide = ConceptGuide {
+    id: "isolation-modes",
+    short_name: "Sandbox vs. Linux VM",
+    category: ConceptCategory::Safety,
+    title: "macOS sandbox vs. Linux VM — which should I choose?",
+    badge: "Isolation",
+    summary: "Both protect your Mac, but they sit at different points on the convenience-vs-isolation spectrum: macOS sandbox is instant and native; Linux VM gives the agent a completely separate Linux machine that only sees your project folder.",
+    details: &[
+        "Why choose Linux VM: runs commands in a lightweight Debian VM via Apple's `container` (Virtualization framework). Only your project folder (`/workspace`) is mounted — your Mac's home directory, other projects, and host apps aren't even visible inside the VM. Great for untrusted third-party repos, running `npm`/`pip` install scripts safely, or matching Linux server environments (case-sensitive paths, Linux tooling).",
+        "Projects that fit a Linux VM: web backends & APIs, Python/Node/Go/Rust server & CLI projects, data scripts, and unfamiliar open-source repos you're auditing or experimenting with.",
+        "Projects that fit macOS sandbox: Xcode / Swift / iOS / macOS / Metal apps (requires macOS frameworks), projects relying on your Mac's pre-installed toolchains, local stdio MCP servers, persistent shell (`/shell`), or fast day-to-day work on trusted repos. Seatbelt still blocks writes outside the project and hides credentials (`~/.ssh`, Keychains, browsers, cloud keys).",
+    ],
+    tip: Some("Tip: Start on macOS sandbox for native Mac/Xcode projects or instant startup; pick Linux VM for untrusted repos or Linux-targeted web/backend work (requires macOS 26+ and Apple's `container` installer)."),
+    related: &["safety-guard", "allowed-hosts", "persistent-shell", "mcp"],
+};
+
+pub const DECISION_JUDGE_CONCEPT: ConceptGuide = ConceptGuide {
+    id: "decision-judge",
+    short_name: "Decision Judge",
+    category: ConceptCategory::Safety,
+    title: "When and how does the decision judge (d3-mini) work?",
+    badge: "Second-opinion AI",
+    summary: "The decision judge is a small, dedicated local safety model (`d3-mini`) that only steps in to review ambiguous (`WARN`) tool calls that the fast rule-based scanner flags as suspicious.",
+    details: &[
+        "Three-tier pipeline: (1) Every tool call is checked instantly by a deterministic local scanner (`ALLOW`, `WARN`, or `BLOCK`). (2) Clear `ALLOW` calls run immediately without touching the judge, and severe `BLOCK` calls are rejected outright. (3) Only middle-ground `WARN` calls are sent to `d3-mini`.",
+        "How it decides: `d3-mini` reads your original request alongside the flagged tool call and judges whether the action actually serves what you asked for — catching subtle prompt injections or unexpected side effects.",
+        "Lifecycle & timeout: when enabled, `d3-mini` starts automatically alongside your chat model (using extra RAM) and stays idle when no chat model is loaded. If it takes longer than 30 seconds, the optional fail-closed toggle decides whether to block the call.",
+    ],
+    tip: Some("Tip: Turn the judge on globally in Settings → Safety, or override it per project under Settings → Projects → Safety."),
+    related: &["safety-guard", "allowed-hosts", "agent-tools", "runtime"],
+};
+
+pub const ALLOWED_HOSTS_CONCEPT: ConceptGuide = ConceptGuide {
+    id: "allowed-hosts",
+    short_name: "Network & Hosts",
+    category: ConceptCategory::Safety,
+    title: "How do Internet access & allowed websites work?",
+    badge: "Network guard",
+    summary: "When Internet access is turned on for a project, Web Search, URLs you paste in chat, search results, and standard package registries work automatically — you do not need to list sites manually.",
+    details: &[
+        "Why the guard checks hosts: to stop hidden prompt injections from silently exfiltrating your code to an unknown server, the guard checks every domain a tool call tries to contact.",
+        "What's allowed automatically: any URL mentioned by you in chat, any URL returned by `web_search` or tool output, and common developer/package domains (GitHub, crates.io, npmjs, PyPI, docs sites, etc.).",
+        "When to add Extra allowed domains: only if you want the agent to reach a specific private/internal site (like a company API or staging docs) via `curl` or `web_fetch` without you pasting its URL first.",
+    ],
+    tip: Some("Tip: Leave \"Extra allowed domains\" blank unless you see the guard blocking a specific internal site you want allowed."),
+    related: &["web-search", "safety-guard", "decision-judge", "agent-tools"],
 };
 
 pub const WORKSPACE_TRUST_CONCEPT: ConceptGuide = ConceptGuide {
@@ -542,12 +638,15 @@ pub const PERSISTENT_SHELL_CONCEPT: ConceptGuide = ConceptGuide {
 /// Ordered catalog of all learning concepts shown in Settings → Learn.
 pub const ALL_CONCEPTS: &[&ConceptGuide] = &[
     &HARNESS_CONCEPT,
+    &AGENT_TOOLS_CONCEPT,
+    &WEB_SEARCH_CONCEPT,
     &MCP_CONCEPT,
     &LSP_CONCEPT,
     &SUBAGENTS_CONCEPT,
     &COMPACTION_CONCEPT,
     &MEMORY_SKILLS_CONCEPT,
     &OFFLINE_KNOWLEDGE_CONCEPT,
+    &THOUGHT_CONCEPT,
     &REASONING_GUARDS_CONCEPT,
     &INFERENCE_CONCEPT,
     &TOKEN_CONCEPT,
@@ -570,9 +669,377 @@ pub const ALL_CONCEPTS: &[&ConceptGuide] = &[
     &DFLASH_CONCEPT,
     &EAGLE3_CONCEPT,
     &SAFETY_GUARD_CONCEPT,
+    &ISOLATION_MODES_CONCEPT,
+    &DECISION_JUDGE_CONCEPT,
+    &ALLOWED_HOSTS_CONCEPT,
     &WORKSPACE_TRUST_CONCEPT,
     &PERSISTENT_SHELL_CONCEPT,
 ];
+
+// --- Per-tool inline explainers shown on clickable tool verbs in Chat & Project Settings ---
+
+pub const TOOL_WEB_SEARCH_GUIDE: ConceptGuide = ConceptGuide {
+    id: "tool-web-search",
+    short_name: "Web Search",
+    category: ConceptCategory::Core,
+    title: "Web search",
+    badge: "Internet tool",
+    summary: "Searches the live web on the model's behalf and returns matching page titles, URLs, and short snippets so the agent can look up current docs or facts.",
+    details: &[
+        "How it can search: the model itself is offline and has no browser. When it emits a `web_search` call, the harness sends the query to a search backend and feeds the text results back into context.",
+        "Search backends: uses DuckDuckGo by default (no API key needed), or SearXNG, Firecrawl, Kagi, Brave, Tavily, or Exa via `/web-search <provider>` or `[web_search]` config.",
+        "Guarded & opt-in: only exposed when Project Internet access and the \"Fetch and search web pages\" tool group are enabled (0 schema tokens when off), with SSRF protection and safety-guard checks.",
+    ],
+    tip: Some("Tip: Expand the row to inspect the returned search snippets, or switch providers with `/web-search <provider>`."),
+    related: &["web-search", "agent-tools", "safety-guard"],
+};
+
+pub const TOOL_WEB_FETCH_GUIDE: ConceptGuide = ConceptGuide {
+    id: "tool-web-fetch",
+    short_name: "Web Fetch",
+    category: ConceptCategory::Core,
+    title: "Fetch web page",
+    badge: "Internet tool",
+    summary: "Downloads a specific web page or endpoint on the model's behalf, strips HTML clutter into readable text, and feeds it back into the conversation.",
+    details: &[
+        "How it works: the model cannot open URLs directly. The harness fetches the requested address (or uses Firecrawl `/v2/scrape` if configured), cleans the HTML into compact text, and bounds the response size.",
+        "Safety checks: blocks private, loopback, and link-local IP addresses (SSRF protection), checks destination hosts against the safety guard, and only activates when Project Internet access and web tools are enabled.",
+    ],
+    tip: Some("Tip: For offline docs without internet access, add Wikipedia, MDN, or DevDocs in Settings → Knowledge."),
+    related: &["web-search", "agent-tools", "safety-guard"],
+};
+
+pub const TOOL_GREP_GUIDE: ConceptGuide = ConceptGuide {
+    id: "tool-grep",
+    short_name: "Text Search (grep)",
+    category: ConceptCategory::Core,
+    title: "Search file contents (grep)",
+    badge: "Local · Read-only",
+    summary: "Searches text and regular-expression patterns across files inside your project folders without changing anything or sending code over the internet.",
+    details: &[
+        "How it works: the harness scans matching project files locally (respecting `.gitignore` and skipping binary/build clutter) and returns matching file paths, line numbers, and lines.",
+        "Why agents search first: finding exact lines lets the agent jump straight to relevant code instead of reading entire files into its context window.",
+    ],
+    tip: Some("Tip: Strictly read-only and restricted to your project's allowed folders."),
+    related: &["agent-tools", "context-window"],
+};
+
+pub const TOOL_GLOB_GUIDE: ConceptGuide = ConceptGuide {
+    id: "tool-glob",
+    short_name: "Find Files (glob)",
+    category: ConceptCategory::Core,
+    title: "Find files (glob)",
+    badge: "Local · Read-only",
+    summary: "Finds files and folders inside your project matching a filename pattern (like `**/*.rs` or `src/*.ts`) so the agent can map out your workspace.",
+    details: &[
+        "How it works: the harness walks your allowed project folders locally, skips ignored/generated directories, and returns matching relative paths to the model.",
+        "Strictly read-only: only lists file paths inside allowed folders — never modifies files or uses the internet.",
+    ],
+    tip: None,
+    related: &["agent-tools"],
+};
+
+pub const TOOL_SEARCH_GENERIC_GUIDE: ConceptGuide = ConceptGuide {
+    id: "tool-search",
+    short_name: "Search",
+    category: ConceptCategory::Core,
+    title: "Search",
+    badge: "Read-only",
+    summary: "Searches for matching files, code text, offline knowledge articles, or live web results depending on the tool called, then returns matching snippets to the model.",
+    details: &[
+        "How it works: the model itself can only output text. It emits a structured search query, and the harness runs the search against your project files, local offline libraries, or an enabled web search backend.",
+        "Every search call is bounded to your project's enabled capabilities and checked by Agent Superviser's guard.",
+    ],
+    tip: Some("Tip: Expand the row to see the exact query and returned matches."),
+    related: &["agent-tools", "web-search", "offline-knowledge"],
+};
+
+pub const TOOL_KNOWLEDGE_SEARCH_GUIDE: ConceptGuide = ConceptGuide {
+    id: "tool-knowledge-search",
+    short_name: "Offline Knowledge Search",
+    category: ConceptCategory::Core,
+    title: "Offline knowledge search",
+    badge: "Offline · Zero VRAM",
+    summary: "Searches your local offline Kiwix ZIM reference libraries (Wikipedia, MDN, DevDocs, ArchWiki) and Agent Guide Packs — 100% offline with zero extra GPU memory.",
+    details: &[
+        "How it works: queries the bundled localhost `kiwix-serve` server and local guide packs on your Mac, returning matching titles, book IDs, and short snippets.",
+        "Verifiable citations: follow-up reads are tracked deterministically and displayed as inline `[1]` source cards under the reply.",
+    ],
+    tip: Some("Tip: Add or manage offline reference libraries in Settings → Knowledge."),
+    related: &["offline-knowledge", "agent-tools"],
+};
+
+pub const TOOL_KNOWLEDGE_READ_GUIDE: ConceptGuide = ConceptGuide {
+    id: "tool-knowledge-read",
+    short_name: "Offline Knowledge Read",
+    category: ConceptCategory::Core,
+    title: "Offline knowledge read",
+    badge: "Offline · Zero VRAM",
+    summary: "Reads a guide or article from your local offline Kiwix libraries or Agent Guide Packs so the model can cite authoritative docs without guessing.",
+    details: &[
+        "100% offline & read-only: fetches the article strictly from localhost `kiwix-serve` or local guide packs — works even in Plan mode and offline (`LocalOnly`) projects.",
+        "Every consulted article is recorded so you can inspect excerpts or open it in your browser from the Sources card.",
+    ],
+    tip: None,
+    related: &["offline-knowledge", "agent-tools"],
+};
+
+pub const TOOL_READ_GUIDE: ConceptGuide = ConceptGuide {
+    id: "tool-read",
+    short_name: "Read File",
+    category: ConceptCategory::Core,
+    title: "Read file",
+    badge: "Local · Read-only",
+    summary: "Reads lines from a file inside your project's allowed folders and feeds them (with line numbers) into the model's context window.",
+    details: &[
+        "How it works: the model requests a path and optional line range. The harness checks that the path stays inside your project folders, reads bounded slices so huge files don't overflow memory, and avoids re-reading unchanged files unnecessarily.",
+        "Strictly read-only: never modifies files and blocks sensitive locations outside the project (such as `~/.ssh`, Keychains, or credentials).",
+    ],
+    tip: Some("Tip: Click Open or your code editor button on the right side of a file row to jump straight to that file."),
+    related: &["agent-tools", "context-window", "safety-guard"],
+};
+
+pub const TOOL_EDIT_GUIDE: ConceptGuide = ConceptGuide {
+    id: "tool-edit",
+    short_name: "Edit File",
+    category: ConceptCategory::Core,
+    title: "Edit file",
+    badge: "Modifies files",
+    summary: "Applies targeted search-and-replace edits to an existing file inside a writable project folder without rewriting the entire file.",
+    details: &[
+        "How it works: the model provides the exact old snippet and replacement text (or multiple hunks). The harness verifies the path is inside a writable project folder, applies the diff, and can run post-edit verification automatically.",
+        "Reversible & guarded: Agent Superviser records checkpoints so you can `/undo` or Rewind changes, and can ask for your approval with a colored diff preview before applying.",
+    ],
+    tip: Some("Tip: Configure edit approvals in Settings → Projects → Capabilities, or switch to Plan mode for read-only chats."),
+    related: &["agent-tools", "safety-guard", "lsp"],
+};
+
+pub const TOOL_WRITE_GUIDE: ConceptGuide = ConceptGuide {
+    id: "tool-write",
+    short_name: "Write File",
+    category: ConceptCategory::Core,
+    title: "Write file",
+    badge: "Modifies files",
+    summary: "Creates a new file, replaces an existing file's contents, or appends to it inside a writable project folder.",
+    details: &[
+        "How it works: the model supplies a relative path and file contents (or `append: true` to add to the end). The harness enforces writable folder boundaries before touching disk.",
+        "Reversible & guarded: protected by project folder boundaries, pre-approval diff previews when enabled, and automatic Git-tree checkpoints for `/undo` and Rewind.",
+    ],
+    tip: Some("Tip: Expand the row to inspect the exact diff of what was written."),
+    related: &["agent-tools", "safety-guard"],
+};
+
+pub const TOOL_DELETE_GUIDE: ConceptGuide = ConceptGuide {
+    id: "tool-delete",
+    short_name: "Delete File",
+    category: ConceptCategory::Core,
+    title: "Delete file",
+    badge: "Modifies files",
+    summary: "Deletes a file inside your project's writable folders.",
+    details: &[
+        "Boundary enforced: the harness and safety guard block deleting anything outside the project's writable folders.",
+        "In built-in chats, checkpoints let you restore deleted files via `/undo` or Rewind.",
+    ],
+    tip: None,
+    related: &["agent-tools", "safety-guard"],
+};
+
+pub const TOOL_MOVE_GUIDE: ConceptGuide = ConceptGuide {
+    id: "tool-move",
+    short_name: "Move File",
+    category: ConceptCategory::Core,
+    title: "Move or rename file",
+    badge: "Modifies files",
+    summary: "Moves or renames a file within your project's writable folders.",
+    details: &[
+        "Boundary enforced: both source and destination paths are checked so files cannot be moved outside the allowed project folders.",
+    ],
+    tip: None,
+    related: &["agent-tools", "safety-guard"],
+};
+
+pub const TOOL_EXECUTE_GUIDE: ConceptGuide = ConceptGuide {
+    id: "tool-execute",
+    short_name: "Run Shell Command",
+    category: ConceptCategory::Safety,
+    title: "Run shell command",
+    badge: "Sandboxed",
+    summary: "Runs a terminal command inside your project's OS sandbox (to build code, run tests, check Git status, or use CLI tools) and returns its stdout/stderr to the model.",
+    details: &[
+        "Two layers of safety: Superviser's guard inspects the command first for dangerous patterns, blocked programs, or secret leaks (and asks for approval according to your project rules). Then the OS runs it inside a macOS Seatbelt sandbox or isolated Linux VM.",
+        "Stateless by default: each command starts fresh at the project root unless you opt into persistent shell (`/shell on`), and noisy build/test logs are compacted to save context space.",
+    ],
+    tip: Some("Tip: Expand any Run row and click individual commands, subcommands, flags, or pipes (`|`, `&&`) for a plain-English breakdown."),
+    related: &["safety-guard", "persistent-shell", "agent-tools"],
+};
+
+pub const TOOL_LSP_GUIDE: ConceptGuide = ConceptGuide {
+    id: "tool-lsp",
+    short_name: "Code Intelligence (LSP)",
+    category: ConceptCategory::Core,
+    title: "Code intelligence (LSP)",
+    badge: "Local · Read-only",
+    summary: "Queries a local Language Server (`rust-analyzer`, `typescript-language-server`, `pyright`, `gopls`) for compiler errors, symbol definitions, and references.",
+    details: &[
+        "How it works: talks to the same background language server your IDE uses, returning exact symbol locations and diagnostics in milliseconds without scanning huge files.",
+        "Runs strictly locally inside your workspace and never sends code online.",
+    ],
+    tip: Some("Tip: Run `/check lsp` in Chat to switch post-edit verification to fast LSP diagnostics."),
+    related: &["lsp", "agent-tools", "context-window"],
+};
+
+pub const TOOL_TASKS_GUIDE: ConceptGuide = ConceptGuide {
+    id: "tool-tasks",
+    short_name: "Tasks Checklist",
+    category: ConceptCategory::Core,
+    title: "Task checklist (tasks)",
+    badge: "Planning",
+    summary: "Creates and updates the structured step-by-step checklist shown above the composer so both you and the agent can track multi-step progress.",
+    details: &[
+        "How it works: the model updates item states (pending, in progress, blocked, done) without touching project files or running commands.",
+        "Persists across long sessions: saved with the chat and preserved automatically across context compactions.",
+    ],
+    tip: Some("Tip: Click the Tasks strip above the composer or type `/tasks` to toggle it."),
+    related: &["agent-tools", "compaction"],
+};
+
+pub const TOOL_MCP_GUIDE: ConceptGuide = ConceptGuide {
+    id: "tool-mcp",
+    short_name: "MCP Tool",
+    category: ConceptCategory::Core,
+    title: "MCP tool",
+    badge: "External plug-in",
+    summary: "Calls a tool, resource, or prompt exposed by an external Model Context Protocol (MCP) server you configured.",
+    details: &[
+        "How it works: the harness forwards the model's structured arguments to the connected local (stdio) or remote (HTTP) MCP server and feeds the server's response back into context.",
+        "Respects project isolation: remote HTTP servers are blocked on offline (`LocalOnly`) projects, host stdio servers are blocked on Linux VM projects, and individual servers can be disabled per project.",
+    ],
+    tip: Some("Tip: Type `/mcp` in Chat to inspect connected servers, or toggle them in Settings → Projects → Capabilities."),
+    related: &["mcp", "workspace-trust", "safety-guard"],
+};
+
+pub const TOOL_SWITCH_MODE_GUIDE: ConceptGuide = ConceptGuide {
+    id: "tool-switch-mode",
+    short_name: "Switch Mode",
+    category: ConceptCategory::Core,
+    title: "Switch mode",
+    badge: "Harness state",
+    summary: "Switches the agent's operating mode (for example between read-only planning and active editing).",
+    details: &[
+        "Controls which categories of tools the harness makes available on subsequent steps.",
+    ],
+    tip: None,
+    related: &["harness", "agent-tools"],
+};
+
+pub const TOOL_GENERIC_GUIDE: ConceptGuide = ConceptGuide {
+    id: "tool-generic",
+    short_name: "Agent Tool",
+    category: ConceptCategory::Core,
+    title: "Agent tool call",
+    badge: "Harness tool",
+    summary: "A structured action requested by the model and executed by the harness (or a project-defined custom tool), with its text output fed back into the conversation.",
+    details: &[
+        "How it works: language models only output text. When the model needs to inspect or change something, it emits a structured tool call with arguments; the harness executes it behind Superviser's guard and sandbox and returns the output.",
+        "Expand the row to inspect the tool's output and status.",
+    ],
+    tip: None,
+    related: &["agent-tools", "harness", "safety-guard"],
+};
+
+/// Resolves the most specific plain-English [`ConceptGuide`] for a tool call based on its
+/// raw tool name/title (e.g. `web_search`, `grep`, `knowledge_search`, `write`, `lsp`, `tasks`,
+/// `mcp__*`) and normalized kind (`read`, `edit`, `delete`, `move`, `search`, `execute`, `fetch`,
+/// `think`, `switch_mode`).
+pub fn resolve_tool_guide(
+    kind: &str,
+    raw_name: Option<&str>,
+    raw_title: Option<&str>,
+) -> &'static ConceptGuide {
+    let inspect = |s: &str| -> Option<&'static ConceptGuide> {
+        let lower = s.trim().to_ascii_lowercase();
+        if lower.is_empty() {
+            return None;
+        }
+        // Check Superviser's own offline knowledge MCP/built-in tools first so they aren't
+        // misclassified as generic MCP or generic search/read tools.
+        if lower == "knowledge_search"
+            || lower.ends_with("__knowledge_search")
+            || lower.ends_with(":knowledge_search")
+        {
+            return Some(&TOOL_KNOWLEDGE_SEARCH_GUIDE);
+        }
+        if lower == "knowledge_read"
+            || lower.ends_with("__knowledge_read")
+            || lower.ends_with(":knowledge_read")
+        {
+            return Some(&TOOL_KNOWLEDGE_READ_GUIDE);
+        }
+        match lower.as_str() {
+            "web_search" | "websearch" | "search_web" => Some(&TOOL_WEB_SEARCH_GUIDE),
+            "web_fetch" | "webfetch" | "fetch_url" | "read_url_content" => {
+                Some(&TOOL_WEB_FETCH_GUIDE)
+            }
+            "grep" | "grep_search" | "ripgrep" | "rg" => Some(&TOOL_GREP_GUIDE),
+            "glob" | "find_by_name" | "find_files" | "list_dir" => Some(&TOOL_GLOB_GUIDE),
+            "lsp" | "diagnostics" | "workspace_symbol" => Some(&TOOL_LSP_GUIDE),
+            "read" | "read_file" | "view_file" => Some(&TOOL_READ_GUIDE),
+            "write" | "write_file" | "create_file" => Some(&TOOL_WRITE_GUIDE),
+            "edit" | "edit_file" | "multiedit" | "patch" | "apply_patch" | "notebookedit" => {
+                Some(&TOOL_EDIT_GUIDE)
+            }
+            "delete" | "delete_file" | "remove_file" => Some(&TOOL_DELETE_GUIDE),
+            "move" | "move_file" | "rename_file" => Some(&TOOL_MOVE_GUIDE),
+            "bash" | "shell" | "local_shell" | "run_command" | "terminal" | "exec_command" => {
+                Some(&TOOL_EXECUTE_GUIDE)
+            }
+            "tasks" | "todo" | "todo_write" | "todowrite" => Some(&TOOL_TASKS_GUIDE),
+            "subagent" | "task" | "agent" | "invoke_subagent" => Some(&SUBAGENTS_CONCEPT),
+            "mcp_call" | "mcp_discover" | "mcp_resource" | "mcp_prompt" => Some(&TOOL_MCP_GUIDE),
+            "think" => Some(&THOUGHT_CONCEPT),
+            "switch_mode" => Some(&TOOL_SWITCH_MODE_GUIDE),
+            _ if lower.starts_with("mcp__") || lower.starts_with("mcp_") => Some(&TOOL_MCP_GUIDE),
+            _ => None,
+        }
+    };
+
+    if let Some(name) = raw_name
+        && let Some(guide) = inspect(name)
+    {
+        return guide;
+    }
+    if let Some(title) = raw_title
+        && let Some(guide) = inspect(title)
+    {
+        return guide;
+    }
+
+    match kind.trim().to_ascii_lowercase().as_str() {
+        "read" => &TOOL_READ_GUIDE,
+        "edit" => &TOOL_EDIT_GUIDE,
+        "delete" => &TOOL_DELETE_GUIDE,
+        "move" => &TOOL_MOVE_GUIDE,
+        "search" => &TOOL_SEARCH_GENERIC_GUIDE,
+        "execute" => &TOOL_EXECUTE_GUIDE,
+        "fetch" => &TOOL_WEB_FETCH_GUIDE,
+        "think" => &THOUGHT_CONCEPT,
+        "switch_mode" => &TOOL_SWITCH_MODE_GUIDE,
+        _ => &TOOL_GENERIC_GUIDE,
+    }
+}
+
+/// Maps a Project Settings [`TOOL_GROUPS`] key (`"commands"`, `"edits"`, `"web"`, `"knowledge"`,
+/// `"subagents"`) to its corresponding plain-English explainer.
+pub fn tool_group_guide(key: &str) -> Option<&'static ConceptGuide> {
+    match key {
+        "commands" => Some(&TOOL_EXECUTE_GUIDE),
+        "edits" => Some(&TOOL_EDIT_GUIDE),
+        "web" => Some(&WEB_SEARCH_CONCEPT),
+        "knowledge" => Some(&OFFLINE_KNOWLEDGE_CONCEPT),
+        "subagents" => Some(&SUBAGENTS_CONCEPT),
+        _ => None,
+    }
+}
 
 /// Finds a concept guide by its stable `id` (e.g. `"kv-cache"`, `"mtp"`, `"gguf"`).
 pub fn find_concept(id: &str) -> Option<&'static ConceptGuide> {
@@ -611,6 +1078,8 @@ pub struct ConceptTermTrigger {
     font_weight: FontWeight,
     text_color: Hsla,
     underline_color: Hsla,
+    hover_text_color: Hsla,
+    hover_underline_color: Hsla,
     hover_bg: Hsla,
     selected: bool,
 }
@@ -631,6 +1100,8 @@ impl IntoElement for ConceptTermTrigger {
 
     fn into_element(self) -> Self::Element {
         let hover_bg = self.hover_bg;
+        let hover_text_color = self.hover_text_color;
+        let hover_underline_color = self.hover_underline_color;
         div()
             .id(self.id)
             .px(px(2.0))
@@ -642,19 +1113,56 @@ impl IntoElement for ConceptTermTrigger {
             .text_size(self.text_size)
             .font_weight(self.font_weight)
             .text_color(self.text_color)
-            .when(self.selected, move |d| d.bg(hover_bg))
-            .hover(move |d| d.bg(hover_bg))
+            .when(self.selected, move |d| {
+                d.bg(hover_bg)
+                    .text_color(hover_text_color)
+                    .border_color(hover_underline_color)
+            })
+            .hover(move |d| {
+                d.bg(hover_bg)
+                    .text_color(hover_text_color)
+                    .border_color(hover_underline_color)
+            })
             .child(self.label)
     }
 }
 
-/// Renders an inline clickable term with a dashed underline that opens an explainer [`Popover`].
+/// Renders an inline clickable term with an accent dashed underline that opens an explainer [`Popover`].
 pub fn concept_popover(
     id: impl Into<SharedString>,
     term: impl Into<SharedString>,
     concept: &'static ConceptGuide,
     text_size: Pixels,
     font_weight: FontWeight,
+    p: Palette,
+) -> impl IntoElement {
+    inline_explainer_popover(
+        id,
+        term,
+        concept,
+        None,
+        text_size,
+        font_weight,
+        p.accent,
+        p.accent.opacity(0.75),
+        p,
+    )
+}
+
+/// Renders an inline clickable term with custom resting colors (for quiet labels like `Thought`,
+/// `Search`, `Read`, `Edit`, `Run` inside the chat transcript) that highlights on hover and opens
+/// an explainer [`Popover`], optionally showing a live context note (e.g. active search provider
+/// or sandbox mode).
+#[allow(clippy::too_many_arguments)]
+pub fn inline_explainer_popover(
+    id: impl Into<SharedString>,
+    term: impl Into<SharedString>,
+    concept: &'static ConceptGuide,
+    context_note: Option<SharedString>,
+    text_size: Pixels,
+    font_weight: FontWeight,
+    text_color: Hsla,
+    underline_color: Hsla,
     p: Palette,
 ) -> impl IntoElement {
     let id_str: SharedString = id.into();
@@ -665,16 +1173,19 @@ pub fn concept_popover(
         label: term.into(),
         text_size,
         font_weight,
-        text_color: p.accent,
-        underline_color: p.accent.opacity(0.75),
+        text_color,
+        underline_color,
+        hover_text_color: p.accent,
+        hover_underline_color: p.accent.opacity(0.85),
         hover_bg: p.chip,
         selected: false,
     };
 
-    // Stop click propagation above Popover so enclosing clickable cards (such as Setup mode cards)
-    // don't activate when the user clicks an inline learning-tool term.
+    // Stop click propagation above Popover so enclosing clickable cards or rows (such as Setup
+    // mode cards or collapsible chat work items) don't toggle when clicking an inline explainer.
     div()
         .id(SharedString::from(format!("{id_str}-wrap")))
+        .flex_shrink_0()
         .on_mouse_down(MouseButton::Left, |_, _, cx| {
             cx.stop_propagation();
         })
@@ -687,10 +1198,25 @@ pub fn concept_popover(
                 .arrow(true)
                 .trigger(trigger)
                 .content(move |_, _, _| {
+                    let note = context_note.clone();
                     v_flex()
                         .w(px(340.0))
                         .gap_2()
                         .child(render_concept_body(concept, p))
+                        .when_some(note, |col, note| {
+                            col.child(
+                                div()
+                                    .px_2()
+                                    .py_1()
+                                    .rounded(px(5.0))
+                                    .bg(p.chip)
+                                    .border_1()
+                                    .border_color(p.line)
+                                    .text_xs()
+                                    .text_color(p.muted)
+                                    .child(note),
+                            )
+                        })
                 }),
         )
 }
@@ -865,6 +1391,115 @@ mod tests {
                     concept.id
                 );
             }
+        }
+    }
+
+    #[test]
+    fn resolves_specific_and_fallback_tool_guides() {
+        assert_eq!(
+            resolve_tool_guide("search", Some("web_search"), Some("web_search")).id,
+            TOOL_WEB_SEARCH_GUIDE.id
+        );
+        assert_eq!(
+            resolve_tool_guide("search", Some("search_web"), None).id,
+            TOOL_WEB_SEARCH_GUIDE.id
+        );
+        assert_eq!(
+            resolve_tool_guide("search", Some("grep"), Some("grep")).id,
+            TOOL_GREP_GUIDE.id
+        );
+        assert_eq!(
+            resolve_tool_guide("search", Some("glob"), None).id,
+            TOOL_GLOB_GUIDE.id
+        );
+        assert_eq!(
+            resolve_tool_guide("search", Some("lsp"), None).id,
+            TOOL_LSP_GUIDE.id
+        );
+        assert_eq!(
+            resolve_tool_guide(
+                "search",
+                Some("mcp__superviser-knowledge__knowledge_search"),
+                None
+            )
+            .id,
+            TOOL_KNOWLEDGE_SEARCH_GUIDE.id
+        );
+        assert_eq!(
+            resolve_tool_guide(
+                "read",
+                Some("superviser_knowledge:knowledge_read"),
+                None
+            )
+            .id,
+            TOOL_KNOWLEDGE_READ_GUIDE.id
+        );
+        assert_eq!(
+            resolve_tool_guide("search", Some("mcp_discover"), None).id,
+            TOOL_MCP_GUIDE.id
+        );
+        assert_eq!(
+            resolve_tool_guide("other", Some("mcp__github__list_issues"), None).id,
+            TOOL_MCP_GUIDE.id
+        );
+        assert_eq!(
+            resolve_tool_guide("search", None, None).id,
+            TOOL_SEARCH_GENERIC_GUIDE.id
+        );
+        assert_eq!(
+            resolve_tool_guide("edit", Some("write"), None).id,
+            TOOL_WRITE_GUIDE.id
+        );
+        assert_eq!(
+            resolve_tool_guide("edit", Some("edit"), None).id,
+            TOOL_EDIT_GUIDE.id
+        );
+        assert_eq!(
+            resolve_tool_guide("execute", Some("bash"), None).id,
+            TOOL_EXECUTE_GUIDE.id
+        );
+        assert_eq!(
+            resolve_tool_guide("fetch", Some("web_fetch"), None).id,
+            TOOL_WEB_FETCH_GUIDE.id
+        );
+        assert_eq!(
+            resolve_tool_guide("other", Some("tasks"), None).id,
+            TOOL_TASKS_GUIDE.id
+        );
+        assert_eq!(
+            resolve_tool_guide("other", Some("subagent"), None).id,
+            SUBAGENTS_CONCEPT.id
+        );
+        assert_eq!(
+            resolve_tool_guide("think", None, None).id,
+            THOUGHT_CONCEPT.id
+        );
+        assert_eq!(
+            resolve_tool_guide("delete", None, None).id,
+            TOOL_DELETE_GUIDE.id
+        );
+        assert_eq!(
+            resolve_tool_guide("move", None, None).id,
+            TOOL_MOVE_GUIDE.id
+        );
+        assert_eq!(
+            resolve_tool_guide("switch_mode", None, None).id,
+            TOOL_SWITCH_MODE_GUIDE.id
+        );
+        assert_eq!(
+            resolve_tool_guide("other", Some("custom_linter"), None).id,
+            TOOL_GENERIC_GUIDE.id
+        );
+    }
+
+    #[test]
+    fn every_project_tool_group_has_an_explainer() {
+        for group in superviser_core::project::TOOL_GROUPS {
+            assert!(
+                tool_group_guide(group.key).is_some(),
+                "missing tool_group_guide for TOOL_GROUPS key `{}`",
+                group.key
+            );
         }
     }
 }

@@ -873,8 +873,7 @@ impl ChatWindow {
                 .update(cx, |s, cx| s.set_value("", window, cx));
             self.focus_composer(window, cx);
             cx.notify();
-        } else if self.confirm_open_file.take().is_some()
-            || self.file_open_error.take().is_some()
+        } else if self.file_open_error.take().is_some()
             || self.rewind_menu_msg.take().is_some()
         {
             cx.notify();

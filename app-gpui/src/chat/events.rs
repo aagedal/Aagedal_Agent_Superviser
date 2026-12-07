@@ -103,6 +103,7 @@ impl ChatWindow {
                 self.refresh_post_edit_check();
                 self.refresh_persistent_shell();
                 self.refresh_web_search();
+                self.refresh_isolation_choices(cx);
                 self.refresh_sessions(cx);
                 cx.notify();
             }

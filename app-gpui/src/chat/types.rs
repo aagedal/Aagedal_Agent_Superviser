@@ -563,6 +563,152 @@ impl IntoElement for CommandTokenTrigger {
     }
 }
 
+/// Clickable green project name in the empty-thread hero (`What should we build in Photos ▾ ?`).
+pub(super) struct HeroProjectTrigger {
+    pub(super) label: SharedString,
+    pub(super) text_color: Hsla,
+    pub(super) hover_bg: Hsla,
+    pub(super) selected: bool,
+}
+
+impl Selectable for HeroProjectTrigger {
+    fn selected(mut self, selected: bool) -> Self {
+        self.selected = selected;
+        self
+    }
+
+    fn is_selected(&self) -> bool {
+        self.selected
+    }
+}
+
+impl IntoElement for HeroProjectTrigger {
+    type Element = Stateful<Div>;
+
+    fn into_element(self) -> Self::Element {
+        let hover_bg = self.hover_bg;
+        let text_color = self.text_color;
+        div()
+            .id("hero-project-name-trigger")
+            .px_1p5()
+            .py(px(1.0))
+            .rounded(px(8.0))
+            .cursor_pointer()
+            .flex()
+            .items_center()
+            .gap_1()
+            .when(self.selected, move |d| d.bg(hover_bg))
+            .hover(move |d| d.bg(hover_bg))
+            .child(
+                div()
+                    .text_size(px(26.0))
+                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                    .text_color(text_color)
+                    .child(self.label),
+            )
+            .child(
+                Icon::new(IconName::ChevronDown)
+                    .size(px(16.0))
+                    .text_color(text_color.opacity(0.75)),
+            )
+    }
+}
+
+/// Quiet clickable footer pill trigger for direct `Internet` and `Approvals` popovers near the composer.
+pub(super) struct FooterPopoverTrigger {
+    pub(super) id: SharedString,
+    pub(super) icon: Option<IconName>,
+    pub(super) label: SharedString,
+    pub(super) text_color: Hsla,
+    pub(super) hover_bg: Hsla,
+    pub(super) selected: bool,
+}
+
+impl Selectable for FooterPopoverTrigger {
+    fn selected(mut self, selected: bool) -> Self {
+        self.selected = selected;
+        self
+    }
+
+    fn is_selected(&self) -> bool {
+        self.selected
+    }
+}
+
+impl IntoElement for FooterPopoverTrigger {
+    type Element = Stateful<Div>;
+
+    fn into_element(self) -> Self::Element {
+        let hover_bg = self.hover_bg;
+        let text_color = self.text_color;
+        div()
+            .id(self.id)
+            .px_1p5()
+            .py(px(2.0))
+            .rounded(px(5.0))
+            .cursor_pointer()
+            .flex()
+            .items_center()
+            .gap_1()
+            .text_xs()
+            .text_color(text_color)
+            .when(self.selected, move |d| d.bg(hover_bg))
+            .hover(move |d| d.bg(hover_bg))
+            .when_some(self.icon, |row, icon| {
+                row.child(Icon::new(icon).size(px(12.0)).text_color(text_color))
+            })
+            .child(self.label)
+            .child(
+                Icon::new(IconName::ChevronDown)
+                    .size(px(10.0))
+                    .text_color(text_color.opacity(0.7)),
+            )
+    }
+}
+
+/// Compact ghost-button trigger for inline confirmation when opening a runnable file in its default app.
+pub(super) struct InlineOpenFileTrigger {
+    pub(super) id: SharedString,
+    pub(super) text_color: Hsla,
+    pub(super) hover_bg: Hsla,
+    pub(super) hover_text: Hsla,
+    pub(super) selected: bool,
+}
+
+impl Selectable for InlineOpenFileTrigger {
+    fn selected(mut self, selected: bool) -> Self {
+        self.selected = selected;
+        self
+    }
+
+    fn is_selected(&self) -> bool {
+        self.selected
+    }
+}
+
+impl IntoElement for InlineOpenFileTrigger {
+    type Element = Stateful<Div>;
+
+    fn into_element(self) -> Self::Element {
+        let hover_bg = self.hover_bg;
+        let hover_text = self.hover_text;
+        div()
+            .id(self.id)
+            .h(px(20.0))
+            .px_1p5()
+            .rounded(px(4.0))
+            .cursor_pointer()
+            .flex()
+            .items_center()
+            .text_xs()
+            .text_color(self.text_color)
+            .when(self.selected, move |d| d.bg(hover_bg).text_color(hover_text))
+            .hover(move |d| d.bg(hover_bg).text_color(hover_text))
+            .tooltip(|w, cx| Tooltip::new("Open in default system app (confirm first)").build(w, cx))
+            .child("Open")
+    }
+}
+
 pub(super) const STARTERS: &[(&str, &str)] = &[
     (
         "Explain this project",

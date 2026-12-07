@@ -21,6 +21,7 @@ impl ChatWindow {
         self.refresh_web_search();
         self.refresh_project_memory();
         self.refresh_workspace_files(cx);
+        self.refresh_isolation_choices(cx);
     }
 
     pub fn select_project(
@@ -494,7 +495,6 @@ impl ChatWindow {
         self.inspected_image = None;
         self.attach_notice = None;
         self.confirm_delete_chat = None;
-        self.confirm_open_file = None;
         self.file_open_error = None;
         self.expanded_work_groups.clear();
         self.expanded_cli_groups.clear();

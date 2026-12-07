@@ -65,10 +65,26 @@ impl SettingsWindow {
                             .justify_between()
                             .items_center()
                             .child(
-                                div()
-                                    .text_sm()
-                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                    .child("Decision judge (d3-mini)"),
+                                h_flex()
+                                    .gap_2()
+                                    .items_center()
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                            .child("Decision judge (d3-mini)"),
+                                    )
+                                    .child(crate::learn::inline_explainer_popover(
+                                        "safety-judge-exp",
+                                        "How it works",
+                                        &crate::learn::DECISION_JUDGE_CONCEPT,
+                                        None,
+                                        px(11.0),
+                                        gpui_kit::FontWeight::NORMAL,
+                                        p.muted,
+                                        p.muted.opacity(0.55),
+                                        p,
+                                    )),
                             )
                             .child(
                                 div()

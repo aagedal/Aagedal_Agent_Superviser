@@ -327,6 +327,9 @@ pub struct Settings {
     /// Remembered selected model ID per external subscription harness.
     #[serde(default)]
     pub subscription_models: HashMap<SubscriptionProvider, String>,
+    /// Optional global custom instructions appended to the built-in agent's system prompt.
+    #[serde(default)]
+    pub custom_system_prompt: String,
     /// Before projects: internet access for every folder, the folders opened, and how each
     /// was isolated. Read once to make projects of them, never written.
     #[serde(skip_serializing)]
@@ -360,6 +363,7 @@ impl Default for Settings {
             enabled_subscription_providers: Vec::new(),
             subscription_providers_configured: false,
             subscription_models: HashMap::new(),
+            custom_system_prompt: String::new(),
             sandbox_network: Network::default(),
             recent_projects: Vec::new(),
             project_isolation: HashMap::new(),
@@ -3852,6 +3856,17 @@ impl App {
     /// Sets and persists the default code editor for opening files from chat.
     pub fn set_default_editor(&self, editor: Option<String>) -> anyhow::Result<()> {
         self.settings.lock().unwrap().default_editor = editor.filter(|s| !s.trim().is_empty());
+        self.save_settings()
+    }
+
+    /// Global custom instructions appended to the built-in agent's system prompt.
+    pub fn custom_system_prompt(&self) -> String {
+        self.settings.lock().unwrap().custom_system_prompt.clone()
+    }
+
+    /// Saves global custom instructions for the built-in agent.
+    pub fn set_custom_system_prompt(&self, prompt: String) -> anyhow::Result<()> {
+        self.settings.lock().unwrap().custom_system_prompt = prompt.trim().to_string();
         self.save_settings()
     }
 

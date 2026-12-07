@@ -923,16 +923,25 @@ impl ChatWindow {
                                                 h_flex()
                                                     .flex_shrink_0()
                                                     .gap_1()
-                                                    .child(
-                                                        Button::new("diff-file-open")
-                                                            .xsmall()
-                                                            .ghost()
-                                                            .label("Open")
-                                                            .tooltip("Open in default system app")
-                                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                                this.open_project_file(p_open.clone(), "default", cx);
-                                                            })),
-                                                    )
+                                                    .child({
+                                                        let diff_runs_code = self
+                                                            .selected_project
+                                                            .as_deref()
+                                                            .and_then(|pid| {
+                                                                self.cached_project_file(
+                                                                    pid, &file.path,
+                                                                )
+                                                            })
+                                                            .is_some_and(|f| f.runs_code);
+                                                        self.render_open_file_button(
+                                                            "diff-file-open",
+                                                            p_open.clone(),
+                                                            diff_runs_code,
+                                                            ed_lbl.clone(),
+                                                            p,
+                                                            cx,
+                                                        )
+                                                    })
                                                     .when_some(ed_lbl, |row, ed| {
                                                         row.child(
                                                             Button::new("diff-file-ed")
@@ -1021,20 +1030,152 @@ impl ChatWindow {
         Some(files::short_editor_label(resolved).to_string())
     }
 
+    /// Renders an `Open` button for a project file. When opening the file in its default macOS app
+    /// could execute code outside the sandbox (`runs_code`), anchors an inline confirmation popover
+    /// directly to the `Open` button instead of jumping to a top-of-window banner.
+    pub(super) fn render_open_file_button(
+        &self,
+        id: impl Into<SharedString>,
+        path: String,
+        runs_code: bool,
+        ed_label: Option<String>,
+        p: crate::theme::Palette,
+        cx: &mut Context<Self>,
+    ) -> gpui_kit::AnyElement {
+        let id_str: SharedString = id.into();
+        if !runs_code {
+            return Button::new(id_str)
+                .ghost()
+                .xsmall()
+                .label("Open")
+                .tooltip("Open in default system app")
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.open_project_file(path.clone(), "default", cx);
+                }))
+                .into_any_element();
+        }
+
+        let entity = cx.entity().clone();
+        let trigger = InlineOpenFileTrigger {
+            id: SharedString::from(format!("{id_str}-trig")),
+            text_color: p.muted,
+            hover_bg: p.chip,
+            hover_text: p.text,
+            selected: false,
+        };
+        let pop_id = SharedString::from(format!("{id_str}-pop"));
+        let wrap_id = SharedString::from(format!("{id_str}-wrap"));
+
+        div()
+            .id(wrap_id)
+            .flex_shrink_0()
+            .on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| {
+                cx.stop_propagation();
+            })
+            .on_click(|_, _, cx| {
+                cx.stop_propagation();
+            })
+            .child(
+                Popover::new(pop_id)
+                    .anchor(Anchor::BottomRight)
+                    .arrow(true)
+                    .trigger(trigger)
+                    .content(move |_, _, _| {
+                        let ent_force = entity.clone();
+                        let ent_ed = entity.clone();
+                        let ent_finder = entity.clone();
+                        let p_force = path.clone();
+                        let p_ed = path.clone();
+                        let p_finder = path.clone();
+                        let display = path.clone();
+                        let ed_opt = ed_label.clone();
+                        let id_force = SharedString::from(format!("{id_str}-force"));
+                        let id_ed = SharedString::from(format!("{id_str}-ed"));
+                        let id_finder = SharedString::from(format!("{id_str}-finder"));
+                        v_flex()
+                            .w(px(300.0))
+                            .gap_2()
+                            .child(
+                                v_flex()
+                                    .gap_0p5()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                            .text_color(p.text)
+                                            .child("Open in default app?"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(p.muted)
+                                            .child(format!(
+                                                "Opening \"{display}\" in its default macOS app could run code or scripts outside the sandbox."
+                                            )),
+                                    ),
+                            )
+                            .child(
+                                h_flex()
+                                    .flex_wrap()
+                                    .gap_1p5()
+                                    .items_center()
+                                    .child(
+                                        Button::new(id_force)
+                                            .primary()
+                                            .xsmall()
+                                            .label("Open in default app")
+                                            .on_click(move |_, _, cx| {
+                                                ent_force.update(cx, |this, cx| {
+                                                    this.open_project_file(
+                                                        p_force.clone(),
+                                                        "default_force",
+                                                        cx,
+                                                    );
+                                                });
+                                            }),
+                                    )
+                                    .when_some(ed_opt, |row, ed| {
+                                        row.child(
+                                            Button::new(id_ed)
+                                                .xsmall()
+                                                .label(format!("Open in {ed}"))
+                                                .on_click(move |_, _, cx| {
+                                                    ent_ed.update(cx, |this, cx| {
+                                                        this.open_project_file(
+                                                            p_ed.clone(),
+                                                            "editor",
+                                                            cx,
+                                                        );
+                                                    });
+                                                }),
+                                        )
+                                    })
+                                    .child(
+                                        Button::new(id_finder)
+                                            .ghost()
+                                            .xsmall()
+                                            .label("Finder")
+                                            .on_click(move |_, _, cx| {
+                                                ent_finder.update(cx, |this, cx| {
+                                                    this.open_project_file(
+                                                        p_finder.clone(),
+                                                        "finder",
+                                                        cx,
+                                                    );
+                                                });
+                                            }),
+                                    ),
+                            )
+                    }),
+            )
+            .into_any_element()
+    }
+
     pub(super) fn open_project_file(&mut self, path: String, how: &'static str, cx: &mut Context<Self>) {
         let Some(pid) = self.selected_project.clone() else {
             return;
         };
-        if how == "default"
-            && let Some(info) = files::project_file(&self.backend.app, &pid, &path)
-            && info.runs_code
-        {
-            self.confirm_open_file = Some((path, info.path));
-            self.file_open_error = None;
-            cx.notify();
-            return;
-        }
-        self.confirm_open_file = None;
         match files::open_file(&self.backend.app, &pid, &path, how, None) {
             Ok(()) => {
                 self.file_open_error = None;

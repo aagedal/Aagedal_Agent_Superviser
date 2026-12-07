@@ -1952,6 +1952,12 @@ async fn run_project_turn(
     if let Some(kp) = &knowledge_provider {
         system_prompt.push_str(&kp.prompt_guidance());
     }
+    let global_custom_prompt = app.custom_system_prompt();
+    append_custom_system_prompts(
+        &mut system_prompt,
+        &global_custom_prompt,
+        &project.custom_system_prompt,
+    );
     if options.plan_mode {
         system_prompt.push_str(
             "\n\n## Plan Mode (Read-Only)\n\
@@ -2892,6 +2898,25 @@ async fn run_subagent(
     .await
 }
 
+/// Appends optional global and per-project user custom instructions to the built-in harness
+/// system prompt without overriding Entropy's base tool/safety instructions.
+fn append_custom_system_prompts(
+    system_prompt: &mut String,
+    global_prompt: &str,
+    project_prompt: &str,
+) {
+    let g = global_prompt.trim();
+    if !g.is_empty() {
+        system_prompt.push_str("\n\n## User Custom Instructions\n");
+        system_prompt.push_str(g);
+    }
+    let p = project_prompt.trim();
+    if !p.is_empty() {
+        system_prompt.push_str("\n\n## Project Custom Instructions\n");
+        system_prompt.push_str(p);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3725,5 +3750,16 @@ background = false
         assert!(profile.tier.is_local());
         assert_eq!(profile.context_window, 32_768);
         assert!(profile.subagent_steps_readonly >= 8);
+    }
+
+    #[test]
+    fn appends_global_and_project_custom_system_prompts_when_non_empty() {
+        let mut prompt = "Base prompt".to_string();
+        append_custom_system_prompts(&mut prompt, "   ", "");
+        assert_eq!(prompt, "Base prompt");
+
+        append_custom_system_prompts(&mut prompt, "Be concise.", "Use Rust 2024.");
+        assert!(prompt.starts_with("Base prompt\n\n## User Custom Instructions\nBe concise."));
+        assert!(prompt.ends_with("\n\n## Project Custom Instructions\nUse Rust 2024."));
     }
 }
