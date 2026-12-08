@@ -67,6 +67,9 @@ pub struct ProxyOptions {
     /// Optional stateless Streamable HTTP MCP handler mounted at `/knowledge/mcp` and
     /// `/projects/<id>/knowledge/mcp` (authenticated by `api_key`, never forwarded upstream).
     pub on_mcp_request: Option<McpHook>,
+    /// Optional stateless Streamable HTTP MCP handler mounted at `/pr/mcp` and
+    /// `/projects/<id>/pr/mcp` (authenticated by `api_key`, never forwarded upstream).
+    pub on_pr_mcp_request: Option<PrMcpHook>,
 }
 
 /// See [`ProxyOptions::on_model_call`].
@@ -83,6 +86,14 @@ pub type LoadModelHook = Arc<
 /// returns `(http_status_code, optional_json_response_body)`.
 pub type McpHook = Arc<
     dyn Fn(Option<String>, Bytes) -> Pin<Box<dyn Future<Output = (u16, Option<Value>)> + Send>>
+        + Send
+        + Sync,
+>;
+
+/// See [`ProxyOptions::on_pr_mcp_request`]. Receives `(optional_project_id, path_and_query, request_body)`
+/// and returns `(http_status_code, optional_json_response_body)`.
+pub type PrMcpHook = Arc<
+    dyn Fn(Option<String>, String, Bytes) -> Pin<Box<dyn Future<Output = (u16, Option<Value>)> + Send>>
         + Send
         + Sync,
 >;
@@ -554,6 +565,75 @@ async fn forward_inner(state: &Arc<AppState>, request: Request) -> Response {
             tracker,
             StatusCode::NOT_FOUND,
             "offline knowledge MCP endpoint is not enabled",
+        );
+    }
+    if stripped_path.eq_ignore_ascii_case("/pr/mcp") {
+        if let Some(pr_hook) = &state.options.on_pr_mcp_request {
+            if parts.method == Method::DELETE {
+                tracker.set_status(StatusCode::NO_CONTENT.as_u16());
+                tracker.finish();
+                return StatusCode::NO_CONTENT.into_response();
+            }
+            if parts.method == Method::OPTIONS {
+                tracker.set_status(StatusCode::NO_CONTENT.as_u16());
+                tracker.finish();
+                return (
+                    StatusCode::NO_CONTENT,
+                    [(header::ALLOW, "POST, DELETE, OPTIONS")],
+                )
+                    .into_response();
+            }
+            if parts.method != Method::POST {
+                tracker.set_status(StatusCode::METHOD_NOT_ALLOWED.as_u16());
+                tracker.finish();
+                return (
+                    StatusCode::METHOD_NOT_ALLOWED,
+                    [(header::ALLOW, "POST, DELETE, OPTIONS")],
+                )
+                    .into_response();
+            }
+            if has_unsupported_encoding {
+                return fail(
+                    tracker,
+                    StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                    "compressed request bodies are not supported by the guard",
+                );
+            }
+            let bytes = match axum::body::to_bytes(body, 1 << 20).await {
+                Ok(b) => b,
+                Err(e) => {
+                    let msg = e.to_string();
+                    if msg.contains("length limit") {
+                        return fail(tracker, StatusCode::PAYLOAD_TOO_LARGE, "MCP request body too large");
+                    }
+                    return fail(
+                        tracker,
+                        StatusCode::BAD_REQUEST,
+                        &format!("failed to read MCP request body: {e}"),
+                    );
+                }
+            };
+            tracker.set_bytes_in(bytes.len() as u64);
+            let (status_code, payload) = pr_hook(project_id, path_and_query, bytes).await;
+            let status = StatusCode::from_u16(status_code).unwrap_or(StatusCode::OK);
+            tracker.set_status(status.as_u16());
+            return match payload {
+                Some(val) => {
+                    let text = val.to_string();
+                    tracker.add_bytes_out(text.len() as u64);
+                    tracker.finish();
+                    (status, [(header::CONTENT_TYPE, "application/json")], text).into_response()
+                }
+                None => {
+                    tracker.finish();
+                    status.into_response()
+                }
+            };
+        }
+        return fail(
+            tracker,
+            StatusCode::NOT_FOUND,
+            "pull request MCP endpoint is not enabled",
         );
     }
     // Advertise every available (or loaded) model on `/v1/models` so harnesses can discover and
@@ -1095,6 +1175,7 @@ mod tests {
             on_load_model: None,
             on_stats_change: None,
             on_mcp_request: None,
+            on_pr_mcp_request: None,
         };
         let server = GuardServer::start(listener, Config::default(), options).await.unwrap();
         server.set_upstream(upstream);
@@ -1417,6 +1498,7 @@ mod tests {
             })),
             on_stats_change: None,
             on_mcp_request: None,
+            on_pr_mcp_request: None,
         };
         let server = GuardServer::start(listener, Config::default(), options).await.unwrap();
         server.set_available_models(vec!["qwen3-27b".into(), "gemma-4b".into()]);
@@ -1937,5 +2019,53 @@ mod tests {
             *seen.lock().unwrap(),
             vec![None, Some("proj1".to_string()), Some("proj1".to_string())]
         );
+    }
+
+    #[tokio::test]
+    async fn routes_authenticated_pr_mcp_requests_with_query() {
+        let seen = Arc::new(std::sync::Mutex::new(Vec::<(Option<String>, String)>::new()));
+        let seen_hook = seen.clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let server = GuardServer::start(
+            listener,
+            Config::default(),
+            ProxyOptions {
+                api_key: Some("secret-key".into()),
+                on_pr_mcp_request: Some(Arc::new(move |project_id, pq, _body| {
+                    let seen_hook = seen_hook.clone();
+                    Box::pin(async move {
+                        seen_hook.lock().unwrap().push((project_id, pq));
+                        (200, Some(json!({"jsonrpc": "2.0", "id": 1, "result": {"ok": true}})))
+                    })
+                })),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        server.set_projects(HashMap::from([(
+            "proj9".into(),
+            ProjectRules {
+                name: "Demo".into(),
+                ..Default::default()
+            },
+        )]));
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let resp = client
+            .post(format!(
+                "http://{}/projects/proj9/pr/mcp?backend=claude&session=s42",
+                server.addr
+            ))
+            .bearer_auth("secret-key")
+            .json(&json!({"jsonrpc":"2.0","id":1,"method":"ping"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        let captured = seen.lock().unwrap();
+        assert_eq!(captured.len(), 1);
+        assert_eq!(captured[0].0.as_deref(), Some("proj9"));
+        assert!(captured[0].1.contains("backend=claude&session=s42"));
     }
 }

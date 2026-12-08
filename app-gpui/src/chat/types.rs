@@ -480,6 +480,7 @@ pub(super) enum SlashMenuItem {
     Shell,
     WebSearch,
     Tasks,
+    PrWatch,
     Memory,
     Learn,
     Undo,
@@ -504,7 +505,11 @@ pub(super) enum GitPanel {
         title_input: Entity<InputState>,
         body_input: Entity<TextareaState>,
         draft: bool,
+        watch_after: bool,
         _sub: Subscription,
+    },
+    PrWatch {
+        watch_id: Option<String>,
     },
     Publish {
         repo_name_input: Entity<InputState>,

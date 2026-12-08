@@ -271,6 +271,10 @@ fn default_true() -> bool {
     true
 }
 
+fn default_pr_max_fix_attempts() -> u32 {
+    3
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -330,6 +334,25 @@ pub struct Settings {
     /// Optional global custom instructions appended to the built-in agent's system prompt.
     #[serde(default)]
     pub custom_system_prompt: String,
+    /// Default target thread when a watched PR triggers an automatic fix (`current_thread` or `new_thread`).
+    #[serde(default)]
+    pub pr_watch_default_fix_target: crate::pr_watch::PrFixTarget,
+    /// Default merge strategy used by PR watches (`squash`, `merge`, or `rebase`).
+    #[serde(default)]
+    pub pr_watch_default_merge_method: crate::git::PrMergeMethod,
+    /// Default maximum automatic fix attempts per watched PR before pausing.
+    #[serde(default = "default_pr_max_fix_attempts")]
+    pub pr_watch_default_max_fix_attempts: u32,
+    /// Opt-in OS desktop notifications for watched PR events (CI failures, passes, merges).
+    /// Off by default.
+    #[serde(default)]
+    pub pr_system_notifications: bool,
+    /// Send a PR system notification when Agent Superviser is not the focused window.
+    #[serde(default = "default_true")]
+    pub pr_notify_when_unfocused: bool,
+    /// Send a PR system notification when viewing a different thread or project inside the app.
+    #[serde(default = "default_true")]
+    pub pr_notify_in_other_thread: bool,
     /// Before projects: internet access for every folder, the folders opened, and how each
     /// was isolated. Read once to make projects of them, never written.
     #[serde(skip_serializing)]
@@ -364,6 +387,12 @@ impl Default for Settings {
             subscription_providers_configured: false,
             subscription_models: HashMap::new(),
             custom_system_prompt: String::new(),
+            pr_watch_default_fix_target: crate::pr_watch::PrFixTarget::CurrentThread,
+            pr_watch_default_merge_method: crate::git::PrMergeMethod::Squash,
+            pr_watch_default_max_fix_attempts: 3,
+            pr_system_notifications: false,
+            pr_notify_when_unfocused: true,
+            pr_notify_in_other_thread: true,
             sandbox_network: Network::default(),
             recent_projects: Vec::new(),
             project_isolation: HashMap::new(),
@@ -742,6 +771,8 @@ pub struct App {
     pub checkpoints: Arc<crate::checkpoints::CheckpointStore>,
     /// Offline Kiwix ZIM knowledge libraries, lazy `kiwix-serve` lifecycle, and per-chat citations.
     pub knowledge: Arc<crate::knowledge::KnowledgeManager>,
+    /// Background GitHub PR watcher, CI poller, and auto-fix / auto-merge coordinator.
+    pub pr_watcher: Arc<crate::pr_watch::PrWatcher>,
     /// The model each chat uses, by `project/chat`: switching a chat's model makes the next
     /// reply read the whole chat again, so each keeps its own.
     chat_models: Mutex<HashMap<String, String>>,
@@ -801,6 +832,10 @@ impl App {
             paths.clone(),
             bus.clone(),
         ));
+        let pr_watcher = Arc::new(crate::pr_watch::PrWatcher::new(
+            &paths.data,
+            bus.clone(),
+        ));
         let local_http = reqwest::Client::builder()
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
@@ -842,6 +877,7 @@ impl App {
             subagents: Arc::new(crate::subagents::SubagentTracker::in_dir(paths.subagents_dir())),
             checkpoints: Arc::new(crate::checkpoints::CheckpointStore::in_dir(paths.checkpoints_dir())),
             knowledge,
+            pr_watcher,
             chat_models: Mutex::new(load_json_or_backup(&paths.chat_models(), "chat_models.json")),
             archived_chats: Mutex::new(load_json_or_backup(&paths.archived_chats(), "archived_chats.json")),
             chat_worktrees: Mutex::new(load_json_or_backup(&paths.chat_worktrees(), "chat_worktrees.json")),
@@ -1560,6 +1596,7 @@ impl App {
         let load_app = Arc::downgrade(self);
         let stats_app = Arc::downgrade(self);
         let mcp_app = Arc::downgrade(self);
+        let pr_mcp_app = Arc::downgrade(self);
         let options = ProxyOptions {
             api_key: Some(secrets::local_api_key(&self.paths)?),
             upstream_api_key: Some(secrets::upstream_api_key(&self.paths)?),
@@ -1604,6 +1641,23 @@ impl App {
                         None => app.knowledge.has_active_libraries(),
                     };
                     app.knowledge.handle_mcp_jsonrpc(allowed, &body).await
+                })
+            })),
+            // Stateless Streamable HTTP MCP server exposing host-side PR watching & gated
+            // CI/merge tools across external ACP harnesses.
+            on_pr_mcp_request: Some(Arc::new(move |project_id, path_and_query, body| {
+                let pr_mcp_app = pr_mcp_app.clone();
+                Box::pin(async move {
+                    let Some(app) = pr_mcp_app.upgrade() else {
+                        return (503, None);
+                    };
+                    crate::pr_watch::handle_pr_mcp_jsonrpc(
+                        &app,
+                        project_id.as_deref(),
+                        &path_and_query,
+                        &body,
+                    )
+                    .await
                 })
             })),
         };
@@ -1694,6 +1748,67 @@ impl App {
             Some(pid) => Some(format!("{base}/projects/{pid}/knowledge/mcp")),
             None => Some(format!("{base}/knowledge/mcp")),
         }
+    }
+
+    /// URL of the guard's built-in stateless Streamable HTTP MCP endpoint for host-side PR
+    /// watching and gated CI/merge tools (`/projects/<id>/pr/mcp`).
+    pub fn pr_mcp_url(
+        &self,
+        project_id: &str,
+        backend: Option<&str>,
+        session_id: Option<&str>,
+        in_linux_vm: bool,
+    ) -> Option<String> {
+        let base = if in_linux_vm {
+            "http://127.0.0.1:8787".to_string()
+        } else {
+            self.guard_url()?.trim_end_matches("/v1").to_string()
+        };
+        let mut url = format!("{base}/projects/{project_id}/pr/mcp");
+        let mut params = Vec::new();
+        if let Some(b) = backend.filter(|s| !s.is_empty()) {
+            params.push(format!("backend={b}"));
+        }
+        if let Some(s) = session_id.filter(|s| !s.is_empty()) {
+            params.push(format!("session={s}"));
+        }
+        if !params.is_empty() {
+            url.push('?');
+            url.push_str(&params.join("&"));
+        }
+        Some(url)
+    }
+
+    /// Updates global PR watch defaults (fix thread target, merge strategy, retry limit).
+    pub fn set_pr_watch_defaults(
+        &self,
+        fix_target: crate::pr_watch::PrFixTarget,
+        merge_method: crate::git::PrMergeMethod,
+        max_fix_attempts: u32,
+    ) -> anyhow::Result<()> {
+        {
+            let mut s = self.settings.lock().unwrap();
+            s.pr_watch_default_fix_target = fix_target;
+            s.pr_watch_default_merge_method = merge_method;
+            s.pr_watch_default_max_fix_attempts = max_fix_attempts.clamp(1, 10);
+        }
+        self.save_settings()
+    }
+
+    /// Updates opt-in OS desktop notification settings for watched PR events.
+    pub fn set_pr_notification_settings(
+        &self,
+        enabled: bool,
+        when_unfocused: bool,
+        in_other_thread: bool,
+    ) -> anyhow::Result<()> {
+        {
+            let mut s = self.settings.lock().unwrap();
+            s.pr_system_notifications = enabled;
+            s.pr_notify_when_unfocused = when_unfocused;
+            s.pr_notify_in_other_thread = in_other_thread;
+        }
+        self.save_settings()
     }
 
     /// Snapshot of live HTTP guard proxy connection data and statistics.
@@ -4597,6 +4712,7 @@ impl App {
         self.checkpoints.delete_project(project_root.as_deref(), id);
         self.subagents.delete_project(id);
         self.knowledge.citations.delete_project(id);
+        self.pr_watcher.remove_project(id);
         let sandbox_dir = self.paths.data.join("sandbox");
         let safe_id = !id.is_empty()
             && id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'));

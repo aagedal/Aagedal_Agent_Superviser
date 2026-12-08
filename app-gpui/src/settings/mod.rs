@@ -479,7 +479,10 @@ impl SettingsWindow {
                     | AppEvent::Knowledge => {
                         cx.notify();
                     }
-                    AppEvent::Acp(_) | AppEvent::Chat(_) | AppEvent::Subagent(_) => {}
+                    AppEvent::Acp(_)
+                    | AppEvent::Chat(_)
+                    | AppEvent::Subagent(_)
+                    | AppEvent::PrWatch(_) => {}
                 })
                 .is_err()
                 {

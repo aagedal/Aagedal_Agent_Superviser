@@ -1963,9 +1963,38 @@ async fn run_project_turn(
         None
     };
 
+    // Host-side GitHub PR watching, CI log inspection, and gated push/merge tools:
+    // exposed with zero idle cost only when the project allows `"pr"`, `gh` is installed,
+    // and the working directory belongs to a Git repository.
+    let pr_provider = if !options.plan_mode
+        && project.allows("pr")
+        && crate::git::gh_available()
+        && main.ancestors().any(|p| p.join(".git").exists())
+    {
+        let wt_path = app.chat_worktree(&project.id, &chat.id).map(|w| w.path);
+        let provider = Arc::new(crate::pr_watch::PrWatchToolProvider::new(
+            app,
+            crate::pr_watch::PrToolContext {
+                project_id: project.id.clone(),
+                session_id: chat.id.clone(),
+                harness: crate::pr_watch::PrWatchHarness::Builtin,
+                model_id: app.chat_model(&project.id, &chat.id),
+                root: main.clone(),
+                worktree_path: wt_path,
+            },
+        ));
+        extra_tools.push(provider.clone() as Arc<dyn ToolProvider>);
+        Some(provider)
+    } else {
+        None
+    };
+
     let mut system_prompt = entropy::prompt::build(&prompt_cfg);
     if let Some(kp) = &knowledge_provider {
         system_prompt.push_str(&kp.prompt_guidance());
+    }
+    if let Some(pp) = &pr_provider {
+        system_prompt.push_str(&pp.prompt_guidance());
     }
     let global_custom_prompt = app.custom_system_prompt();
     append_custom_system_prompts(

@@ -12,6 +12,8 @@ pub mod explain;
 pub mod files;
 pub mod git;
 pub mod knowledge;
+pub mod notify;
+pub mod pr_watch;
 pub mod skills;
 pub mod state;
 pub mod subagents;
@@ -24,6 +26,10 @@ pub use events::{AcpEvent, AppEvent, ChatEvent, DownloadEvent, EventBus};
 pub use knowledge::{
     CitationStore, KnowledgeCitation, KnowledgeManager, KnowledgeOpenTarget, KnowledgeToolProvider,
     TurnCitations,
+};
+pub use pr_watch::{
+    PrFailureAction, PrFixTarget, PrSuccessAction, PrToolContext, PrWatchEvent, PrWatchHarness,
+    PrWatchPolicy, PrWatchRecord, PrWatchStatus, PrWatchToolProvider, PrWatcher, StartWatchRequest,
 };
 pub use state::{
     App, AppMode, ChatWorktree, CompanionAddons, DEFAULT_GUARD_PORT, GuardProbeResult, GuardTotals,

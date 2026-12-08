@@ -1161,6 +1161,7 @@ impl ChatWindow {
                 LocalSlashCommand::Shell { arg } => self.handle_shell_command(&arg, cx),
                 LocalSlashCommand::WebSearch { arg } => self.handle_web_search_command(&arg, cx),
                 LocalSlashCommand::Tasks => self.handle_tasks_command(cx),
+                LocalSlashCommand::PrWatch { arg } => self.handle_pr_watch_command(&arg, cx),
                 LocalSlashCommand::Memory { arg } => self.handle_memory_command(&arg, window, cx),
                 LocalSlashCommand::Learn { focus } => self.learn_memory_from_chat(focus, false, cx),
                 LocalSlashCommand::Undo => self.undo_latest_checkpoint(cx),
@@ -2747,6 +2748,88 @@ impl ChatWindow {
         cx.notify();
     }
 
+    pub(super) fn handle_pr_watch_command(&mut self, arg: &str, cx: &mut Context<Self>) {
+        let tokens: Vec<String> = arg
+            .split_whitespace()
+            .map(|t| t.to_ascii_lowercase())
+            .collect();
+        if tokens
+            .first()
+            .is_some_and(|t| matches!(t.as_str(), "unwatch" | "stop" | "off"))
+        {
+            if let Some(w) = self.active_pr_watch() {
+                self.stop_pr_watch(w.id, cx);
+            } else {
+                self.git_notice = Some(GitNotice {
+                    text: "No active PR watch on this branch.".into(),
+                    url: None,
+                    is_error: false,
+                });
+                cx.notify();
+            }
+            return;
+        }
+        if tokens.is_empty()
+            || tokens
+                .first()
+                .is_some_and(|t| matches!(t.as_str(), "status" | "panel"))
+        {
+            self.toggle_pr_watch_panel(cx);
+            return;
+        }
+
+        let mut policy = self
+            .active_pr_watch()
+            .map(|w| w.policy)
+            .unwrap_or_else(|| {
+                let s = self.backend.app.settings.lock_or_recover();
+                PrWatchPolicy {
+                    fix_target: s.pr_watch_default_fix_target,
+                    merge_method: s.pr_watch_default_merge_method,
+                    max_fix_attempts: s.pr_watch_default_max_fix_attempts,
+                    ..PrWatchPolicy::default()
+                }
+            });
+        for tok in &tokens {
+            match tok.as_str() {
+                "watch" | "on" | "start" => {}
+                "auto-fix" | "autofix" | "fix" => {
+                    policy.on_ci_failure = PrFailureAction::AutoFix;
+                }
+                "notify" | "notify-only" => {
+                    policy.on_ci_failure = PrFailureAction::NotifyOnly;
+                }
+                "new-thread" | "new" => {
+                    policy.fix_target = PrFixTarget::NewThread;
+                }
+                "current-thread" | "current" | "this-thread" => {
+                    policy.fix_target = PrFixTarget::CurrentThread;
+                }
+                "auto-merge" | "automerge" | "merge" => {
+                    policy.on_ci_pass = PrSuccessAction::AutoMerge;
+                }
+                "notify-agent" => {
+                    policy.on_ci_pass = PrSuccessAction::NotifyAgent;
+                }
+                "auto-push" | "autopush" => {
+                    policy.auto_push_fixes = true;
+                }
+                "squash" => policy.merge_method = PrMergeMethod::Squash,
+                "rebase" => policy.merge_method = PrMergeMethod::Rebase,
+                _ => {}
+            }
+        }
+        if let Some(w) = self.active_pr_watch() {
+            self.update_pr_watch_policy(w.id.clone(), policy, cx);
+            self.git_panel = Some(GitPanel::PrWatch {
+                watch_id: Some(w.id),
+            });
+            cx.notify();
+        } else {
+            self.start_pr_watch(Some(policy), true, cx);
+        }
+    }
+
     pub(super) fn current_turn_options(&self) -> TurnOptions {
         TurnOptions {
             plan_mode: self.plan_mode,
@@ -2937,6 +3020,7 @@ pub(super) enum LocalSlashCommand {
     Shell { arg: String },
     WebSearch { arg: String },
     Tasks,
+    PrWatch { arg: String },
     Memory { arg: String },
     Learn { focus: Option<String> },
     Undo,
@@ -2969,6 +3053,12 @@ pub(super) fn parse_local_slash_command(text: &str) -> Option<LocalSlashCommand>
             arg: rest.to_string(),
         }),
         "tasks" | "todo" => Some(LocalSlashCommand::Tasks),
+        "watch-pr" | "pr-watch" | "pr" => Some(LocalSlashCommand::PrWatch {
+            arg: rest.to_string(),
+        }),
+        "unwatch-pr" => Some(LocalSlashCommand::PrWatch {
+            arg: "unwatch".into(),
+        }),
         "memory" | "remember" => Some(LocalSlashCommand::Memory {
             arg: rest.to_string(),
         }),
@@ -3069,6 +3159,18 @@ mod tests {
             })
         );
         assert_eq!(parse_local_slash_command("/tasks"), Some(LocalSlashCommand::Tasks));
+        assert_eq!(
+            parse_local_slash_command("/watch-pr auto-fix new-thread"),
+            Some(LocalSlashCommand::PrWatch {
+                arg: "auto-fix new-thread".into()
+            })
+        );
+        assert_eq!(
+            parse_local_slash_command("/unwatch-pr"),
+            Some(LocalSlashCommand::PrWatch {
+                arg: "unwatch".into()
+            })
+        );
         assert_eq!(
             parse_local_slash_command("/import claude --project --apply"),
             Some(LocalSlashCommand::Import {

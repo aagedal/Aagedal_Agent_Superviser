@@ -37,6 +37,7 @@ pub const TOOL_GROUPS: &[ToolGroup] = &[
     ToolGroup { key: "edits", label: "Change files", permissions: &["edit"], names: &["edit", "write", "patch", "apply_patch", "multiedit"] },
     ToolGroup { key: "web", label: "Fetch and search web pages", permissions: &["webfetch", "websearch"], names: &["webfetch", "websearch", "web_fetch", "web_search"] },
     ToolGroup { key: "knowledge", label: "Search offline knowledge libraries", permissions: &[], names: &["knowledge_search", "knowledge_read"] },
+    ToolGroup { key: "pr", label: "Watch and manage GitHub pull requests", permissions: &[], names: &["pr_status", "pr_ci_logs", "watch_pull_request", "unwatch_pull_request", "pr_push_fix", "pr_merge"] },
     ToolGroup { key: "subagents", label: "Hand work to sub-agents", permissions: &["task"], names: &["task", "subagent"] },
 ];
 
@@ -365,5 +366,10 @@ mod tests {
         assert!(!project.allows("knowledge"));
         assert!(project.blocked_tools().contains(&"knowledge_search".to_string()));
         assert!(project.blocked_tools().contains(&"knowledge_read".to_string()));
+        assert!(project.allows("pr"));
+        project.tools_off.push("pr".into());
+        assert!(!project.allows("pr"));
+        assert!(project.blocked_tools().contains(&"watch_pull_request".to_string()));
+        assert!(project.blocked_tools().contains(&"pr_merge".to_string()));
     }
 }

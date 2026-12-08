@@ -10,6 +10,7 @@ use serde_json::Value;
 use superviser_guard::CallEvent;
 use tokio::sync::mpsc;
 
+use crate::pr_watch::PrWatchEvent;
 use crate::state::{AppMode, ServerStatus};
 use crate::subagents::SubagentRecord;
 
@@ -120,6 +121,7 @@ pub enum AppEvent {
     Acp(AcpEvent),
     Chat(ChatEvent),
     Subagent(Box<SubagentRecord>),
+    PrWatch(PrWatchEvent),
 }
 
 /// Lossless fan-out event bus backed by per-subscriber unbounded mpsc channels.

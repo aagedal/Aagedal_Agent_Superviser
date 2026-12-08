@@ -2319,6 +2319,7 @@ impl ChatWindow {
         depth: usize,
         is_archived: bool,
         active_subagents: &HashMap<(String, String), usize>,
+        active_pr_watches: &HashMap<String, PrWatchRecord>,
         p: crate::theme::Palette,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -2419,6 +2420,10 @@ impl ChatWindow {
         let engine_confirm_del = s.engine;
         let has_worktree = s.worktree_branch.is_some();
         let worktree_badge = s.worktree_branch.clone();
+        let pr_watch_badge = active_pr_watches
+            .get(&s.id)
+            .filter(|w| w.project_id == s.project_id)
+            .cloned();
 
         let card = v_flex()
             .id(("session-row", idx))
@@ -2669,7 +2674,40 @@ impl ChatWindow {
                                             Tooltip::new(format!("Git worktree branch: {br}"))
                                                 .build(w, cx)
                                         })
-                                        .child(format!("⎇ {short_br}")),
+                                         .child(format!("⎇ {short_br}")),
+                                 )
+                             })
+                            .when_some(pr_watch_badge, |row, watch| {
+                                let dot_color = super::git_modals::pr_watch_color(&watch, p);
+                                let badge_tip = format!(
+                                    "Watching PR #{}: {} ({})",
+                                    watch.pr_number,
+                                    watch.pr_title,
+                                    watch.badge_label()
+                                );
+                                row.child(
+                                    h_flex()
+                                        .id(("session-pr-watch", idx))
+                                        .flex_shrink_0()
+                                        .items_center()
+                                        .gap_1()
+                                        .px_1()
+                                        .py(px(0.5))
+                                        .rounded(px(4.0))
+                                        .bg(dot_color.opacity(0.14))
+                                        .text_size(px(9.5))
+                                        .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                        .text_color(dot_color)
+                                        .tooltip(move |w, cx| {
+                                            Tooltip::new(badge_tip.clone()).build(w, cx)
+                                        })
+                                        .child(
+                                            div()
+                                                .size(px(5.5))
+                                                .rounded_full()
+                                                .bg(dot_color),
+                                        )
+                                        .child(format!("#{}", watch.pr_number)),
                                 )
                             })
                             .when(!footer_meta.is_empty(), |row| {
