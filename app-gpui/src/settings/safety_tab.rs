@@ -15,9 +15,23 @@ impl SettingsWindow {
             .iter()
             .cloned()
             .collect();
-        let (judge_on, judge_fail_closed, include_image_paths) = {
+        let (
+            judge_on,
+            judge_fail_closed,
+            include_image_paths,
+            pr_sys_notif,
+            pr_notif_unfocused,
+            pr_notif_other_thread,
+        ) = {
             let s = self.backend.app.settings.lock_or_recover();
-            (s.judge, s.judge_fail_closed, s.include_image_paths)
+            (
+                s.judge,
+                s.judge_fail_closed,
+                s.include_image_paths,
+                s.pr_system_notifications,
+                s.pr_notify_when_unfocused,
+                s.pr_notify_in_other_thread,
+            )
         };
         let judge_model = self.backend.app.catalog.judge.clone();
         let judge_installed = self.backend.app.judge_installed().is_some();
@@ -212,6 +226,104 @@ impl SettingsWindow {
                         )
                         .child(div().text_xs().text_color(p.muted).child(
                             "Includes the file path alongside dragged-and-dropped images so the agent can inspect metadata (EXIF, dimensions) or run local image tools inside the sandbox. Turn off to send only image pixels.",
+                        )),
+                )
+                .child(
+                    v_flex()
+                        .p_3()
+                        .gap_2()
+                        .rounded(px(10.0))
+                        .bg(p.panel)
+                        .border_1()
+                        .border_color(p.line)
+                        .child(
+                            h_flex()
+                                .justify_between()
+                                .items_center()
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                        .child("PR watch system notifications"),
+                                )
+                                .child(
+                                    Button::new("pr-notif-test-btn")
+                                        .xsmall()
+                                        .ghost()
+                                        .disabled(!pr_sys_notif)
+                                        .label("Send test")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            superviser_backend::notify::send_system_notification(
+                                                "PR Watch notifications enabled",
+                                                Some("Agent Superviser"),
+                                                "You will be alerted on failing CI checks, ready PRs, and merges.",
+                                                false,
+                                            );
+                                            this.set_notice("Sent test system notification.", false, cx);
+                                        })),
+                                ),
+                        )
+                        .child(
+                            Checkbox::new("pr-sys-notif-enabled")
+                                .checked(pr_sys_notif)
+                                .label("Notify on failing CI, ready PRs, and merges (off by default)")
+                                .on_click(cx.listener(move |this, checked, _, cx| {
+                                    if let Err(e) = this.backend.app.set_pr_notification_settings(
+                                        *checked,
+                                        pr_notif_unfocused,
+                                        pr_notif_other_thread,
+                                    ) {
+                                        this.set_notice(format!("{e:#}"), true, cx);
+                                    } else {
+                                        cx.notify();
+                                    }
+                                })),
+                        )
+                        .when(pr_sys_notif, |card| {
+                            card.child(
+                                v_flex()
+                                    .pl_5()
+                                    .gap_1p5()
+                                    .child(
+                                        Checkbox::new("pr-sys-notif-unfocused")
+                                            .checked(pr_notif_unfocused)
+                                            .label("When Agent Superviser is not focused")
+                                            .on_click(cx.listener(move |this, checked, _, cx| {
+                                                if let Err(e) =
+                                                    this.backend.app.set_pr_notification_settings(
+                                                        pr_sys_notif,
+                                                        *checked,
+                                                        pr_notif_other_thread,
+                                                    )
+                                                {
+                                                    this.set_notice(format!("{e:#}"), true, cx);
+                                                } else {
+                                                    cx.notify();
+                                                }
+                                            })),
+                                    )
+                                    .child(
+                                        Checkbox::new("pr-sys-notif-other-thread")
+                                            .checked(pr_notif_other_thread)
+                                            .label("When viewing a different thread or project")
+                                            .on_click(cx.listener(move |this, checked, _, cx| {
+                                                if let Err(e) =
+                                                    this.backend.app.set_pr_notification_settings(
+                                                        pr_sys_notif,
+                                                        pr_notif_unfocused,
+                                                        *checked,
+                                                    )
+                                                {
+                                                    this.set_notice(format!("{e:#}"), true, cx);
+                                                } else {
+                                                    cx.notify();
+                                                }
+                                            })),
+                                    ),
+                            )
+                        })
+                        .child(div().text_xs().text_color(p.muted).child(
+                            "Alerts are suppressed while you are actively viewing the watched PR's own thread so you never get duplicate OS popups.",
                         )),
                 )
             })

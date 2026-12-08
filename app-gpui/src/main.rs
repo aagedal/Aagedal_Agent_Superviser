@@ -406,12 +406,45 @@ fn main() {
                                 false
                             }
                         }
+                        AppEvent::PrWatch(superviser_backend::PrWatchEvent::Notification {
+                            pr_number,
+                            title,
+                            body,
+                            is_error,
+                            ..
+                        }) => {
+                            // When no window is open (app minimized/closed to tray), dispatch the
+                            // opt-in OS notification directly here; when a window is open,
+                            // ChatWindow handles focus & active-thread checks without duplicating.
+                            let (sys_enabled, when_unfocused) = {
+                                let s = tray_app.settings.lock().unwrap_or_else(|e| e.into_inner());
+                                (s.pr_system_notifications, s.pr_notify_when_unfocused)
+                            };
+                            if sys_enabled && when_unfocused {
+                                let title = title.clone();
+                                let body = body.clone();
+                                let pr_number = *pr_number;
+                                let is_error = *is_error;
+                                cx.update(|cx| {
+                                    if cx.windows().is_empty() {
+                                        superviser_backend::notify::send_system_notification(
+                                            &title,
+                                            Some(&format!("PR #{pr_number}")),
+                                            &body,
+                                            is_error,
+                                        );
+                                    }
+                                });
+                            }
+                            false
+                        }
                         AppEvent::LoadProgress { .. }
                         | AppEvent::Providers
                         | AppEvent::Reasoning
                         | AppEvent::Acp(_)
                         | AppEvent::Chat(_)
-                        | AppEvent::Subagent(_) => false,
+                        | AppEvent::Subagent(_)
+                        | AppEvent::PrWatch(_) => false,
                     };
                     if refresh {
                         cx.update(|cx| {

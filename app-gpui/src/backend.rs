@@ -27,6 +27,7 @@ pub struct Backend {
     pub tokio: tokio::runtime::Runtime,
     pub app: Arc<App>,
     supervisor: tokio::task::AbortHandle,
+    pr_poller: tokio::task::AbortHandle,
     shutting_down: AtomicBool,
 }
 
@@ -47,10 +48,13 @@ impl Backend {
             }
         });
 
-        // Start the background watchdog (crash detection + idle auto-unload).
-        let supervisor = {
+        // Start the background watchdog (crash detection + idle auto-unload) and PR watcher poller.
+        let (supervisor, pr_poller) = {
             let _enter = tokio.enter();
-            app.start_supervisor().abort_handle()
+            (
+                app.start_supervisor().abort_handle(),
+                superviser_backend::PrWatcher::start_poller(app.clone()).abort_handle(),
+            )
         };
 
         // Scan other apps' model caches off the startup path.
@@ -63,6 +67,7 @@ impl Backend {
             tokio,
             app,
             supervisor,
+            pr_poller,
             shutting_down: AtomicBool::new(false),
         }))
     }
@@ -74,6 +79,7 @@ impl Backend {
             return;
         }
         self.supervisor.abort();
+        self.pr_poller.abort();
         self.app.shutdown(self.tokio.handle());
     }
 
@@ -85,6 +91,7 @@ impl Backend {
             return;
         }
         self.supervisor.abort();
+        self.pr_poller.abort();
         self.app.shutdown_async().await;
     }
 

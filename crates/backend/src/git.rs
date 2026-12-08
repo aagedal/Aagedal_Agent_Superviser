@@ -39,6 +39,226 @@ pub struct PullRequestInfo {
     pub state: String,
 }
 
+/// Normalized status of one CI check run or commit status context on a pull request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PrCheckState {
+    Pending,
+    Passing,
+    Failing,
+    Neutral,
+    Cancelled,
+    Skipped,
+}
+
+impl PrCheckState {
+    pub fn is_failing(self) -> bool {
+        matches!(self, Self::Failing | Self::Cancelled)
+    }
+
+    pub fn is_pending(self) -> bool {
+        matches!(self, Self::Pending)
+    }
+
+    pub fn is_passing(self) -> bool {
+        matches!(self, Self::Passing | Self::Neutral | Self::Skipped)
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Passing => "passing",
+            Self::Failing => "failing",
+            Self::Neutral => "neutral",
+            Self::Cancelled => "cancelled",
+            Self::Skipped => "skipped",
+        }
+    }
+}
+
+/// Aggregate CI status across all checks reported on a pull request.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CiSummary {
+    #[default]
+    None,
+    Pending,
+    Passing,
+    Failing,
+}
+
+impl CiSummary {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::None => "No checks",
+            Self::Pending => "CI running",
+            Self::Passing => "CI passing",
+            Self::Failing => "CI failing",
+        }
+    }
+}
+
+/// One CI check run or status context reported by `gh pr view --json statusCheckRollup`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrCheckItem {
+    pub name: String,
+    pub state: PrCheckState,
+    #[serde(default)]
+    pub workflow: Option<String>,
+    #[serde(default)]
+    pub detail_url: Option<String>,
+    #[serde(default)]
+    pub run_id: Option<u64>,
+    #[serde(default)]
+    pub description: Option<String>,
+}
+
+/// One GitHub PR review entry (e.g. `CHANGES_REQUESTED`, `APPROVED`, `COMMENTED`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrReviewItem {
+    pub author: String,
+    pub state: String,
+    pub body: String,
+    #[serde(default)]
+    pub submitted_at: String,
+}
+
+/// Strategy passed to `gh pr merge`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PrMergeMethod {
+    #[default]
+    Squash,
+    Merge,
+    Rebase,
+}
+
+impl PrMergeMethod {
+    pub const ALL: &'static [Self] = &[Self::Squash, Self::Merge, Self::Rebase];
+
+    pub fn gh_flag(self) -> &'static str {
+        match self {
+            Self::Squash => "--squash",
+            Self::Merge => "--merge",
+            Self::Rebase => "--rebase",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Squash => "Squash",
+            Self::Merge => "Merge commit",
+            Self::Rebase => "Rebase",
+        }
+    }
+
+    pub fn parse_str(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "squash" => Some(Self::Squash),
+            "merge" | "merge_commit" => Some(Self::Merge),
+            "rebase" => Some(Self::Rebase),
+            _ => None,
+        }
+    }
+}
+
+/// Rich live snapshot of a GitHub pull request's CI checks, reviews, and merge readiness.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrSnapshot {
+    pub number: u64,
+    pub url: String,
+    pub title: String,
+    /// `OPEN`, `MERGED`, or `CLOSED`.
+    pub state: String,
+    pub is_draft: bool,
+    pub head_ref: String,
+    pub base_ref: String,
+    pub head_sha: String,
+    /// `MERGEABLE`, `CONFLICTING`, or `UNKNOWN`.
+    pub mergeable: String,
+    /// `CLEAN`, `UNSTABLE`, `BLOCKED`, `BEHIND`, `DIRTY`, `DRAFT`, `HAS_HOOKS`, `UNKNOWN`.
+    pub merge_state_status: String,
+    /// `APPROVED`, `CHANGES_REQUESTED`, `REVIEW_REQUIRED`, or empty.
+    pub review_decision: String,
+    pub checks: Vec<PrCheckItem>,
+    pub ci_summary: CiSummary,
+    #[serde(default)]
+    pub reviews: Vec<PrReviewItem>,
+}
+
+impl PrSnapshot {
+    pub fn is_open(&self) -> bool {
+        self.state.eq_ignore_ascii_case("OPEN")
+    }
+
+    pub fn is_merged(&self) -> bool {
+        self.state.eq_ignore_ascii_case("MERGED")
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.state.eq_ignore_ascii_case("CLOSED")
+    }
+
+    pub fn has_conflicts(&self) -> bool {
+        self.mergeable.eq_ignore_ascii_case("CONFLICTING")
+            || self.merge_state_status.eq_ignore_ascii_case("DIRTY")
+    }
+
+    pub fn is_changes_requested(&self) -> bool {
+        self.review_decision.eq_ignore_ascii_case("CHANGES_REQUESTED")
+    }
+
+    pub fn is_approved(&self) -> bool {
+        self.review_decision.eq_ignore_ascii_case("APPROVED")
+    }
+
+    pub fn failing_checks(&self) -> Vec<&PrCheckItem> {
+        self.checks.iter().filter(|c| c.state.is_failing()).collect()
+    }
+
+    pub fn pending_checks(&self) -> Vec<&PrCheckItem> {
+        self.checks.iter().filter(|c| c.state.is_pending()).collect()
+    }
+
+    pub fn passing_checks(&self) -> Vec<&PrCheckItem> {
+        self.checks.iter().filter(|c| c.state.is_passing()).collect()
+    }
+
+    /// True when the PR is open, not a draft, has no conflicts or requested changes, all CI
+    /// checks have completed and passed (or there are none when GitHub reports `CLEAN`), and
+    /// review approval requirements are satisfied.
+    pub fn is_ready_to_merge(&self, require_approval: bool) -> bool {
+        if !self.is_open() || self.is_draft || self.has_conflicts() || self.is_changes_requested() {
+            return false;
+        }
+        if require_approval && !self.is_approved() {
+            return false;
+        }
+        match self.ci_summary {
+            CiSummary::Passing => true,
+            CiSummary::None => self.merge_state_status.eq_ignore_ascii_case("CLEAN"),
+            CiSummary::Pending | CiSummary::Failing => false,
+        }
+    }
+
+    pub fn short_sha(&self) -> &str {
+        self.head_sha.get(..7).unwrap_or(&self.head_sha)
+    }
+
+    pub fn to_info(&self) -> PullRequestInfo {
+        PullRequestInfo {
+            number: self.number,
+            title: self.title.clone(),
+            url: self.url.clone(),
+            state: if self.is_draft && self.is_open() {
+                "DRAFT".into()
+            } else {
+                self.state.clone()
+            },
+        }
+    }
+}
+
 /// Snapshot of a project's Git working tree and remote state.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GitStatus {
@@ -1198,6 +1418,11 @@ fn find_program(name: &str) -> bool {
     resolve_program(name).is_some()
 }
 
+/// Returns `true` when the GitHub CLI (`gh`) binary is available on the host PATH.
+pub fn gh_available() -> bool {
+    find_program("gh")
+}
+
 /// Fast local-only Git status for `root` (no network calls).
 pub async fn status(root: &Path) -> GitStatus {
     if !root.is_dir() {
@@ -1797,6 +2022,428 @@ pub async fn current_pr(root: &Path) -> Option<PullRequestInfo> {
         url,
         state,
     })
+}
+
+/// Validates an optional PR reference (numeric PR number, `#123`, or `https://github.com/.../pull/123`)
+/// so untrusted input can never inject `gh` CLI flags.
+pub fn validate_pr_ref(raw: &str) -> anyhow::Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        bail!("Pull request reference must not be empty.");
+    }
+    if trimmed.starts_with('-') {
+        bail!("Invalid pull request reference `{trimmed}`.");
+    }
+    if let Ok(num) = trimmed.strip_prefix('#').unwrap_or(trimmed).parse::<u64>() {
+        if num == 0 {
+            bail!("Pull request number must be greater than zero.");
+        }
+        return Ok(num.to_string());
+    }
+    if (trimmed.starts_with("https://") || trimmed.starts_with("http://"))
+        && !trimmed.chars().any(char::is_whitespace)
+        && trimmed.contains("/pull/")
+    {
+        return Ok(trimmed.to_string());
+    }
+    bail!("Expected a PR number (e.g. `42`) or GitHub pull request URL, got `{trimmed}`.");
+}
+
+/// Extracts a GitHub Actions workflow run ID from a check run `detailsUrl` such as
+/// `https://github.com/org/repo/actions/runs/123456789/job/987654321`.
+pub fn extract_actions_run_id(url: &str) -> Option<u64> {
+    let idx = url.find("/actions/runs/")?;
+    let after = &url[idx + "/actions/runs/".len()..];
+    let digits: String = after.chars().take_while(|c| c.is_ascii_digit()).collect();
+    if digits.is_empty() {
+        None
+    } else {
+        digits.parse::<u64>().ok()
+    }
+}
+
+fn parse_check_item(item: &Value) -> Option<PrCheckItem> {
+    let typename = item["__typename"].as_str().unwrap_or("");
+    if typename == "StatusContext" || item.get("context").is_some() {
+        let name = item["context"]
+            .as_str()
+            .unwrap_or("status")
+            .trim()
+            .to_string();
+        let raw_state = item["state"].as_str().unwrap_or("").to_ascii_uppercase();
+        let state = match raw_state.as_str() {
+            "SUCCESS" => PrCheckState::Passing,
+            "FAILURE" | "ERROR" => PrCheckState::Failing,
+            "PENDING" | "EXPECTED" => PrCheckState::Pending,
+            _ => PrCheckState::Neutral,
+        };
+        let detail_url = item["targetUrl"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let run_id = detail_url.as_deref().and_then(extract_actions_run_id);
+        let description = item["description"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        return Some(PrCheckItem {
+            name,
+            state,
+            workflow: None,
+            detail_url,
+            run_id,
+            description,
+        });
+    }
+
+    let name = item["name"].as_str()?.trim().to_string();
+    if name.is_empty() {
+        return None;
+    }
+    let status = item["status"].as_str().unwrap_or("").to_ascii_uppercase();
+    let conclusion = item["conclusion"]
+        .as_str()
+        .unwrap_or("")
+        .to_ascii_uppercase();
+    let state = if matches!(
+        status.as_str(),
+        "QUEUED" | "IN_PROGRESS" | "PENDING" | "WAITING" | "REQUESTED"
+    ) || conclusion.is_empty()
+    {
+        if conclusion.is_empty() && !matches!(status.as_str(), "COMPLETED") {
+            PrCheckState::Pending
+        } else {
+            PrCheckState::Neutral
+        }
+    } else {
+        match conclusion.as_str() {
+            "SUCCESS" => PrCheckState::Passing,
+            "FAILURE" | "TIMED_OUT" | "STARTUP_FAILURE" | "ACTION_REQUIRED" | "STALE" => {
+                PrCheckState::Failing
+            }
+            "CANCELLED" => PrCheckState::Cancelled,
+            "SKIPPED" => PrCheckState::Skipped,
+            "NEUTRAL" => PrCheckState::Neutral,
+            _ => PrCheckState::Pending,
+        }
+    };
+    let workflow = item["workflowName"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let detail_url = item["detailsUrl"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let run_id = detail_url.as_deref().and_then(extract_actions_run_id);
+    Some(PrCheckItem {
+        name,
+        state,
+        workflow,
+        detail_url,
+        run_id,
+        description: None,
+    })
+}
+
+/// Parses JSON from `gh pr view --json number,url,title,state,isDraft,headRefName,baseRefName,headRefOid,mergeable,mergeStateStatus,reviewDecision,statusCheckRollup,reviews`.
+pub fn parse_pr_snapshot(v: &Value) -> anyhow::Result<PrSnapshot> {
+    let number = v["number"]
+        .as_u64()
+        .context("gh pr view response missing `number`")?;
+    let url = v["url"]
+        .as_str()
+        .context("gh pr view response missing `url`")?
+        .to_string();
+    let title = v["title"].as_str().unwrap_or("").to_string();
+    let state = v["state"].as_str().unwrap_or("OPEN").to_string();
+    let is_draft = v["isDraft"].as_bool().unwrap_or(false);
+    let head_ref = v["headRefName"].as_str().unwrap_or("").to_string();
+    let base_ref = v["baseRefName"].as_str().unwrap_or("").to_string();
+    let head_sha = v["headRefOid"].as_str().unwrap_or("").to_string();
+    let mergeable = v["mergeable"].as_str().unwrap_or("UNKNOWN").to_string();
+    let merge_state_status = v["mergeStateStatus"]
+        .as_str()
+        .unwrap_or("UNKNOWN")
+        .to_string();
+    let review_decision = v["reviewDecision"].as_str().unwrap_or("").to_string();
+
+    let mut checks: Vec<PrCheckItem> = v["statusCheckRollup"]
+        .as_array()
+        .map(|arr| arr.iter().filter_map(parse_check_item).collect())
+        .unwrap_or_default();
+    checks.sort_by(|a, b| a.name.cmp(&b.name));
+
+    let ci_summary = if checks.is_empty() {
+        CiSummary::None
+    } else if checks.iter().any(|c| c.state.is_failing()) {
+        CiSummary::Failing
+    } else if checks.iter().any(|c| c.state.is_pending()) {
+        CiSummary::Pending
+    } else {
+        CiSummary::Passing
+    };
+
+    let reviews: Vec<PrReviewItem> = v["reviews"]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|r| {
+                    let state = r["state"].as_str()?.trim().to_string();
+                    let body = r["body"].as_str().unwrap_or("").trim().to_string();
+                    if body.is_empty() && !matches!(state.as_str(), "CHANGES_REQUESTED" | "APPROVED")
+                    {
+                        return None;
+                    }
+                    let author = r["author"]["login"]
+                        .as_str()
+                        .unwrap_or("reviewer")
+                        .to_string();
+                    let submitted_at = r["submittedAt"].as_str().unwrap_or("").to_string();
+                    Some(PrReviewItem {
+                        author,
+                        state,
+                        body,
+                        submitted_at,
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    Ok(PrSnapshot {
+        number,
+        url,
+        title,
+        state,
+        is_draft,
+        head_ref,
+        base_ref,
+        head_sha,
+        mergeable,
+        merge_state_status,
+        review_decision,
+        checks,
+        ci_summary,
+        reviews,
+    })
+}
+
+/// Fetches a rich PR snapshot (CI checks, review status, mergeability, head SHA) via host `gh`.
+pub async fn pr_snapshot(root: &Path, pr_ref: Option<&str>) -> anyhow::Result<PrSnapshot> {
+    if !find_program("gh") {
+        bail!(
+            "GitHub CLI (`gh`) was not found on your PATH. Install it and run `gh auth login`."
+        );
+    }
+    let validated = match pr_ref.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(r) => Some(validate_pr_ref(r)?),
+        None => None,
+    };
+    let fields = "number,url,title,state,isDraft,headRefName,baseRefName,headRefOid,mergeable,mergeStateStatus,reviewDecision,statusCheckRollup,reviews";
+    let mut args = vec!["pr", "view"];
+    if let Some(r) = validated.as_deref() {
+        args.push(r);
+    }
+    args.push("--json");
+    args.push(fields);
+
+    let out = run_output("gh", &args, root, GH_TIMEOUT).await?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        bail!(
+            "gh pr view failed: {}",
+            if stderr.is_empty() {
+                "no pull request found for this branch"
+            } else {
+                &stderr
+            }
+        );
+    }
+    let v: Value =
+        serde_json::from_slice(&out.stdout).context("parsing `gh pr view` JSON output")?;
+    parse_pr_snapshot(&v)
+}
+
+fn trim_log_tail(raw: &str, max_chars: usize) -> String {
+    let max_chars = max_chars.max(512);
+    if raw.len() <= max_chars {
+        return raw.to_string();
+    }
+    let mut start = raw.len().saturating_sub(max_chars);
+    while start < raw.len() && !raw.is_char_boundary(start) {
+        start += 1;
+    }
+    format!("… [trimmed earlier CI output]\n{}", &raw[start..])
+}
+
+/// Fetches failed CI logs via host `gh run view <run_id> --log-failed`.
+/// When `run_id` is `None`, inspects the PR's failing checks and fetches logs for up to 2 unique
+/// failing GitHub Actions runs.
+pub async fn pr_ci_logs(
+    root: &Path,
+    pr_ref: Option<&str>,
+    run_id: Option<u64>,
+    max_chars: usize,
+) -> anyhow::Result<String> {
+    if !find_program("gh") {
+        bail!("GitHub CLI (`gh`) was not found on your PATH.");
+    }
+    let cap = max_chars.clamp(1_000, 24_000);
+    let mut run_ids: Vec<(u64, String)> = Vec::new();
+    let mut non_actions_failures: Vec<String> = Vec::new();
+
+    if let Some(id) = run_id {
+        run_ids.push((id, format!("Workflow run {id}")));
+    } else {
+        let snap = pr_snapshot(root, pr_ref).await?;
+        let mut seen = std::collections::HashSet::new();
+        for check in snap.failing_checks() {
+            if let Some(id) = check.run_id {
+                if seen.insert(id) && run_ids.len() < 2 {
+                    let label = match &check.workflow {
+                        Some(wf) => format!("{wf} / {}", check.name),
+                        None => check.name.clone(),
+                    };
+                    run_ids.push((id, label));
+                }
+            } else {
+                let mut line = format!("- {} ({})", check.name, check.state.label());
+                if let Some(desc) = &check.description {
+                    line.push_str(&format!(": {desc}"));
+                }
+                if let Some(url) = &check.detail_url {
+                    line.push_str(&format!(" — {url}"));
+                }
+                non_actions_failures.push(line);
+            }
+        }
+    }
+
+    if run_ids.is_empty() && non_actions_failures.is_empty() {
+        return Ok("No failing CI checks found on this pull request.".into());
+    }
+
+    let per_run_cap = if run_ids.is_empty() {
+        cap
+    } else {
+        (cap / run_ids.len()).max(1_000)
+    };
+    let mut sections: Vec<String> = Vec::new();
+    for (id, label) in run_ids {
+        let id_str = id.to_string();
+        let out = run_output(
+            "gh",
+            &["run", "view", &id_str, "--log-failed"],
+            root,
+            GH_TIMEOUT,
+        )
+        .await;
+        match out {
+            Ok(o) if o.status.success() => {
+                let text = String::from_utf8_lossy(&o.stdout);
+                let trimmed = trim_log_tail(text.trim(), per_run_cap);
+                sections.push(format!("### {label} (run {id})\n```text\n{trimmed}\n```"));
+            }
+            Ok(o) => {
+                let stderr = String::from_utf8_lossy(&o.stderr).trim().to_string();
+                sections.push(format!(
+                    "### {label} (run {id})\nFailed to fetch logs: {stderr}"
+                ));
+            }
+            Err(e) => {
+                sections.push(format!("### {label} (run {id})\nFailed to fetch logs: {e:#}"));
+            }
+        }
+    }
+    if !non_actions_failures.is_empty() {
+        sections.push(format!(
+            "### External failing checks\n{}",
+            non_actions_failures.join("\n")
+        ));
+    }
+    Ok(sections.join("\n\n"))
+}
+
+/// Merges a pull request via host `gh pr merge`.
+pub async fn merge_pr(
+    root: &Path,
+    pr_ref: Option<&str>,
+    method: PrMergeMethod,
+    delete_branch: bool,
+) -> anyhow::Result<String> {
+    if !find_program("gh") {
+        bail!("GitHub CLI (`gh`) was not found on your PATH.");
+    }
+    let validated = match pr_ref.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(r) => Some(validate_pr_ref(r)?),
+        None => None,
+    };
+    let mut args = vec!["pr", "merge"];
+    if let Some(r) = validated.as_deref() {
+        args.push(r);
+    }
+    args.push(method.gh_flag());
+    if delete_branch {
+        args.push("--delete-branch");
+    }
+    let out = run_output("gh", &args, root, GH_TIMEOUT).await?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        let detail = if !stderr.is_empty() { stderr } else { stdout };
+        bail!("gh pr merge failed: {detail}");
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+    let msg = if !stdout.is_empty() {
+        stdout
+    } else if !stderr.is_empty() {
+        stderr
+    } else {
+        format!("Merged pull request ({}).", method.label())
+    };
+    Ok(msg)
+}
+
+/// Commits any dirty working tree changes on a non-default branch and pushes to the remote branch
+/// (used for gated agent PR fix pushes so the agent never directly touches SSH keys or tokens).
+pub async fn commit_and_push_fix(
+    root: &Path,
+    commit_message: &str,
+) -> anyhow::Result<(Option<CommitResult>, PushResult)> {
+    let st = status(root).await;
+    if !st.is_repo {
+        bail!("This folder is not a Git repository.");
+    }
+    if st.detached {
+        bail!("Cannot push from a detached HEAD.");
+    }
+    let branch = st
+        .branch
+        .as_deref()
+        .context("Could not determine the current Git branch.")?;
+    if matches!(branch, "main" | "master") {
+        bail!("Refusing to push an automated PR fix directly to `{branch}`.");
+    }
+    let commit_res = if !st.dirty_files.is_empty() {
+        let msg = if commit_message.trim().is_empty() {
+            "Fix CI checks"
+        } else {
+            commit_message.trim()
+        };
+        Some(commit(root, msg, true).await?)
+    } else if st.ahead == 0 && st.upstream.is_some() {
+        bail!("Working tree is clean and there are no unpushed commits to push.");
+    } else {
+        None
+    };
+    let push_res = push(root).await?;
+    Ok((commit_res, push_res))
 }
 
 /// Stages changes (when `stage_all` is true) and commits with `message`.
@@ -2907,5 +3554,97 @@ new file mode 100644
         assert!(validate_branch_name("--exec=evil").is_err());
         assert!(validate_branch_name("a..b").is_err());
         assert!(validate_branch_name("bad branch").is_err());
+    }
+
+    #[test]
+    fn parses_pr_snapshot_checks_reviews_and_readiness() {
+        let raw = json!({
+            "number": 42,
+            "url": "https://github.com/org/repo/pull/42",
+            "title": "Add PR watcher",
+            "state": "OPEN",
+            "isDraft": false,
+            "headRefName": "feat/pr-watch",
+            "baseRefName": "main",
+            "headRefOid": "abcdef1234567890",
+            "mergeable": "MERGEABLE",
+            "mergeStateStatus": "UNSTABLE",
+            "reviewDecision": "APPROVED",
+            "statusCheckRollup": [
+                {
+                    "__typename": "CheckRun",
+                    "name": "cargo test",
+                    "workflowName": "CI",
+                    "status": "COMPLETED",
+                    "conclusion": "FAILURE",
+                    "detailsUrl": "https://github.com/org/repo/actions/runs/99887766/job/112233"
+                },
+                {
+                    "__typename": "CheckRun",
+                    "name": "clippy",
+                    "workflowName": "CI",
+                    "status": "COMPLETED",
+                    "conclusion": "SUCCESS",
+                    "detailsUrl": "https://github.com/org/repo/actions/runs/99887766/job/112234"
+                },
+                {
+                    "__typename": "StatusContext",
+                    "context": "deploy/preview",
+                    "state": "PENDING",
+                    "description": "Building preview",
+                    "targetUrl": "https://preview.example.com/42"
+                }
+            ],
+            "reviews": [
+                {
+                    "author": { "login": "alice" },
+                    "state": "APPROVED",
+                    "body": "LGTM!",
+                    "submittedAt": "2026-12-08T10:00:00Z"
+                }
+            ]
+        });
+
+        let snap = parse_pr_snapshot(&raw).unwrap();
+        assert_eq!(snap.number, 42);
+        assert_eq!(snap.short_sha(), "abcdef1");
+        assert_eq!(snap.ci_summary, CiSummary::Failing);
+        assert_eq!(snap.failing_checks().len(), 1);
+        assert_eq!(snap.failing_checks()[0].name, "cargo test");
+        assert_eq!(snap.failing_checks()[0].run_id, Some(99887766));
+        assert_eq!(snap.pending_checks().len(), 1);
+        assert_eq!(snap.passing_checks().len(), 1);
+        assert!(!snap.has_conflicts());
+        assert!(snap.is_approved());
+        assert!(!snap.is_ready_to_merge(false));
+        assert_eq!(snap.reviews.len(), 1);
+
+        // Passing snapshot becomes ready to merge
+        let mut green = snap.clone();
+        green.checks.retain(|c| c.state == PrCheckState::Passing);
+        green.ci_summary = CiSummary::Passing;
+        green.merge_state_status = "CLEAN".into();
+        assert!(green.is_ready_to_merge(false));
+        assert!(green.is_ready_to_merge(true));
+        green.is_draft = true;
+        assert!(!green.is_ready_to_merge(false));
+    }
+
+    #[test]
+    fn validates_pr_refs_and_extracts_run_ids() {
+        assert_eq!(validate_pr_ref("42").unwrap(), "42");
+        assert_eq!(validate_pr_ref("#42").unwrap(), "42");
+        assert_eq!(
+            validate_pr_ref("https://github.com/org/repo/pull/42").unwrap(),
+            "https://github.com/org/repo/pull/42"
+        );
+        assert!(validate_pr_ref("--repo=evil").is_err());
+        assert!(validate_pr_ref("0").is_err());
+        assert!(validate_pr_ref("not a pr").is_err());
+        assert_eq!(
+            extract_actions_run_id("https://github.com/a/b/actions/runs/12345678/job/99"),
+            Some(12345678)
+        );
+        assert_eq!(extract_actions_run_id("https://example.com/status"), None);
     }
 }

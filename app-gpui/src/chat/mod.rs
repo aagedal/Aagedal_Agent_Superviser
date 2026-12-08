@@ -34,13 +34,15 @@ use serde_json::Value;
 use superviser_backend::attachments::{self, ImageAttachment, MAX_IMAGES_PER_MESSAGE};
 use superviser_backend::explain::{self, TokenKind};
 use superviser_backend::files;
-use superviser_backend::git::{self, DiffReport, GitStatus};
+use superviser_backend::git::{self, CiSummary, DiffReport, GitStatus, PrCheckState, PrMergeMethod};
 use superviser_backend::skills::{self, Skill, SkillScope};
 use superviser_backend::subagents::{self, SubagentRecord, SubagentState};
 use superviser_backend::{
     AcpBackend, AcpEvent, AcpModelOption, AppEvent, ApprovalScope, ChatEvent, ChatSearchHit,
-    ChatWorktree, JudgeStatus, LoadState, ReasoningLevel, TaskItem, TaskStatus, TurnMetrics,
-    TurnOptions, WebSearchConfig, WebSearchProviderKind,
+    ChatWorktree, JudgeStatus, LoadState, PrFailureAction, PrFixTarget, PrSuccessAction,
+    PrWatchEvent, PrWatchHarness, PrWatchPolicy, PrWatchRecord, PrWatchStatus, PrWatcher,
+    ReasoningLevel, StartWatchRequest, TaskItem, TaskStatus, TurnMetrics, TurnOptions,
+    WebSearchConfig, WebSearchProviderKind,
 };
 use superviser_core::project::{Approvals, Project, ProjectJudge};
 use superviser_core::providers::{
@@ -221,6 +223,8 @@ pub struct ChatWindow {
     git_busy: Option<String>,
     git_drafting: bool,
     git_notice: Option<GitNotice>,
+    pr_watch_busy: bool,
+    pr_notice_thread: Option<(String, String, ChatEngine)>,
     subagents: Vec<SubagentRecord>,
     inspected_subagent: Option<String>,
     subagent_full_view: bool,
@@ -703,6 +707,8 @@ impl ChatWindow {
             git_busy: None,
             git_drafting: false,
             git_notice: None,
+            pr_watch_busy: false,
+            pr_notice_thread: None,
             subagents: Vec::new(),
             inspected_subagent: None,
             subagent_full_view: false,
@@ -3415,6 +3421,7 @@ impl Render for ChatWindow {
 
         let (active_sessions, archived_sessions) = self.filtered_sessions(cx);
         let active_subagents = self.backend.app.subagents.active_count_by_session();
+        let active_pr_watches = self.backend.app.pr_watcher.active_watches_by_session();
         let search_empty = self.sidebar_search.read(cx).value().trim().is_empty();
         let archived_count = archived_sessions.len();
         let archived_expanded = self.show_archived
@@ -3425,8 +3432,18 @@ impl Render for ChatWindow {
             .iter()
             .enumerate()
             .map(|(i, (s, depth))| {
-                self.render_session_row(i, s, *depth, false, &active_subagents, p, window, cx)
-                    .into_any_element()
+                self.render_session_row(
+                    i,
+                    s,
+                    *depth,
+                    false,
+                    &active_subagents,
+                    &active_pr_watches,
+                    p,
+                    window,
+                    cx,
+                )
+                .into_any_element()
             })
             .collect();
         let rendered_archived_sessions: Vec<gpui_kit::AnyElement> = if archived_expanded {
@@ -3440,6 +3457,7 @@ impl Render for ChatWindow {
                         *depth,
                         true,
                         &active_subagents,
+                        &active_pr_watches,
                         p,
                         window,
                         cx,
@@ -4282,6 +4300,17 @@ impl Render for ChatWindow {
                                                     }),
                                             )
                                         })
+                                        .when_some(self.pr_notice_thread.clone(), |row, (pid, sid, eng)| {
+                                            row.child(
+                                                Button::new("git-notice-open-thread")
+                                                    .xsmall()
+                                                    .label("Open Fix Thread →")
+                                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                                        this.pr_notice_thread = None;
+                                                        this.open_session(pid.clone(), sid.clone(), eng, window, cx);
+                                                    })),
+                                            )
+                                        })
                                         .when_some(notice.url, |row, url| {
                                             row.child(
                                                 Button::new("git-notice-open-pr")
@@ -4300,6 +4329,7 @@ impl Render for ChatWindow {
                                                 .label("Dismiss")
                                                 .on_click(cx.listener(|this, _, _, cx| {
                                                     this.git_notice = None;
+                                                    this.pr_notice_thread = None;
                                                     cx.notify();
                                                 })),
                                         ),

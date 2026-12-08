@@ -120,6 +120,7 @@ impl ChatWindow {
             AppEvent::Acp(ev) => self.handle_acp_event(ev, window, cx),
             AppEvent::Chat(ev) => self.handle_chat_event(ev, window, cx),
             AppEvent::Subagent(rec) => self.handle_subagent_event(*rec, cx),
+            AppEvent::PrWatch(ev) => self.handle_pr_watch_event(ev, window, cx),
             AppEvent::Download(dl) if dl.finished => {
                 self.sync_selected_model();
                 cx.notify();
@@ -128,6 +129,106 @@ impl ChatWindow {
             | AppEvent::ProxyStats
             | AppEvent::Download(_)
             | AppEvent::Mode(_) => {}
+        }
+    }
+
+    pub(super) fn handle_pr_watch_event(
+        &mut self,
+        event: PrWatchEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match event {
+            PrWatchEvent::Updated(rec) => {
+                if self.selected_project.as_deref() == Some(rec.project_id.as_str())
+                    && let Some(gs) = &mut self.git_status
+                    && gs.branch.as_deref() == Some(rec.head_ref.as_str())
+                    && let Some(snap) = &rec.last_snapshot
+                {
+                    gs.open_pr = Some(snap.to_info());
+                }
+                cx.notify();
+            }
+            PrWatchEvent::Removed { .. } => {
+                cx.notify();
+            }
+            PrWatchEvent::Notification {
+                watch_id,
+                project_id,
+                session_id,
+                target_session_id,
+                pr_number,
+                pr_url,
+                title,
+                body,
+                is_error,
+            } => {
+                let spawned_new = target_session_id
+                    .as_deref()
+                    .is_some_and(|tid| !tid.is_empty() && tid != session_id);
+                if spawned_new {
+                    self.refresh_sessions(cx);
+                }
+
+                // Opt-in OS desktop notification when app is unfocused or user is in a different thread/project.
+                let (sys_enabled, when_unfocused, in_other_thread) = {
+                    let s = self.backend.app.settings.lock_or_recover();
+                    (
+                        s.pr_system_notifications,
+                        s.pr_notify_when_unfocused,
+                        s.pr_notify_in_other_thread,
+                    )
+                };
+                let same_project = self.selected_project.as_deref() == Some(project_id.as_str());
+                let viewing_same_thread = same_project
+                    && (self.active_session.as_deref() == Some(session_id.as_str())
+                        || target_session_id
+                            .as_deref()
+                            .is_some_and(|tid| self.active_session.as_deref() == Some(tid)));
+                if superviser_backend::notify::should_send_system_notification(
+                    sys_enabled,
+                    when_unfocused,
+                    in_other_thread,
+                    window.is_window_active(),
+                    viewing_same_thread,
+                ) {
+                    superviser_backend::notify::send_system_notification(
+                        &title,
+                        Some(&format!("PR #{pr_number}")),
+                        &body,
+                        is_error,
+                    );
+                }
+
+                let watch_engine = self
+                    .backend
+                    .app
+                    .pr_watcher
+                    .get(&watch_id)
+                    .map(|w| super::git_modals::pr_watch_harness_to_engine(w.harness))
+                    .unwrap_or(ChatEngine::Builtin);
+
+                if same_project {
+                    self.git_notice = Some(GitNotice {
+                        text: format!("{title}: {body}"),
+                        url: (!pr_url.is_empty()).then_some(pr_url),
+                        is_error,
+                    });
+                    self.pr_notice_thread = if spawned_new {
+                        target_session_id.map(|tid| (project_id.clone(), tid, watch_engine))
+                    } else {
+                        None
+                    };
+                    let active_matches = self.active_session.as_deref() == Some(session_id.as_str());
+                    if active_matches {
+                        self.blocks.push(ChatBlock::StatusNote {
+                            text: format!("{title} — {body}"),
+                            is_error,
+                        });
+                    }
+                }
+                cx.notify();
+            }
         }
     }
 

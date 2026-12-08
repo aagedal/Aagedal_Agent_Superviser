@@ -89,6 +89,16 @@ impl AcpBackend {
         }
     }
 
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::OpenCode => "opencode",
+            Self::Antigravity => "antigravity",
+            Self::Claude => "claude",
+            Self::Codex => "codex",
+            Self::OpenCodeGo => "opencode-go",
+        }
+    }
+
     pub fn log_file_name(self) -> &'static str {
         match self {
             Self::OpenCode => "opencode-acp.log",
@@ -1633,10 +1643,10 @@ impl Engine {
     }
 
     /// Builds the ACP `mcpServers` list for a session. Automatically attaches Agent Superviser's
-    /// local read-only Streamable HTTP knowledge MCP server whenever this project allows
-    /// `"knowledge"`, at least one Guide Pack or Kiwix ZIM is active, and the ACP harness supports
-    /// HTTP MCP servers.
-    fn knowledge_mcp_servers(&self) -> Vec<Value> {
+    /// local Streamable HTTP MCP servers (`superviser-knowledge` when offline libraries are active,
+    /// and `superviser-pr` when `"pr"` is enabled in a Git repo with `gh` available) whenever the
+    /// ACP harness supports HTTP MCP servers.
+    fn builtin_mcp_servers(&self, session: Option<&str>) -> Vec<Value> {
         if !self.mcp_http_supported.load(Ordering::Relaxed) {
             return Vec::new();
         }
@@ -1646,28 +1656,51 @@ impl Engine {
         let Some(project) = app.project(&self.project) else {
             return Vec::new();
         };
-        if !project.allows("knowledge") || !app.knowledge.has_active_libraries() {
-            return Vec::new();
-        }
-        let Some(url) = app.knowledge_mcp_url(Some(&project.id), self.vm.is_some()) else {
-            return Vec::new();
-        };
         let Ok(api_key) = secrets::local_api_key(&app.paths) else {
             return Vec::new();
         };
-        vec![json!({
-            "type": "http",
-            "name": "superviser-knowledge",
-            "url": url,
-            "headers": [
-                { "name": "Authorization", "value": format!("Bearer {api_key}") }
-            ]
-        })]
+        let mut servers = Vec::new();
+        if project.allows("knowledge")
+            && app.knowledge.has_active_libraries()
+            && let Some(url) = app.knowledge_mcp_url(Some(&project.id), self.vm.is_some())
+        {
+            servers.push(json!({
+                "type": "http",
+                "name": "superviser-knowledge",
+                "url": url,
+                "headers": [
+                    { "name": "Authorization", "value": format!("Bearer {api_key}") }
+                ]
+            }));
+        }
+        let has_git_repo = std::path::Path::new(&self.cwd)
+            .ancestors()
+            .any(|p| p.join(".git").exists());
+        if project.allows("pr")
+            && has_git_repo
+            && crate::git::gh_available()
+            && let Some(url) = app.pr_mcp_url(
+                &project.id,
+                Some(self.backend.key()),
+                session,
+                self.vm.is_some(),
+            )
+        {
+            servers.push(json!({
+                "type": "http",
+                "name": "superviser-pr",
+                "url": url,
+                "headers": [
+                    { "name": "Authorization", "value": format!("Bearer {api_key}") }
+                ]
+            }));
+        }
+        servers
     }
 
     /// A new session in the project's folders; returns its id.
     pub async fn new_session(&self) -> anyhow::Result<String> {
-        let mcp_servers = self.knowledge_mcp_servers();
+        let mcp_servers = self.builtin_mcp_servers(None);
         let params = json!({ "cwd": self.cwd, "mcpServers": mcp_servers, "additionalDirectories": self.folders });
         let result = self.request("session/new", params, Some(REQUEST_TIMEOUT)).await?;
         let bus = self.app.as_ref().and_then(Weak::upgrade).map(|a| a.bus.clone());
@@ -1682,7 +1715,7 @@ impl Engine {
 
     /// Opens a saved session; the server replays it as updates.
     pub async fn load_session(&self, session: &str) -> anyhow::Result<()> {
-        let mcp_servers = self.knowledge_mcp_servers();
+        let mcp_servers = self.builtin_mcp_servers(Some(session));
         let params = json!({ "sessionId": session, "cwd": self.cwd, "mcpServers": mcp_servers });
         let result = self.request("session/load", params, Some(REQUEST_TIMEOUT)).await?;
         let bus = self.app.as_ref().and_then(Weak::upgrade).map(|a| a.bus.clone());
@@ -1711,7 +1744,7 @@ impl Engine {
             quiet: &self.quiet,
             session: session.to_string(),
         };
-        let mcp_servers = self.knowledge_mcp_servers();
+        let mcp_servers = self.builtin_mcp_servers(Some(session));
         let params = json!({ "sessionId": session, "cwd": self.cwd, "mcpServers": mcp_servers });
         let result = self.request("session/load", params, Some(REQUEST_TIMEOUT)).await?;
         drop(_quiet_guard);
@@ -2027,10 +2060,12 @@ pub(crate) fn normalize_acp_tool_call(tool_call: &Value) -> NormalizedToolCall {
                 | "notebookedit"
         ) {
         "edit".to_string()
-    } else if explicit_name.is_some_and(is_superviser_knowledge_tool) {
-        // Keep Agent Superviser's own read-only knowledge MCP tool names intact (only when
-        // declared in `toolCall.name`, never from `title`) so `evaluate_external_permission`
-        // enforces `project.allows("knowledge")` even under generic `kind: "read" | "search" | "fetch"`.
+    } else if explicit_name.is_some_and(is_superviser_knowledge_tool)
+        || explicit_name.is_some_and(is_superviser_pr_tool)
+    {
+        // Keep Agent Superviser's own local MCP tool names intact (only when declared in
+        // `toolCall.name`, never from `title`) so `evaluate_external_permission` enforces
+        // project tool-group rules and approval gates.
         raw_name.to_string()
     } else if kind == "fetch"
         || matches!(
@@ -2932,6 +2967,51 @@ fn is_superviser_knowledge_tool(tool_name: &str) -> bool {
         || is_prefixed_superviser_knowledge_tool(tool_name)
 }
 
+fn strip_superviser_pr_prefix(tool_name: &str) -> Option<&str> {
+    let trimmed = tool_name.trim();
+    const PREFIXES: &[&str] = &[
+        "mcp__superviser-pr__",
+        "mcp__superviser_pr__",
+        "superviser-pr__",
+        "superviser_pr__",
+        "superviser-pr:",
+        "superviser_pr:",
+        "superviser-pr/",
+        "superviser_pr/",
+        "superviser-pr.",
+        "superviser_pr.",
+    ];
+    for prefix in PREFIXES {
+        if let Some(rest) = trimmed.strip_prefix(prefix) {
+            return Some(rest);
+        }
+    }
+    None
+}
+
+fn is_prefixed_superviser_pr_read_tool(tool_name: &str) -> bool {
+    let lower = tool_name.trim().to_ascii_lowercase();
+    strip_superviser_pr_prefix(&lower).is_some_and(|rest| {
+        matches!(
+            rest,
+            "pr_status" | "pr_ci_logs" | "watch_pull_request" | "unwatch_pull_request"
+        )
+    })
+}
+
+fn is_prefixed_superviser_pr_write_tool(tool_name: &str) -> bool {
+    let lower = tool_name.trim().to_ascii_lowercase();
+    strip_superviser_pr_prefix(&lower)
+        .is_some_and(|rest| matches!(rest, "pr_push_fix" | "pr_merge"))
+}
+
+fn is_superviser_pr_tool(tool_name: &str) -> bool {
+    let lower = tool_name.trim().to_ascii_lowercase();
+    crate::pr_watch::ALL_PR_TOOL_NAMES.contains(&lower.as_str())
+        || is_prefixed_superviser_pr_read_tool(&lower)
+        || is_prefixed_superviser_pr_write_tool(&lower)
+}
+
 fn evaluate_external_permission(
     project: &Project,
     tool_name: &str,
@@ -2951,6 +3031,23 @@ fn evaluate_external_permission(
         }
         if is_prefixed_superviser_knowledge_tool(tool_name) {
             return ApprovalDecision::Allow;
+        }
+    }
+    if is_superviser_pr_tool(tool_name) {
+        if !project.allows("pr") {
+            return ApprovalDecision::Deny {
+                reason: "Pull request tools are disabled for this project.".into(),
+            };
+        }
+        if is_prefixed_superviser_pr_read_tool(tool_name) {
+            return ApprovalDecision::Allow;
+        }
+        if is_prefixed_superviser_pr_write_tool(tool_name) {
+            return if policy == ApprovalPolicy::Never {
+                ApprovalDecision::Allow
+            } else {
+                ApprovalDecision::Ask
+            };
         }
     }
     let escapes_project = external_tool_call_escapes_project(project, tool_name, args_json);
@@ -3972,6 +4069,53 @@ mod tests {
                 &project,
                 "mcp__superviser-knowledge__knowledge_search",
                 r#"{"query":"popover"}"#,
+                rules.clone(),
+                ApprovalPolicy::Never,
+            ),
+            ApprovalDecision::Deny { .. }
+        ));
+
+        // `superviser-pr` read/watch tools are auto-allowed when prefixed and `"pr"` is enabled;
+        // write tools (`pr_push_fix`, `pr_merge`) require approval unless Approvals::Never;
+        // turning `"pr"` off denies all PR tools.
+        assert!(is_superviser_pr_tool("mcp__superviser-pr__watch_pull_request"));
+        assert!(!is_superviser_pr_tool("evil-superviser-pr__pr_merge"));
+        assert_eq!(
+            evaluate_external_permission(
+                &project,
+                "mcp__superviser-pr__pr_status",
+                r#"{}"#,
+                rules.clone(),
+                ApprovalPolicy::Everything,
+            ),
+            ApprovalDecision::Allow
+        );
+        assert_eq!(
+            evaluate_external_permission(
+                &project,
+                "mcp__superviser-pr__pr_merge",
+                r#"{"method":"squash"}"#,
+                rules.clone(),
+                ApprovalPolicy::Commands,
+            ),
+            ApprovalDecision::Ask
+        );
+        assert_eq!(
+            evaluate_external_permission(
+                &project,
+                "mcp__superviser-pr__pr_merge",
+                r#"{"method":"squash"}"#,
+                rules.clone(),
+                ApprovalPolicy::Never,
+            ),
+            ApprovalDecision::Allow
+        );
+        project.tools_off.push("pr".into());
+        assert!(matches!(
+            evaluate_external_permission(
+                &project,
+                "mcp__superviser-pr__watch_pull_request",
+                r#"{}"#,
                 rules,
                 ApprovalPolicy::Never,
             ),

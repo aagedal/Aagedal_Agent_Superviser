@@ -2,6 +2,43 @@
 
 use super::*;
 
+pub(super) fn pr_watch_color(watch: &PrWatchRecord, p: crate::theme::Palette) -> Hsla {
+    match watch.status {
+        PrWatchStatus::Merged => p.good,
+        PrWatchStatus::Closed | PrWatchStatus::Stopped => p.muted,
+        PrWatchStatus::Error => p.bad,
+        PrWatchStatus::Fixing => p.warn,
+        PrWatchStatus::Watching => {
+            if let Some(snap) = &watch.last_snapshot {
+                if (snap.has_conflicts() && watch.policy.watch_conflicts)
+                    || (snap.is_changes_requested() && watch.policy.watch_reviews)
+                    || snap.ci_summary == CiSummary::Failing
+                {
+                    return p.bad;
+                }
+                match snap.ci_summary {
+                    CiSummary::Passing => p.good,
+                    CiSummary::Pending => p.warn,
+                    CiSummary::Failing => p.bad,
+                    CiSummary::None => p.accent,
+                }
+            } else {
+                p.accent
+            }
+        }
+    }
+}
+
+pub(super) fn pr_watch_harness_to_engine(harness: PrWatchHarness) -> ChatEngine {
+    match harness {
+        PrWatchHarness::Builtin => ChatEngine::Builtin,
+        PrWatchHarness::Acp { backend } => match backend.subscription_provider() {
+            Some(p) => ChatEngine::Subscription(p),
+            None => ChatEngine::OpenCode,
+        },
+    }
+}
+
 impl ChatWindow {
     // --- Host-side Git & GitHub PR actions (outside the agent's sandbox) ---
 
@@ -567,6 +604,7 @@ impl ChatWindow {
             title_input,
             body_input,
             draft: false,
+            watch_after: true,
             _sub: sub,
         });
         cx.notify();
@@ -879,16 +917,18 @@ impl ChatWindow {
         let Some(root) = self.project_root() else {
             return;
         };
-        let (title, body, draft) = match &self.git_panel {
+        let (title, body, draft, watch_after) = match &self.git_panel {
             Some(GitPanel::Pr {
                 title_input,
                 body_input,
                 draft,
+                watch_after,
                 ..
             }) => (
                 title_input.read(cx).value().trim().to_string(),
                 body_input.read(cx).value().trim().to_string(),
                 *draft,
+                *watch_after,
             ),
             _ => return,
         };
@@ -938,6 +978,9 @@ impl ChatWindow {
                                 is_error: false,
                             });
                             this.refresh_git(true, cx);
+                            if watch_after {
+                                this.start_pr_watch(None, false, cx);
+                            }
                         }
                     }
                     Ok(Err(err)) => {
@@ -959,6 +1002,302 @@ impl ChatWindow {
                             });
                         }
                     }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    // --- PR Watch controller helpers ---
+
+    pub(super) fn current_pr_watch_harness(&self) -> PrWatchHarness {
+        match self.engine.acp_backend() {
+            Some(backend) => PrWatchHarness::Acp { backend },
+            None => PrWatchHarness::Builtin,
+        }
+    }
+
+    pub(super) fn current_pr_watch_model(&self) -> Option<String> {
+        match self.engine {
+            ChatEngine::Builtin => self.selected_model.clone(),
+            ChatEngine::OpenCode => self.selected_model.clone(),
+            ChatEngine::Subscription(p) => self.provider_selected_model.get(&p).cloned(),
+        }
+    }
+
+    /// Returns the PR watch relevant to the currently open project / branch / thread, if any.
+    pub(super) fn active_pr_watch(&self) -> Option<PrWatchRecord> {
+        let pid = self.selected_project.as_deref()?;
+        if let Some(pr) = self.git_status.as_ref().and_then(|gs| gs.open_pr.as_ref())
+            && pr.number > 0
+            && let Some(w) = self.backend.app.pr_watcher.for_pr(pid, pr.number)
+        {
+            return Some(w);
+        }
+        if let Some(br) = self.git_status.as_ref().and_then(|gs| gs.branch.as_deref())
+            && let Some(w) = self.backend.app.pr_watcher.for_branch(pid, br)
+        {
+            return Some(w);
+        }
+        if let Some(sid) = self.active_session.as_deref()
+            && let Some(w) = self.backend.app.pr_watcher.active_for_session(pid, sid)
+        {
+            return Some(w);
+        }
+        None
+    }
+
+    pub(super) fn toggle_pr_watch_panel(&mut self, cx: &mut Context<Self>) {
+        if matches!(self.git_panel, Some(GitPanel::PrWatch { .. })) {
+            self.git_panel = None;
+            cx.notify();
+            return;
+        }
+        if let Some(w) = self.active_pr_watch() {
+            let wid = w.id.clone();
+            self.git_panel = Some(GitPanel::PrWatch {
+                watch_id: Some(wid.clone()),
+            });
+            cx.notify();
+            self.poll_pr_watch_now(wid, cx);
+        } else {
+            self.start_pr_watch(None, true, cx);
+        }
+    }
+
+    pub(super) fn start_pr_watch(
+        &mut self,
+        policy_override: Option<PrWatchPolicy>,
+        open_panel: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(project_id) = self.selected_project.clone() else {
+            return;
+        };
+        let Some(root) = self.project_root() else {
+            return;
+        };
+        let session_id = self.active_session.clone().unwrap_or_default();
+        let harness = self.current_pr_watch_harness();
+        let model_id = self.current_pr_watch_model();
+        let worktree_path = self.active_chat_worktree().map(|w| w.path);
+        let default_policy = {
+            let s = self.backend.app.settings.lock_or_recover();
+            PrWatchPolicy {
+                fix_target: s.pr_watch_default_fix_target,
+                merge_method: s.pr_watch_default_merge_method,
+                max_fix_attempts: s.pr_watch_default_max_fix_attempts,
+                ..PrWatchPolicy::default()
+            }
+        };
+
+        self.pr_watch_busy = true;
+        cx.notify();
+        let app = self.backend.app.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.backend.tokio.spawn(async move {
+            let res = git::pr_snapshot(&root, None)
+                .await
+                .map(|snap| {
+                    let policy = policy_override.unwrap_or_else(|| {
+                        app.pr_watcher
+                            .for_pr(&project_id, snap.number)
+                            .map(|w| w.policy)
+                            .unwrap_or(default_policy)
+                    });
+                    app.pr_watcher.upsert_watch(StartWatchRequest {
+                        project_id,
+                        session_id,
+                        harness,
+                        model_id,
+                        worktree_path,
+                        snapshot: snap,
+                        policy,
+                    })
+                })
+                .map_err(|e| format!("{e:#}"));
+            let _ = tx.send(res);
+        });
+        cx.spawn(async move |this, cx| {
+            let res = rx.await;
+            let _ = this.update(cx, |this, cx| {
+                this.pr_watch_busy = false;
+                match res {
+                    Ok(Ok(rec)) => {
+                        if let Some(gs) = &mut this.git_status
+                            && let Some(snap) = &rec.last_snapshot
+                        {
+                            gs.open_pr = Some(snap.to_info());
+                        }
+                        if open_panel {
+                            this.git_panel = Some(GitPanel::PrWatch {
+                                watch_id: Some(rec.id.clone()),
+                            });
+                        }
+                    }
+                    Ok(Err(err)) => {
+                        this.git_notice = Some(GitNotice {
+                            text: format!("Couldn't watch PR: {err}"),
+                            url: None,
+                            is_error: true,
+                        });
+                        this.pr_notice_thread = None;
+                    }
+                    Err(_) => {}
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn stop_pr_watch(&mut self, watch_id: String, cx: &mut Context<Self>) {
+        if let Some(removed) = self.backend.app.pr_watcher.unwatch(&watch_id) {
+            if matches!(self.git_panel, Some(GitPanel::PrWatch { .. })) {
+                self.git_panel = None;
+            }
+            self.git_notice = Some(GitNotice {
+                text: format!("Stopped watching PR #{}.", removed.pr_number),
+                url: None,
+                is_error: false,
+            });
+            self.pr_notice_thread = None;
+            cx.notify();
+        }
+    }
+
+    pub(super) fn update_pr_watch_policy(
+        &mut self,
+        watch_id: String,
+        policy: PrWatchPolicy,
+        cx: &mut Context<Self>,
+    ) {
+        let _ = self.backend.app.set_pr_watch_defaults(
+            policy.fix_target,
+            policy.merge_method,
+            policy.max_fix_attempts,
+        );
+        self.backend.app.pr_watcher.update_policy(&watch_id, policy);
+        cx.notify();
+    }
+
+    pub(super) fn poll_pr_watch_now(&mut self, watch_id: String, cx: &mut Context<Self>) {
+        if self.pr_watch_busy {
+            return;
+        }
+        self.pr_watch_busy = true;
+        cx.notify();
+        let app = self.backend.app.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.backend.tokio.spawn(async move {
+            let res = PrWatcher::poll_now(&app, &watch_id)
+                .await
+                .map_err(|e| format!("{e:#}"));
+            let _ = tx.send(res);
+        });
+        cx.spawn(async move |this, cx| {
+            let res = rx.await;
+            let _ = this.update(cx, |this, cx| {
+                this.pr_watch_busy = false;
+                if let Ok(Err(err)) = res {
+                    this.git_notice = Some(GitNotice {
+                        text: format!("PR refresh failed: {err}"),
+                        url: None,
+                        is_error: true,
+                    });
+                    this.pr_notice_thread = None;
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn run_pr_watch_fix(
+        &mut self,
+        watch_id: String,
+        target: PrFixTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.pr_watch_busy {
+            return;
+        }
+        let Some(watch) = self.backend.app.pr_watcher.get(&watch_id) else {
+            return;
+        };
+        let pid = watch.project_id.clone();
+        let eng = pr_watch_harness_to_engine(watch.harness);
+        self.pr_watch_busy = true;
+        cx.notify();
+        let app = self.backend.app.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.backend.tokio.spawn(async move {
+            let res = PrWatcher::trigger_manual_fix(&app, &watch_id, Some(target))
+                .await
+                .map_err(|e| format!("{e:#}"));
+            let _ = tx.send(res);
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let res = rx.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.pr_watch_busy = false;
+                match res {
+                    Ok(Ok(target_sid)) => {
+                        this.refresh_sessions(cx);
+                        if target == PrFixTarget::NewThread {
+                            this.git_panel = None;
+                            this.open_session(pid, target_sid, eng, window, cx);
+                        }
+                    }
+                    Ok(Err(err)) => {
+                        this.git_notice = Some(GitNotice {
+                            text: format!("Couldn't start PR fix: {err}"),
+                            url: None,
+                            is_error: true,
+                        });
+                        this.pr_notice_thread = None;
+                    }
+                    Err(_) => {}
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn run_pr_watch_merge(&mut self, watch_id: String, cx: &mut Context<Self>) {
+        if self.pr_watch_busy {
+            return;
+        }
+        self.pr_watch_busy = true;
+        cx.notify();
+        let app = self.backend.app.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.backend.tokio.spawn(async move {
+            let res = PrWatcher::trigger_manual_merge(&app, &watch_id)
+                .await
+                .map_err(|e| format!("{e:#}"));
+            let _ = tx.send(res);
+        });
+        cx.spawn(async move |this, cx| {
+            let res = rx.await;
+            let _ = this.update(cx, |this, cx| {
+                this.pr_watch_busy = false;
+                match res {
+                    Ok(Ok(_msg)) => {
+                        this.refresh_git(true, cx);
+                    }
+                    Ok(Err(err)) => {
+                        this.git_notice = Some(GitNotice {
+                            text: format!("Merge failed: {err}"),
+                            url: None,
+                            is_error: true,
+                        });
+                        this.pr_notice_thread = None;
+                    }
+                    Err(_) => {}
                 }
                 cx.notify();
             });
@@ -1350,42 +1689,113 @@ impl ChatWindow {
                                 })),
                         )
                     })
-                    .when(st.has_remote, |row| match open_pr {
-                        Some(pr) => {
-                            let url = pr.url.clone();
-                            let label = if pr.number > 0 {
-                                format!("PR #{} ↗", pr.number)
-                            } else {
-                                "Open PR ↗".into()
-                            };
-                            row.child(
+                    .when(st.has_remote, |row| {
+                        let active_watch = self.active_pr_watch();
+                        let watch_panel_open = matches!(self.git_panel, Some(GitPanel::PrWatch { .. }));
+                        match open_pr {
+                            Some(pr) => {
+                                let url = pr.url.clone();
+                                let label = if pr.number > 0 {
+                                    format!("PR #{} ↗", pr.number)
+                                } else {
+                                    "Open PR ↗".into()
+                                };
+                                let row = row.child(
+                                    Button::new("git-pr-btn")
+                                        .ghost()
+                                        .xsmall()
+                                        .label(label)
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            if let Err(e) = files::open_url(&url) {
+                                                this.git_notice = Some(GitNotice {
+                                                    text: format!("Couldn't open PR link: {e}"),
+                                                    url: None,
+                                                    is_error: true,
+                                                });
+                                                cx.notify();
+                                            }
+                                        })),
+                                );
+                                if let Some(watch) = active_watch {
+                                    let dot_color = pr_watch_color(&watch, p);
+                                    let badge_text = watch.badge_label();
+                                    let tip = format!(
+                                        "PR #{} watch: {} · On failure: {} ({}) · On pass: {}",
+                                        watch.pr_number,
+                                        badge_text,
+                                        watch.policy.on_ci_failure.label(),
+                                        watch.policy.fix_target.label(),
+                                        watch.policy.on_ci_pass.label(),
+                                    );
+                                    row.child(
+                                        h_flex()
+                                            .id("git-pr-watch-pill")
+                                            .h(px(22.0))
+                                            .px_2()
+                                            .gap_1p5()
+                                            .items_center()
+                                            .rounded(px(6.0))
+                                            .cursor_pointer()
+                                            .bg(if watch_panel_open {
+                                                dot_color.opacity(0.22)
+                                            } else {
+                                                dot_color.opacity(0.13)
+                                            })
+                                            .border_1()
+                                            .border_color(dot_color.opacity(0.45))
+                                            .hover(move |d| d.bg(dot_color.opacity(0.24)))
+                                            .tooltip(move |w, cx| {
+                                                Tooltip::new(tip.clone()).build(w, cx)
+                                            })
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.toggle_pr_watch_panel(cx);
+                                            }))
+                                            .child(
+                                                div()
+                                                    .size(px(6.5))
+                                                    .rounded_full()
+                                                    .bg(dot_color),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                                    .text_color(dot_color)
+                                                    .child(badge_text),
+                                            ),
+                                    )
+                                } else if st.gh_available {
+                                    row.child(
+                                        Button::new("git-pr-watch-btn")
+                                            .ghost()
+                                            .xsmall()
+                                            .disabled(self.pr_watch_busy)
+                                            .label(if self.pr_watch_busy {
+                                                "Watching…"
+                                            } else {
+                                                "Watch"
+                                            })
+                                            .tooltip("Watch this PR for CI failures, reviews, conflicts, auto-fix, or auto-merge")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.toggle_pr_watch_panel(cx);
+                                            })),
+                                    )
+                                } else {
+                                    row
+                                }
+                            }
+                            None if dirty > 0 || push_actionable => row.child(
                                 Button::new("git-pr-btn")
                                     .ghost()
                                     .xsmall()
-                                    .label(label)
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        if let Err(e) = files::open_url(&url) {
-                                            this.git_notice = Some(GitNotice {
-                                                text: format!("Couldn't open PR link: {e}"),
-                                                url: None,
-                                                is_error: true,
-                                            });
-                                            cx.notify();
-                                        }
+                                    .disabled(!can_pr)
+                                    .label("PR")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.toggle_pr_panel(window, cx);
                                     })),
-                            )
+                            ),
+                            None => row,
                         }
-                        None if dirty > 0 || push_actionable => row.child(
-                            Button::new("git-pr-btn")
-                                .ghost()
-                                .xsmall()
-                                .disabled(!can_pr)
-                                .label("PR")
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.toggle_pr_panel(window, cx);
-                                })),
-                        ),
-                        None => row,
                     })
     }
 
@@ -1725,9 +2135,11 @@ impl ChatWindow {
                 title_input,
                 body_input,
                 draft,
+                watch_after,
                 ..
             } => {
                 let is_draft = *draft;
+                let will_watch = *watch_after;
                 let will_push = st.is_some_and(|s| s.upstream.is_none() || s.ahead > 0);
                 let gh_ok = st.is_some_and(|s| s.gh_available);
 
@@ -1785,6 +2197,25 @@ impl ChatWindow {
                                                     cx.notify();
                                                 }
                                             })),
+                                    )
+                                    .child(
+                                        Button::new("git-pr-watch-after-toggle")
+                                            .xsmall()
+                                            .when(will_watch, |b| b.primary())
+                                            .label(if will_watch {
+                                                "Watch CI: On"
+                                            } else {
+                                                "Watch CI: Off"
+                                            })
+                                            .tooltip("Automatically start watching CI & review status after creating this PR")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                if let Some(GitPanel::Pr { watch_after, .. }) =
+                                                    &mut this.git_panel
+                                                {
+                                                    *watch_after = !*watch_after;
+                                                    cx.notify();
+                                                }
+                                            })),
                                     ),
                             ),
                     )
@@ -1839,6 +2270,704 @@ impl ChatWindow {
                                             })
                                             .on_click(cx.listener(|this, _, window, cx| {
                                                 this.submit_pr(window, cx);
+                                            })),
+                                    ),
+                            ),
+                    )
+            }
+            GitPanel::PrWatch { watch_id } => {
+                let watch = watch_id
+                    .as_deref()
+                    .and_then(|id| self.backend.app.pr_watcher.get(id))
+                    .or_else(|| self.active_pr_watch());
+                let Some(watch) = watch else {
+                    return v_flex()
+                        .flex_shrink_0()
+                        .px_4()
+                        .py_3()
+                        .gap_2()
+                        .bg(p.panel)
+                        .border_b_1()
+                        .border_color(p.line)
+                        .child(
+                            h_flex()
+                                .justify_between()
+                                .items_center()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(p.muted)
+                                        .child("No active PR watch for this branch."),
+                                )
+                                .child(
+                                    h_flex()
+                                        .gap_1()
+                                        .child(
+                                            Button::new("prw-start-empty")
+                                                .xsmall()
+                                                .primary()
+                                                .disabled(self.pr_watch_busy)
+                                                .label("Start Watching")
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.start_pr_watch(None, true, cx);
+                                                })),
+                                        )
+                                        .child(
+                                            Button::new("prw-close-empty")
+                                                .xsmall()
+                                                .ghost()
+                                                .label("Close")
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.git_panel = None;
+                                                    cx.notify();
+                                                })),
+                                        ),
+                                ),
+                        );
+                };
+
+                let wid = watch.id.clone();
+                let pr_url = watch.pr_url.clone();
+                let policy = watch.policy.clone();
+                let dot_color = pr_watch_color(&watch, p);
+                let snap = watch.last_snapshot.clone();
+                let is_open = snap.as_ref().is_none_or(|s| s.is_open());
+                let can_merge = is_open
+                    && snap
+                        .as_ref()
+                        .is_none_or(|s| !s.is_draft && !s.has_conflicts());
+                let fix_thread_link = watch.last_fix_thread_id.clone().map(|sid| {
+                    (
+                        watch.project_id.clone(),
+                        sid,
+                        pr_watch_harness_to_engine(watch.harness),
+                    )
+                });
+                let short_sha = snap
+                    .as_ref()
+                    .map(|s| s.short_sha().to_string())
+                    .filter(|s| !s.is_empty());
+
+                let wid_refresh = wid.clone();
+                let wid_stop = wid.clone();
+                let wid_fail_notify = wid.clone();
+                let wid_fail_fix = wid.clone();
+                let wid_target_cur = wid.clone();
+                let wid_target_new = wid.clone();
+                let wid_push = wid.clone();
+                let wid_pass_notify = wid.clone();
+                let wid_pass_agent = wid.clone();
+                let wid_pass_merge = wid.clone();
+                let wid_reviews = wid.clone();
+                let wid_conflicts = wid.clone();
+                let wid_req_appr = wid.clone();
+                let wid_del_br = wid.clone();
+                let wid_reset = wid.clone();
+                let wid_fix_cur = wid.clone();
+                let wid_fix_new = wid.clone();
+                let wid_merge_now = wid.clone();
+
+                let p_fail_notify = policy.clone();
+                let p_fail_fix = policy.clone();
+                let p_target_cur = policy.clone();
+                let p_target_new = policy.clone();
+                let p_push = policy.clone();
+                let p_pass_notify = policy.clone();
+                let p_pass_agent = policy.clone();
+                let p_pass_merge = policy.clone();
+                let p_reviews = policy.clone();
+                let p_conflicts = policy.clone();
+                let p_req_appr = policy.clone();
+                let p_del_br = policy.clone();
+
+                let (sys_notif_on, notif_unfocused, notif_other_thread) = {
+                    let s = self.backend.app.settings.lock_or_recover();
+                    (
+                        s.pr_system_notifications,
+                        s.pr_notify_when_unfocused,
+                        s.pr_notify_in_other_thread,
+                    )
+                };
+
+                let checks_preview: Vec<_> = snap
+                    .as_ref()
+                    .map(|s| s.checks.iter().take(8).cloned().collect())
+                    .unwrap_or_default();
+                let extra_checks = snap
+                    .as_ref()
+                    .map(|s| s.checks.len().saturating_sub(checks_preview.len()))
+                    .unwrap_or(0);
+
+                v_flex()
+                    .flex_shrink_0()
+                    .px_4()
+                    .py_3()
+                    .gap_2p5()
+                    .bg(p.panel)
+                    .border_b_1()
+                    .border_color(p.line)
+                    // Row 1: Header
+                    .child(
+                        h_flex()
+                            .justify_between()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                h_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .size(px(8.0))
+                                            .flex_shrink_0()
+                                            .rounded_full()
+                                            .bg(dot_color),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                            .truncate()
+                                            .child(format!(
+                                                "PR #{} · {}",
+                                                watch.pr_number, watch.pr_title
+                                            )),
+                                    )
+                                    .when_some(short_sha, |row, sha| {
+                                        row.child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .px_1p5()
+                                                .py(px(1.0))
+                                                .rounded(px(4.0))
+                                                .bg(p.chip)
+                                                .text_size(px(10.0))
+                                                .text_color(p.muted)
+                                                .child(format!(
+                                                    "{} → {} · {sha}",
+                                                    watch.head_ref, watch.base_ref
+                                                )),
+                                        )
+                                    }),
+                            )
+                            .child(
+                                h_flex()
+                                    .flex_shrink_0()
+                                    .gap_1()
+                                    .items_center()
+                                    .child(
+                                        Button::new("prw-open-gh")
+                                            .xsmall()
+                                            .ghost()
+                                            .label("GitHub ↗")
+                                            .on_click(move |_, _, _| {
+                                                let _ = files::open_url(&pr_url);
+                                            }),
+                                    )
+                                    .child(
+                                        Button::new("prw-refresh")
+                                            .xsmall()
+                                            .ghost()
+                                            .disabled(self.pr_watch_busy)
+                                            .label(if self.pr_watch_busy {
+                                                "Checking…"
+                                            } else {
+                                                "Refresh"
+                                            })
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.poll_pr_watch_now(wid_refresh.clone(), cx);
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("prw-stop")
+                                            .xsmall()
+                                            .ghost()
+                                            .label("Unwatch")
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.stop_pr_watch(wid_stop.clone(), cx);
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("prw-close")
+                                            .xsmall()
+                                            .ghost()
+                                            .label("Close")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.git_panel = None;
+                                                cx.notify();
+                                            })),
+                                    ),
+                            ),
+                    )
+                    // Row 2: Live CI checks, review & conflict status
+                    .child(
+                        h_flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_1p5()
+                            .child(
+                                div()
+                                    .px_2()
+                                    .py(px(2.0))
+                                    .rounded(px(5.0))
+                                    .bg(dot_color.opacity(0.14))
+                                    .text_xs()
+                                    .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                    .text_color(dot_color)
+                                    .child(watch.badge_label()),
+                            )
+                            .when_some(snap.as_ref().filter(|s| !s.review_decision.is_empty()), |row, s| {
+                                let (rc, rl) = match s.review_decision.as_str() {
+                                    "APPROVED" => (p.good, "Approved"),
+                                    "CHANGES_REQUESTED" => (p.bad, "Changes requested"),
+                                    _ => (p.muted, "Review pending"),
+                                };
+                                row.child(
+                                    div()
+                                        .px_2()
+                                        .py(px(2.0))
+                                        .rounded(px(5.0))
+                                        .bg(rc.opacity(0.12))
+                                        .text_xs()
+                                        .text_color(rc)
+                                        .child(rl),
+                                )
+                            })
+                            .when(snap.as_ref().is_some_and(|s| s.has_conflicts()), |row| {
+                                row.child(
+                                    div()
+                                        .px_2()
+                                        .py(px(2.0))
+                                        .rounded(px(5.0))
+                                        .bg(p.bad.opacity(0.14))
+                                        .text_xs()
+                                        .text_color(p.bad)
+                                        .child("Merge conflicts"),
+                                )
+                            })
+                            .children(checks_preview.into_iter().enumerate().map(|(ci, chk)| {
+                                let cc = match chk.state {
+                                    PrCheckState::Passing => p.good,
+                                    PrCheckState::Failing | PrCheckState::Cancelled => p.bad,
+                                    PrCheckState::Pending => p.warn,
+                                    PrCheckState::Neutral | PrCheckState::Skipped => p.muted,
+                                };
+                                h_flex()
+                                    .id(("prw-check", ci))
+                                    .items_center()
+                                    .gap_1()
+                                    .px_1p5()
+                                    .py(px(1.5))
+                                    .rounded(px(4.0))
+                                    .bg(p.chip)
+                                    .text_size(px(10.5))
+                                    .text_color(p.text)
+                                    .child(div().size(px(5.5)).rounded_full().bg(cc))
+                                    .child(chk.name)
+                            }))
+                            .when(extra_checks > 0, |row| {
+                                row.child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(p.muted)
+                                        .child(format!("+{extra_checks} more")),
+                                )
+                            }),
+                    )
+                    // Optional status / error / fix-thread link
+                    .when(
+                        watch.last_event_summary.is_some()
+                            || watch.last_error.is_some()
+                            || fix_thread_link.is_some(),
+                        |col| {
+                            col.child(
+                                h_flex()
+                                    .justify_between()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .text_xs()
+                                            .text_color(if watch.last_error.is_some() {
+                                                p.bad
+                                            } else {
+                                                p.muted
+                                            })
+                                            .truncate()
+                                            .child(
+                                                watch
+                                                    .last_error
+                                                    .clone()
+                                                    .or_else(|| watch.last_event_summary.clone())
+                                                    .unwrap_or_default(),
+                                            ),
+                                    )
+                                    .when_some(fix_thread_link, |row, (pid, sid, eng)| {
+                                        row.child(
+                                            Button::new("prw-open-fix-thread")
+                                                .xsmall()
+                                                .ghost()
+                                                .label("Open Fix Thread →")
+                                                .on_click(cx.listener(move |this, _, window, cx| {
+                                                    this.git_panel = None;
+                                                    this.open_session(
+                                                        pid.clone(),
+                                                        sid.clone(),
+                                                        eng,
+                                                        window,
+                                                        cx,
+                                                    );
+                                                })),
+                                        )
+                                    }),
+                            )
+                        },
+                    )
+                    // Row 3: Failure automation & fix thread target
+                    .child(
+                        h_flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                    .text_color(p.muted)
+                                    .child("On failure:"),
+                            )
+                            .child(
+                                Button::new("prw-fail-notify")
+                                    .xsmall()
+                                    .when(policy.on_ci_failure == PrFailureAction::NotifyOnly, |b| b.primary())
+                                    .label("Notify only")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        let mut next = p_fail_notify.clone();
+                                        next.on_ci_failure = PrFailureAction::NotifyOnly;
+                                        this.update_pr_watch_policy(wid_fail_notify.clone(), next, cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("prw-fail-fix")
+                                    .xsmall()
+                                    .when(policy.on_ci_failure == PrFailureAction::AutoFix, |b| b.primary())
+                                    .label("Auto-fix")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        let mut next = p_fail_fix.clone();
+                                        next.on_ci_failure = PrFailureAction::AutoFix;
+                                        this.update_pr_watch_policy(wid_fail_fix.clone(), next, cx);
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .pl_2()
+                                    .text_xs()
+                                    .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                    .text_color(p.muted)
+                                    .child("Fix in:"),
+                            )
+                            .child(
+                                Button::new("prw-target-cur")
+                                    .xsmall()
+                                    .when(policy.fix_target == PrFixTarget::CurrentThread, |b| b.primary())
+                                    .label("Current thread")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        let mut next = p_target_cur.clone();
+                                        next.fix_target = PrFixTarget::CurrentThread;
+                                        this.update_pr_watch_policy(wid_target_cur.clone(), next, cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("prw-target-new")
+                                    .xsmall()
+                                    .when(policy.fix_target == PrFixTarget::NewThread, |b| b.primary())
+                                    .label("New thread")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        let mut next = p_target_new.clone();
+                                        next.fix_target = PrFixTarget::NewThread;
+                                        this.update_pr_watch_policy(wid_target_new.clone(), next, cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("prw-auto-push")
+                                    .xsmall()
+                                    .when(policy.auto_push_fixes, |b| b.primary())
+                                    .label(if policy.auto_push_fixes {
+                                        "Push fixes: Auto"
+                                    } else {
+                                        "Push fixes: Ask"
+                                    })
+                                    .tooltip("Whether `pr_push_fix` pushes automatically during auto-fix turns or asks for approval first")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        let mut next = p_push.clone();
+                                        next.auto_push_fixes = !next.auto_push_fixes;
+                                        this.update_pr_watch_policy(wid_push.clone(), next, cx);
+                                    })),
+                            )
+                            .when(watch.fix_attempts > 0, |row| {
+                                row.child(
+                                    Button::new("prw-reset-attempts")
+                                        .xsmall()
+                                        .ghost()
+                                        .label(format!(
+                                            "Attempts {}/{} (Reset)",
+                                            watch.fix_attempts, policy.max_fix_attempts
+                                        ))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.backend.app.pr_watcher.reset_attempts(&wid_reset);
+                                            cx.notify();
+                                        })),
+                                )
+                            }),
+                    )
+                    // Row 4: CI Pass & Merge controls
+                    .child(
+                        h_flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                    .text_color(p.muted)
+                                    .child("On CI pass:"),
+                            )
+                            .child(
+                                Button::new("prw-pass-notify")
+                                    .xsmall()
+                                    .when(policy.on_ci_pass == PrSuccessAction::NotifyOnly, |b| b.primary())
+                                    .label("Notify only")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        let mut next = p_pass_notify.clone();
+                                        next.on_ci_pass = PrSuccessAction::NotifyOnly;
+                                        this.update_pr_watch_policy(wid_pass_notify.clone(), next, cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("prw-pass-agent")
+                                    .xsmall()
+                                    .when(policy.on_ci_pass == PrSuccessAction::NotifyAgent, |b| b.primary())
+                                    .label("Notify agent")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        let mut next = p_pass_agent.clone();
+                                        next.on_ci_pass = PrSuccessAction::NotifyAgent;
+                                        this.update_pr_watch_policy(wid_pass_agent.clone(), next, cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("prw-pass-merge")
+                                    .xsmall()
+                                    .when(policy.on_ci_pass == PrSuccessAction::AutoMerge, |b| b.primary())
+                                    .label("Auto-merge")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        let mut next = p_pass_merge.clone();
+                                        next.on_ci_pass = PrSuccessAction::AutoMerge;
+                                        this.update_pr_watch_policy(wid_pass_merge.clone(), next, cx);
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .pl_2()
+                                    .text_xs()
+                                    .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                    .text_color(p.muted)
+                                    .child("Merge:"),
+                            )
+                            .children(PrMergeMethod::ALL.iter().copied().enumerate().map(|(mi, method)| {
+                                let wid_m = wid.clone();
+                                let p_m = policy.clone();
+                                Button::new(("prw-method", mi))
+                                    .xsmall()
+                                    .when(policy.merge_method == method, |b| b.primary())
+                                    .label(method.label())
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        let mut next = p_m.clone();
+                                        next.merge_method = method;
+                                        this.update_pr_watch_policy(wid_m.clone(), next, cx);
+                                    }))
+                            })),
+                    )
+                    // Row 5: Signals & manual actions
+                    .child(
+                        h_flex()
+                            .flex_wrap()
+                            .justify_between()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                h_flex()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap_1()
+                                    .child(
+                                        Button::new("prw-sig-reviews")
+                                            .xsmall()
+                                            .ghost()
+                                            .label(if policy.watch_reviews {
+                                                "✓ Reviews"
+                                            } else {
+                                                "Reviews"
+                                            })
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                let mut next = p_reviews.clone();
+                                                next.watch_reviews = !next.watch_reviews;
+                                                this.update_pr_watch_policy(wid_reviews.clone(), next, cx);
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("prw-sig-conflicts")
+                                            .xsmall()
+                                            .ghost()
+                                            .label(if policy.watch_conflicts {
+                                                "✓ Conflicts"
+                                            } else {
+                                                "Conflicts"
+                                            })
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                let mut next = p_conflicts.clone();
+                                                next.watch_conflicts = !next.watch_conflicts;
+                                                this.update_pr_watch_policy(wid_conflicts.clone(), next, cx);
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("prw-sig-req-appr")
+                                            .xsmall()
+                                            .ghost()
+                                            .label(if policy.require_approval_for_merge {
+                                                "✓ Require approval"
+                                            } else {
+                                                "Require approval"
+                                            })
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                let mut next = p_req_appr.clone();
+                                                next.require_approval_for_merge =
+                                                    !next.require_approval_for_merge;
+                                                this.update_pr_watch_policy(wid_req_appr.clone(), next, cx);
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("prw-sig-del-br")
+                                            .xsmall()
+                                            .ghost()
+                                            .label(if policy.delete_branch_on_merge {
+                                                "✓ Delete branch"
+                                            } else {
+                                                "Delete branch"
+                                            })
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                let mut next = p_del_br.clone();
+                                                next.delete_branch_on_merge =
+                                                    !next.delete_branch_on_merge;
+                                                this.update_pr_watch_policy(wid_del_br.clone(), next, cx);
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("prw-sig-os-notif")
+                                            .xsmall()
+                                            .ghost()
+                                            .label(if sys_notif_on {
+                                                "✓ OS alerts"
+                                            } else {
+                                                "OS alerts: Off"
+                                            })
+                                            .tooltip("Send OS desktop notifications for failing CI, ready PRs, or merges when the app is unfocused or you're in another thread (off by default)")
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                let _ = this.backend.app.set_pr_notification_settings(
+                                                    !sys_notif_on,
+                                                    notif_unfocused,
+                                                    notif_other_thread,
+                                                );
+                                                cx.notify();
+                                            })),
+                                    )
+                                    .when(sys_notif_on, |row| {
+                                        row.child(
+                                            Button::new("prw-sig-notif-unfocused")
+                                                .xsmall()
+                                                .ghost()
+                                                .label(if notif_unfocused {
+                                                    "✓ Unfocused"
+                                                } else {
+                                                    "Unfocused"
+                                                })
+                                                .tooltip("Notify when Agent Superviser is not the focused window")
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    let _ = this.backend.app.set_pr_notification_settings(
+                                                        sys_notif_on,
+                                                        !notif_unfocused,
+                                                        notif_other_thread,
+                                                    );
+                                                    cx.notify();
+                                                })),
+                                        )
+                                        .child(
+                                            Button::new("prw-sig-notif-other-thread")
+                                                .xsmall()
+                                                .ghost()
+                                                .label(if notif_other_thread {
+                                                    "✓ Other threads"
+                                                } else {
+                                                    "Other threads"
+                                                })
+                                                .tooltip("Notify when viewing a different chat thread or project")
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    let _ = this.backend.app.set_pr_notification_settings(
+                                                        sys_notif_on,
+                                                        notif_unfocused,
+                                                        !notif_other_thread,
+                                                    );
+                                                    cx.notify();
+                                                })),
+                                        )
+                                    }),
+                            )
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .child(
+                                        Button::new("prw-fix-cur-now")
+                                            .xsmall()
+                                            .disabled(self.pr_watch_busy || !is_open)
+                                            .label("Fix here")
+                                            .tooltip("Dispatch a PR fix turn into the current thread now")
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.run_pr_watch_fix(
+                                                    wid_fix_cur.clone(),
+                                                    PrFixTarget::CurrentThread,
+                                                    window,
+                                                    cx,
+                                                );
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("prw-fix-new-now")
+                                            .xsmall()
+                                            .disabled(self.pr_watch_busy || !is_open)
+                                            .label("Fix in new thread")
+                                            .tooltip("Spawn a fresh thread on this branch to fix CI / reviews / conflicts")
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.run_pr_watch_fix(
+                                                    wid_fix_new.clone(),
+                                                    PrFixTarget::NewThread,
+                                                    window,
+                                                    cx,
+                                                );
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("prw-merge-now")
+                                            .xsmall()
+                                            .primary()
+                                            .disabled(self.pr_watch_busy || !can_merge)
+                                            .label(format!("Merge ({})", policy.merge_method.label()))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.run_pr_watch_merge(wid_merge_now.clone(), cx);
                                             })),
                                     ),
                             ),

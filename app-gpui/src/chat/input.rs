@@ -259,6 +259,14 @@ impl ChatWindow {
                 items.push(SlashMenuItem::Tasks);
             }
             if self.selected_project.is_some()
+                && (q.is_empty()
+                    || "watch-pr".contains(&q)
+                    || "pr".contains(&q)
+                    || "ci".contains(&q))
+            {
+                items.push(SlashMenuItem::PrWatch);
+            }
+            if self.selected_project.is_some()
                 && (q.is_empty() || "memory".contains(&q) || "remember".contains(&q))
             {
                 items.push(SlashMenuItem::Memory);
@@ -346,6 +354,10 @@ impl ChatWindow {
             }
             SlashMenuItem::Tasks => {
                 self.handle_tasks_command(cx);
+                self.focus_composer(window, cx);
+            }
+            SlashMenuItem::PrWatch => {
+                self.toggle_pr_watch_panel(cx);
                 self.focus_composer(window, cx);
             }
             SlashMenuItem::Memory => {
@@ -458,7 +470,7 @@ impl ChatWindow {
             Some(GitPanel::Publish {
                 repo_name_input, ..
             }) => repo_name_input.read(cx).focus_handle(cx).is_focused(window),
-            None => false,
+            Some(GitPanel::PrWatch { .. }) | None => false,
         }
     }
 
