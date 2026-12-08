@@ -738,6 +738,9 @@ pub struct App {
     /// Models currently draining (`save_conversation` + `server.stop()`), holding their GPU/RAM
     /// reservation and a completion watch channel so reloads wait until the process exits.
     unloading_models: Mutex<HashMap<String, UnloadingReservation>>,
+    /// Serializes `start_server` / `stop_server` transitions so concurrent callers never double-bind
+    /// the guard port or race stop against Chat Mode auto-start.
+    server_lifecycle: tokio::sync::Mutex<()>,
     /// Serializes `update_judge` / `set_judge` mutations so rapid toggles never drop updates.
     judge_lock: tokio::sync::Mutex<()>,
     judge_server: tokio::sync::Mutex<Option<LlamaServer>>,
@@ -859,6 +862,7 @@ impl App {
             next_load_id: AtomicU64::new(1),
             loading_pids: Mutex::new(HashMap::new()),
             unloading_models: Mutex::new(HashMap::new()),
+            server_lifecycle: tokio::sync::Mutex::new(()),
             judge_lock: tokio::sync::Mutex::new(()),
             judge_server: tokio::sync::Mutex::new(None),
             judge_starting: AtomicBool::new(false),
@@ -1688,6 +1692,7 @@ impl App {
 
     /// Starts the local guarded API server if it is currently stopped.
     pub async fn start_server(self: &Arc<Self>) -> anyhow::Result<()> {
+        let _lifecycle = self.server_lifecycle.lock().await;
         if self.guard_running() {
             return Ok(());
         }
@@ -1697,6 +1702,7 @@ impl App {
     /// Stops all loaded/loading models and shuts down the local guarded API listener without
     /// exiting the app, so the server can be started again later from the Status tab or tray.
     pub async fn stop_server(&self) {
+        let _lifecycle = self.server_lifecycle.lock().await;
         self.unload_model(None).await;
         if let Some(mut guard) = self.guard.lock().unwrap().take() {
             guard.stop();
@@ -1759,6 +1765,17 @@ impl App {
         session_id: Option<&str>,
         in_linux_vm: bool,
     ) -> Option<String> {
+        fn encode_query_component(raw: &str) -> String {
+            let mut out = String::with_capacity(raw.len());
+            for b in raw.bytes() {
+                if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
+                    out.push(b as char);
+                } else {
+                    out.push_str(&format!("%{b:02X}"));
+                }
+            }
+            out
+        }
         let base = if in_linux_vm {
             "http://127.0.0.1:8787".to_string()
         } else {
@@ -1767,10 +1784,10 @@ impl App {
         let mut url = format!("{base}/projects/{project_id}/pr/mcp");
         let mut params = Vec::new();
         if let Some(b) = backend.filter(|s| !s.is_empty()) {
-            params.push(format!("backend={b}"));
+            params.push(format!("backend={}", encode_query_component(b)));
         }
         if let Some(s) = session_id.filter(|s| !s.is_empty()) {
-            params.push(format!("session={s}"));
+            params.push(format!("session={}", encode_query_component(s)));
         }
         if !params.is_empty() {
             url.push('?');
@@ -4824,6 +4841,7 @@ impl App {
 
     /// Async shutdown: saves conversations, stops model servers, judge, engines, chats, and guard.
     pub async fn shutdown_async(&self) {
+        self.pr_watcher.stop();
         self.chats.stop_all();
         self.engines.stop_all();
         // Clear `models` before killing mid-load servers so in-flight `load_model` loops

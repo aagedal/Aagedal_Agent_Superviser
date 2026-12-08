@@ -393,6 +393,25 @@ impl Engines {
         out
     }
 
+    /// Every session currently busy for one ACP backend and project, mapped to when the turn started.
+    pub fn busy_for(&self, backend: AcpBackend, project: &str) -> HashMap<String, Instant> {
+        let engine = self
+            .state
+            .lock()
+            .unwrap()
+            .running
+            .get(&(backend, project.to_string()))
+            .filter(|e| e.alive.load(Ordering::SeqCst))
+            .cloned();
+        let mut out = HashMap::new();
+        if let Some(eng) = engine {
+            for (sid, since) in eng.busy.lock().unwrap().iter() {
+                out.insert(sid.clone(), *since);
+            }
+        }
+        out
+    }
+
     /// Every session currently busy for one ACP backend, mapped to when the turn started.
     pub fn all_busy_for(&self, backend: AcpBackend) -> HashMap<String, Instant> {
         let engines: Vec<Arc<Engine>> = self
@@ -771,6 +790,24 @@ impl Launch {
                     Isolation::LinuxVm => container::provider_setup(&project.guard_path(), models, None),
                 };
                 let mut config = project.opencode_config(&opencode::mcp_servers());
+                if project.approvals != superviser_core::project::Approvals::Never
+                    && let Some(perm) = config
+                        .as_object_mut()
+                        .and_then(|obj| {
+                            obj.entry("permission")
+                                .or_insert_with(|| json!({}))
+                                .as_object_mut()
+                        })
+                {
+                    for key in [
+                        "superviser-pr_pr_push_fix",
+                        "superviser-pr_pr_merge",
+                        "pr_push_fix",
+                        "pr_merge",
+                    ] {
+                        perm.insert(key.into(), json!("ask"));
+                    }
+                }
                 if let (Some(config), Value::Object(ours)) = (config.as_object_mut(), opencode::only_ours(&setup)) {
                     config.extend(ours);
                 }
@@ -1427,13 +1464,6 @@ impl Engine {
     ///    `approvals` & `allowed_commands`).
     /// 3. Automatically rejects blocked calls, auto-allows approved calls, or forwards remaining
     ///    requests to the user in Chat.
-    fn bump_session_gen(&self, session: &str) -> u64 {
-        let mut gens = self.session_gens.lock().unwrap();
-        let entry = gens.entry(session.to_string()).or_insert(0);
-        *entry = entry.wrapping_add(1);
-        *entry
-    }
-
     fn is_session_turn_current(&self, session: &str, expected_gen: u64) -> bool {
         if !self.alive.load(Ordering::SeqCst) {
             return false;
@@ -1673,7 +1703,8 @@ impl Engine {
                 ]
             }));
         }
-        let has_git_repo = std::path::Path::new(&self.cwd)
+        let has_git_repo = project
+            .main()
             .ancestors()
             .any(|p| p.join(".git").exists());
         if project.allows("pr")
@@ -1793,12 +1824,17 @@ impl Engine {
         if text.trim().is_empty() && images.is_empty() {
             bail!("Enter a message or attach an image.");
         }
+        // Lock `session_gens` before `busy` to match `prompt_user_permission_checked`
+        // (`session_gens -> busy -> asks`) and avoid an AB-BA deadlock across concurrent sessions.
         let turn_gen = {
+            let mut gens = self.session_gens.lock().unwrap_or_else(|e| e.into_inner());
             let mut busy = self.busy.lock().unwrap_or_else(|e| e.into_inner());
             if busy.contains_key(session) {
                 bail!("The agent is still working on this chat.");
             }
-            let turn_gen = self.bump_session_gen(session);
+            let entry = gens.entry(session.to_string()).or_insert(0);
+            *entry = entry.wrapping_add(1);
+            let turn_gen = *entry;
             busy.insert(session.to_string(), Instant::now());
             turn_gen
         };
