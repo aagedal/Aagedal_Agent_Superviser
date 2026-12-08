@@ -11,6 +11,7 @@ use gpui_kit::{
 use superviser_backend::AppMode;
 use superviser_core::providers::SubscriptionProvider;
 
+use crate::about::AboutWindow;
 use crate::backend::Backend;
 use crate::main_window::MainWindow;
 use crate::settings::{ProjectEditorTab, SettingsTab};
@@ -23,6 +24,7 @@ pub struct AppGlobals {
     pub tray: Option<TrayController>,
     pub main_window: Option<(AnyWindowHandle, Entity<MainWindow>)>,
     pub setup: Option<(AnyWindowHandle, Entity<SetupWindow>)>,
+    pub about: Option<(AnyWindowHandle, Entity<AboutWindow>)>,
     pub icon_refresh_gen: u64,
 }
 
@@ -290,6 +292,13 @@ pub fn on_window_closed(closed_id: WindowId, cx: &mut App) {
             .is_some_and(|(h, _)| h.window_id() == closed_id)
         {
             globals.setup = None;
+        }
+        if globals
+            .about
+            .as_ref()
+            .is_some_and(|(h, _)| h.window_id() == closed_id)
+        {
+            globals.about = None;
         }
     }
     let has_other_windows = cx.windows().iter().any(|w| w.window_id() != closed_id);
@@ -663,6 +672,48 @@ pub fn open_setup(cx: &mut App) {
             cx.global_mut::<AppGlobals>().setup = Some((handle, entity));
         }
         Err(e) => tracing::warn!("opening setup window: {e:#}"),
+    }
+}
+
+pub fn open_about(cx: &mut App) {
+    activate_regular(cx);
+
+    if let Some((handle, _)) = cx.global::<AppGlobals>().about.clone()
+        && handle
+            .update(cx, |_, window, _| window.activate_window())
+            .is_ok()
+    {
+        return;
+    }
+
+    let backend = cx.global::<AppGlobals>().backend.clone();
+    let bounds = Bounds::centered(None, size(px(440.0), px(430.0)), cx);
+    let options = WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(bounds)),
+        titlebar: Some(gpui_kit::TitlebarOptions {
+            title: Some("About Agent Superviser".into()),
+            ..Default::default()
+        }),
+        window_min_size: Some(size(px(380.0), px(380.0))),
+        is_resizable: false,
+        focus: true,
+        show: true,
+        ..Default::default()
+    };
+    match gpui_kit::open_window(options, cx, |window, cx| {
+        apply_theme(Some(window), cx);
+        window
+            .observe_window_appearance(|window, cx| {
+                apply_theme(Some(window), cx);
+                window.refresh();
+            })
+            .detach();
+        cx.new(|cx| AboutWindow::new(backend, window, cx))
+    }) {
+        Ok((handle, entity)) => {
+            cx.global_mut::<AppGlobals>().about = Some((handle, entity));
+        }
+        Err(e) => tracing::warn!("opening about window: {e:#}"),
     }
 }
 

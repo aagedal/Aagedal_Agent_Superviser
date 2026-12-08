@@ -20,6 +20,7 @@ pub enum TrayAction {
     OpenChat(Option<String>),
     OpenSettings(Option<SettingsTab>),
     OpenSetup,
+    OpenAbout,
     OpenLogs,
     ChooseProjectFolder,
     SwitchMode(AppMode),
@@ -91,6 +92,7 @@ fn parse_menu_id(id: &str) -> Option<TrayAction> {
         "connect" => Some(TrayAction::OpenSettings(Some(SettingsTab::Connect))),
         "safety" => Some(TrayAction::OpenSettings(Some(SettingsTab::Safety))),
         "setup" => Some(TrayAction::OpenSetup),
+        "about" => Some(TrayAction::OpenAbout),
         "logs" => Some(TrayAction::OpenLogs),
         "choose-project" => Some(TrayAction::ChooseProjectFolder),
         "mode:chat" => Some(TrayAction::SwitchMode(AppMode::Chat)),
@@ -216,10 +218,10 @@ fn build_menu(app: &App) -> Result<Menu> {
         AppMode::Server => MenuItem::with_id("mode:chat", "Switch to Chat Mode", true, None),
     };
     let logs_item = MenuItem::with_id("logs", "Open Logs Folder", true, None);
-    let version_item = MenuItem::with_id(
-        "version",
-        format!("Agent Superviser v{}", env!("CARGO_PKG_VERSION")),
-        false,
+    let about_item = MenuItem::with_id(
+        "about",
+        format!("About Agent Superviser (v{})", env!("CARGO_PKG_VERSION")),
+        true,
         None,
     );
     let quit_item = MenuItem::with_id("quit", "Quit Agent Superviser", true, None);
@@ -294,7 +296,7 @@ fn build_menu(app: &App) -> Result<Menu> {
         &switch_mode_item,
         &logs_item,
         &PredefinedMenuItem::separator(),
-        &version_item,
+        &about_item,
         &quit_item,
     ])?;
     Ok(menu)

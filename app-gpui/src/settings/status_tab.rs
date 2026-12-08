@@ -310,14 +310,19 @@ impl SettingsWindow {
                 cx,
             ))
             .child(
-                div()
-                    .pt_1()
-                    .text_xs()
-                    .text_color(p.muted)
-                    .child(format!(
-                        "Agent Superviser v{}",
-                        env!("CARGO_PKG_VERSION")
-                    )),
+                h_flex().pt_1().child(
+                    Button::new("status-open-about")
+                        .ghost()
+                        .xsmall()
+                        .label(format!(
+                            "Agent Superviser v{}",
+                            env!("CARGO_PKG_VERSION")
+                        ))
+                        .tooltip("About Agent Superviser")
+                        .on_click(|_, _, cx| {
+                            crate::windows::open_about(cx);
+                        }),
+                ),
             )
     }
 

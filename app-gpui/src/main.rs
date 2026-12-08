@@ -9,6 +9,7 @@
 //!   cargo run -p agent-superviser-gpui
 //!   cargo run -p agent-superviser-gpui -- --tray-only
 
+mod about;
 mod backend;
 mod chat;
 mod learn;
@@ -27,7 +28,7 @@ use crate::backend::Backend;
 use crate::theme::apply_theme;
 use crate::tray::{TrayAction, TrayController};
 use crate::windows::{
-    AppGlobals, choose_project_folder, on_window_closed, open_chat, open_chat_now,
+    AppGlobals, choose_project_folder, on_window_closed, open_about, open_chat, open_chat_now,
     open_logs_folder, open_settings, open_setup, set_app_display_name, set_app_icon, switch_mode,
     toggle_settings_overlay,
 };
@@ -65,6 +66,7 @@ gpui_kit::actions!(
         CloseWindow,
         MinimizeWindow,
         HideApp,
+        OpenAboutAction,
         OpenSettingsAction,
         OpenChatAction,
         OpenSetupAction,
@@ -108,6 +110,8 @@ pub fn apply_app_menus(mode: AppMode, cx: &mut gpui_kit::App) {
         name: "Agent Superviser".into(),
         disabled: false,
         items: vec![
+            MenuItem::action("About Agent Superviser", OpenAboutAction),
+            MenuItem::separator(),
             MenuItem::action(
                 match mode {
                     AppMode::Chat => "Settings…",
@@ -277,6 +281,9 @@ fn main() {
             cx.on_action(|_: &HideApp, cx| {
                 cx.hide();
             });
+            cx.on_action(|_: &OpenAboutAction, cx| {
+                open_about(cx);
+            });
             cx.on_action(|_: &OpenSettingsAction, cx| {
                 toggle_settings_overlay(cx);
             });
@@ -317,6 +324,7 @@ fn main() {
                 tray,
                 main_window: None,
                 setup: None,
+                about: None,
                 icon_refresh_gen: 0,
             });
 
@@ -422,6 +430,7 @@ fn main() {
                             TrayAction::OpenChat(project) => open_chat(project, cx),
                             TrayAction::OpenSettings(tab) => open_settings(tab, cx),
                             TrayAction::OpenSetup => open_setup(cx),
+                            TrayAction::OpenAbout => open_about(cx),
                             TrayAction::OpenLogs => open_logs_folder(cx),
                             TrayAction::ChooseProjectFolder => {
                                 choose_project_folder("Choose a project folder", true, cx);
@@ -533,6 +542,7 @@ fn app_key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("cmd-]", NextStep, Some("SetupWindow")),
         KeyBinding::new("alt-right", NextStep, Some("SetupWindow")),
         KeyBinding::new("escape", Dismiss, Some("SetupWindow")),
+        KeyBinding::new("escape", Dismiss, Some("AboutWindow")),
     ]
 }
 
