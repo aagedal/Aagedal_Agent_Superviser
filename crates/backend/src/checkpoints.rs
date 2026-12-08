@@ -170,7 +170,7 @@ impl CheckpointStore {
         msg_index: usize,
     ) -> anyhow::Result<Option<TurnCheckpoint>> {
         let _op = self.op_lock.lock().unwrap();
-        let Some(tree_sha) = snapshot_git_tree(project_root)? else {
+        let Some(tree_sha) = snapshot_git_tree_in(project_root, Some(&self.root))? else {
             return Ok(None);
         };
         pin_git_ref(project_root, &Self::ref_name(project_id, chat_id, msg_index), &tree_sha);
@@ -272,8 +272,8 @@ impl CheckpointStore {
                 .find(|c| c.msg_index == msg_index)
                 .with_context(|| format!("no workspace checkpoint saved for turn {msg_index}"))?
         };
-        let pre_restore_tree = snapshot_git_tree(project_root)?;
-        restore_git_tree(project_root, &cp.tree_sha)?;
+        let pre_restore_tree = snapshot_git_tree_in(project_root, Some(&self.root))?;
+        restore_git_tree_in(project_root, &cp.tree_sha, Some(&self.root))?;
         let (dropped, dropped_undo, pinned_redo): (Vec<usize>, Vec<u64>, Option<(u64, String)>) = {
             let _guard = self.lock.lock().unwrap();
             let mut data = self.load_unlocked(project_id, chat_id);
@@ -354,13 +354,13 @@ impl CheckpointStore {
             }
         };
 
-        let pre_undo_tree = snapshot_git_tree(project_root)?
+        let pre_undo_tree = snapshot_git_tree_in(project_root, Some(&self.root))?
             .context("project folder is not a Git repository")?;
         let target_tree = match &target {
             UndoTarget::FromUndoStack(snap) => &snap.tree_sha,
             UndoTarget::FromCheckpoint { cp, .. } => &cp.tree_sha,
         };
-        restore_git_tree(project_root, target_tree)?;
+        restore_git_tree_in(project_root, target_tree, Some(&self.root))?;
 
         let (redo_seq, popped_undo_seq, restored_msg_idx) = {
             let _guard = self.lock.lock().unwrap();
@@ -414,9 +414,9 @@ impl CheckpointStore {
                 .cloned()
                 .context("Nothing to redo for this chat.")?
         };
-        let pre_redo_tree = snapshot_git_tree(project_root)?
+        let pre_redo_tree = snapshot_git_tree_in(project_root, Some(&self.root))?
             .context("project folder is not a Git repository")?;
-        restore_git_tree(project_root, &entry.tree_sha)?;
+        restore_git_tree_in(project_root, &entry.tree_sha, Some(&self.root))?;
 
         let (undo_seq, popped_redo_seq) = {
             let _guard = self.lock.lock().unwrap();
@@ -525,7 +525,7 @@ impl CheckpointStore {
         if !is_git_repo(project_root) {
             return Ok(None);
         }
-        let tmp_index = TempIndexGuard::new("diff");
+        let tmp_index = TempIndexGuard::new_in(Some(&self.root), "diff");
         seed_temp_index(project_root, tmp_index.path());
         let add = git_cmd(project_root)
             .env("GIT_INDEX_FILE", tmp_index.path())
@@ -598,22 +598,48 @@ fn now_ms() -> u64 {
         .map_or(0, |d| d.as_millis() as u64)
 }
 
-fn unique_temp_index(kind: &str) -> PathBuf {
+fn private_temp_index_dir(store_root: Option<&Path>) -> PathBuf {
+    let dir = match store_root {
+        Some(r) => r.join(".tmp"),
+        None => std::env::temp_dir().join(format!("superviser-cp-{}", std::process::id())),
+    };
+    let _ = superviser_core::paths::private_dir(&dir);
+    dir
+}
+
+fn unique_temp_index(dir: &Path, kind: &str) -> PathBuf {
+    use std::collections::hash_map::RandomState;
+    use std::hash::{BuildHasher, Hash, Hasher};
+
     let seq = TMP_INDEX_SEQ.fetch_add(1, Ordering::Relaxed);
-    std::env::temp_dir().join(format!(
-        "superviser-cp-{kind}-{}-{}-{seq}",
-        std::process::id(),
-        now_ms()
-    ))
+    let mut h = RandomState::new().build_hasher();
+    seq.hash(&mut h);
+    now_ms().hash(&mut h);
+    std::process::id().hash(&mut h);
+    let nonce = format!("{:016x}", h.finish());
+    dir.join(format!("cp-{kind}-{nonce}-{seq}"))
 }
 
 struct TempIndexGuard(PathBuf);
 
 impl TempIndexGuard {
+    #[cfg(test)]
     fn new(kind: &str) -> Self {
-        let path = unique_temp_index(kind);
+        Self::new_in(None, kind)
+    }
+
+    fn new_in(store_root: Option<&Path>, kind: &str) -> Self {
+        let dir = private_temp_index_dir(store_root);
+        let path = unique_temp_index(&dir, kind);
         let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(Self::lock_path(&path));
         Self(path)
+    }
+
+    fn lock_path(path: &Path) -> PathBuf {
+        let mut os = path.as_os_str().to_os_string();
+        os.push(".lock");
+        PathBuf::from(os)
     }
 
     fn path(&self) -> &Path {
@@ -624,6 +650,7 @@ impl TempIndexGuard {
 impl Drop for TempIndexGuard {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.0);
+        let _ = std::fs::remove_file(Self::lock_path(&self.0));
     }
 }
 
@@ -719,7 +746,23 @@ fn seed_temp_index(root: &Path, tmp_index: &Path) {
             if meta.file_type().is_symlink() || !meta.is_file() {
                 return None;
             }
-            std::fs::copy(&full, tmp_index).ok()
+            let mut src = std::fs::File::open(&full).ok()?;
+            let mut opts = std::fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            let mut dst = opts.open(tmp_index).ok()?;
+            std::io::copy(&mut src, &mut dst).ok()?;
+            // Preserve `.git/index`'s mtime so Git's racy-git detector still catches same-second,
+            // same-size edits made after the index was last written (even when `seed_temp_index`
+            // runs in a later second).
+            if let Ok(mtime) = meta.modified() {
+                let _ = dst.set_modified(mtime);
+            }
+            Some(())
         })
         .is_some();
     if !copied {
@@ -731,11 +774,11 @@ fn seed_temp_index(root: &Path, tmp_index: &Path) {
 }
 
 /// Captures tracked + untracked (non-ignored) files into a Git tree SHA using a temporary index.
-fn snapshot_git_tree(root: &Path) -> anyhow::Result<Option<String>> {
+fn snapshot_git_tree_in(root: &Path, store_root: Option<&Path>) -> anyhow::Result<Option<String>> {
     if !is_git_repo(root) {
         return Ok(None);
     }
-    let tmp_index = TempIndexGuard::new("index");
+    let tmp_index = TempIndexGuard::new_in(store_root, "index");
     seed_temp_index(root, tmp_index.path());
 
     // Stage all working-tree changes & untracked non-ignored files into the temp index only.
@@ -765,7 +808,7 @@ fn snapshot_git_tree(root: &Path) -> anyhow::Result<Option<String>> {
 }
 
 /// Restores `root` to match `tree_sha` without altering `.git/` or gitignored build caches.
-fn restore_git_tree(root: &Path, tree_sha: &str) -> anyhow::Result<()> {
+fn restore_git_tree_in(root: &Path, tree_sha: &str, store_root: Option<&Path>) -> anyhow::Result<()> {
     if !is_git_repo(root) {
         bail!("project folder is not a Git repository");
     }
@@ -810,7 +853,7 @@ fn restore_git_tree(root: &Path, tree_sha: &str) -> anyhow::Result<()> {
     }
 
     // 4. Checkout all files from `tree_sha` via a temporary index so we don't clobber staging.
-    let tmp_index = TempIndexGuard::new("restore");
+    let tmp_index = TempIndexGuard::new_in(store_root, "restore");
 
     let read = git_cmd(root)
         .env("GIT_INDEX_FILE", tmp_index.path())
@@ -932,6 +975,32 @@ mod tests {
         // Undo steps back to v1 again.
         store.undo_latest(&dir, "proj", "chat1").unwrap();
         assert_eq!(std::fs::read_to_string(dir.join("a.txt")).unwrap(), "v1\n");
+
+        // Regression test: `seed_temp_index` must preserve `.git/index`'s mtime so Git's
+        // racy-git detector still catches same-second, same-size edits even when the temp
+        // index is created in a later second.
+        let idx_mtime = std::fs::metadata(dir.join(".git/index")).unwrap().modified().unwrap();
+        let probe_tmp = TempIndexGuard::new_in(Some(&store_dir), "mtime-probe");
+        seed_temp_index(&dir, probe_tmp.path());
+        assert_eq!(
+            std::fs::metadata(probe_tmp.path()).unwrap().modified().unwrap(),
+            idx_mtime,
+            "seeded temp index must preserve .git/index mtime"
+        );
+        drop(probe_tmp);
+
+        let orig_mtime = std::fs::metadata(dir.join("a.txt")).unwrap().modified().unwrap();
+        std::fs::write(dir.join("a.txt"), "v3\n").unwrap();
+        let _ = std::fs::OpenOptions::new()
+            .write(true)
+            .open(dir.join("a.txt"))
+            .unwrap()
+            .set_modified(orig_mtime);
+        let racy_diff = store.diff_since_chat_start(&dir, "proj", "chat1").unwrap().unwrap();
+        assert!(
+            racy_diff.contains("-v1") && racy_diff.contains("+v3"),
+            "same-size racy edit must appear in diff: {racy_diff}"
+        );
         assert!(!dir.join("nested/sub/new.txt").exists());
         assert!(store.can_redo("proj", "chat1"));
 
@@ -1003,7 +1072,8 @@ mod tests {
 
         let store = CheckpointStore::in_dir(store_dir.clone());
         assert_eq!(store.capture(&non_git, "p", "c1", 0).unwrap(), None);
-        assert_ne!(unique_temp_index("diff"), unique_temp_index("diff"));
+        let tmp_dir = private_temp_index_dir(Some(&store_dir));
+        assert_ne!(unique_temp_index(&tmp_dir, "diff"), unique_temp_index(&tmp_dir, "diff"));
 
         // Seed 3 checkpoints directly and fork at msg_index 2.
         store

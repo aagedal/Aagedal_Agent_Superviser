@@ -299,7 +299,12 @@ impl Policy {
     /// directory and case-insensitive APFS variants) so sandboxed processes cannot rename the
     /// directory or spoof/connect to the guard's VM Unix socket.
     fn protect_guard_socket(&mut self, raw_socket: &Path, data_dir: &Path) {
-        let socket = real(raw_socket);
+        let mut socket = real(raw_socket);
+        // On macOS `/tmp` resolves to `/private/tmp`; normalize unconditionally so Seatbelt
+        // profiles match `/private/tmp/...` even if the path doesn't exist yet or on non-macOS hosts.
+        if let Ok(rest) = socket.strip_prefix("/tmp") {
+            socket = Path::new("/private/tmp").join(rest);
+        }
         let real_data = real(data_dir);
         if !self.hidden.contains(&socket) {
             self.hidden.push(socket.clone());

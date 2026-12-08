@@ -1222,6 +1222,11 @@ impl SettingsWindow {
                 .read(cx)
                 .focus_handle(cx)
                 .is_focused(window)
+            || self
+                .global_prompt_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
         {
             return true;
         }
@@ -1235,6 +1240,11 @@ impl SettingsWindow {
                     .is_focused(window)
                 || ed
                     .programs_input
+                    .read(cx)
+                    .focus_handle(cx)
+                    .is_focused(window)
+                || ed
+                    .custom_prompt_input
                     .read(cx)
                     .focus_handle(cx)
                     .is_focused(window);
@@ -1562,20 +1572,33 @@ impl SettingsWindow {
         is_engram: bool,
         cx: &mut Context<Self>,
     ) {
-        let res = if is_engram {
-            self.backend.remove_companion_engram(&model_id)
-        } else {
-            self.backend.remove_companion_mmproj(&model_id)
-        };
-        match res {
-            Ok(true) => {
-                let what = if is_engram { "Engram table" } else { "vision projector" };
-                self.refresh_installed_companions(cx);
-                self.set_notice(format!("Removed {what}. Reload the model to apply."), false, cx);
-            }
-            Ok(false) => cx.notify(),
-            Err(e) => self.set_notice(e, true, cx),
-        }
+        let backend = self.backend.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.backend.tokio.spawn(async move {
+            let res = tokio::task::spawn_blocking(move || {
+                if is_engram {
+                    backend.remove_companion_engram(&model_id)
+                } else {
+                    backend.remove_companion_mmproj(&model_id)
+                }
+            })
+            .await
+            .unwrap_or_else(|e| Err(format!("{e}")));
+            let _ = tx.send(res);
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(res) = rx.await else { return };
+            let _ = this.update(cx, |this, cx| match res {
+                Ok(true) => {
+                    let what = if is_engram { "Engram table" } else { "vision projector" };
+                    this.refresh_installed_companions(cx);
+                    this.set_notice(format!("Removed {what}. Reload the model to apply."), false, cx);
+                }
+                Ok(false) => cx.notify(),
+                Err(e) => this.set_notice(e, true, cx),
+            });
+        })
+        .detach();
     }
 
     fn request_load_model(&mut self, model_id: String, model_name: String, cx: &mut Context<Self>) {

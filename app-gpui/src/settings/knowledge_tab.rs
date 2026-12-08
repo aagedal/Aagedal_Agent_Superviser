@@ -617,14 +617,27 @@ impl SettingsWindow {
                                                             .on_click(cx.listener(
                                                                 move |this, _, _, cx| {
                                                                     this.confirm_delete_pack = None;
-                                                                    if let Err(e) = this
-                                                                        .backend
-                                                                        .app
-                                                                        .knowledge
-                                                                        .delete_pack(&key_del_confirm)
-                                                                    {
-                                                                        this.set_notice(format!("{e:#}"), true, cx);
-                                                                    }
+                                                                    let app = this.backend.app.clone();
+                                                                    let k = key_del_confirm.clone();
+                                                                    let (tx, rx) = tokio::sync::oneshot::channel();
+                                                                    this.backend.tokio.spawn(async move {
+                                                                        let res = tokio::task::spawn_blocking(move || {
+                                                                            app.knowledge
+                                                                                .delete_pack(&k)
+                                                                                .map_err(|e| format!("{e:#}"))
+                                                                        })
+                                                                        .await
+                                                                        .unwrap_or_else(|e| Err(format!("{e}")));
+                                                                        let _ = tx.send(res);
+                                                                    });
+                                                                    cx.spawn(async move |this, cx| {
+                                                                        if let Ok(Err(err)) = rx.await {
+                                                                            let _ = this.update(cx, |this, cx| {
+                                                                                this.set_notice(err, true, cx);
+                                                                            });
+                                                                        }
+                                                                    })
+                                                                    .detach();
                                                                     cx.notify();
                                                                 },
                                                             )),

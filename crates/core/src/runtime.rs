@@ -831,10 +831,6 @@ pub(crate) async fn stop_child_group(child: &mut tokio::process::Child, pgid: Op
             .status()
             .await;
         if tokio::time::timeout(Duration::from_secs(2), child.wait()).await.is_ok() {
-            let _ = tokio::process::Command::new("/bin/kill")
-                .args(["-KILL", &pg])
-                .status()
-                .await;
             return;
         }
         let _ = tokio::process::Command::new("/bin/kill")

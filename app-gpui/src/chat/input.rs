@@ -259,14 +259,6 @@ impl ChatWindow {
                 items.push(SlashMenuItem::Tasks);
             }
             if self.selected_project.is_some()
-                && (q.is_empty()
-                    || "watch-pr".contains(&q)
-                    || "pr".contains(&q)
-                    || "ci".contains(&q))
-            {
-                items.push(SlashMenuItem::PrWatch);
-            }
-            if self.selected_project.is_some()
                 && (q.is_empty() || "memory".contains(&q) || "remember".contains(&q))
             {
                 items.push(SlashMenuItem::Memory);
@@ -307,6 +299,14 @@ impl ChatWindow {
                     items.push(SlashMenuItem::Import);
                 }
             }
+        }
+        if self.selected_project.is_some()
+            && (q.is_empty()
+                || "watch-pr".contains(&q)
+                || "pr".contains(&q)
+                || "ci".contains(&q))
+        {
+            items.push(SlashMenuItem::PrWatch);
         }
         if q.is_empty() || "new-skill".contains(&q) || "create-skill".contains(&q) {
             items.push(SlashMenuItem::NewSkill);
@@ -534,6 +534,18 @@ impl ChatWindow {
         let key = keystroke.key.as_str();
         let mods = &keystroke.modifiers;
 
+        // -3. Fullscreen image lightbox traps all keystrokes while open.
+        if self.inspected_image.is_some() {
+            if key == "escape" && !mods.platform && !mods.control && !mods.alt {
+                self.inspected_image = None;
+                self.focus_composer(window, cx);
+                cx.notify();
+                return true;
+            }
+            // Swallow non-command keys so typing / Enter doesn't leak into the hidden composer.
+            return !mods.platform && !mods.control;
+        }
+
         // -2. New Chat project-picker modal navigation.
         if self.show_new_chat_modal {
             let query = self.new_chat_search.read(cx).value().to_string();
@@ -577,6 +589,9 @@ impl ChatWindow {
                     _ => {}
                 }
             }
+            // Prevent modal-unhandled shortcuts (e.g. Cmd+Enter / Cmd+Backspace) from firing on
+            // underlying Git panels or pending tool permissions behind the modal.
+            return false;
         }
 
         // -1. Projects filter popout navigation.
@@ -612,6 +627,7 @@ impl ChatWindow {
                     _ => {}
                 }
             }
+            return false;
         }
 
         // 0. Arrow-down from sidebar search moves focus directly to the first matching chat card.
@@ -833,6 +849,12 @@ impl ChatWindow {
     }
 
     pub(super) fn handle_dismiss(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.inspected_image.is_some() {
+            self.inspected_image = None;
+            self.focus_composer(window, cx);
+            cx.notify();
+            return;
+        }
         if self.composer.read(cx).focus_handle(cx).is_focused(window) {
             if let Some(query) = self.active_slash_query(cx) {
                 self.show_slash_menu = false;
@@ -846,11 +868,7 @@ impl ChatWindow {
                 return;
             }
         }
-        if self.inspected_image.is_some() {
-            self.inspected_image = None;
-            self.focus_composer(window, cx);
-            cx.notify();
-        } else if self.show_new_chat_modal {
+        if self.show_new_chat_modal {
             self.close_new_chat_modal(window, cx);
         } else if self.show_projects_popout {
             self.close_projects_popout(window, cx);

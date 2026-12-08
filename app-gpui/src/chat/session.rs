@@ -16,6 +16,11 @@ impl ChatWindow {
         self.draft_use_worktree = false;
         self.show_diff_drawer = false;
         self.diff_report = None;
+        self.skill_editor = None;
+        self.skill_notice = None;
+        self.confirm_delete_skill = None;
+        self.memory_notice = None;
+        self.confirm_clear_memory = false;
         self.refresh_workspace_trust();
         self.refresh_skills();
         self.refresh_post_edit_check();
@@ -612,6 +617,7 @@ impl ChatWindow {
                 Option<Chat>,
                 Vec<superviser_backend::agent::PendingToolApproval>,
                 superviser_backend::ReconcileReport,
+                bool,
             );
             let res: Result<LoadResult, String> = match engine {
                 ChatEngine::OpenCode | ChatEngine::Subscription(_) => async {
@@ -624,16 +630,20 @@ impl ChatWindow {
                         .get_for(&app, &proj, backend)
                         .await
                         .map_err(|e| format!("{e:#}"))?;
-                    if !eng.is_busy(&sid) {
+                    let did_load_session = if !eng.is_busy(&sid) {
                         eng.load_session(&sid)
                             .await
                             .map_err(|e| format!("{e:#}"))?;
-                    }
+                        true
+                    } else {
+                        false
+                    };
                     Ok((
                         eng.busy_since(&sid),
                         None,
                         Vec::new(),
                         superviser_backend::ReconcileReport::default(),
+                        did_load_session,
                     ))
                 }
                 .await,
@@ -642,7 +652,7 @@ impl ChatWindow {
                         Ok((chat, reconcile)) => {
                             let busy_since = app.chats.busy_since(&chat.id);
                             let approvals = app.chats.pending_approvals(&chat.id);
-                            Ok((busy_since, Some(chat), approvals, reconcile))
+                            Ok((busy_since, Some(chat), approvals, reconcile, true))
                         }
                         Err(e) => Err(format!("{e:#}")),
                     }
@@ -684,7 +694,7 @@ impl ChatWindow {
                     return;
                 }
                 match result {
-                    Ok((busy_since, maybe_chat, backend_approvals, reconcile)) => {
+                    Ok((busy_since, maybe_chat, backend_approvals, reconcile, did_load_session)) => {
                         if let Some(provider) = this.engine.subscription() {
                             this.provider_auth_needed.insert(provider, false);
                         }
@@ -742,8 +752,29 @@ impl ChatWindow {
                             this.working_phase_by_session.remove(&sid_for_ui);
                             this.clear_session_approvals(&sid_for_ui);
                             let acp_key = (pid_for_ui.clone(), sid_for_ui.clone());
-                            this.acp_live_blocks.remove(&acp_key);
-                            this.acp_bg_updates.remove(&acp_key);
+                            if engine.acp_backend().is_some() && !did_load_session {
+                                // Turn finished between `eng.is_busy()` (which skipped `load_session`)
+                                // and this UI callback: restore any stashed live blocks & updates,
+                                // or reload from the ACP backend if nothing was stashed so the
+                                // transcript never renders blank.
+                                if let Some(saved_blocks) = this.acp_live_blocks.remove(&acp_key) {
+                                    this.blocks = saved_blocks;
+                                }
+                                if let Some(bg_updates) = this.acp_bg_updates.remove(&acp_key) {
+                                    for upd in bg_updates {
+                                        this.apply_acp_update(&upd);
+                                    }
+                                }
+                                if this.blocks.is_empty() {
+                                    this.busy = false;
+                                    this.working_since = None;
+                                    this.show_chat(Some(sid_for_ui.clone()), window, cx);
+                                    return;
+                                }
+                            } else {
+                                this.acp_live_blocks.remove(&acp_key);
+                                this.acp_bg_updates.remove(&acp_key);
+                            }
                             this.busy = false;
                             this.working_since = None;
                         }
@@ -1026,32 +1057,69 @@ impl ChatWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let mut added = 0usize;
-        let mut errors: Vec<String> = Vec::new();
-        for path in paths {
-            if self.pending_images.len() >= MAX_IMAGES_PER_MESSAGE {
-                errors.push(format!("Maximum {MAX_IMAGES_PER_MESSAGE} images per message."));
-                break;
-            }
-            match ImageAttachment::from_path(path) {
-                Ok(att) => {
-                    let id = self.alloc_image_id();
-                    self.pending_images
+        if paths.is_empty() {
+            return;
+        }
+        let remaining = MAX_IMAGES_PER_MESSAGE.saturating_sub(self.pending_images.len());
+        if remaining == 0 {
+            self.attach_notice = Some(format!("Maximum {MAX_IMAGES_PER_MESSAGE} images per message."));
+            cx.notify();
+            return;
+        }
+        let paths_to_load: Vec<PathBuf> = paths.iter().take(remaining).cloned().collect();
+        let hit_limit = paths.len() > remaining;
+        let mine = self.chat_gen;
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.backend.tokio.spawn(async move {
+            let res = tokio::task::spawn_blocking(move || {
+                let mut loaded = Vec::new();
+                let mut errors = Vec::new();
+                for path in &paths_to_load {
+                    match ImageAttachment::from_path(path) {
+                        Ok(att) => loaded.push(att),
+                        Err(e) => errors.push(format!("{e:#}")),
+                    }
+                }
+                if hit_limit {
+                    errors.push(format!("Maximum {MAX_IMAGES_PER_MESSAGE} images per message."));
+                }
+                (loaded, errors)
+            })
+            .await
+            .unwrap_or_else(|e| (Vec::new(), vec![format!("Image load task failed: {e}")]));
+            let _ = tx.send(res);
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok((loaded, mut errors)) = rx.await else {
+                return;
+            };
+            let _ = this.update_in(cx, |this, window, cx| {
+                if this.chat_gen != mine {
+                    return;
+                }
+                let mut added = 0usize;
+                for att in loaded {
+                    if this.pending_images.len() >= MAX_IMAGES_PER_MESSAGE {
+                        errors.push(format!("Maximum {MAX_IMAGES_PER_MESSAGE} images per message."));
+                        break;
+                    }
+                    let id = this.alloc_image_id();
+                    this.pending_images
                         .push(AttachedImage::from_attachment(id, att));
                     added += 1;
                 }
-                Err(e) => errors.push(format!("{e:#}")),
-            }
-        }
-        self.attach_notice = if errors.is_empty() {
-            None
-        } else {
-            Some(errors.join(" · "))
-        };
-        if added > 0 {
-            self.focus_composer(window, cx);
-        }
-        cx.notify();
+                this.attach_notice = if errors.is_empty() {
+                    None
+                } else {
+                    Some(errors.join(" · "))
+                };
+                if added > 0 {
+                    this.focus_composer(window, cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub(super) fn attach_clipboard_item(
@@ -1712,16 +1780,20 @@ impl ChatWindow {
                                 this.cancel_remote(engine, &pid, &target_session);
                                 this.working_since_by_session.remove(&target_session);
                                 this.working_phase_by_session.remove(&target_session);
-                            } else if this.is_backend_session_busy(engine, &target_session) {
-                                this.working_since_by_session
-                                    .entry(target_session.clone())
-                                    .or_insert(started_at);
-                                this.working_phase_by_session
-                                    .entry(target_session)
-                                    .or_insert(WorkingPhase::ReadingPrompt);
                             } else {
-                                this.working_since_by_session.remove(&target_session);
-                                this.working_phase_by_session.remove(&target_session);
+                                this.archived.remove(&(pid.clone(), target_session.clone()));
+                                if this.is_backend_session_busy(engine, &target_session) {
+                                    this.working_since_by_session
+                                        .entry(target_session.clone())
+                                        .or_insert(started_at);
+                                    this.working_phase_by_session
+                                        .entry(target_session)
+                                        .or_insert(WorkingPhase::ReadingPrompt);
+                                } else {
+                                    this.working_since_by_session.remove(&target_session);
+                                    this.working_phase_by_session.remove(&target_session);
+                                }
+                                this.refresh_sessions(cx);
                             }
                             cx.notify();
                         }
@@ -2101,23 +2173,44 @@ impl ChatWindow {
             .app
             .chat_model(&pid, &sid)
             .or_else(|| self.selected_model.clone());
-        match superviser_backend::agent::fork(&self.backend.app, &pid, &sid, keep_messages) {
-            Ok(forked) => {
+        let app = self.backend.app.clone();
+        let mine = self.chat_gen;
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.backend.tokio.spawn(async move {
+            let res = tokio::task::spawn_blocking(move || {
+                let forked = superviser_backend::agent::fork(&app, &pid, &sid, keep_messages)
+                    .map_err(|e| format!("{e:#}"))?;
                 if let Some(mid) = inherited_model {
-                    let _ = self.backend.app.set_chat_model(&pid, &forked.id, Some(mid));
+                    let _ = app.set_chat_model(&pid, &forked.id, Some(mid));
                 }
-                let new_id = forked.id.clone();
-                self.refresh_sessions(cx);
-                self.show_chat(Some(new_id), window, cx);
-            }
-            Err(e) => {
-                self.blocks.push(ChatBlock::StatusNote {
-                    text: format!("Couldn't branch chat: {e:#}"),
-                    is_error: true,
-                });
-                cx.notify();
-            }
-        }
+                Ok::<String, String>(forked.id)
+            })
+            .await
+            .unwrap_or_else(|e| Err(format!("Branch task failed: {e}")));
+            let _ = tx.send(res);
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(res) = rx.await else { return };
+            let _ = this.update_in(cx, |this, window, cx| {
+                if this.chat_gen != mine {
+                    return;
+                }
+                match res {
+                    Ok(new_id) => {
+                        this.refresh_sessions(cx);
+                        this.show_chat(Some(new_id), window, cx);
+                    }
+                    Err(err) => {
+                        this.blocks.push(ChatBlock::StatusNote {
+                            text: format!("Couldn't branch chat: {err}"),
+                            is_error: true,
+                        });
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
     }
 
     fn is_backend_session_busy(&self, engine: ChatEngine, sid: &str) -> bool {
@@ -2760,11 +2853,11 @@ impl ChatWindow {
             if let Some(w) = self.active_pr_watch() {
                 self.stop_pr_watch(w.id, cx);
             } else {
-                self.git_notice = Some(GitNotice {
-                    text: "No active PR watch on this branch.".into(),
-                    url: None,
-                    is_error: false,
-                });
+                self.git_notice = Some(GitNotice::new(
+                    "No active PR watch on this branch.",
+                    None,
+                    false,
+                ));
                 cx.notify();
             }
             return;

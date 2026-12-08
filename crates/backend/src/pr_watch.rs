@@ -474,6 +474,7 @@ pub struct PrWatcher {
     watches: Mutex<HashMap<String, PrWatchRecord>>,
     in_flight: Mutex<HashSet<String>>,
     wake: Arc<Notify>,
+    stopped: std::sync::atomic::AtomicBool,
 }
 
 impl PrWatcher {
@@ -494,7 +495,18 @@ impl PrWatcher {
             watches: Mutex::new(map),
             in_flight: Mutex::new(HashSet::new()),
             wake: Arc::new(Notify::new()),
+            stopped: std::sync::atomic::AtomicBool::new(false),
         }
+    }
+
+    /// Signals the poller and any in-flight poll tasks to stop dispatching new actions (called on shutdown).
+    pub fn stop(&self) {
+        self.stopped.store(true, std::sync::atomic::Ordering::SeqCst);
+        self.wake.notify_waiters();
+    }
+
+    pub fn is_stopped(&self) -> bool {
+        self.stopped.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     fn persist_locked(&self, map: &HashMap<String, PrWatchRecord>) {
@@ -782,12 +794,21 @@ impl PrWatcher {
         tokio::spawn(async move {
             let wake = app.pr_watcher.wake.clone();
             loop {
+                if app.pr_watcher.is_stopped() {
+                    break;
+                }
                 tokio::select! {
                     _ = tokio::time::sleep(POLL_INTERVAL) => {}
                     _ = wake.notified() => {
+                        if app.pr_watcher.is_stopped() {
+                            break;
+                        }
                         // Brief coalesce delay so burst updates only trigger one poll wave.
                         tokio::time::sleep(Duration::from_millis(250)).await;
                     }
+                }
+                if app.pr_watcher.is_stopped() {
+                    break;
                 }
                 let active_ids: Vec<String> = app
                     .pr_watcher
@@ -855,6 +876,10 @@ impl PrWatcher {
         let prompt = build_fix_prompt(&watch, &snap, &reasons, logs.as_deref(), attempt);
         let target_sid = dispatch_prompt_to_thread(app, &watch, target, &prompt).await?;
 
+        let manual_fp = match evaluate_transition(&watch, &snap) {
+            WatchTransition::NeedsAttention { fingerprint, .. } => Some(fingerprint),
+            _ => None,
+        };
         app.pr_watcher.mutate(watch_id, |rec| {
             rec.last_snapshot = Some(snap.clone());
             rec.last_head_sha = Some(snap.head_sha.clone());
@@ -862,6 +887,9 @@ impl PrWatcher {
             rec.status = PrWatchStatus::Fixing;
             rec.fix_attempts = attempt;
             rec.last_error = None;
+            if let Some(fp) = manual_fp.clone() {
+                rec.last_acted_fingerprint = Some(fp);
+            }
             rec.last_event_summary = Some(format!(
                 "Started fix in {} ({})",
                 target.label().to_lowercase(),
@@ -970,6 +998,9 @@ impl Drop for InFlightGuard {
 }
 
 async fn poll_watch_once(app: &Arc<App>, watch_id: &str) -> anyhow::Result<PrWatchRecord> {
+    if app.pr_watcher.is_stopped() {
+        bail!("PR watcher is shutting down");
+    }
     {
         let mut inflight = app
             .pr_watcher
@@ -988,14 +1019,14 @@ async fn poll_watch_once(app: &Arc<App>, watch_id: &str) -> anyhow::Result<PrWat
         watch_id: watch_id.to_string(),
     };
 
-    let Some(mut watch) = app.pr_watcher.get(watch_id) else {
+    let Some(initial_watch) = app.pr_watcher.get(watch_id) else {
         bail!("PR watch no longer exists");
     };
-    if !watch.status.is_active() {
-        return Ok(watch);
+    if !initial_watch.status.is_active() {
+        return Ok(initial_watch);
     }
 
-    let root = match resolve_watch_root(app, &watch) {
+    let root = match resolve_watch_root(app, &initial_watch) {
         Ok(r) => r,
         Err(e) => {
             let msg = format!("{e:#}");
@@ -1010,12 +1041,12 @@ async fn poll_watch_once(app: &Arc<App>, watch_id: &str) -> anyhow::Result<PrWat
         }
     };
 
-    let pr_ref = watch.pr_number.to_string();
+    let pr_ref = initial_watch.pr_number.to_string();
     let snap = match git::pr_snapshot(&root, Some(&pr_ref)).await {
         Ok(s) => s,
         Err(e) => {
             let msg = format!("{e:#}");
-            tracing::debug!("PR watch poll failed for {}: {msg}", watch.id);
+            tracing::debug!("PR watch poll failed for {}: {msg}", initial_watch.id);
             if let Some(updated) = app.pr_watcher.mutate(watch_id, |rec| {
                 rec.last_error = Some(msg.clone());
                 rec.last_checked_at = now_unix_secs();
@@ -1026,6 +1057,18 @@ async fn poll_watch_once(app: &Arc<App>, watch_id: &str) -> anyhow::Result<PrWat
         }
     };
 
+    if app.pr_watcher.is_stopped() {
+        bail!("PR watcher is shutting down");
+    }
+    // Re-read the live watch record after the async `gh` call so an unwatch or policy change
+    // while polling cannot trigger stale auto-merges or auto-fix turns.
+    let Some(mut watch) = app.pr_watcher.get(watch_id) else {
+        bail!("PR watch removed during poll");
+    };
+    if !watch.status.is_active() {
+        return Ok(watch);
+    }
+
     // Detect a new commit pushed to the PR branch: re-arm checks & move `Fixing` back to `Watching`.
     let head_changed = watch.last_head_sha.as_deref() != Some(snap.head_sha.as_str());
     if head_changed {
@@ -1035,11 +1078,18 @@ async fn poll_watch_once(app: &Arc<App>, watch_id: &str) -> anyhow::Result<PrWat
         }
     }
 
-    let transition = evaluate_transition(&watch, &snap);
+    let mut transition = evaluate_transition(&watch, &snap);
+    // While an auto-fix or manual fix is already in progress on the same `head_sha`, never
+    // launch competing duplicate fix turns when additional CI checks finish failing.
+    if watch.status == PrWatchStatus::Fixing
+        && matches!(transition, WatchTransition::NeedsAttention { .. })
+    {
+        transition = WatchTransition::NoAction;
+    }
     let now = now_unix_secs();
 
-    // Update basic snapshot fields first.
-    app.pr_watcher.mutate(watch_id, |rec| {
+    // Update basic snapshot fields first; abort if the watch was removed concurrently.
+    let Some(live_after_snap) = app.pr_watcher.mutate(watch_id, |rec| {
         rec.pr_url = snap.url.clone();
         rec.pr_title = snap.title.clone();
         rec.head_ref = snap.head_ref.clone();
@@ -1058,7 +1108,10 @@ async fn poll_watch_once(app: &Arc<App>, watch_id: &str) -> anyhow::Result<PrWat
         if rec.status == PrWatchStatus::Error {
             rec.status = PrWatchStatus::Watching;
         }
-    });
+    }) else {
+        bail!("PR watch removed during poll");
+    };
+    watch = live_after_snap;
 
     match transition {
         WatchTransition::Merged => {
@@ -1136,6 +1189,21 @@ async fn poll_watch_once(app: &Arc<App>, watch_id: &str) -> anyhow::Result<PrWat
                     } else {
                         None
                     };
+                    // Re-verify live watch state and policy after awaiting CI logs.
+                    if app.pr_watcher.is_stopped() {
+                        bail!("PR watcher is shutting down");
+                    }
+                    let Some(live_watch) = app.pr_watcher.get(watch_id) else {
+                        bail!("PR watch removed during poll");
+                    };
+                    if !live_watch.status.is_active()
+                        || live_watch.status == PrWatchStatus::Fixing
+                        || live_watch.policy.on_ci_failure != PrFailureAction::AutoFix
+                        || live_watch.fix_attempts >= live_watch.policy.max_fix_attempts
+                    {
+                        return Ok(live_watch);
+                    }
+                    watch = live_watch;
                     let attempt = watch.fix_attempts + 1;
                     let prompt = build_fix_prompt(&watch, &snap, &reasons, logs.as_deref(), attempt);
                     match dispatch_prompt_to_thread(app, &watch, watch.policy.fix_target, &prompt)
@@ -1215,6 +1283,18 @@ async fn poll_watch_once(app: &Arc<App>, watch_id: &str) -> anyhow::Result<PrWat
             });
             match watch.policy.on_ci_pass {
                 PrSuccessAction::AutoMerge => {
+                    if app.pr_watcher.is_stopped() {
+                        bail!("PR watcher is shutting down");
+                    }
+                    let Some(live_watch) = app.pr_watcher.get(watch_id) else {
+                        bail!("PR watch removed during poll");
+                    };
+                    if !live_watch.status.is_active()
+                        || live_watch.policy.on_ci_pass != PrSuccessAction::AutoMerge
+                    {
+                        return Ok(live_watch);
+                    }
+                    watch = live_watch;
                     match git::merge_pr(
                         &root,
                         Some(&pr_ref),
@@ -1270,6 +1350,18 @@ async fn poll_watch_once(app: &Arc<App>, watch_id: &str) -> anyhow::Result<PrWat
                     }
                 }
                 PrSuccessAction::NotifyAgent => {
+                    if app.pr_watcher.is_stopped() {
+                        bail!("PR watcher is shutting down");
+                    }
+                    let Some(live_watch) = app.pr_watcher.get(watch_id) else {
+                        bail!("PR watch removed during poll");
+                    };
+                    if !live_watch.status.is_active()
+                        || live_watch.policy.on_ci_pass != PrSuccessAction::NotifyAgent
+                    {
+                        return Ok(live_watch);
+                    }
+                    watch = live_watch;
                     let prompt = build_ready_prompt(&watch, &snap);
                     match dispatch_prompt_to_thread(
                         app,
@@ -1486,10 +1578,16 @@ async fn dispatch_prompt_to_thread(
 
             let mut opts = TurnOptions::default();
             let target_chat = match target {
-                PrFixTarget::CurrentThread => Some(watch.session_id.as_str()),
-                PrFixTarget::NewThread => {
+                PrFixTarget::CurrentThread if !watch.session_id.is_empty() => {
+                    Some(watch.session_id.as_str())
+                }
+                _ => {
                     // Inherit the originating chat's worktree (if any) so edits land on the PR branch.
-                    opts.worktree = app.chat_worktree(&watch.project_id, &watch.session_id);
+                    opts.worktree = if !watch.session_id.is_empty() {
+                        app.chat_worktree(&watch.project_id, &watch.session_id)
+                    } else {
+                        None
+                    };
                     None
                 }
             };
@@ -1766,6 +1864,7 @@ pub struct PrToolContext {
     pub model_id: Option<String>,
     pub root: PathBuf,
     pub worktree_path: Option<PathBuf>,
+    pub from_mcp: bool,
 }
 
 /// Executes any of the 6 PR tools against `app` and returns `(text_output, is_error)`.
@@ -1930,6 +2029,64 @@ pub async fn execute_pr_tool(
             }
         }
         TOOL_PR_PUSH_FIX => {
+            let Some(project) = app.project(&ctx.project_id) else {
+                return ("Project no longer exists.".into(), true);
+            };
+            let st = git::status(&ctx.root).await;
+            let current_branch = st.branch.as_deref().unwrap_or("");
+            let session_watch = if !ctx.session_id.is_empty() {
+                app.pr_watcher
+                    .active_for_session(&ctx.project_id, &ctx.session_id)
+            } else {
+                None
+            };
+            let matching_watch = session_watch
+                .clone()
+                .filter(|w| !w.head_ref.is_empty() && w.head_ref == current_branch)
+                .or_else(|| {
+                    if current_branch.is_empty() {
+                        None
+                    } else {
+                        app.pr_watcher.for_branch(&ctx.project_id, current_branch)
+                    }
+                });
+            let approvals_never =
+                project.approvals == superviser_core::project::Approvals::Never;
+            if !approvals_never {
+                if ctx.from_mcp {
+                    // MCP HTTP callers (including sandboxed processes holding `local_api_key` or
+                    // OpenCode ACP) have no host-side interactive approval check on this endpoint:
+                    // only allow pushing when an active watch for the checked-out PR branch has
+                    // explicitly opted into `auto_push_fixes`.
+                    let allowed_by_watch = matching_watch.as_ref().is_some_and(|w| {
+                        w.policy.auto_push_fixes
+                            && !current_branch.is_empty()
+                            && current_branch != w.base_ref
+                    });
+                    if !allowed_by_watch {
+                        return (
+                            "Refusing `pr_push_fix` over MCP without explicit opt-in: enable `Auto-push agent fixes` on the active PR watch for this branch (or set project approvals to Never)."
+                                .into(),
+                            true,
+                        );
+                    }
+                } else if let Some(ref sw) = session_watch
+                    && sw.policy.auto_push_fixes
+                    && (current_branch.is_empty()
+                        || (!sw.head_ref.is_empty() && current_branch != sw.head_ref)
+                        || current_branch == sw.base_ref)
+                {
+                    // `PrWatchToolProvider::needs_approval` auto-allowed based on `sw.policy.auto_push_fixes`;
+                    // enforce that the checked-out branch actually matches the opted-in watch's PR branch.
+                    return (
+                        format!(
+                            "Refusing `pr_push_fix`: current branch `{current_branch}` does not match watched PR #{} branch `{}`.",
+                            sw.pr_number, sw.head_ref
+                        ),
+                        true,
+                    );
+                }
+            }
             let message = args
                 .get("message")
                 .and_then(Value::as_str)
@@ -1954,6 +2111,9 @@ pub async fn execute_pr_tool(
             }
         }
         TOOL_PR_MERGE => {
+            let Some(project) = app.project(&ctx.project_id) else {
+                return ("Project no longer exists.".into(), true);
+            };
             let snap = match git::pr_snapshot(&ctx.root, pr_arg).await {
                 Ok(s) => s,
                 Err(e) => return (format!("Could not inspect PR before merge: {e:#}"), true),
@@ -1984,6 +2144,52 @@ pub async fn execute_pr_tool(
             }
 
             let watch = app.pr_watcher.for_pr(&ctx.project_id, snap.number);
+            let approvals_never =
+                project.approvals == superviser_core::project::Approvals::Never;
+            if !approvals_never {
+                if ctx.from_mcp {
+                    let allowed_by_watch = watch.as_ref().is_some_and(|w| {
+                        w.status.is_active()
+                            && w.policy.on_ci_pass == PrSuccessAction::AutoMerge
+                            && snap.is_ready_to_merge(w.policy.require_approval_for_merge)
+                    });
+                    if !allowed_by_watch {
+                        return (
+                            format!(
+                                "Refusing `pr_merge` for PR #{} over MCP: an active PR watch with `Auto-merge` enabled and all required CI/review checks passing is required (or set project approvals to Never).",
+                                snap.number
+                            ),
+                            true,
+                        );
+                    }
+                } else if !ctx.session_id.is_empty()
+                    && let Some(sw) = app
+                        .pr_watcher
+                        .active_for_session(&ctx.project_id, &ctx.session_id)
+                    && sw.policy.on_ci_pass == PrSuccessAction::AutoMerge
+                {
+                    // `PrWatchToolProvider::needs_approval` auto-allowed `pr_merge` for this session
+                    // based on `sw`; enforce that the target PR is actually `sw.pr_number` and ready.
+                    if sw.pr_number != snap.number {
+                        return (
+                            format!(
+                                "Refusing `pr_merge`: PR #{} does not match this session's Auto-merge watch on PR #{}.",
+                                snap.number, sw.pr_number
+                            ),
+                            true,
+                        );
+                    }
+                    if !snap.is_ready_to_merge(sw.policy.require_approval_for_merge) {
+                        return (
+                            format!(
+                                "Refusing `pr_merge` for PR #{}: required CI checks or review approvals are not yet satisfied.",
+                                snap.number
+                            ),
+                            true,
+                        );
+                    }
+                }
+            }
             let method = args
                 .get("method")
                 .and_then(Value::as_str)
@@ -2288,11 +2494,12 @@ pub async fn handle_pr_mcp_jsonrpc(
                 .as_deref()
                 .map(PrWatchHarness::from_acp_key)
                 .unwrap_or(PrWatchHarness::Builtin);
-            // Resolve calling ACP session: query parameter -> currently busy session on that backend -> empty.
+            // Resolve calling ACP session: query parameter -> currently busy session on that backend
+            // scoped strictly to this project -> empty.
             let session_id = query_session.or_else(|| {
                 let backend = harness.acp_backend()?;
                 app.engines
-                    .all_busy_for(backend)
+                    .busy_for(backend, pid)
                     .into_iter()
                     .max_by_key(|(_, started)| *started)
                     .map(|(sid, _)| sid)
@@ -2319,6 +2526,7 @@ pub async fn handle_pr_mcp_jsonrpc(
                 model_id,
                 root,
                 worktree_path: worktree,
+                from_mcp: true,
             };
             let (text, is_error) = execute_pr_tool(app, &ctx, tool_name, args).await;
             ok(json!({
@@ -2517,5 +2725,22 @@ mod tests {
         let (b, s) = parse_mcp_query_params("/projects/p1/pr/mcp?backend=claude&session=ses%2D42");
         assert_eq!(b.as_deref(), Some("claude"));
         assert_eq!(s.as_deref(), Some("ses-42"));
+
+        let (b2, s2) = parse_mcp_query_params(
+            "/projects/p1/pr/mcp?backend=antigravity&session=a%26b%3Dc%23d",
+        );
+        assert_eq!(b2.as_deref(), Some("antigravity"));
+        assert_eq!(s2.as_deref(), Some("a&b=c#d"));
+    }
+
+    #[test]
+    fn pr_watcher_stop_flag_halts_poller_state() {
+        let dir = std::env::temp_dir().join(format!("superviser-pr-stop-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let watcher = PrWatcher::new(&dir, EventBus::new());
+        assert!(!watcher.is_stopped());
+        watcher.stop();
+        assert!(watcher.is_stopped());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

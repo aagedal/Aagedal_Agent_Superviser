@@ -270,12 +270,16 @@ fn main() {
             });
             cx.on_action(|_: &CloseWindow, cx| {
                 if let Some(handle) = cx.active_window() {
-                    let _ = handle.update(cx, |_, window, _| window.remove_window());
+                    cx.defer(move |cx| {
+                        let _ = handle.update(cx, |_, window, _| window.remove_window());
+                    });
                 }
             });
             cx.on_action(|_: &MinimizeWindow, cx| {
                 if let Some(handle) = cx.active_window() {
-                    let _ = handle.update(cx, |_, window, _| window.minimize_window());
+                    cx.defer(move |cx| {
+                        let _ = handle.update(cx, |_, window, _| window.minimize_window());
+                    });
                 }
             });
             cx.on_action(|_: &HideApp, cx| {

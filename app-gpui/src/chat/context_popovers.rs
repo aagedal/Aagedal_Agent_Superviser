@@ -2182,6 +2182,11 @@ impl ChatWindow {
             self.draft_use_worktree = false;
             self.show_diff_drawer = false;
             self.diff_report = None;
+            self.skill_editor = None;
+            self.skill_notice = None;
+            self.confirm_delete_skill = None;
+            self.memory_notice = None;
+            self.confirm_clear_memory = false;
             self.refresh_workspace_trust();
             self.refresh_skills();
             self.refresh_post_edit_check();

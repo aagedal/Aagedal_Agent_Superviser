@@ -523,6 +523,18 @@ pub(super) struct GitNotice {
     pub(super) text: String,
     pub(super) url: Option<String>,
     pub(super) is_error: bool,
+    pub(super) thread_link: Option<(String, String, ChatEngine)>,
+}
+
+impl GitNotice {
+    pub(super) fn new(text: impl Into<String>, url: Option<String>, is_error: bool) -> Self {
+        Self {
+            text: text.into(),
+            url,
+            is_error,
+            thread_link: None,
+        }
+    }
 }
 
 #[derive(Clone)]

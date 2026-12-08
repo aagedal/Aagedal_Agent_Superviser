@@ -224,7 +224,6 @@ pub struct ChatWindow {
     git_drafting: bool,
     git_notice: Option<GitNotice>,
     pr_watch_busy: bool,
-    pr_notice_thread: Option<(String, String, ChatEngine)>,
     subagents: Vec<SubagentRecord>,
     inspected_subagent: Option<String>,
     subagent_full_view: bool,
@@ -708,7 +707,6 @@ impl ChatWindow {
             git_drafting: false,
             git_notice: None,
             pr_watch_busy: false,
-            pr_notice_thread: None,
             subagents: Vec::new(),
             inspected_subagent: None,
             subagent_full_view: false,
@@ -1261,15 +1259,34 @@ impl ChatWindow {
             return;
         }
         proj.network = network;
-        if let Err(e) = self.backend.app.save_project(proj) {
-            self.blocks.push(ChatBlock::StatusNote {
-                text: format!("Couldn't update project network setting: {e:#}"),
-                is_error: true,
+        let app = self.backend.app.clone();
+        let origin_project = self.selected_project.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.backend.tokio.spawn(async move {
+            let res = tokio::task::spawn_blocking(move || app.save_project(proj))
+                .await
+                .map_err(|e| format!("{e}"))
+                .and_then(|r| r.map_err(|e| format!("{e:#}")));
+            let _ = tx.send(res);
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(res) = rx.await else { return };
+            let _ = this.update(cx, |this, cx| {
+                if this.selected_project != origin_project {
+                    return;
+                }
+                if let Err(err) = res {
+                    this.blocks.push(ChatBlock::StatusNote {
+                        text: format!("Couldn't update project network setting: {err}"),
+                        is_error: true,
+                    });
+                } else {
+                    this.refresh_web_search();
+                }
+                cx.notify();
             });
-        } else {
-            self.refresh_web_search();
-        }
-        cx.notify();
+        })
+        .detach();
     }
 
     fn set_active_project_approvals(&mut self, approvals: Approvals, cx: &mut Context<Self>) {
@@ -1283,13 +1300,32 @@ impl ChatWindow {
             return;
         }
         proj.approvals = approvals;
-        if let Err(e) = self.backend.app.save_project(proj) {
-            self.blocks.push(ChatBlock::StatusNote {
-                text: format!("Couldn't update project approvals setting: {e:#}"),
-                is_error: true,
+        let app = self.backend.app.clone();
+        let origin_project = self.selected_project.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.backend.tokio.spawn(async move {
+            let res = tokio::task::spawn_blocking(move || app.save_project(proj))
+                .await
+                .map_err(|e| format!("{e}"))
+                .and_then(|r| r.map_err(|e| format!("{e:#}")));
+            let _ = tx.send(res);
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(res) = rx.await else { return };
+            let _ = this.update(cx, |this, cx| {
+                if this.selected_project != origin_project {
+                    return;
+                }
+                if let Err(err) = res {
+                    this.blocks.push(ChatBlock::StatusNote {
+                        text: format!("Couldn't update project approvals setting: {err}"),
+                        is_error: true,
+                    });
+                }
+                cx.notify();
             });
-        }
-        cx.notify();
+        })
+        .detach();
     }
 
     fn render_hero_project_switcher(
@@ -1329,80 +1365,85 @@ impl ChatWindow {
                             .child("Switch project"),
                     )
                     .child(
-                        v_flex()
+                        div()
+                            .id("hero-project-switcher-scroll")
                             .max_h(px(260.0))
-                            .gap_0p5()
-                            .children(projects.into_iter().enumerate().map(|(i, item)| {
-                                let is_active = item.id == active_id;
-                                let pid = item.id.clone();
-                                let ent = entity.clone();
-                                let monogram = project_monogram(&item.name);
-                                let (badge_bg, badge_fg) =
-                                    project_badge_colors(&item.id, is_dark);
-                                let path_str = item.main().display().to_string();
-                                h_flex()
-                                    .id(("hero-proj-pick", i))
-                                    .w_full()
-                                    .cursor_pointer()
-                                    .px_2()
-                                    .py_1p5()
-                                    .gap_2()
-                                    .items_center()
-                                    .rounded(px(6.0))
-                                    .when(is_active, |row| row.bg(p.chip))
-                                    .hover(move |row| row.bg(p.chip))
-                                    .on_click(move |_, window, cx| {
-                                        ent.update(cx, |this, cx| {
-                                            this.start_new_chat_in_project(
-                                                pid.clone(),
-                                                window,
-                                                cx,
-                                            );
-                                        });
-                                    })
-                                    .child(
+                            .overflow_y_scroll()
+                            .child(
+                                v_flex()
+                                    .gap_0p5()
+                                    .children(projects.into_iter().enumerate().map(|(i, item)| {
+                                        let is_active = item.id == active_id;
+                                        let pid = item.id.clone();
+                                        let ent = entity.clone();
+                                        let monogram = project_monogram(&item.name);
+                                        let (badge_bg, badge_fg) =
+                                            project_badge_colors(&item.id, is_dark);
+                                        let path_str = item.main().display().to_string();
                                         h_flex()
-                                            .size(px(20.0))
-                                            .flex_shrink_0()
-                                            .rounded(px(5.0))
+                                            .id(("hero-proj-pick", i))
+                                            .w_full()
+                                            .cursor_pointer()
+                                            .px_2()
+                                            .py_1p5()
+                                            .gap_2()
                                             .items_center()
-                                            .justify_center()
-                                            .bg(badge_bg)
-                                            .text_color(badge_fg)
-                                            .text_size(px(9.5))
-                                            .font_weight(gpui_kit::FontWeight::BOLD)
-                                            .child(monogram),
-                                    )
-                                    .child(
-                                        v_flex()
-                                            .flex_1()
-                                            .min_w_0()
+                                            .rounded(px(6.0))
+                                            .when(is_active, |row| row.bg(p.chip))
+                                            .hover(move |row| row.bg(p.chip))
+                                            .on_click(move |_, window, cx| {
+                                                ent.update(cx, |this, cx| {
+                                                    this.start_new_chat_in_project(
+                                                        pid.clone(),
+                                                        window,
+                                                        cx,
+                                                    );
+                                                });
+                                            })
                                             .child(
-                                                div()
-                                                    .text_xs()
-                                                    .font_weight(gpui_kit::FontWeight::MEDIUM)
-                                                    .text_color(p.text)
-                                                    .truncate()
-                                                    .child(item.name),
+                                                h_flex()
+                                                    .size(px(20.0))
+                                                    .flex_shrink_0()
+                                                    .rounded(px(5.0))
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .bg(badge_bg)
+                                                    .text_color(badge_fg)
+                                                    .text_size(px(9.5))
+                                                    .font_weight(gpui_kit::FontWeight::BOLD)
+                                                    .child(monogram),
                                             )
                                             .child(
-                                                div()
-                                                    .text_size(px(10.5))
-                                                    .font_family("Menlo")
-                                                    .text_color(p.muted)
-                                                    .truncate()
-                                                    .child(path_str),
-                                            ),
-                                    )
-                                    .when(is_active, |row| {
-                                        row.child(
-                                            Icon::new(IconName::Check)
-                                                .size(px(12.0))
-                                                .flex_shrink_0()
-                                                .text_color(p.accent),
-                                        )
-                                    })
-                            })),
+                                                v_flex()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                                            .text_color(p.text)
+                                                            .truncate()
+                                                            .child(item.name),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(10.5))
+                                                            .font_family("Menlo")
+                                                            .text_color(p.muted)
+                                                            .truncate()
+                                                            .child(path_str),
+                                                    ),
+                                            )
+                                            .when(is_active, |row| {
+                                                row.child(
+                                                    Icon::new(IconName::Check)
+                                                        .size(px(12.0))
+                                                        .flex_shrink_0()
+                                                        .text_color(p.accent),
+                                                )
+                                            })
+                                    })),
+                            ),
                     )
                     .child(
                         div()
@@ -4300,13 +4341,13 @@ impl Render for ChatWindow {
                                                     }),
                                             )
                                         })
-                                        .when_some(self.pr_notice_thread.clone(), |row, (pid, sid, eng)| {
+                                        .when_some(notice.thread_link, |row, (pid, sid, eng)| {
                                             row.child(
                                                 Button::new("git-notice-open-thread")
                                                     .xsmall()
                                                     .label("Open Fix Thread →")
                                                     .on_click(cx.listener(move |this, _, window, cx| {
-                                                        this.pr_notice_thread = None;
+                                                        this.git_notice = None;
                                                         this.open_session(pid.clone(), sid.clone(), eng, window, cx);
                                                     })),
                                             )
@@ -4329,7 +4370,6 @@ impl Render for ChatWindow {
                                                 .label("Dismiss")
                                                 .on_click(cx.listener(|this, _, _, cx| {
                                                     this.git_notice = None;
-                                                    this.pr_notice_thread = None;
                                                     cx.notify();
                                                 })),
                                         ),

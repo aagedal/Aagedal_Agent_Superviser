@@ -1981,6 +1981,7 @@ async fn run_project_turn(
                 model_id: app.chat_model(&project.id, &chat.id),
                 root: main.clone(),
                 worktree_path: wt_path,
+                from_mcp: false,
             },
         ));
         extra_tools.push(provider.clone() as Arc<dyn ToolProvider>);

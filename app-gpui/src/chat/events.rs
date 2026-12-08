@@ -213,12 +213,12 @@ impl ChatWindow {
                         text: format!("{title}: {body}"),
                         url: (!pr_url.is_empty()).then_some(pr_url),
                         is_error,
+                        thread_link: if spawned_new {
+                            target_session_id.map(|tid| (project_id.clone(), tid, watch_engine))
+                        } else {
+                            None
+                        },
                     });
-                    self.pr_notice_thread = if spawned_new {
-                        target_session_id.map(|tid| (project_id.clone(), tid, watch_engine))
-                    } else {
-                        None
-                    };
                     let active_matches = self.active_session.as_deref() == Some(session_id.as_str());
                     if active_matches {
                         self.blocks.push(ChatBlock::StatusNote {
@@ -427,6 +427,7 @@ impl ChatWindow {
                         cx.notify();
                     } else {
                         self.refresh_sessions(cx);
+                        cx.notify();
                     }
                 }
             }
@@ -682,6 +683,7 @@ impl ChatWindow {
                     }
                     if self.active_session.as_deref() != Some(chat.as_str()) {
                         self.refresh_sessions(cx);
+                        cx.notify();
                         return;
                     }
                     self.finish_turn(error, None, window, cx);
@@ -1006,7 +1008,26 @@ impl ChatWindow {
         let role = message["role"].as_str().unwrap_or("");
         match role {
             "user" => {
-                if replay {
+                if !replay
+                    && let Some(idx) = msg_index
+                    && let Some(ChatBlock::User { msg_index: slot, .. }) = self
+                        .blocks
+                        .iter_mut()
+                        .rev()
+                        .find(|b| {
+                            matches!(
+                                b,
+                                ChatBlock::User {
+                                    key: Some(k),
+                                    msg_index: None,
+                                    ..
+                                } if k.starts_with("__optimistic_send_")
+                                    || k.starts_with("__optimistic_steer_")
+                            )
+                        })
+                {
+                    *slot = Some(idx);
+                } else {
                     let (text, images) = match &message["content"] {
                         Value::String(s) => (s.clone(), Vec::new()),
                         Value::Array(parts) => {
@@ -1055,14 +1076,6 @@ impl ChatWindow {
                         msg_index,
                         steered: false,
                     });
-                } else if let Some(idx) = msg_index
-                    && let Some(ChatBlock::User { msg_index: slot, .. }) = self
-                        .blocks
-                        .iter_mut()
-                        .rev()
-                        .find(|b| matches!(b, ChatBlock::User { msg_index: None, .. }))
-                {
-                    *slot = Some(idx);
                 }
             }
             "assistant" => {
