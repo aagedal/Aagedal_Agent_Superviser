@@ -854,10 +854,6 @@ impl MainWindow {
     fn render_server_toolbar_controls(&self, cx: &mut Context<Self>) -> gpui_kit::AnyElement {
         let is_dark = cx.theme().mode == ThemeMode::Dark;
         let p = palette(is_dark);
-        let loaded = self.backend.app.models();
-        let any_active = loaded
-            .iter()
-            .any(|m| !matches!(m.state, LoadState::Failed { .. }));
 
         let guard_url = self.backend.app.guard_url();
         let proxy_stats = self.backend.app.proxy_stats();
@@ -881,18 +877,6 @@ impl MainWindow {
             .gap_2()
             .items_center()
             .child(self.render_server_model_popover(cx))
-            .when(any_active, |row| {
-                row.child(
-                    Button::new("toolbar-server-unload")
-                        .ghost()
-                        .small()
-                        .icon(IconName::Eject)
-                        .tooltip("Unload running model(s) to free memory")
-                        .on_click(cx.listener(|this, _, _, _| {
-                            this.backend.spawn_unload_model(None);
-                        })),
-                )
-            })
             .when(active_reqs > 0 || total_reqs > 0, |row| {
                 let (dot_col, bg_col, text_col, label) = if active_reqs > 0 {
                     (
@@ -971,37 +955,75 @@ impl MainWindow {
             })
             .when_some(guard_url, |row, url| {
                 let copy_url = url.clone();
-                row.child(div().w(px(1.0)).h(px(16.0)).bg(p.line))
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_family("Menlo")
-                            .text_color(p.muted)
-                            .child(url),
-                    )
-                    .child(
-                        Button::new("toolbar-copy-api-url")
-                            .ghost()
-                            .xsmall()
-                            .label(if copied_url { "Copied" } else { "Copy URL" })
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    cx.write_to_clipboard(ClipboardItem::new_string(copy_url.clone()));
-                                    this.copied_url = true;
-                                    cx.notify();
-                                    cx.spawn(async move |this, cx| {
-                                        cx.background_executor()
-                                            .timer(std::time::Duration::from_secs(2))
-                                            .await;
-                                        let _ = this.update(cx, |this, cx| {
-                                            if this.copied_url {
-                                                this.copied_url = false;
-                                                cx.notify();
-                                            }
-                                        });
-                                    })
-                                    .detach();
-                                })),
-                    )
+                let short_url = url
+                    .strip_prefix("http://")
+                    .unwrap_or(&url)
+                    .to_string();
+                let tip = if copied_url {
+                    format!("Copied {url}")
+                } else {
+                    format!("Click to copy {url}")
+                };
+                row.child(
+                    h_flex()
+                        .id("toolbar-copy-api-url")
+                        .cursor_pointer()
+                        .gap_1p5()
+                        .items_center()
+                        .px_2()
+                        .py_0p5()
+                        .rounded(px(6.0))
+                        .bg(if copied_url {
+                            p.good.opacity(0.16)
+                        } else {
+                            p.bg
+                        })
+                        .border_1()
+                        .border_color(if copied_url {
+                            p.good.opacity(0.5)
+                        } else {
+                            p.line
+                        })
+                        .hover(|s| s.bg(p.chip))
+                        .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(copy_url.clone()));
+                            this.copied_url = true;
+                            cx.notify();
+                            cx.spawn(async move |this, cx| {
+                                cx.background_executor()
+                                    .timer(std::time::Duration::from_secs(2))
+                                    .await;
+                                let _ = this.update(cx, |this, cx| {
+                                    if this.copied_url {
+                                        this.copied_url = false;
+                                        cx.notify();
+                                    }
+                                });
+                            })
+                            .detach();
+                        }))
+                        .child(
+                            Icon::new(if copied_url {
+                                IconName::Check
+                            } else {
+                                IconName::Copy
+                            })
+                            .size(px(11.0))
+                            .text_color(if copied_url { p.good } else { p.muted }),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_family("Menlo")
+                                .text_color(if copied_url { p.good } else { p.muted })
+                                .child(if copied_url {
+                                    "Copied".to_string()
+                                } else {
+                                    short_url
+                                }),
+                        ),
+                )
             })
             .when(blocked > 0, |row| {
                 row.child(

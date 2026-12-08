@@ -1011,6 +1011,9 @@ impl SettingsWindow {
     pub fn on_mode_changed(&mut self, mode: AppMode, cx: &mut Context<Self>) {
         self.active_tab = self.active_tab.coerce_for_mode(mode);
         if mode == AppMode::Server {
+            if self.model_filter == 2 {
+                self.model_filter = 0;
+            }
             self.editing_project = None;
             self.confirm_delete_project = None;
             if !self.ensure_initialized(cx) {
@@ -2480,13 +2483,15 @@ impl Render for SettingsWindow {
                             .gap_2()
                             .pb_1()
                             .items_center()
-                            .child(
-                                Button::new("nav-setup")
-                                    .ghost()
-                                    .small()
-                                    .label("Setup guide")
-                                    .on_click(|_, _, cx| open_setup(cx)),
-                            )
+                            .when(self.backend.app.needs_setup(), |row| {
+                                row.child(
+                                    Button::new("nav-setup")
+                                        .ghost()
+                                        .small()
+                                        .label("Setup guide")
+                                        .on_click(|_, _, cx| open_setup(cx)),
+                                )
+                            })
                             .when(mode == AppMode::Chat, |row| {
                                 row.child(
                                     Button::new("close-settings-overlay")

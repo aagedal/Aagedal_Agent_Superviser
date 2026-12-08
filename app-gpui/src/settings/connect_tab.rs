@@ -856,42 +856,6 @@ impl SettingsWindow {
                     )
                     .children(guide_rows),
             )
-            // Clear directional distinction banner (Local models → External CLI vs Cloud subscription → Superviser Chat)
-            .child(
-                h_flex()
-                    .px_3()
-                    .py_2()
-                    .gap_3()
-                    .items_center()
-                    .justify_between()
-                    .rounded(px(8.0))
-                    .bg(p.chip.opacity(0.6))
-                    .border_1()
-                    .border_color(p.line)
-                    .child(
-                        h_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .gap_2()
-                            .items_center()
-                            .flex_wrap()
-                            .child(Tag::secondary().small().child("Local models → External CLI"))
-                            .child(
-                                div().text_xs().text_color(p.muted).child(
-                                    "Looking to bring a Claude, Codex, Antigravity, or OpenCode Go subscription into Agent Superviser Chat instead?",
-                                ),
-                            ),
-                    )
-                    .child(
-                        Button::new("connect-goto-subscriptions")
-                            .ghost()
-                            .xsmall()
-                            .label("Models → Subscriptions")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.open_subscriptions_tab(cx);
-                            })),
-                    ),
-            )
     }
 }
 

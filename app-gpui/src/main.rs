@@ -67,6 +67,7 @@ gpui_kit::actions!(
         HideApp,
         OpenSettingsAction,
         OpenChatAction,
+        OpenSetupAction,
         OpenLogsFolder,
         SwitchModeAction,
         NewChat,
@@ -121,6 +122,7 @@ pub fn apply_app_menus(mode: AppMode, cx: &mut gpui_kit::App) {
                 },
                 SwitchModeAction,
             ),
+            MenuItem::action("Setup Guide…", OpenSetupAction),
             MenuItem::action("Open Logs Folder", OpenLogsFolder),
             MenuItem::separator(),
             MenuItem::action("Hide Agent Superviser", HideApp),
@@ -280,6 +282,9 @@ fn main() {
             });
             cx.on_action(|_: &OpenChatAction, cx| {
                 open_chat(None, cx);
+            });
+            cx.on_action(|_: &OpenSetupAction, cx| {
+                open_setup(cx);
             });
             cx.on_action(|_: &OpenLogsFolder, cx| {
                 open_logs_folder(cx);

@@ -31,6 +31,12 @@ impl SettingsWindow {
         let installed = self.backend.app.installed();
         let loaded = self.backend.app.models();
 
+        let is_chat_mode = self.backend.app.mode() == AppMode::Chat;
+        let active_filter = if is_chat_mode {
+            self.model_filter
+        } else {
+            self.model_filter.min(1)
+        };
         let enabled_providers = self.backend.app.enabled_subscription_providers();
         let local_label = if installed.is_empty() {
             "On this Mac".to_string()
@@ -95,10 +101,10 @@ impl SettingsWindow {
                 )
             })
             .child(
-                h_flex().child(
-                    TabBar::new("model-filter")
+                h_flex().child({
+                    let mut bar = TabBar::new("model-filter")
                         .segmented()
-                        .selected_index(self.model_filter)
+                        .selected_index(active_filter)
                         .on_click(cx.listener(|this, ix, _, cx| {
                             this.model_filter = *ix;
                             if *ix == 1 {
@@ -109,11 +115,14 @@ impl SettingsWindow {
                             cx.notify();
                         }))
                         .child(Tab::new().label("Suggested"))
-                        .child(Tab::new().label(local_label))
-                        .child(Tab::new().label(subs_label)),
-                ),
+                        .child(Tab::new().label(local_label));
+                    if is_chat_mode {
+                        bar = bar.child(Tab::new().label(subs_label));
+                    }
+                    bar
+                }),
             )
-            .when(self.model_filter == 0, |col| {
+            .when(active_filter == 0, |col| {
                 let kind = if hw.unified_memory {
                     "This Mac"
                 } else {
@@ -524,7 +533,7 @@ impl SettingsWindow {
                         }),
                 )
             })
-            .when(self.model_filter == 1, |col| {
+            .when(active_filter == 1, |col| {
                 let discovery = self.backend.app.discovery.lock_or_recover();
                 let found_gguf = discovery.models.iter().filter(|m| !m.model.format.is_mlx()).count();
                 let found_mlx = discovery.models.iter().filter(|m| m.model.format.is_mlx()).count();
@@ -1294,10 +1303,10 @@ impl SettingsWindow {
                         ),
                 )
             })
-            .when(self.model_filter == 2, |col| {
+            .when(active_filter == 2, |col| {
                 col.child(self.render_subscriptions_section(&enabled_providers, p, cx))
             })
-            .when(self.model_filter != 2, |col| {
+            .when(active_filter != 2, |col| {
                 col.child(self.render_hf_token_card(cx))
             })
     }
@@ -1309,7 +1318,6 @@ impl SettingsWindow {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let any_checking = !self.providers_checking.is_empty();
-        let is_server_mode = self.backend.app.mode() == AppMode::Server;
 
         v_flex()
             .gap_3()
@@ -1377,34 +1385,12 @@ impl SettingsWindow {
                         Button::new("subs-goto-server-connect")
                             .ghost()
                             .xsmall()
-                            .label(if is_server_mode {
-                                "Open Connect →"
-                            } else {
-                                "Server → Connect"
-                            })
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                if this.backend.app.mode() == AppMode::Server {
-                                    this.set_tab(SettingsTab::Connect, cx);
-                                } else {
-                                    open_server_connect(cx);
-                                }
+                            .label("Server → Connect")
+                            .on_click(cx.listener(|_this, _, _, cx| {
+                                open_server_connect(cx);
                             })),
                     ),
             )
-            .when(is_server_mode, |col| {
-                col.child(
-                    div()
-                        .px_3()
-                        .py_2()
-                        .rounded(px(8.0))
-                        .bg(p.accent.opacity(0.1))
-                        .border_1()
-                        .border_color(p.accent.opacity(0.35))
-                        .text_xs()
-                        .text_color(p.text)
-                        .child("You are currently in Server Mode. Adding a subscription harness makes it available in Chat Mode — click “Use in Chat” on any provider below to switch straight into Chat."),
-                )
-            })
             .child(
                 v_flex()
                     .gap_2()
