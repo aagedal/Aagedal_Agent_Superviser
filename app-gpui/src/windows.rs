@@ -60,7 +60,9 @@ pub fn switch_mode(mode: AppMode, open_primary: bool, cx: &mut App) {
     if let Err(e) = backend.app.set_mode(mode) {
         tracing::warn!("saving app mode: {e:#}");
     }
-    if mode == AppMode::Chat && !backend.app.guard_running() {
+    if mode == AppMode::Chat {
+        // Always ensure the guard server is started (serialized with any in-flight `stop_server`,
+        // and a fast no-op if already running).
         backend.spawn_start_server();
     }
     crate::apply_app_menus(mode, cx);
@@ -641,80 +643,84 @@ pub fn open_project_settings(
 }
 
 pub fn open_setup(cx: &mut App) {
-    activate_regular(cx);
+    cx.defer(|cx| {
+        activate_regular(cx);
 
-    if let Some((handle, _)) = cx.global::<AppGlobals>().setup.clone()
-        && handle
-            .update(cx, |_, window, _| window.activate_window())
-            .is_ok()
-    {
-        return;
-    }
-
-    let backend = cx.global::<AppGlobals>().backend.clone();
-    let title = if backend.app.mode_chosen() {
-        "Set Up Agent Superviser"
-    } else {
-        "Welcome to Agent Superviser"
-    };
-    let options = centered_options(title, 820.0, 680.0, cx);
-    match gpui_kit::open_window(options, cx, |window, cx| {
-        apply_theme(Some(window), cx);
-        window
-            .observe_window_appearance(|window, cx| {
-                apply_theme(Some(window), cx);
-                window.refresh();
-            })
-            .detach();
-        cx.new(|cx| SetupWindow::new(backend, window, cx))
-    }) {
-        Ok((handle, entity)) => {
-            cx.global_mut::<AppGlobals>().setup = Some((handle, entity));
+        if let Some((handle, _)) = cx.global::<AppGlobals>().setup.clone()
+            && handle
+                .update(cx, |_, window, _| window.activate_window())
+                .is_ok()
+        {
+            return;
         }
-        Err(e) => tracing::warn!("opening setup window: {e:#}"),
-    }
+
+        let backend = cx.global::<AppGlobals>().backend.clone();
+        let title = if backend.app.mode_chosen() {
+            "Set Up Agent Superviser"
+        } else {
+            "Welcome to Agent Superviser"
+        };
+        let options = centered_options(title, 820.0, 680.0, cx);
+        match gpui_kit::open_window(options, cx, |window, cx| {
+            apply_theme(Some(window), cx);
+            window
+                .observe_window_appearance(|window, cx| {
+                    apply_theme(Some(window), cx);
+                    window.refresh();
+                })
+                .detach();
+            cx.new(|cx| SetupWindow::new(backend, window, cx))
+        }) {
+            Ok((handle, entity)) => {
+                cx.global_mut::<AppGlobals>().setup = Some((handle, entity));
+            }
+            Err(e) => tracing::warn!("opening setup window: {e:#}"),
+        }
+    });
 }
 
 pub fn open_about(cx: &mut App) {
-    activate_regular(cx);
+    cx.defer(|cx| {
+        activate_regular(cx);
 
-    if let Some((handle, _)) = cx.global::<AppGlobals>().about.clone()
-        && handle
-            .update(cx, |_, window, _| window.activate_window())
-            .is_ok()
-    {
-        return;
-    }
-
-    let backend = cx.global::<AppGlobals>().backend.clone();
-    let bounds = Bounds::centered(None, size(px(440.0), px(430.0)), cx);
-    let options = WindowOptions {
-        window_bounds: Some(WindowBounds::Windowed(bounds)),
-        titlebar: Some(gpui_kit::TitlebarOptions {
-            title: Some("About Agent Superviser".into()),
-            ..Default::default()
-        }),
-        window_min_size: Some(size(px(380.0), px(380.0))),
-        is_resizable: false,
-        focus: true,
-        show: true,
-        ..Default::default()
-    };
-    match gpui_kit::open_window(options, cx, |window, cx| {
-        apply_theme(Some(window), cx);
-        window
-            .observe_window_appearance(|window, cx| {
-                apply_theme(Some(window), cx);
-                window.refresh();
-            })
-            .detach();
-        cx.new(|cx| AboutWindow::new(backend, window, cx))
-    }) {
-        Ok((handle, entity)) => {
-            cx.global_mut::<AppGlobals>().about = Some((handle, entity));
+        if let Some((handle, _)) = cx.global::<AppGlobals>().about.clone()
+            && handle
+                .update(cx, |_, window, _| window.activate_window())
+                .is_ok()
+        {
+            return;
         }
-        Err(e) => tracing::warn!("opening about window: {e:#}"),
-    }
+
+        let backend = cx.global::<AppGlobals>().backend.clone();
+        let bounds = Bounds::centered(None, size(px(440.0), px(430.0)), cx);
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            titlebar: Some(gpui_kit::TitlebarOptions {
+                title: Some("About Agent Superviser".into()),
+                ..Default::default()
+            }),
+            window_min_size: Some(size(px(380.0), px(380.0))),
+            is_resizable: false,
+            focus: true,
+            show: true,
+            ..Default::default()
+        };
+        match gpui_kit::open_window(options, cx, |window, cx| {
+            apply_theme(Some(window), cx);
+            window
+                .observe_window_appearance(|window, cx| {
+                    apply_theme(Some(window), cx);
+                    window.refresh();
+                })
+                .detach();
+            cx.new(|cx| AboutWindow::new(backend, window, cx))
+        }) {
+            Ok((handle, entity)) => {
+                cx.global_mut::<AppGlobals>().about = Some((handle, entity));
+            }
+            Err(e) => tracing::warn!("opening about window: {e:#}"),
+        }
+    });
 }
 
 /// Opens the app's logs directory in Finder/file manager (creating it if needed) and reaps the helper process.

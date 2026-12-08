@@ -1,7 +1,6 @@
 //! GPUI host around the shared `superviser-backend` runtime and a Tokio executor.
 
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Extension trait to acquire a mutex on the UI thread without panicking if a background
 /// worker thread ever poisoned it.
@@ -28,7 +27,7 @@ pub struct Backend {
     pub app: Arc<App>,
     supervisor: tokio::task::AbortHandle,
     pr_poller: tokio::task::AbortHandle,
-    shutting_down: AtomicBool,
+    shutdown_once: tokio::sync::OnceCell<()>,
 }
 
 impl Backend {
@@ -68,31 +67,28 @@ impl Backend {
             app,
             supervisor,
             pr_poller,
-            shutting_down: AtomicBool::new(false),
+            shutdown_once: tokio::sync::OnceCell::new(),
         }))
     }
 
     /// Cleanly saves conversations and stops model servers, judge, OpenCode engines, VMs, and guard.
-    /// Idempotent so signal handlers, `on_app_quit`, and menu Quit can all call it safely.
+    /// Idempotent and barrier-synchronized so concurrent signal handlers and `on_app_quit` both
+    /// await full shutdown completion before exiting.
     pub fn shutdown(&self) {
-        if self.shutting_down.swap(true, Ordering::SeqCst) {
-            return;
-        }
-        self.supervisor.abort();
-        self.pr_poller.abort();
-        self.app.shutdown(self.tokio.handle());
+        self.tokio.handle().block_on(self.shutdown_async());
     }
 
     /// Async counterpart to [`Backend::shutdown`] for tasks already running on Tokio (such as
-    /// the Unix SIGTERM/SIGINT handler), sharing the same idempotent `shutting_down` guard and
-    /// aborting the background supervisor before stopping servers.
+    /// the Unix SIGTERM/SIGINT handler), sharing the same `OnceCell` barrier so no caller exits
+    /// before shutdown completes.
     pub async fn shutdown_async(&self) {
-        if self.shutting_down.swap(true, Ordering::SeqCst) {
-            return;
-        }
-        self.supervisor.abort();
-        self.pr_poller.abort();
-        self.app.shutdown_async().await;
+        self.shutdown_once
+            .get_or_init(|| async {
+                self.supervisor.abort();
+                self.pr_poller.abort();
+                self.app.shutdown_async().await;
+            })
+            .await;
     }
 
     /// Runs a real Hugging Face search (GGUF, MLX, or both) on the Tokio runtime.

@@ -87,7 +87,7 @@ fn parse_menu_id(id: &str) -> Option<TrayAction> {
         "quit" => Some(TrayAction::Quit),
         "chat" => Some(TrayAction::OpenChat(None)),
         "settings" => Some(TrayAction::OpenSettings(None)),
-        "server-status" => Some(TrayAction::OpenSettings(None)),
+        "server-status" => Some(TrayAction::OpenSettings(Some(SettingsTab::Status))),
         "server-models" => Some(TrayAction::OpenSettings(Some(SettingsTab::Models))),
         "connect" => Some(TrayAction::OpenSettings(Some(SettingsTab::Connect))),
         "safety" => Some(TrayAction::OpenSettings(Some(SettingsTab::Safety))),
