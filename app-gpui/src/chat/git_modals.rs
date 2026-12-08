@@ -137,6 +137,7 @@ impl ChatWindow {
         self.git_notice = None;
         cx.notify();
         let origin_project = self.selected_project.clone();
+        let origin_root = root.clone();
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.backend.tokio.spawn(async move {
             let res = git::init_repo(&root, true, true)
@@ -148,22 +149,16 @@ impl ChatWindow {
             let res = rx.await;
             let _ = this.update(cx, |this, cx| {
                 this.git_busy = None;
-                if this.selected_project == origin_project {
+                let same_target = this.selected_project == origin_project
+                    && this.project_root().as_deref() == Some(origin_root.as_path());
+                if same_target {
                     match res {
                         Ok(Ok(msg)) => {
-                            this.git_notice = Some(GitNotice {
-                                text: msg,
-                                url: None,
-                                is_error: false,
-                            });
+                            this.git_notice = Some(GitNotice::new(msg, None, false));
                             this.refresh_git(true, cx);
                         }
                         Ok(Err(err)) => {
-                            this.git_notice = Some(GitNotice {
-                                text: err,
-                                url: None,
-                                is_error: true,
-                            });
+                            this.git_notice = Some(GitNotice::new(err, None, true));
                         }
                         Err(_) => {}
                     }
@@ -194,6 +189,7 @@ impl ChatWindow {
         self.git_notice = None;
         cx.notify();
         let origin_project = self.selected_project.clone();
+        let origin_root = root.clone();
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.backend.tokio.spawn(async move {
             let res = git::checkout_branch(&root, &branch, create_new)
@@ -205,29 +201,27 @@ impl ChatWindow {
             let res = rx.await;
             let _ = this.update(cx, |this, cx| {
                 this.git_busy = None;
-                if this.selected_project == origin_project {
+                let same_target = this.selected_project == origin_project
+                    && this.project_root().as_deref() == Some(origin_root.as_path());
+                if same_target {
                     match res {
                         Ok(Ok(name)) => {
-                            this.git_notice = Some(GitNotice {
-                                text: if create_new {
+                            this.git_notice = Some(GitNotice::new(
+                                if create_new {
                                     format!("Created and switched to `{name}`.")
                                 } else {
                                     format!("Switched to branch `{name}`.")
                                 },
-                                url: None,
-                                is_error: false,
-                            });
+                                None,
+                                false,
+                            ));
                             this.refresh_git(true, cx);
                             if this.show_diff_drawer {
                                 this.refresh_diff_drawer(cx);
                             }
                         }
                         Ok(Err(err)) => {
-                            this.git_notice = Some(GitNotice {
-                                text: err,
-                                url: None,
-                                is_error: true,
-                            });
+                            this.git_notice = Some(GitNotice::new(err, None, true));
                         }
                         Err(_) => {}
                     }
@@ -249,6 +243,7 @@ impl ChatWindow {
         self.git_notice = None;
         cx.notify();
         let origin_project = self.selected_project.clone();
+        let origin_root = root.clone();
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.backend.tokio.spawn(async move {
             let res = git::pull_ff(&root).await.map_err(|e| format!("{e:#}"));
@@ -258,25 +253,19 @@ impl ChatWindow {
             let res = rx.await;
             let _ = this.update(cx, |this, cx| {
                 this.git_busy = None;
-                if this.selected_project == origin_project {
+                let same_target = this.selected_project == origin_project
+                    && this.project_root().as_deref() == Some(origin_root.as_path());
+                if same_target {
                     match res {
                         Ok(Ok(msg)) => {
-                            this.git_notice = Some(GitNotice {
-                                text: msg,
-                                url: None,
-                                is_error: false,
-                            });
+                            this.git_notice = Some(GitNotice::new(msg, None, false));
                             this.refresh_git(true, cx);
                             if this.show_diff_drawer {
                                 this.refresh_diff_drawer(cx);
                             }
                         }
                         Ok(Err(err)) => {
-                            this.git_notice = Some(GitNotice {
-                                text: err,
-                                url: None,
-                                is_error: true,
-                            });
+                            this.git_notice = Some(GitNotice::new(err, None, true));
                             this.refresh_git(false, cx);
                         }
                         Err(_) => {}
@@ -299,6 +288,7 @@ impl ChatWindow {
         self.git_notice = None;
         cx.notify();
         let origin_project = self.selected_project.clone();
+        let origin_root = root.clone();
         let display_path = rel_path.clone();
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.backend.tokio.spawn(async move {
@@ -311,7 +301,9 @@ impl ChatWindow {
             let res = rx.await;
             let _ = this.update(cx, |this, cx| {
                 this.git_busy = None;
-                if this.selected_project == origin_project {
+                let same_target = this.selected_project == origin_project
+                    && this.project_root().as_deref() == Some(origin_root.as_path());
+                if same_target {
                     match res {
                         Ok(Ok(())) => {
                             if let Some(GitPanel::Commit {
@@ -323,22 +315,18 @@ impl ChatWindow {
                                 selected_files.remove(&display_path);
                                 *confirm_discard = None;
                             }
-                            this.git_notice = Some(GitNotice {
-                                text: format!("Discarded changes in {display_path}."),
-                                url: None,
-                                is_error: false,
-                            });
+                            this.git_notice = Some(GitNotice::new(
+                                format!("Discarded changes in {display_path}."),
+                                None,
+                                false,
+                            ));
                             this.refresh_git(false, cx);
                             if this.show_diff_drawer {
                                 this.refresh_diff_drawer(cx);
                             }
                         }
                         Ok(Err(err)) => {
-                            this.git_notice = Some(GitNotice {
-                                text: err,
-                                url: None,
-                                is_error: true,
-                            });
+                            this.git_notice = Some(GitNotice::new(err, None, true));
                         }
                         Err(_) => {}
                     }
@@ -369,6 +357,7 @@ impl ChatWindow {
         let app = self.backend.app.clone();
         let preferred = self.selected_model.clone();
         let origin_project = self.selected_project.clone();
+        let origin_root = root.clone();
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.backend.tokio.spawn(async move {
             let res = git::commit_push_and_pr(&app, &root, preferred.as_deref(), draft_pr)
@@ -380,7 +369,9 @@ impl ChatWindow {
             let res = rx.await;
             let _ = this.update_in(cx, |this, window, cx| {
                 this.git_busy = None;
-                if this.selected_project == origin_project {
+                let same_target = this.selected_project == origin_project
+                    && this.project_root().as_deref() == Some(origin_root.as_path());
+                if same_target {
                     match res {
                         Ok(Ok(ship)) => {
                             this.focus_composer(window, cx);
@@ -392,30 +383,22 @@ impl ChatWindow {
                             if let (Some(gs), Some(pr)) = (&mut this.git_status, ship.pr) {
                                 gs.open_pr = Some(pr);
                             }
-                            this.git_notice = Some(GitNotice {
-                                text: ship.summary,
-                                url,
-                                is_error: false,
-                            });
+                            this.git_notice = Some(GitNotice::new(ship.summary, url, false));
                             this.refresh_git(true, cx);
                             if this.show_diff_drawer {
                                 this.refresh_diff_drawer(cx);
                             }
                         }
                         Ok(Err(err)) => {
-                            this.git_notice = Some(GitNotice {
-                                text: err,
-                                url: None,
-                                is_error: true,
-                            });
+                            this.git_notice = Some(GitNotice::new(err, None, true));
                             this.refresh_git(false, cx);
                         }
                         Err(_) => {
-                            this.git_notice = Some(GitNotice {
-                                text: "One-click ship task failed unexpectedly.".into(),
-                                url: None,
-                                is_error: true,
-                            });
+                            this.git_notice = Some(GitNotice::new(
+                                "One-click ship task failed unexpectedly.",
+                                None,
+                                true,
+                            ));
                         }
                     }
                 }
@@ -478,11 +461,11 @@ impl ChatWindow {
             _ => return,
         };
         if repo_name.is_empty() {
-            self.git_notice = Some(GitNotice {
-                text: "Enter a repository name first.".into(),
-                url: None,
-                is_error: true,
-            });
+            self.git_notice = Some(GitNotice::new(
+                "Enter a repository name first.",
+                None,
+                true,
+            ));
             cx.notify();
             return;
         }
@@ -490,6 +473,7 @@ impl ChatWindow {
         self.git_notice = None;
         cx.notify();
         let origin_project = self.selected_project.clone();
+        let origin_root = root.clone();
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.backend.tokio.spawn(async move {
             let res = git::publish_to_github(&root, &repo_name, private)
@@ -501,7 +485,9 @@ impl ChatWindow {
             let res = rx.await;
             let _ = this.update_in(cx, |this, window, cx| {
                 this.git_busy = None;
-                if this.selected_project == origin_project {
+                let same_target = this.selected_project == origin_project
+                    && this.project_root().as_deref() == Some(origin_root.as_path());
+                if same_target {
                     match res {
                         Ok(Ok(url_or_msg)) => {
                             this.git_panel = None;
@@ -509,19 +495,15 @@ impl ChatWindow {
                             let url = url_or_msg
                                 .starts_with("https://")
                                 .then(|| url_or_msg.clone());
-                            this.git_notice = Some(GitNotice {
-                                text: "Published repository to GitHub.".into(),
+                            this.git_notice = Some(GitNotice::new(
+                                "Published repository to GitHub.",
                                 url,
-                                is_error: false,
-                            });
+                                false,
+                            ));
                             this.refresh_git(true, cx);
                         }
                         Ok(Err(err)) => {
-                            this.git_notice = Some(GitNotice {
-                                text: err,
-                                url: None,
-                                is_error: true,
-                            });
+                            this.git_notice = Some(GitNotice::new(err, None, true));
                         }
                         Err(_) => {}
                     }
@@ -653,11 +635,7 @@ impl ChatWindow {
                             });
                         }
                         Ok(Err(err)) => {
-                            this.git_notice = Some(GitNotice {
-                                text: err,
-                                url: None,
-                                is_error: true,
-                            });
+                            this.git_notice = Some(GitNotice::new(err, None, true));
                         }
                         Err(_) => {}
                     }
@@ -717,11 +695,7 @@ impl ChatWindow {
                             });
                         }
                         Ok(Err(err)) => {
-                            this.git_notice = Some(GitNotice {
-                                text: err,
-                                url: None,
-                                is_error: true,
-                            });
+                            this.git_notice = Some(GitNotice::new(err, None, true));
                         }
                         Err(_) => {}
                     }
@@ -750,12 +724,23 @@ impl ChatWindow {
                 selected_files,
                 ..
             }) => {
-                let total = self.git_status.as_ref().map_or(0, |s| s.dirty_files.len());
+                // Intersect `selected_files` with the current `dirty_files` list so stale
+                // selections can never trigger `git add -A` on unchecked or newly dirty files.
+                let dirty_paths: Vec<String> = self
+                    .git_status
+                    .as_ref()
+                    .map(|s| s.dirty_files.iter().map(|f| f.path.clone()).collect())
+                    .unwrap_or_default();
+                let active_selected: Vec<String> = dirty_paths
+                    .iter()
+                    .filter(|p| selected_files.contains(*p))
+                    .cloned()
+                    .collect();
                 let sel: Option<Vec<String>> =
-                    if selected_files.len() >= total && total > 0 {
+                    if !dirty_paths.is_empty() && active_selected.len() == dirty_paths.len() {
                         None
                     } else {
-                        Some(selected_files.iter().cloned().collect())
+                        Some(active_selected)
                     };
                 (message_input.read(cx).value().trim().to_string(), sel)
             }
@@ -764,20 +749,20 @@ impl ChatWindow {
         if let Some(ref paths) = selected_paths
             && paths.is_empty()
         {
-            self.git_notice = Some(GitNotice {
-                text: "Select at least one file to commit.".into(),
-                url: None,
-                is_error: true,
-            });
+            self.git_notice = Some(GitNotice::new(
+                "Select at least one file to commit.",
+                None,
+                true,
+            ));
             cx.notify();
             return;
         }
         if message.is_empty() {
-            self.git_notice = Some(GitNotice {
-                text: "Enter a commit message first.".into(),
-                url: None,
-                is_error: true,
-            });
+            self.git_notice = Some(GitNotice::new(
+                "Enter a commit message first.",
+                None,
+                true,
+            ));
             cx.notify();
             return;
         }
@@ -789,6 +774,8 @@ impl ChatWindow {
         self.git_notice = None;
         cx.notify();
 
+        let origin_project = self.selected_project.clone();
+        let origin_root = root.clone();
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.backend.tokio.spawn(async move {
             let res: Result<String, String> = async {
@@ -805,42 +792,34 @@ impl ChatWindow {
             .await;
             let _ = tx.send(res);
         });
-        let origin_project = self.selected_project.clone();
         cx.spawn_in(window, async move |this, cx| {
             let res = rx.await;
             let _ = this.update_in(cx, |this, window, cx| {
                 this.git_busy = None;
-                let same_project = this.selected_project == origin_project;
+                let same_target = this.selected_project == origin_project
+                    && this.project_root().as_deref() == Some(origin_root.as_path());
                 match res {
                     Ok(Ok(text)) => {
-                        if same_project {
+                        if same_target {
                             this.git_panel = None;
                             this.focus_composer(window, cx);
-                            this.git_notice = Some(GitNotice {
-                                text,
-                                url: None,
-                                is_error: false,
-                            });
+                            this.git_notice = Some(GitNotice::new(text, None, false));
                             this.refresh_git(also_push, cx);
                         }
                     }
                     Ok(Err(err)) => {
-                        if same_project {
-                            this.git_notice = Some(GitNotice {
-                                text: err,
-                                url: None,
-                                is_error: true,
-                            });
+                        if same_target {
+                            this.git_notice = Some(GitNotice::new(err, None, true));
                             this.refresh_git(false, cx);
                         }
                     }
                     Err(_) => {
-                        if same_project {
-                            this.git_notice = Some(GitNotice {
-                                text: "Git commit task failed unexpectedly.".into(),
-                                url: None,
-                                is_error: true,
-                            });
+                        if same_target {
+                            this.git_notice = Some(GitNotice::new(
+                                "Git commit task failed unexpectedly.",
+                                None,
+                                true,
+                            ));
                         }
                     }
                 }
@@ -862,6 +841,7 @@ impl ChatWindow {
         cx.notify();
 
         let origin_project = self.selected_project.clone();
+        let origin_root = root.clone();
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.backend.tokio.spawn(async move {
             let res = git::push(&root).await.map_err(|e| format!("{e:#}"));
@@ -871,36 +851,33 @@ impl ChatWindow {
             let res = rx.await;
             let _ = this.update(cx, |this, cx| {
                 this.git_busy = None;
-                let same_project = this.selected_project == origin_project;
+                let same_target = this.selected_project == origin_project
+                    && this.project_root().as_deref() == Some(origin_root.as_path());
                 match res {
                     Ok(Ok(p)) => {
-                        if same_project {
+                        if same_target {
                             let suffix = if p.set_upstream { " (upstream set)" } else { "" };
-                            this.git_notice = Some(GitNotice {
-                                text: format!("Pushed {} to {}{suffix}", p.branch, p.remote),
-                                url: None,
-                                is_error: false,
-                            });
+                            this.git_notice = Some(GitNotice::new(
+                                format!("Pushed {} to {}{suffix}", p.branch, p.remote),
+                                None,
+                                false,
+                            ));
                             this.refresh_git(true, cx);
                         }
                     }
                     Ok(Err(err)) => {
-                        if same_project {
-                            this.git_notice = Some(GitNotice {
-                                text: err,
-                                url: None,
-                                is_error: true,
-                            });
+                        if same_target {
+                            this.git_notice = Some(GitNotice::new(err, None, true));
                             this.refresh_git(false, cx);
                         }
                     }
                     Err(_) => {
-                        if same_project {
-                            this.git_notice = Some(GitNotice {
-                                text: "Git push task failed unexpectedly.".into(),
-                                url: None,
-                                is_error: true,
-                            });
+                        if same_target {
+                            this.git_notice = Some(GitNotice::new(
+                                "Git push task failed unexpectedly.",
+                                None,
+                                true,
+                            ));
                         }
                     }
                 }
@@ -933,11 +910,11 @@ impl ChatWindow {
             _ => return,
         };
         if title.is_empty() {
-            self.git_notice = Some(GitNotice {
-                text: "Enter a pull request title first.".into(),
-                url: None,
-                is_error: true,
-            });
+            self.git_notice = Some(GitNotice::new(
+                "Enter a pull request title first.",
+                None,
+                true,
+            ));
             cx.notify();
             return;
         }
@@ -946,6 +923,11 @@ impl ChatWindow {
         cx.notify();
 
         let origin_project = self.selected_project.clone();
+        let origin_root = root.clone();
+        let origin_session = self.active_session.clone().unwrap_or_default();
+        let origin_harness = self.current_pr_watch_harness();
+        let origin_model = self.current_pr_watch_model();
+        let origin_worktree = self.active_chat_worktree().map(|w| w.path);
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.backend.tokio.spawn(async move {
             let res = git::create_pr(&root, &title, &body, draft)
@@ -957,10 +939,11 @@ impl ChatWindow {
             let res = rx.await;
             let _ = this.update_in(cx, |this, window, cx| {
                 this.git_busy = None;
-                let same_project = this.selected_project == origin_project;
+                let same_target = this.selected_project == origin_project
+                    && this.project_root().as_deref() == Some(origin_root.as_path());
                 match res {
                     Ok(Ok(pr)) => {
-                        if same_project {
+                        if same_target {
                             this.git_panel = None;
                             this.focus_composer(window, cx);
                             let label = if pr.number > 0 {
@@ -972,34 +955,38 @@ impl ChatWindow {
                             if let Some(gs) = &mut this.git_status {
                                 gs.open_pr = Some(pr);
                             }
-                            this.git_notice = Some(GitNotice {
-                                text: label,
-                                url,
-                                is_error: false,
-                            });
+                            this.git_notice = Some(GitNotice::new(label, url, false));
                             this.refresh_git(true, cx);
-                            if watch_after {
-                                this.start_pr_watch(None, false, cx);
-                            }
+                        }
+                        if watch_after
+                            && let Some(pid) = origin_project.clone()
+                        {
+                            this.start_pr_watch_for(
+                                pid,
+                                origin_session.clone(),
+                                origin_root.clone(),
+                                origin_worktree.clone(),
+                                origin_harness,
+                                origin_model.clone(),
+                                None,
+                                false,
+                                cx,
+                            );
                         }
                     }
                     Ok(Err(err)) => {
-                        if same_project {
-                            this.git_notice = Some(GitNotice {
-                                text: err,
-                                url: None,
-                                is_error: true,
-                            });
+                        if same_target {
+                            this.git_notice = Some(GitNotice::new(err, None, true));
                             this.refresh_git(false, cx);
                         }
                     }
                     Err(_) => {
-                        if same_project {
-                            this.git_notice = Some(GitNotice {
-                                text: "Pull request task failed unexpectedly.".into(),
-                                url: None,
-                                is_error: true,
-                            });
+                        if same_target {
+                            this.git_notice = Some(GitNotice::new(
+                                "Pull request task failed unexpectedly.",
+                                None,
+                                true,
+                            ));
                         }
                     }
                 }
@@ -1082,6 +1069,35 @@ impl ChatWindow {
         let harness = self.current_pr_watch_harness();
         let model_id = self.current_pr_watch_model();
         let worktree_path = self.active_chat_worktree().map(|w| w.path);
+        self.start_pr_watch_for(
+            project_id,
+            session_id,
+            root,
+            worktree_path,
+            harness,
+            model_id,
+            policy_override,
+            open_panel,
+            cx,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn start_pr_watch_for(
+        &mut self,
+        project_id: String,
+        session_id: String,
+        root: PathBuf,
+        worktree_path: Option<PathBuf>,
+        harness: PrWatchHarness,
+        model_id: Option<String>,
+        policy_override: Option<PrWatchPolicy>,
+        open_panel: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.pr_watch_busy {
+            return;
+        }
         let default_policy = {
             let s = self.backend.app.settings.lock_or_recover();
             PrWatchPolicy {
@@ -1094,6 +1110,8 @@ impl ChatWindow {
 
         self.pr_watch_busy = true;
         cx.notify();
+        let origin_project = Some(project_id.clone());
+        let origin_root = root.clone();
         let app = self.backend.app.clone();
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.backend.tokio.spawn(async move {
@@ -1123,28 +1141,31 @@ impl ChatWindow {
             let res = rx.await;
             let _ = this.update(cx, |this, cx| {
                 this.pr_watch_busy = false;
-                match res {
-                    Ok(Ok(rec)) => {
-                        if let Some(gs) = &mut this.git_status
-                            && let Some(snap) = &rec.last_snapshot
-                        {
-                            gs.open_pr = Some(snap.to_info());
+                let same_target = this.selected_project == origin_project
+                    && this.project_root().as_deref() == Some(origin_root.as_path());
+                if same_target {
+                    match res {
+                        Ok(Ok(rec)) => {
+                            if let Some(gs) = &mut this.git_status
+                                && let Some(snap) = &rec.last_snapshot
+                            {
+                                gs.open_pr = Some(snap.to_info());
+                            }
+                            if open_panel {
+                                this.git_panel = Some(GitPanel::PrWatch {
+                                    watch_id: Some(rec.id.clone()),
+                                });
+                            }
                         }
-                        if open_panel {
-                            this.git_panel = Some(GitPanel::PrWatch {
-                                watch_id: Some(rec.id.clone()),
-                            });
+                        Ok(Err(err)) => {
+                            this.git_notice = Some(GitNotice::new(
+                                format!("Couldn't watch PR: {err}"),
+                                None,
+                                true,
+                            ));
                         }
+                        Err(_) => {}
                     }
-                    Ok(Err(err)) => {
-                        this.git_notice = Some(GitNotice {
-                            text: format!("Couldn't watch PR: {err}"),
-                            url: None,
-                            is_error: true,
-                        });
-                        this.pr_notice_thread = None;
-                    }
-                    Err(_) => {}
                 }
                 cx.notify();
             });
@@ -1157,12 +1178,11 @@ impl ChatWindow {
             if matches!(self.git_panel, Some(GitPanel::PrWatch { .. })) {
                 self.git_panel = None;
             }
-            self.git_notice = Some(GitNotice {
-                text: format!("Stopped watching PR #{}.", removed.pr_number),
-                url: None,
-                is_error: false,
-            });
-            self.pr_notice_thread = None;
+            self.git_notice = Some(GitNotice::new(
+                format!("Stopped watching PR #{}.", removed.pr_number),
+                None,
+                false,
+            ));
             cx.notify();
         }
     }
@@ -1186,6 +1206,8 @@ impl ChatWindow {
         if self.pr_watch_busy {
             return;
         }
+        let origin_project = self.selected_project.clone();
+        let origin_root = self.project_root();
         self.pr_watch_busy = true;
         cx.notify();
         let app = self.backend.app.clone();
@@ -1200,13 +1222,14 @@ impl ChatWindow {
             let res = rx.await;
             let _ = this.update(cx, |this, cx| {
                 this.pr_watch_busy = false;
-                if let Ok(Err(err)) = res {
-                    this.git_notice = Some(GitNotice {
-                        text: format!("PR refresh failed: {err}"),
-                        url: None,
-                        is_error: true,
-                    });
-                    this.pr_notice_thread = None;
+                let same_target = this.selected_project == origin_project
+                    && this.project_root() == origin_root;
+                if same_target && let Ok(Err(err)) = res {
+                    this.git_notice = Some(GitNotice::new(
+                        format!("PR refresh failed: {err}"),
+                        None,
+                        true,
+                    ));
                 }
                 cx.notify();
             });
@@ -1229,6 +1252,8 @@ impl ChatWindow {
         };
         let pid = watch.project_id.clone();
         let eng = pr_watch_harness_to_engine(watch.harness);
+        let origin_project = self.selected_project.clone();
+        let origin_root = self.project_root();
         self.pr_watch_busy = true;
         cx.notify();
         let app = self.backend.app.clone();
@@ -1243,21 +1268,27 @@ impl ChatWindow {
             let res = rx.await;
             let _ = this.update_in(cx, |this, window, cx| {
                 this.pr_watch_busy = false;
+                let same_target = this.selected_project == origin_project
+                    && this.project_root() == origin_root;
                 match res {
                     Ok(Ok(target_sid)) => {
                         this.refresh_sessions(cx);
-                        if target == PrFixTarget::NewThread {
+                        if same_target
+                            && (target == PrFixTarget::NewThread
+                                || this.active_session.as_deref() != Some(target_sid.as_str()))
+                        {
                             this.git_panel = None;
                             this.open_session(pid, target_sid, eng, window, cx);
                         }
                     }
                     Ok(Err(err)) => {
-                        this.git_notice = Some(GitNotice {
-                            text: format!("Couldn't start PR fix: {err}"),
-                            url: None,
-                            is_error: true,
-                        });
-                        this.pr_notice_thread = None;
+                        if same_target {
+                            this.git_notice = Some(GitNotice::new(
+                                format!("Couldn't start PR fix: {err}"),
+                                None,
+                                true,
+                            ));
+                        }
                     }
                     Err(_) => {}
                 }
@@ -1271,6 +1302,8 @@ impl ChatWindow {
         if self.pr_watch_busy {
             return;
         }
+        let origin_project = self.selected_project.clone();
+        let origin_root = self.project_root();
         self.pr_watch_busy = true;
         cx.notify();
         let app = self.backend.app.clone();
@@ -1285,19 +1318,22 @@ impl ChatWindow {
             let res = rx.await;
             let _ = this.update(cx, |this, cx| {
                 this.pr_watch_busy = false;
-                match res {
-                    Ok(Ok(_msg)) => {
-                        this.refresh_git(true, cx);
+                let same_target = this.selected_project == origin_project
+                    && this.project_root() == origin_root;
+                if same_target {
+                    match res {
+                        Ok(Ok(_msg)) => {
+                            this.refresh_git(true, cx);
+                        }
+                        Ok(Err(err)) => {
+                            this.git_notice = Some(GitNotice::new(
+                                format!("Merge failed: {err}"),
+                                None,
+                                true,
+                            ));
+                        }
+                        Err(_) => {}
                     }
-                    Ok(Err(err)) => {
-                        this.git_notice = Some(GitNotice {
-                            text: format!("Merge failed: {err}"),
-                            url: None,
-                            is_error: true,
-                        });
-                        this.pr_notice_thread = None;
-                    }
-                    Err(_) => {}
                 }
                 cx.notify();
             });
@@ -1429,58 +1465,63 @@ impl ChatWindow {
                                             ),
                                     )
                                     .child(
-                                        v_flex()
+                                        div()
+                                            .id("git-branches-scroll")
                                             .max_h(px(200.0))
-                                            .gap_0p5()
-                                            .children(branches.iter().enumerate().map(|(i, br)| {
-                                                let bname = br.name.clone();
-                                                let is_cur = br.is_current;
-                                                let ent = entity_branch.clone();
-                                                h_flex()
-                                                    .id(("git-br-item", i))
-                                                    .w_full()
-                                                    .cursor_pointer()
-                                                    .px_2()
-                                                    .py_1()
-                                                    .gap_2()
-                                                    .items_center()
-                                                    .justify_between()
-                                                    .rounded(px(5.0))
-                                                    .when(is_cur, |row| row.bg(p.chip))
-                                                    .hover(move |row| row.bg(p.chip))
-                                                    .on_click(move |_, _, cx| {
-                                                        if !is_cur {
-                                                            ent.update(cx, |this, cx| {
-                                                                this.run_checkout_branch(
-                                                                    bname.clone(),
-                                                                    false,
-                                                                    cx,
-                                                                );
-                                                            });
-                                                        }
-                                                    })
-                                                    .child(
-                                                        div()
-                                                            .flex_1()
-                                                            .min_w_0()
-                                                            .text_xs()
-                                                            .font_family("Menlo")
-                                                            .text_color(if is_cur {
-                                                                p.accent
-                                                            } else {
-                                                                p.text
+                                            .overflow_y_scroll()
+                                            .child(
+                                                v_flex()
+                                                    .gap_0p5()
+                                                    .children(branches.iter().enumerate().map(|(i, br)| {
+                                                        let bname = br.name.clone();
+                                                        let is_cur = br.is_current;
+                                                        let ent = entity_branch.clone();
+                                                        h_flex()
+                                                            .id(("git-br-item", i))
+                                                            .w_full()
+                                                            .cursor_pointer()
+                                                            .px_2()
+                                                            .py_1()
+                                                            .gap_2()
+                                                            .items_center()
+                                                            .justify_between()
+                                                            .rounded(px(5.0))
+                                                            .when(is_cur, |row| row.bg(p.chip))
+                                                            .hover(move |row| row.bg(p.chip))
+                                                            .on_click(move |_, _, cx| {
+                                                                if !is_cur {
+                                                                    ent.update(cx, |this, cx| {
+                                                                        this.run_checkout_branch(
+                                                                            bname.clone(),
+                                                                            false,
+                                                                            cx,
+                                                                        );
+                                                                    });
+                                                                }
                                                             })
-                                                            .truncate()
-                                                            .child(br.name.clone()),
-                                                    )
-                                                    .when(is_cur, |row| {
-                                                        row.child(
-                                                            Icon::new(IconName::Check)
-                                                                .size(px(11.0))
-                                                                .text_color(p.accent),
-                                                        )
-                                                    })
-                                            })),
+                                                            .child(
+                                                                div()
+                                                                    .flex_1()
+                                                                    .min_w_0()
+                                                                    .text_xs()
+                                                                    .font_family("Menlo")
+                                                                    .text_color(if is_cur {
+                                                                        p.accent
+                                                                    } else {
+                                                                        p.text
+                                                                    })
+                                                                    .truncate()
+                                                                    .child(br.name.clone()),
+                                                            )
+                                                            .when(is_cur, |row| {
+                                                                row.child(
+                                                                    Icon::new(IconName::Check)
+                                                                        .size(px(11.0))
+                                                                        .text_color(p.accent),
+                                                                )
+                                                            })
+                                                    })),
+                                            ),
                                     )
                                     .child(
                                         v_flex()
@@ -1707,11 +1748,11 @@ impl ChatWindow {
                                         .label(label)
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             if let Err(e) = files::open_url(&url) {
-                                                this.git_notice = Some(GitNotice {
-                                                    text: format!("Couldn't open PR link: {e}"),
-                                                    url: None,
-                                                    is_error: true,
-                                                });
+                                                this.git_notice = Some(GitNotice::new(
+                                                    format!("Couldn't open PR link: {e}"),
+                                                    None,
+                                                    true,
+                                                ));
                                                 cx.notify();
                                             }
                                         })),
@@ -2933,9 +2974,17 @@ impl ChatWindow {
                                     .child(
                                         Button::new("prw-fix-cur-now")
                                             .xsmall()
-                                            .disabled(self.pr_watch_busy || !is_open)
+                                            .disabled(
+                                                self.pr_watch_busy
+                                                    || !is_open
+                                                    || watch.session_id.is_empty(),
+                                            )
                                             .label("Fix here")
-                                            .tooltip("Dispatch a PR fix turn into the current thread now")
+                                            .tooltip(if watch.session_id.is_empty() {
+                                                "No originating thread bound to this watch — use Fix in new thread"
+                                            } else {
+                                                "Dispatch a PR fix turn into the watched thread now"
+                                            })
                                             .on_click(cx.listener(move |this, _, window, cx| {
                                                 this.run_pr_watch_fix(
                                                     wid_fix_cur.clone(),

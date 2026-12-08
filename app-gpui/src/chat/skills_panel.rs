@@ -1838,6 +1838,7 @@ impl ChatWindow {
                 self.refresh_skills();
                 self.refresh_post_edit_check();
                 self.refresh_persistent_shell();
+                self.refresh_web_search();
                 self.blocks.push(ChatBlock::StatusNote {
                     text: "Trusted this project's `.entropy/config.toml` (SHA-256 pinned in `~/.config/entropy/trusted-workspaces.json`). Superviser's sandbox, guard, and project settings remain enforced.".into(),
                     is_error: false,
@@ -1879,6 +1880,7 @@ impl ChatWindow {
                         self.refresh_skills();
                         self.refresh_post_edit_check();
                         self.refresh_persistent_shell();
+                        self.refresh_web_search();
                         self.blocks.push(ChatBlock::StatusNote {
                             text: if removed {
                                 "Revoked trust for this project's `.entropy/config.toml`.".into()
