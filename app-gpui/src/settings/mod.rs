@@ -217,11 +217,25 @@ impl SafetyFilter {
 }
 
 fn format_event_time(epoch_secs: f64) -> String {
-    let secs = epoch_secs.max(0.0) as u64;
-    let h = (secs / 3600) % 24;
-    let m = (secs / 60) % 60;
-    let s = secs % 60;
-    format!("{h:02}:{m:02}:{s:02} UTC")
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0.0, |d| d.as_secs_f64());
+    format_event_time_at(epoch_secs, now)
+}
+
+fn format_event_time_at(epoch_secs: f64, now_secs: f64) -> String {
+    let diff = (now_secs - epoch_secs).max(0.0) as u64;
+    if diff < 5 {
+        "just now".into()
+    } else if diff < 60 {
+        format!("{diff}s ago")
+    } else if diff < 3600 {
+        format!("{}m ago", diff / 60)
+    } else if diff < 86_400 {
+        format!("{}h ago", diff / 3600)
+    } else {
+        format!("{}d ago", diff / 86_400)
+    }
 }
 
 pub struct SettingsWindow {
@@ -2713,10 +2727,13 @@ mod tests {
     }
 
     #[test]
-    fn formats_utc_event_timestamps() {
-        assert_eq!(format_event_time(0.0), "00:00:00 UTC");
-        assert_eq!(format_event_time(3661.0), "01:01:01 UTC");
-        assert_eq!(format_event_time(86_399.0), "23:59:59 UTC");
+    fn formats_relative_event_timestamps() {
+        let now = 100_000.0;
+        assert_eq!(format_event_time_at(now - 2.0, now), "just now");
+        assert_eq!(format_event_time_at(now - 42.0, now), "42s ago");
+        assert_eq!(format_event_time_at(now - 180.0, now), "3m ago");
+        assert_eq!(format_event_time_at(now - 7200.0, now), "2h ago");
+        assert_eq!(format_event_time_at(now - 90_000.0, now), "1d ago");
     }
 
     #[test]
