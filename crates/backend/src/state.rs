@@ -747,10 +747,20 @@ pub struct App {
     chat_models: Mutex<HashMap<String, String>>,
     /// Archived chats, as `project/chat`: kept, but out of the chat list.
     archived_chats: Mutex<BTreeSet<String>>,
+    /// Per-chat linked Git worktree assignments, keyed by `project/chat`.
+    chat_worktrees: Mutex<HashMap<String, ChatWorktree>>,
     /// Each model's last conversation, on disk.
     pub conversations: Conversations,
     /// Shared localhost HTTP client (`no_proxy`, no redirects) for internal guard API calls.
     local_http: reqwest::Client,
+}
+
+/// Persisted linked Git worktree metadata attached to a single chat thread.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatWorktree {
+    pub path: std::path::PathBuf,
+    pub branch: String,
+    pub base_branch: String,
 }
 
 impl App {
@@ -834,6 +844,7 @@ impl App {
             knowledge,
             chat_models: Mutex::new(load_json_or_backup(&paths.chat_models(), "chat_models.json")),
             archived_chats: Mutex::new(load_json_or_backup(&paths.archived_chats(), "archived_chats.json")),
+            chat_worktrees: Mutex::new(load_json_or_backup(&paths.chat_worktrees(), "chat_worktrees.json")),
             paths,
         })
     }
@@ -4318,14 +4329,61 @@ impl App {
         Ok(())
     }
 
-    /// Forgets what the app keeps about a deleted chat (including checkpoints, citations, and sub-agent logs).
+    /// Returns the linked Git worktree attached to a chat thread, if any.
+    pub fn chat_worktree(&self, project: &str, chat: &str) -> Option<ChatWorktree> {
+        self.chat_worktrees
+            .lock()
+            .unwrap()
+            .get(&format!("{project}/{chat}"))
+            .cloned()
+    }
+
+    /// Saves or clears a chat thread's linked Git worktree assignment.
+    pub fn set_chat_worktree(
+        &self,
+        project: &str,
+        chat: &str,
+        worktree: Option<ChatWorktree>,
+    ) -> anyhow::Result<()> {
+        let mut map = self.chat_worktrees.lock().unwrap();
+        let key = format!("{project}/{chat}");
+        match worktree {
+            Some(wt) => map.insert(key, wt),
+            None => map.remove(&key),
+        };
+        superviser_core::paths::write_private(
+            &self.paths.chat_worktrees(),
+            serde_json::to_string(&*map)?.as_bytes(),
+        )?;
+        Ok(())
+    }
+
+    /// Returns the effective working directory for a chat: its linked worktree folder when one is
+    /// attached and still exists on disk, otherwise the project's main folder.
+    pub fn effective_chat_root(
+        &self,
+        project: &str,
+        chat: Option<&str>,
+    ) -> Option<std::path::PathBuf> {
+        if let Some(cid) = chat
+            && let Some(wt) = self.chat_worktree(project, cid)
+            && wt.path.is_dir()
+        {
+            return Some(wt.path);
+        }
+        self.project(project).map(|p| p.main().to_path_buf())
+    }
+
+    /// Forgets what the app keeps about a deleted chat (including checkpoints, citations, worktree
+    /// metadata, and sub-agent logs).
     pub fn forget_chat(&self, project: &str, chat: &str) -> anyhow::Result<()> {
-        let project_root = self.project(project).map(|p| p.main().to_path_buf());
+        let project_root = self.effective_chat_root(project, Some(chat));
         self.checkpoints
             .delete_chat(project_root.as_deref(), project, chat);
         self.knowledge.citations.delete_chat(project, chat);
         self.subagents.delete_session(project, chat);
         self.set_chat_model(project, chat, None)?;
+        self.set_chat_worktree(project, chat, None)?;
         self.set_chat_archived(project, chat, false)
     }
 
@@ -4532,6 +4590,17 @@ impl App {
                 superviser_core::paths::write_private(
                     &self.paths.archived_chats(),
                     serde_json::to_string(&*archived)?.as_bytes(),
+                )?;
+            }
+        }
+        {
+            let mut wts = self.chat_worktrees.lock().unwrap_or_else(|e| e.into_inner());
+            let before = wts.len();
+            wts.retain(|key, _| !key.starts_with(&format!("{id}/")));
+            if wts.len() != before {
+                superviser_core::paths::write_private(
+                    &self.paths.chat_worktrees(),
+                    serde_json::to_string(&*wts)?.as_bytes(),
                 )?;
             }
         }

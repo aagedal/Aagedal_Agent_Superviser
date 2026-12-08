@@ -441,7 +441,39 @@ pub const SUBAGENTS_CONCEPT: ConceptGuide = ConceptGuide {
         "Inspectable with token rollups: the Sub-agents bar above Chat tracks live steps, cumulative tokens, diff previews, and follow-up Q&A for every sub-agent.",
     ],
     tip: Some("Tip: Worktree sub-agent changes never touch your working tree until you review the diff and click Apply."),
-    related: &["harness", "context-window", "kv-cache", "safety-guard"],
+    related: &["git-worktrees", "harness", "context-window", "kv-cache", "safety-guard"],
+};
+
+pub const GIT_SOURCE_CONTROL_CONCEPT: ConceptGuide = ConceptGuide {
+    id: "git-source-control",
+    short_name: "Git & Branches",
+    category: ConceptCategory::Core,
+    title: "Why initialize Git source control?",
+    badge: "Version control",
+    summary: "Git tracks every change in your project folder as reversible snapshots (commits) and branches — giving you instant diffs, safe experimentation, undoable checkpoints, and one-click GitHub pull requests.",
+    details: &[
+        "Safe checkpoints & instant diffs: once a project uses Git, Agent Superviser shows live `+added / -removed` counts, a full side-by-side Diff Review Drawer (`⌘⇧D`), and per-file discard or selective commits.",
+        "One-click Commit, Push & PR: click Ship (or Commit) in the Git bar and your loaded model can automatically write the commit message and PR summary, branch off `main` if needed, push, and open a GitHub PR.",
+        "100% local until you push: initializing Git only creates a hidden `.git` folder inside your project — nothing is uploaded anywhere until you explicitly Publish or Push.",
+    ],
+    tip: Some("Tip: Click Initialize Git in the top bar of any non-Git folder to create a `main` branch and a starter `.gitignore` in one click."),
+    related: &["git-worktrees", "subagents", "safety-guard"],
+};
+
+pub const GIT_WORKTREES_CONCEPT: ConceptGuide = ConceptGuide {
+    id: "git-worktrees",
+    short_name: "Git Worktrees",
+    category: ConceptCategory::Core,
+    title: "What is a per-thread Git worktree?",
+    badge: "Isolated branch",
+    summary: "A Git worktree creates a separate linked folder checked out to its own branch while sharing the same Git history — so a chat thread can edit, build, and test freely without touching your main project folder.",
+    details: &[
+        "Keep your main checkout clean: while a worktree thread works on `as/fix-login-...` in `~/.agent-superviser/worktrees/...`, your main folder stays untouched on `main` (and read-only to that thread's sandbox).",
+        "Run parallel chats safely: work on two features or bug fixes in the same repo at the same time without chats overwriting each other's files or Git index.",
+        "Ship directly from the thread: Diff Review, Commit, Push, and one-click PR in a worktree thread all target that thread's branch, and deleting the thread can cleanly remove the linked worktree.",
+    ],
+    tip: Some("Tip: Toggle \"New worktree\" in the composer footer before sending the first message of a new chat (available on Git projects using macOS sandbox)."),
+    related: &["git-source-control", "subagents", "isolation-modes", "safety-guard"],
 };
 
 pub const COMPACTION_CONCEPT: ConceptGuide = ConceptGuide {
@@ -643,6 +675,8 @@ pub const ALL_CONCEPTS: &[&ConceptGuide] = &[
     &MCP_CONCEPT,
     &LSP_CONCEPT,
     &SUBAGENTS_CONCEPT,
+    &GIT_SOURCE_CONTROL_CONCEPT,
+    &GIT_WORKTREES_CONCEPT,
     &COMPACTION_CONCEPT,
     &MEMORY_SKILLS_CONCEPT,
     &OFFLINE_KNOWLEDGE_CONCEPT,

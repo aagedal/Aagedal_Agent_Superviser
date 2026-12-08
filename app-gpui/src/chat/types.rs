@@ -303,6 +303,7 @@ pub(super) struct SessionMeta {
     pub(super) parent_id: Option<String>,
     pub(super) forked_at: Option<usize>,
     pub(super) message_count: usize,
+    pub(super) worktree_branch: Option<String>,
 }
 
 pub(super) type SessionTree = Vec<(SessionMeta, usize)>;
@@ -495,12 +496,19 @@ pub(super) enum SlashMenuItem {
 pub(super) enum GitPanel {
     Commit {
         message_input: Entity<InputState>,
+        selected_files: HashSet<String>,
+        confirm_discard: Option<String>,
         _sub: Subscription,
     },
     Pr {
         title_input: Entity<InputState>,
         body_input: Entity<TextareaState>,
         draft: bool,
+        _sub: Subscription,
+    },
+    Publish {
+        repo_name_input: Entity<InputState>,
+        private: bool,
         _sub: Subscription,
     },
 }
@@ -706,6 +714,58 @@ impl IntoElement for InlineOpenFileTrigger {
             .hover(move |d| d.bg(hover_bg).text_color(hover_text))
             .tooltip(|w, cx| Tooltip::new("Open in default system app (confirm first)").build(w, cx))
             .child("Open")
+    }
+}
+
+/// Clickable Git branch pill (`⎇ main ▾`) that opens the branch switcher & new-branch popover.
+pub(super) struct GitBranchTrigger {
+    pub(super) label: SharedString,
+    pub(super) text_color: Hsla,
+    pub(super) bg_color: Hsla,
+    pub(super) hover_bg: Hsla,
+    pub(super) border_color: Hsla,
+    pub(super) selected: bool,
+}
+
+impl Selectable for GitBranchTrigger {
+    fn selected(mut self, selected: bool) -> Self {
+        self.selected = selected;
+        self
+    }
+
+    fn is_selected(&self) -> bool {
+        self.selected
+    }
+}
+
+impl IntoElement for GitBranchTrigger {
+    type Element = Stateful<Div>;
+
+    fn into_element(self) -> Self::Element {
+        let hover_bg = self.hover_bg;
+        let text_color = self.text_color;
+        div()
+            .id("git-branch-pill")
+            .cursor_pointer()
+            .px_2()
+            .py(px(2.0))
+            .rounded(px(5.0))
+            .border_1()
+            .border_color(self.border_color)
+            .bg(if self.selected { hover_bg } else { self.bg_color })
+            .hover(move |d| d.bg(hover_bg))
+            .flex()
+            .items_center()
+            .gap_1()
+            .text_xs()
+            .font_family("Menlo")
+            .text_color(text_color)
+            .child(self.label)
+            .child(
+                Icon::new(IconName::ChevronDown)
+                    .size(px(10.0))
+                    .text_color(text_color.opacity(0.7)),
+            )
     }
 }
 

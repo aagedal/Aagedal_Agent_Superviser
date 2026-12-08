@@ -100,6 +100,22 @@ impl Paths {
         self.data.join("archived-chats.json")
     }
 
+    /// Per-chat linked Git worktree assignments (`project/chat` → worktree path + branch).
+    pub fn chat_worktrees(&self) -> PathBuf {
+        self.data.join("chat-worktrees.json")
+    }
+
+    /// Root folder where per-thread Git worktrees are checked out. Kept outside `paths.data` and
+    /// `paths.cache` (which macOS Seatbelt hides from the sandbox) so sandboxed agents can read,
+    /// edit, and build inside their own worktree while the main checkout stays untouched.
+    pub fn worktrees_dir(&self) -> PathBuf {
+        if let Some(home) = directories::BaseDirs::new().map(|d| d.home_dir().to_path_buf()) {
+            home.join(".agent-superviser").join("worktrees")
+        } else {
+            self.data.with_file_name("agent-superviser-worktrees")
+        }
+    }
+
     /// Each model's last conversation, saved by llama-server so it needn't be read again.
     pub fn saved_conversations(&self) -> PathBuf {
         self.cache.join("conversations")

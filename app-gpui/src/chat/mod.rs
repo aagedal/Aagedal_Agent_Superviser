@@ -39,8 +39,8 @@ use superviser_backend::skills::{self, Skill, SkillScope};
 use superviser_backend::subagents::{self, SubagentRecord, SubagentState};
 use superviser_backend::{
     AcpBackend, AcpEvent, AcpModelOption, AppEvent, ApprovalScope, ChatEvent, ChatSearchHit,
-    JudgeStatus, LoadState, ReasoningLevel, TaskItem, TaskStatus, TurnMetrics, TurnOptions,
-    WebSearchConfig, WebSearchProviderKind,
+    ChatWorktree, JudgeStatus, LoadState, ReasoningLevel, TaskItem, TaskStatus, TurnMetrics,
+    TurnOptions, WebSearchConfig, WebSearchProviderKind,
 };
 use superviser_core::project::{Approvals, Project, ProjectJudge};
 use superviser_core::providers::{
@@ -213,6 +213,11 @@ pub struct ChatWindow {
     workspace_trust_dismissed_project: Option<String>,
     mcp_busy: bool,
     git_status: Option<GitStatus>,
+    git_branches: Vec<git::BranchInfo>,
+    new_branch_input: Entity<InputState>,
+    _new_branch_sub: Subscription,
+    draft_use_worktree: bool,
+    show_worktree_explainer: bool,
     git_gen: u64,
     git_panel: Option<GitPanel>,
     git_busy: Option<String>,
@@ -420,6 +425,24 @@ impl ChatWindow {
                     this.step_transcript_find(!*shift, cx);
                 }
                 _ => {}
+            },
+        );
+
+        let new_branch_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("feat/my-branch")
+        });
+        let new_branch_sub = cx.subscribe_in(
+            &new_branch_input,
+            window,
+            |this, _, event: &InputEvent, window, cx| {
+                if let InputEvent::PressEnter { .. } = event {
+                    let val = this.new_branch_input.read(cx).value().trim().to_string();
+                    if !val.is_empty() {
+                        this.new_branch_input
+                            .update(cx, |s, cx| s.set_value("", window, cx));
+                        this.run_checkout_branch(val, true, cx);
+                    }
+                }
             },
         );
 
@@ -673,6 +696,11 @@ impl ChatWindow {
             workspace_trust_dismissed_project: None,
             mcp_busy: false,
             git_status: None,
+            git_branches: Vec::new(),
+            new_branch_input,
+            _new_branch_sub: new_branch_sub,
+            draft_use_worktree: false,
+            show_worktree_explainer: false,
             git_gen: 0,
             git_panel: None,
             git_busy: None,
@@ -1513,6 +1541,27 @@ impl ChatWindow {
             selected: false,
         };
 
+        let active_wt = self.active_chat_worktree();
+        let can_pick_worktree = git_st.is_some()
+            && self.active_session.is_none()
+            && is_builtin
+            && pr.isolation == Isolation::MacosSandbox;
+        let use_worktree = self.draft_use_worktree;
+        let entity_wt = cx.entity().clone();
+        let wt_trigger = FooterPopoverTrigger {
+            id: SharedString::from(format!("{id_prefix}-wt-trig")),
+            icon: Some(IconName::GitBranch),
+            label: if use_worktree {
+                "New worktree".into()
+            } else {
+                "Main checkout".into()
+            },
+            text_color: if use_worktree { p.accent } else { p.muted },
+            hover_bg: p.chip,
+            selected: false,
+        };
+        let git_busy = self.git_busy.is_some();
+
         let branch_pill = git_st.map(|st| {
             let dirty = st.dirty_count();
             let branch_name = st.branch.as_deref().unwrap_or("HEAD");
@@ -1521,6 +1570,7 @@ impl ChatWindow {
             } else {
                 branch_name.to_string()
             };
+            let is_wt = active_wt.is_some();
             h_flex()
                 .id(SharedString::from(format!("{id_prefix}-git-branch")))
                 .cursor_pointer()
@@ -1540,6 +1590,19 @@ impl ChatWindow {
                 }))
                 .child("⎇")
                 .child(branch_txt)
+                .when(is_wt, |row| {
+                    row.child(
+                        div()
+                            .px_1()
+                            .py(px(0.5))
+                            .rounded(px(4.0))
+                            .bg(p.accent.opacity(0.14))
+                            .text_size(px(10.0))
+                            .font_weight(gpui_kit::FontWeight::MEDIUM)
+                            .text_color(p.accent)
+                            .child("Worktree"),
+                    )
+                })
         });
 
         h_flex()
@@ -1781,7 +1844,204 @@ impl ChatWindow {
                                     )
                             }),
                     )
-                    .when_some(branch_pill, |left, pill| left.child(pill)),
+                    .when(can_pick_worktree, |left| {
+                        left.child(
+                            Popover::new(SharedString::from(format!("{id_prefix}-wt-pop")))
+                                .anchor(Anchor::TopLeft)
+                                .arrow(true)
+                                .trigger(wt_trigger)
+                                .content(move |_, _, cx| {
+                                    let show_wt_info = entity_wt.read(cx).show_worktree_explainer;
+                                    let ent_main = entity_wt.clone();
+                                    let ent_wt = entity_wt.clone();
+                                    let ent_info = entity_wt.clone();
+                                    let choices = [
+                                        (
+                                            false,
+                                            "Main checkout",
+                                            "Work directly in your project folder on the current branch.",
+                                        ),
+                                        (
+                                            true,
+                                            "New worktree",
+                                            "Create an isolated linked Git worktree and branch for this thread so it can run in parallel without touching your main checkout.",
+                                        ),
+                                    ];
+                                    v_flex()
+                                        .w(px(340.0))
+                                        .gap_2p5()
+                                        .child(
+                                            v_flex()
+                                                .gap_0p5()
+                                                .child(
+                                                    div()
+                                                        .text_sm()
+                                                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                        .child("Workspace checkout for this thread"),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(p.muted)
+                                                        .child("Choose whether this new chat edits your main checkout or gets its own Git worktree."),
+                                                ),
+                                        )
+                                        .child(v_flex().gap_1().children(
+                                            choices.into_iter().enumerate().map(
+                                                |(i, (val, title, desc))| {
+                                                    let active = use_worktree == val;
+                                                    let ent = if val {
+                                                        ent_wt.clone()
+                                                    } else {
+                                                        ent_main.clone()
+                                                    };
+                                                    h_flex()
+                                                        .id(SharedString::from(format!(
+                                                            "{id_prefix}-wt-opt-{i}"
+                                                        )))
+                                                        .w_full()
+                                                        .cursor_pointer()
+                                                        .p_2()
+                                                        .gap_2()
+                                                        .items_start()
+                                                        .rounded(px(6.0))
+                                                        .border_1()
+                                                        .border_color(if active {
+                                                            p.accent
+                                                        } else {
+                                                            p.line
+                                                        })
+                                                        .bg(if active {
+                                                            p.accent.opacity(0.10)
+                                                        } else {
+                                                            p.bg
+                                                        })
+                                                        .hover(move |d| d.border_color(p.accent))
+                                                        .on_click(move |_, _, cx| {
+                                                            ent.update(cx, |this, cx| {
+                                                                this.draft_use_worktree = val;
+                                                                cx.notify();
+                                                            });
+                                                        })
+                                                        .child(
+                                                            v_flex()
+                                                                .flex_1()
+                                                                .min_w_0()
+                                                                .gap_0p5()
+                                                                .child(
+                                                                    div()
+                                                                        .text_xs()
+                                                                        .font_weight(
+                                                                            gpui_kit::FontWeight::SEMIBOLD,
+                                                                        )
+                                                                        .text_color(p.text)
+                                                                        .child(title),
+                                                                )
+                                                                .child(
+                                                                    div()
+                                                                        .text_size(px(11.0))
+                                                                        .text_color(p.muted)
+                                                                        .child(desc),
+                                                                ),
+                                                        )
+                                                        .when(active, |row| {
+                                                            row.child(
+                                                                Icon::new(IconName::Check)
+                                                                    .size(px(12.0))
+                                                                    .flex_shrink_0()
+                                                                    .text_color(p.accent),
+                                                            )
+                                                        })
+                                                },
+                                            ),
+                                        ))
+                                        .when(show_wt_info, |col| {
+                                            col.child(crate::learn::render_concept_card(
+                                                &crate::learn::GIT_WORKTREES_CONCEPT,
+                                                p,
+                                            ))
+                                        })
+                                        .child(
+                                            h_flex()
+                                                .pt_1p5()
+                                                .border_t_1()
+                                                .border_color(p.line)
+                                                .justify_between()
+                                                .items_center()
+                                                .child(
+                                                    div()
+                                                        .id(SharedString::from(format!(
+                                                            "{id_prefix}-wt-how"
+                                                        )))
+                                                        .cursor_pointer()
+                                                        .px(px(2.0))
+                                                        .rounded(px(3.0))
+                                                        .border_b_1()
+                                                        .border_dashed()
+                                                        .border_color(p.accent.opacity(0.75))
+                                                        .text_size(px(11.0))
+                                                        .text_color(p.accent)
+                                                        .hover(move |d| d.bg(p.chip))
+                                                        .on_click(move |_, _, cx| {
+                                                            ent_info.update(cx, |this, cx| {
+                                                                this.show_worktree_explainer =
+                                                                    !this.show_worktree_explainer;
+                                                                cx.notify();
+                                                            });
+                                                        })
+                                                        .child(if show_wt_info {
+                                                            "Hide guide"
+                                                        } else {
+                                                            "What's a worktree?"
+                                                        }),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_size(px(10.5))
+                                                        .text_color(p.muted)
+                                                        .child("Deleting thread removes worktree"),
+                                                ),
+                                        )
+                                }),
+                        )
+                    })
+                    .when_some(branch_pill, |left, pill| left.child(pill))
+                    .when(git_st.is_none(), |left| {
+                        left.child(
+                            h_flex()
+                                .items_center()
+                                .gap_1p5()
+                                .child(
+                                    Button::new(SharedString::from(format!(
+                                        "{id_prefix}-init-git"
+                                    )))
+                                    .ghost()
+                                    .xsmall()
+                                    .disabled(git_busy)
+                                    .icon(IconName::GitBranch)
+                                    .label(if git_busy {
+                                        "Initializing…"
+                                    } else {
+                                        "Initialize Git"
+                                    })
+                                    .tooltip("Create a local Git repository with main branch and starter .gitignore")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.run_git_init(cx);
+                                    })),
+                                )
+                                .child(crate::learn::inline_explainer_popover(
+                                    SharedString::from(format!("{id_prefix}-init-git-why")),
+                                    "Why use Git?",
+                                    &crate::learn::GIT_SOURCE_CONTROL_CONCEPT,
+                                    None,
+                                    px(11.0),
+                                    gpui_kit::FontWeight::NORMAL,
+                                    p.muted,
+                                    p.muted.opacity(0.55),
+                                    p,
+                                )),
+                        )
+                    }),
             )
             .child(
                 h_flex()
@@ -3972,11 +4232,15 @@ impl Render for ChatWindow {
                             )
                         },
                     )
-                    // Git bar (Commit, Push, PR) — runs on host outside the sandbox
+                    // Git bar (Branches, Diff, Commit, Push, 1-click Ship PR) — runs on host outside the sandbox
                     .when(!centered_empty || self.git_panel.is_some(), |col| {
-                        col.when_some(self.git_status.as_ref().filter(|s| s.is_repo), |col, st| {
+                        if let Some(st) = self.git_status.as_ref().filter(|s| s.is_repo) {
                             col.child(self.render_git_bar(st, p, window, cx))
-                        })
+                        } else if proj.is_some() {
+                            col.child(self.render_git_init_bar(p, cx))
+                        } else {
+                            col
+                        }
                     })
                     .when_some(self.git_panel.as_ref(), |col, panel| {
                         col.child(self.render_git_panel(panel, self.git_status.as_ref(), p, cx))

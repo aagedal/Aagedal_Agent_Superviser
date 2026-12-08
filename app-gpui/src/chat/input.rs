@@ -435,6 +435,14 @@ impl ChatWindow {
         {
             return true;
         }
+        if self
+            .new_branch_input
+            .read(cx)
+            .focus_handle(cx)
+            .is_focused(window)
+        {
+            return true;
+        }
         match &self.git_panel {
             Some(GitPanel::Commit { message_input, .. }) => {
                 message_input.read(cx).focus_handle(cx).is_focused(window)
@@ -447,6 +455,9 @@ impl ChatWindow {
                 title_input.read(cx).focus_handle(cx).is_focused(window)
                     || body_input.read(cx).focus_handle(cx).is_focused(window)
             }
+            Some(GitPanel::Publish {
+                repo_name_input, ..
+            }) => repo_name_input.read(cx).focus_handle(cx).is_focused(window),
             None => false,
         }
     }

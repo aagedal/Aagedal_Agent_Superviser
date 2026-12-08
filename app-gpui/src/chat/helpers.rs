@@ -1323,6 +1323,7 @@ mod work_group_tests {
             parent_id: parent.map(str::to_string),
             forked_at: parent.map(|_| 4),
             message_count: 6,
+            worktree_branch: None,
         };
         let ordered = order_sessions_tree(vec![
             mk("root-a", None),

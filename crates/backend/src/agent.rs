@@ -64,6 +64,8 @@ pub struct TurnOptions {
     pub web_search: Option<bool>,
     /// Optional per-chat provider override for `web_search` (switched via `/web-search <provider>`).
     pub web_search_provider: Option<WebSearchProviderKind>,
+    /// Optional pre-created linked Git worktree to attach when creating a brand-new chat.
+    pub worktree: Option<crate::ChatWorktree>,
 }
 
 /// Scope for an interactive approval grant in the built-in Entropy harness.
@@ -932,6 +934,9 @@ pub fn send_with_options(
         }
         None => {
             let created = Chat::new(&project.id);
+            if let Some(wt) = options.worktree.clone() {
+                app.set_chat_worktree(&project.id, &created.id, Some(wt))?;
+            }
             let session = app.chats.session_for(&created.id);
             let (stopped, steer_rx, follow_up_rx) = session.begin_turn(&created.id, &project.id)?;
             (session, stopped, steer_rx, follow_up_rx, created)
@@ -980,7 +985,9 @@ pub fn send_with_options(
             finished: false,
         };
         let cp_store = app.checkpoints.clone();
-        let cp_root = project.main().to_path_buf();
+        let cp_root = app
+            .effective_chat_root(&project.id, Some(&chat.id))
+            .unwrap_or_else(|| project.main().to_path_buf());
         let cp_project = project.id.clone();
         let cp_chat = chat.id.clone();
         if let Ok(Err(e)) = tokio::task::spawn_blocking(move || {
@@ -1635,8 +1642,11 @@ async fn run_project_turn(
         return Ok(());
     }
     let (model_alias, context_window, reasoning_effort) = model_info;
-    let main = std::fs::canonicalize(project.main())
-        .with_context(|| format!("{} is gone", project.main().display()))?;
+    let effective_main = app
+        .effective_chat_root(&project.id, Some(&chat.id))
+        .unwrap_or_else(|| project.main().to_path_buf());
+    let main = std::fs::canonicalize(&effective_main)
+        .with_context(|| format!("{} is gone", effective_main.display()))?;
     // Load global `~/.config/entropy/config.toml` merged with project `.entropy/config.toml`
     // via Entropy's SHA-256-pinned `WorkspaceTrustStore` (fail-closed for untrusted sensitive
     // fields). Superviser's own project isolation, network, approvals, blocked_programs, and
@@ -1682,6 +1692,11 @@ async fn run_project_turn(
     } = match project.isolation {
         Isolation::MacosSandbox => {
             let (runner, stateless_runner) = if commands {
+                let profile_stem = if app.chat_worktree(&project.id, &chat.id).is_some() {
+                    format!("chat-{}-{}", project.id, chat.id)
+                } else {
+                    format!("chat-{}", project.id)
+                };
                 let profile = seatbelt::write_project_profile_with_options(
                     &app.paths,
                     &main,
@@ -1690,7 +1705,7 @@ async fn run_project_turn(
                     &project.blocked_programs,
                     project.allow_common_dirs,
                     &[],
-                    &format!("chat-{}", project.id),
+                    &profile_stem,
                 )?;
                 let base_runner: Arc<dyn CommandRunner> = Arc::new(SeatbeltRunner {
                     profile: profile.clone(),

@@ -11,10 +11,9 @@ impl ChatWindow {
             self.workspace_files_project = None;
             return;
         };
-        let Some(project) = self.backend.app.project(&pid) else {
+        let Some(main_root) = self.project_root() else {
             return;
         };
-        let main_root = project.main().to_path_buf();
         self.workspace_files_project = Some(pid.clone());
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.backend.tokio.spawn(async move {
@@ -1176,7 +1175,14 @@ impl ChatWindow {
         let Some(pid) = self.selected_project.clone() else {
             return;
         };
-        match files::open_file(&self.backend.app, &pid, &path, how, None) {
+        match files::open_file_for_chat(
+            &self.backend.app,
+            &pid,
+            self.active_session.as_deref(),
+            &path,
+            how,
+            None,
+        ) {
             Ok(()) => {
                 self.file_open_error = None;
             }

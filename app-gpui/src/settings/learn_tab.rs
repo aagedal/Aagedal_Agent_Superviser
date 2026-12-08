@@ -22,6 +22,8 @@ const MAP_LAYERS: &[(&str, &str, &[&str])] = &[
             "mcp",
             "lsp",
             "subagents",
+            "git-source-control",
+            "git-worktrees",
             "memory-skills",
             "safety-guard",
             "isolation-modes",

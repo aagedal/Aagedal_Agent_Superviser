@@ -2417,6 +2417,8 @@ impl ChatWindow {
         let pid_confirm_del = s.project_id.clone();
         let sid_confirm_del = s.id.clone();
         let engine_confirm_del = s.engine;
+        let has_worktree = s.worktree_branch.is_some();
+        let worktree_badge = s.worktree_branch.clone();
 
         let card = v_flex()
             .id(("session-row", idx))
@@ -2648,6 +2650,28 @@ impl ChatWindow {
                                         .child(harness_badge_label),
                                 )
                             })
+                            .when_some(worktree_badge, |row, br| {
+                                let short_br = br.strip_prefix("as/").unwrap_or(&br).to_string();
+                                row.child(
+                                    div()
+                                        .id(("session-wt", idx))
+                                        .flex_shrink_0()
+                                        .max_w(px(108.0))
+                                        .px_1()
+                                        .py(px(0.5))
+                                        .rounded(px(4.0))
+                                        .bg(p.accent.opacity(0.14))
+                                        .text_size(px(9.5))
+                                        .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                        .text_color(p.accent)
+                                        .truncate()
+                                        .tooltip(move |w, cx| {
+                                            Tooltip::new(format!("Git worktree branch: {br}"))
+                                                .build(w, cx)
+                                        })
+                                        .child(format!("⎇ {short_br}")),
+                                )
+                            })
                             .when(!footer_meta.is_empty(), |row| {
                                 row.child(
                                     div()
@@ -2727,7 +2751,11 @@ impl ChatWindow {
                             div()
                                 .text_xs()
                                 .text_color(p.bad)
-                                .child("Delete this chat?"),
+                                .child(if has_worktree {
+                                    "Delete chat & worktree?"
+                                } else {
+                                    "Delete this chat?"
+                                }),
                         )
                         .child(
                             h_flex()
