@@ -13,7 +13,7 @@ use superviser_core::providers::SubscriptionProvider;
 
 use crate::backend::Backend;
 use crate::main_window::MainWindow;
-use crate::settings::SettingsTab;
+use crate::settings::{ProjectEditorTab, SettingsTab};
 use crate::setup::SetupWindow;
 use crate::theme::apply_theme;
 use crate::tray::TrayController;
@@ -584,7 +584,11 @@ pub fn open_server_connect(cx: &mut App) {
     });
 }
 
-pub fn open_project_settings(project_id: String, cx: &mut App) {
+pub fn open_project_settings(
+    project_id: String,
+    tab: Option<ProjectEditorTab>,
+    cx: &mut App,
+) {
     if cx.global::<AppGlobals>().backend.app.mode() != AppMode::Chat {
         open_settings(None, cx);
         return;
@@ -594,7 +598,7 @@ pub fn open_project_settings(project_id: String, cx: &mut App) {
         if let Some((handle, entity)) = cx.global::<AppGlobals>().main_window.clone() {
             let ok = handle.update(cx, |_, window, cx| {
                 entity.update(cx, |view, cx| {
-                    view.open_project_settings(&project_id, window, cx);
+                    view.open_project_settings(&project_id, tab, window, cx);
                 });
                 window.activate_window();
             });
@@ -607,7 +611,7 @@ pub fn open_project_settings(project_id: String, cx: &mut App) {
         {
             let _ = handle.update(cx, |_, window, cx| {
                 entity.update(cx, |view, cx| {
-                    view.open_project_settings(&project_id, window, cx);
+                    view.open_project_settings(&project_id, tab, window, cx);
                 });
             });
         }

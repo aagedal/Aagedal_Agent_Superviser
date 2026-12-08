@@ -103,6 +103,7 @@ impl ChatWindow {
                 self.refresh_post_edit_check();
                 self.refresh_persistent_shell();
                 self.refresh_web_search();
+                self.refresh_isolation_choices(cx);
                 self.refresh_sessions(cx);
                 cx.notify();
             }
@@ -619,7 +620,12 @@ impl ChatWindow {
         if let Some(hit) = self.project_file_cache.borrow().get(&key) {
             return hit.clone();
         }
-        let found = files::project_file(&self.backend.app, pid, path);
+        let found = files::project_file_for_chat(
+            &self.backend.app,
+            pid,
+            self.active_session.as_deref(),
+            path,
+        );
         let mut cache = self.project_file_cache.borrow_mut();
         if cache.len() >= 512 {
             cache.clear();
@@ -641,7 +647,13 @@ impl ChatWindow {
         if let Some(hit) = self.mentioned_files_cache.borrow().get(&key) {
             return hit.clone();
         }
-        let found = files::extract_project_files(&self.backend.app, pid, text, 6);
+        let found = files::extract_project_files_for_chat(
+            &self.backend.app,
+            pid,
+            self.active_session.as_deref(),
+            text,
+            6,
+        );
         let mut cache = self.mentioned_files_cache.borrow_mut();
         if cache.len() >= 256 {
             cache.clear();
@@ -1121,6 +1133,7 @@ impl ChatWindow {
             self.blocks.len() - 1
         };
 
+        let host_root = self.project_root();
         if let ChatBlock::ToolCall(tc) = &mut self.blocks[block_idx] {
             let ToolCallBlock {
                 kind,
@@ -1204,8 +1217,7 @@ impl ChatWindow {
                     .as_str()
                     .or_else(|| raw["title"].as_str())
                     .unwrap_or("edit");
-                let host_root = proj.as_ref().map(|p| p.main());
-                *diff = compute_tool_diff_preview(host_root, tool_name, raw_in);
+                *diff = compute_tool_diff_preview(host_root.as_deref(), tool_name, raw_in);
             }
             *output = (!texts.is_empty()).then(|| texts.join("\n"));
         }

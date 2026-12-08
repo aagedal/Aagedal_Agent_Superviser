@@ -143,6 +143,9 @@ pub struct Project {
     /// When the built-in agent asks first.
     #[serde(default)]
     pub approvals: Approvals,
+    /// Optional per-project custom instructions appended to the built-in agent's system prompt.
+    #[serde(default)]
+    pub custom_system_prompt: String,
 }
 
 impl Project {
@@ -165,6 +168,7 @@ impl Project {
             judge: ProjectJudge::default(),
             mcp_off: Vec::new(),
             approvals: Approvals::default(),
+            custom_system_prompt: String::new(),
         }
     }
 
@@ -199,6 +203,7 @@ impl Project {
         self.allowed_commands = tidy(self.allowed_commands.iter().map(|c| c.split_whitespace().collect::<Vec<_>>().join(" ")));
         self.tools_off.retain(|k| TOOL_GROUPS.iter().any(|g| g.key == k));
         self.mcp_off = tidy(self.mcp_off.iter().cloned());
+        self.custom_system_prompt = self.custom_system_prompt.trim().to_string();
         Ok(self)
     }
 

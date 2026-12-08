@@ -154,6 +154,7 @@ impl SettingsWindow {
                                             .on_click(cx.listener(move |this, _, window, cx| {
                                                 this.start_editing_project(
                                                     proj_clone.clone(),
+                                                    ProjectEditorTab::Folders,
                                                     window,
                                                     cx,
                                                 );
@@ -291,6 +292,110 @@ impl SettingsWindow {
                                 .child("No supported code editors detected in /Applications."),
                         )
                     })
+            })
+            .child({
+                let saved_prompt = self.backend.app.custom_system_prompt();
+                let draft_prompt = self.global_prompt_input.read(cx).value().trim().to_string();
+                let dirty = draft_prompt != saved_prompt;
+                let has_text = !draft_prompt.is_empty();
+                v_flex()
+                    .p_3()
+                    .gap_2()
+                    .rounded(px(10.0))
+                    .bg(p.panel)
+                    .border_1()
+                    .border_color(p.line)
+                    .child(
+                        h_flex()
+                            .justify_between()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                    .child("Global custom instructions"),
+                            )
+                            .when(dirty, |row| {
+                                row.child(Tag::secondary().small().child("Unsaved"))
+                            }),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(p.muted)
+                            .child("Appended to the system prompt for all built-in chats across every project without replacing tool or safety rules. Use this for your style and workflow preferences (use /memory for repo-specific facts)."),
+                    )
+                    .child(Textarea::new(&self.global_prompt_input))
+                    .child(
+                        h_flex()
+                            .justify_between()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(p.muted)
+                                    .child("You can also add project-specific instructions inside each project's Capabilities settings."),
+                            )
+                            .child(
+                                h_flex()
+                                    .gap_1p5()
+                                    .items_center()
+                                    .when(has_text, |row| {
+                                        row.child(
+                                            Button::new("global-prompt-clear")
+                                                .ghost()
+                                                .small()
+                                                .label("Clear")
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.global_prompt_input.update(cx, |s, cx| {
+                                                        s.set_value("", window, cx);
+                                                    });
+                                                    if let Err(e) = this
+                                                        .backend
+                                                        .app
+                                                        .set_custom_system_prompt(String::new())
+                                                    {
+                                                        this.set_notice(format!("{e:#}"), true, cx);
+                                                    } else {
+                                                        this.set_notice(
+                                                            "Cleared global custom instructions.",
+                                                            false,
+                                                            cx,
+                                                        );
+                                                    }
+                                                })),
+                                        )
+                                    })
+                                    .child(
+                                        Button::new("global-prompt-save")
+                                            .small()
+                                            .when(dirty, |b| b.primary())
+                                            .disabled(!dirty)
+                                            .label("Save instructions")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                let val = this
+                                                    .global_prompt_input
+                                                    .read(cx)
+                                                    .value()
+                                                    .trim()
+                                                    .to_string();
+                                                if let Err(e) =
+                                                    this.backend.app.set_custom_system_prompt(val)
+                                                {
+                                                    this.set_notice(format!("{e:#}"), true, cx);
+                                                } else {
+                                                    this.set_notice(
+                                                        "Saved global custom instructions.",
+                                                        false,
+                                                        cx,
+                                                    );
+                                                }
+                                            })),
+                                    ),
+                            ),
+                    )
             })
     }
 
@@ -532,7 +637,28 @@ impl SettingsWindow {
                     .child(
                         v_flex()
                             .gap_1p5()
-                            .child(div().text_xs().text_color(p.muted).child("Isolation backend"))
+                            .child(
+                                h_flex()
+                                    .gap_2()
+                                    .items_center()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(p.muted)
+                                            .child("Isolation backend"),
+                                    )
+                                    .child(crate::learn::inline_explainer_popover(
+                                        "proj-iso-modes-exp",
+                                        "Which should I pick?",
+                                        &crate::learn::ISOLATION_MODES_CONCEPT,
+                                        None,
+                                        px(11.0),
+                                        gpui_kit::FontWeight::NORMAL,
+                                        p.muted,
+                                        p.muted.opacity(0.55),
+                                        p,
+                                    )),
+                            )
                             .child(
                                 h_flex()
                                     .flex_wrap()
@@ -868,10 +994,26 @@ impl SettingsWindow {
                         v_flex()
                             .gap_0p5()
                             .child(
-                                div()
-                                    .text_sm()
-                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                    .child("Agent tools"),
+                                h_flex()
+                                    .gap_2()
+                                    .items_center()
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                            .child("Agent tools"),
+                                    )
+                                    .child(crate::learn::inline_explainer_popover(
+                                        "proj-agent-tools-exp",
+                                        "How tools work",
+                                        &crate::learn::AGENT_TOOLS_CONCEPT,
+                                        None,
+                                        px(11.0),
+                                        gpui_kit::FontWeight::NORMAL,
+                                        p.muted,
+                                        p.muted.opacity(0.55),
+                                        p,
+                                    )),
                             )
                             .child(
                                 div()
@@ -884,18 +1026,38 @@ impl SettingsWindow {
                         |(i, group)| {
                             let key = group.key;
                             let allowed = proj.allows(key);
-                            Checkbox::new(("tool-group", i))
-                                .checked(allowed)
-                                .label(group.label)
-                                .on_click(cx.listener(move |this, checked: &bool, _, cx| {
-                                    if let Some(ed) = &mut this.editing_project {
-                                        ed.project.tools_off.retain(|k| k != key);
-                                        if !*checked {
-                                            ed.project.tools_off.push(key.to_string());
-                                        }
-                                        cx.notify();
-                                    }
-                                }))
+                            let guide = crate::learn::tool_group_guide(key);
+                            h_flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .child(
+                                    Checkbox::new(("tool-group", i))
+                                        .checked(allowed)
+                                        .label(group.label)
+                                        .on_click(cx.listener(move |this, checked: &bool, _, cx| {
+                                            if let Some(ed) = &mut this.editing_project {
+                                                ed.project.tools_off.retain(|k| k != key);
+                                                if !*checked {
+                                                    ed.project.tools_off.push(key.to_string());
+                                                }
+                                                cx.notify();
+                                            }
+                                        })),
+                                )
+                                .when_some(guide, |row, concept| {
+                                    row.child(crate::learn::inline_explainer_popover(
+                                        format!("proj-tool-exp-{key}"),
+                                        "How it works",
+                                        concept,
+                                        None,
+                                        px(11.0),
+                                        gpui_kit::FontWeight::NORMAL,
+                                        p.muted,
+                                        p.muted.opacity(0.55),
+                                        p,
+                                    ))
+                                })
                         },
                     )))
                     .when(!mcp_servers.is_empty(), |card| {
@@ -1104,10 +1266,26 @@ impl SettingsWindow {
                     .border_1()
                     .border_color(p.line)
                     .child(
-                        div()
-                            .text_sm()
-                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                            .child("Network"),
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                    .child("Network"),
+                            )
+                            .child(crate::learn::inline_explainer_popover(
+                                "proj-hosts-exp",
+                                "How host checks work",
+                                &crate::learn::ALLOWED_HOSTS_CONCEPT,
+                                None,
+                                px(11.0),
+                                gpui_kit::FontWeight::NORMAL,
+                                p.muted,
+                                p.muted.opacity(0.55),
+                                p,
+                            )),
                     )
                     .child(
                         Checkbox::new("proj-net")
@@ -1125,16 +1303,52 @@ impl SettingsWindow {
                             })),
                     )
                     .child(
+                        div()
+                            .text_xs()
+                            .text_color(p.muted)
+                            .child("Web search, URLs you paste in chat, search results, and standard package registries work automatically when Internet is enabled — you do not need to add sites below."),
+                    )
+                    .child(
                         v_flex()
                             .gap_1()
                             .child(
                                 div()
                                     .text_xs()
+                                    .font_weight(gpui_kit::FontWeight::MEDIUM)
                                     .text_color(p.muted)
-                                    .child("Allowed websites (guard won't block these even if unmentioned in chat)"),
+                                    .child("Extra allowed domains (optional)"),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(p.muted.opacity(0.85))
+                                    .child("Leave blank unless you want the agent to reach a private API or internal site directly without you pasting its URL first."),
                             )
                             .child(Input::new(&editor.hosts_input)),
                     ),
+            )
+            // Per-project custom instructions card
+            .child(
+                v_flex()
+                    .p_3()
+                    .gap_2()
+                    .rounded(px(10.0))
+                    .bg(p.panel)
+                    .border_1()
+                    .border_color(p.line)
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                            .child("Project custom instructions (optional)"),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(p.muted)
+                            .child("Appended to the system prompt for built-in chats in this project (after any global instructions) without replacing tool or safety rules."),
+                    )
+                    .child(Textarea::new(&editor.custom_prompt_input)),
             )
     }
 
@@ -1206,10 +1420,26 @@ impl SettingsWindow {
                             .items_center()
                             .gap_2()
                             .child(
-                                div()
-                                    .text_sm()
-                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                    .child("Decision judge (d3-mini)"),
+                                h_flex()
+                                    .gap_2()
+                                    .items_center()
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                            .child("Decision judge (d3-mini)"),
+                                    )
+                                    .child(crate::learn::inline_explainer_popover(
+                                        "proj-judge-exp",
+                                        "How it works",
+                                        &crate::learn::DECISION_JUDGE_CONCEPT,
+                                        None,
+                                        px(11.0),
+                                        gpui_kit::FontWeight::NORMAL,
+                                        p.muted,
+                                        p.muted.opacity(0.55),
+                                        p,
+                                    )),
                             )
                             .child(
                                 div()

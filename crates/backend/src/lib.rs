@@ -26,7 +26,7 @@ pub use knowledge::{
     TurnCitations,
 };
 pub use state::{
-    App, AppMode, CompanionAddons, DEFAULT_GUARD_PORT, GuardProbeResult, GuardTotals,
+    App, AppMode, ChatWorktree, CompanionAddons, DEFAULT_GUARD_PORT, GuardProbeResult, GuardTotals,
     InstalledCompanions, JUDGE_DOWNLOAD, JUDGE_NAME, JudgeStatus, LoadState, LoadedModel,
     ReasoningLevel, Room, ServerStatus, Settings,
 };

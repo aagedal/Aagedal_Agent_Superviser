@@ -899,16 +899,15 @@ impl ChatWindow {
                                                                 h_flex()
                                                                     .justify_end()
                                                                     .gap_1()
-                                                                    .when(step_file.is_some(), |row| {
-                                                                        row.child(
-                                                                            Button::new(("sub-step-open", si))
-                                                                                .xsmall()
-                                                                                .ghost()
-                                                                                .label("Open")
-                                                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                                                    this.open_project_file(sf_open.clone(), "default", cx);
-                                                                                })),
-                                                                        )
+                                                                    .when_some(step_file, |row, file_info| {
+                                                                        row.child(self.render_open_file_button(
+                                                                            format!("sub-step-open-{si}"),
+                                                                            sf_open.clone(),
+                                                                            file_info.runs_code,
+                                                                            ed_lbl.clone(),
+                                                                            p,
+                                                                            cx,
+                                                                        ))
                                                                         .when_some(ed_lbl.clone(), |r, ed| {
                                                                             r.child(
                                                                                 Button::new(("sub-step-ed", si))

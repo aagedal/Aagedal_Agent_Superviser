@@ -2352,6 +2352,8 @@ impl ChatWindow {
             self.git_panel = None;
             self.git_notice = None;
             self.git_status = None;
+            self.git_branches.clear();
+            self.draft_use_worktree = false;
             self.show_diff_drawer = false;
             self.diff_report = None;
             self.refresh_workspace_trust();

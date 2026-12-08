@@ -77,9 +77,29 @@ pub struct FileInfo {
     pub is_dir: bool,
 }
 
-/// A project file the chat mentions, if it exists in the project's folders.
+fn project_with_chat_root(app: &App, project: &str, chat_id: Option<&str>) -> Option<superviser_core::project::Project> {
+    let mut proj = app.project(project)?;
+    if let Some(root) = app.effective_chat_root(project, chat_id)
+        && !proj.folders.is_empty()
+    {
+        proj.folders[0].path = root;
+    }
+    Some(proj)
+}
+
+/// A project file the chat mentions, if it exists in the project's folders (or the chat's linked worktree).
 pub fn project_file(app: &App, project: &str, path: &str) -> Option<FileInfo> {
-    let found = app.project(project)?.find(path)?;
+    project_file_for_chat(app, project, None, path)
+}
+
+/// Like [`project_file`], resolving relative paths against `chat_id`'s linked worktree when present.
+pub fn project_file_for_chat(
+    app: &App,
+    project: &str,
+    chat_id: Option<&str>,
+    path: &str,
+) -> Option<FileInfo> {
+    let found = project_with_chat_root(app, project, chat_id)?.find(path)?;
     Some(FileInfo {
         runs_code: runs_code(&found),
         is_dir: found.is_dir(),
@@ -126,6 +146,17 @@ pub fn extract_project_files(
     text: &str,
     max: usize,
 ) -> Vec<(String, FileInfo)> {
+    extract_project_files_for_chat(app, project_id, None, text, max)
+}
+
+/// Like [`extract_project_files`], resolving paths against `chat_id`'s linked worktree when present.
+pub fn extract_project_files_for_chat(
+    app: &App,
+    project_id: &str,
+    chat_id: Option<&str>,
+    text: &str,
+    max: usize,
+) -> Vec<(String, FileInfo)> {
     let mut out = Vec::new();
     let mut seen_paths = std::collections::HashSet::new();
     let mut rest = text;
@@ -156,7 +187,7 @@ pub fn extract_project_files(
         if candidate.is_empty() {
             continue;
         }
-        if let Some(info) = project_file(app, project_id, candidate)
+        if let Some(info) = project_file_for_chat(app, project_id, chat_id, candidate)
             && !info.is_dir
             && seen_paths.insert(info.path.clone())
         {
@@ -198,8 +229,19 @@ pub fn open_file(
     how: &str,
     editor: Option<&str>,
 ) -> anyhow::Result<()> {
-    let project = app
-        .project(project_id)
+    open_file_for_chat(app, project_id, None, path, how, editor)
+}
+
+/// Like [`open_file`], resolving relative paths against `chat_id`'s linked worktree when present.
+pub fn open_file_for_chat(
+    app: &App,
+    project_id: &str,
+    chat_id: Option<&str>,
+    path: &str,
+    how: &str,
+    editor: Option<&str>,
+) -> anyhow::Result<()> {
+    let project = project_with_chat_root(app, project_id, chat_id)
         .ok_or_else(|| anyhow::anyhow!("that project no longer exists"))?;
     let file = project
         .find(path)

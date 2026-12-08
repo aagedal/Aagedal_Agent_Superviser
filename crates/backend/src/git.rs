@@ -52,9 +52,37 @@ pub struct GitStatus {
     pub unstaged: usize,
     pub untracked: usize,
     pub dirty_files: Vec<GitFileChange>,
+    pub total_added: usize,
+    pub total_removed: usize,
     pub has_remote: bool,
     pub gh_available: bool,
     pub open_pr: Option<PullRequestInfo>,
+}
+
+/// One local branch returned by [`list_branches`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BranchInfo {
+    pub name: String,
+    pub is_current: bool,
+}
+
+/// Result of creating a linked Git worktree for a chat thread.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorktreeCreated {
+    pub path: PathBuf,
+    pub branch: String,
+    pub base_branch: String,
+}
+
+/// Result of a one-click AI-assisted Commit + Push + PR workflow.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OneClickShipResult {
+    pub branch: String,
+    pub created_branch: bool,
+    pub commit: Option<CommitResult>,
+    pub pushed: bool,
+    pub pr: Option<PullRequestInfo>,
+    pub summary: String,
 }
 
 impl GitStatus {
@@ -1204,11 +1232,541 @@ pub async fn status(root: &Path) -> GitStatus {
         },
     };
     st.is_repo = true;
+    if !st.dirty_files.is_empty()
+        && let Ok(numstat) = run_output(
+            "git",
+            &["diff", "--numstat", "HEAD", "--ignore-submodules=all"],
+            root,
+            Duration::from_secs(5),
+        )
+        .await
+        && numstat.status.success()
+    {
+        let (added, removed) = parse_numstat(&String::from_utf8_lossy(&numstat.stdout));
+        st.total_added = added;
+        st.total_removed = removed;
+    }
     st.has_remote = run_output("git", &["remote"], root, Duration::from_secs(5))
         .await
         .is_ok_and(|o| o.status.success() && !String::from_utf8_lossy(&o.stdout).trim().is_empty());
     st.gh_available = find_program("gh");
     st
+}
+
+fn parse_numstat(output: &str) -> (usize, usize) {
+    let mut added = 0usize;
+    let mut removed = 0usize;
+    for line in output.lines() {
+        let mut parts = line.split('\t');
+        let a = parts.next().and_then(|s| s.trim().parse::<usize>().ok()).unwrap_or(0);
+        let r = parts.next().and_then(|s| s.trim().parse::<usize>().ok()).unwrap_or(0);
+        added = added.saturating_add(a);
+        removed = removed.saturating_add(r);
+    }
+    (added, removed)
+}
+
+/// Validates a user- or AI-supplied Git branch name against option injection and illegal ref syntax.
+pub fn validate_branch_name(name: &str) -> anyhow::Result<String> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        bail!("Enter a branch name first.");
+    }
+    if trimmed.starts_with('-')
+        || trimmed.starts_with('/')
+        || trimmed.ends_with('/')
+        || trimmed.ends_with('.')
+        || trimmed.ends_with(".lock")
+        || trimmed.contains("..")
+        || trimmed.contains("//")
+        || trimmed.contains("@{")
+        || trimmed.chars().any(|c| {
+            c.is_whitespace() || c.is_control() || matches!(c, '~' | '^' | ':' | '?' | '*' | '[' | '\\')
+        })
+    {
+        bail!("Invalid Git branch name `{trimmed}`.");
+    }
+    Ok(trimmed.to_string())
+}
+
+/// Converts a free-form prompt or commit subject into a clean lowercase branch slug (e.g.
+/// `"Fix login redirect!"` → `"fix-login-redirect"`).
+pub fn slugify_branch_name(input: &str) -> String {
+    let mut out = String::new();
+    let mut prev_dash = true;
+    for ch in input.trim().chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+            prev_dash = false;
+        } else if !prev_dash {
+            out.push('-');
+            prev_dash = true;
+        }
+        if out.len() >= 36 {
+            break;
+        }
+    }
+    let trimmed = out.trim_matches('-').to_string();
+    if trimmed.is_empty() {
+        "work".into()
+    } else {
+        trimmed
+    }
+}
+
+const STARTER_GITIGNORE: &str = "\
+# macOS
+.DS_Store
+
+# Dependencies & build artifacts
+node_modules/
+target/
+dist/
+build/
+.venv/
+__pycache__/
+*.pyc
+
+# Local environment secrets
+.env
+.env.local
+";
+
+/// Initializes a new Git repository (`main` branch) in `root`, optionally writing a sensible
+/// starter `.gitignore` (if none exists) and making an initial commit when files are present.
+pub async fn init_repo(
+    root: &Path,
+    create_gitignore: bool,
+    initial_commit: bool,
+) -> anyhow::Result<String> {
+    if !root.is_dir() {
+        bail!("Project folder does not exist.");
+    }
+    let existing = status(root).await;
+    if existing.is_repo {
+        return Ok("This folder is already a Git repository.".into());
+    }
+    let init = run_output("git", &["init", "-b", "main"], root, GIT_TIMEOUT).await?;
+    if !init.status.success() {
+        let fallback = run_output("git", &["init"], root, GIT_TIMEOUT).await?;
+        if !fallback.status.success() {
+            let err = String::from_utf8_lossy(&fallback.stderr).trim().to_string();
+            bail!("git init failed: {err}");
+        }
+    }
+    let gitignore_path = root.join(".gitignore");
+    let wrote_ignore = if create_gitignore && !gitignore_path.exists() {
+        std::fs::write(&gitignore_path, STARTER_GITIGNORE)
+            .with_context(|| format!("writing {}", gitignore_path.display()))?;
+        true
+    } else {
+        false
+    };
+    if initial_commit {
+        let st = status(root).await;
+        if !st.dirty_files.is_empty() {
+            let _ = commit(root, "Initial commit", true).await;
+        }
+    }
+    if wrote_ignore {
+        Ok("Initialized Git repository on `main` with a starter .gitignore.".into())
+    } else {
+        Ok("Initialized Git repository on `main`.".into())
+    }
+}
+
+/// Lists local branches sorted by most recently committed first.
+pub async fn list_branches(root: &Path) -> anyhow::Result<Vec<BranchInfo>> {
+    let out = run_output(
+        "git",
+        &[
+            "for-each-ref",
+            "--sort=-committerdate",
+            "--format=%(HEAD)\t%(refname:short)",
+            "refs/heads",
+        ],
+        root,
+        Duration::from_secs(10),
+    )
+    .await?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        bail!("Listing branches failed: {err}");
+    }
+    let mut branches = Vec::new();
+    for line in String::from_utf8_lossy(&out.stdout).lines() {
+        let Some((head, name)) = line.split_once('\t') else {
+            continue;
+        };
+        let name = name.trim();
+        if !name.is_empty() {
+            branches.push(BranchInfo {
+                name: name.to_string(),
+                is_current: head.trim() == "*",
+            });
+        }
+    }
+    Ok(branches)
+}
+
+/// Switches to an existing branch, or creates and switches to a new branch when `create_new` is true.
+pub async fn checkout_branch(
+    root: &Path,
+    branch: &str,
+    create_new: bool,
+) -> anyhow::Result<String> {
+    let branch = validate_branch_name(branch)?;
+    let args: Vec<&str> = if create_new {
+        vec!["checkout", "-b", &branch]
+    } else {
+        vec!["checkout", &branch]
+    };
+    let out = run_output("git", &args, root, GIT_TIMEOUT).await?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        bail!("git checkout failed: {stderr}");
+    }
+    Ok(branch)
+}
+
+/// Fast-forward pulls updates from upstream (`git pull --ff-only`).
+pub async fn pull_ff(root: &Path) -> anyhow::Result<String> {
+    let out = run_output("git", &["pull", "--ff-only"], root, GIT_TIMEOUT).await?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        bail!("git pull failed: {stderr}");
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    Ok(if stdout.is_empty() {
+        "Pulled latest changes.".into()
+    } else {
+        stdout
+    })
+}
+
+/// Safely discards uncommitted changes to a single project-relative path (restoring tracked files
+/// with `git checkout --` or removing an untracked file strictly inside `root`).
+pub async fn discard_file(root: &Path, rel_path: &str) -> anyhow::Result<()> {
+    let rel_trimmed = rel_path.trim();
+    if rel_trimmed.is_empty() || rel_trimmed.starts_with('/') || rel_trimmed.contains("..") {
+        bail!("Refusing invalid file path `{rel_trimmed}`.");
+    }
+    let root_canon = std::fs::canonicalize(root).context("resolving repository root")?;
+    let target = root_canon.join(rel_trimmed);
+    if target.exists() {
+        let meta = std::fs::symlink_metadata(&target)?;
+        if !meta.file_type().is_symlink() {
+            let target_canon = std::fs::canonicalize(&target)?;
+            if !target_canon.starts_with(&root_canon) {
+                bail!("Refusing to discard path outside the repository.");
+            }
+        }
+    }
+    let tracked = run_output(
+        "git",
+        &["ls-files", "--error-unmatch", "--", rel_trimmed],
+        root,
+        Duration::from_secs(5),
+    )
+    .await
+    .is_ok_and(|o| o.status.success());
+
+    if tracked {
+        let _ = run_output("git", &["reset", "HEAD", "--", rel_trimmed], root, GIT_TIMEOUT).await;
+        let out = run_output("git", &["checkout", "--", rel_trimmed], root, GIT_TIMEOUT).await?;
+        if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            bail!("Couldn't discard `{rel_trimmed}`: {stderr}");
+        }
+    } else if target.exists() {
+        let meta = std::fs::symlink_metadata(&target)?;
+        if meta.is_dir() && !meta.file_type().is_symlink() {
+            std::fs::remove_dir_all(&target)?;
+        } else {
+            std::fs::remove_file(&target)?;
+        }
+    }
+    Ok(())
+}
+
+/// Stages either all changes (`files: None`) or only the selected relative paths (`files: Some(...)`)
+/// and commits with `message`.
+pub async fn commit_selected(
+    root: &Path,
+    message: &str,
+    files: Option<&[String]>,
+) -> anyhow::Result<CommitResult> {
+    let Some(paths) = files else {
+        return commit(root, message, true).await;
+    };
+    if paths.is_empty() {
+        bail!("Select at least one file to commit.");
+    }
+    let message = message.trim();
+    if message.is_empty() {
+        bail!("Enter a commit message first.");
+    }
+    let _ = run_output("git", &["reset"], root, GIT_TIMEOUT).await;
+    let mut add_args: Vec<&str> = Vec::with_capacity(paths.len() + 2);
+    add_args.push("add");
+    add_args.push("--");
+    for p in paths {
+        add_args.push(p.as_str());
+    }
+    let add = run_output("git", &add_args, root, GIT_TIMEOUT).await?;
+    if !add.status.success() {
+        let err = String::from_utf8_lossy(&add.stderr).trim().to_string();
+        bail!("git add failed: {err}");
+    }
+    commit(root, message, false).await
+}
+
+/// Publishes a local Git repository (with no remote yet) to GitHub via `gh repo create`.
+pub async fn publish_to_github(
+    root: &Path,
+    repo_name: &str,
+    private: bool,
+) -> anyhow::Result<String> {
+    if !find_program("gh") {
+        bail!("GitHub CLI (`gh`) was not found on your PATH. Install it with `brew install gh` and run `gh auth login`.");
+    }
+    let name = repo_name.trim();
+    if name.is_empty()
+        || name.starts_with('-')
+        || !name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '/'))
+    {
+        bail!("Invalid GitHub repository name `{name}`.");
+    }
+    let visibility = if private { "--private" } else { "--public" };
+    let out = run_output(
+        "gh",
+        &["repo", "create", name, visibility, "--source=.", "--remote=origin", "--push"],
+        root,
+        GIT_TIMEOUT,
+    )
+    .await?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        bail!("gh repo create failed: {stderr}");
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    Ok(stdout
+        .lines()
+        .find(|l| l.trim().starts_with("https://"))
+        .map(|l| l.trim().to_string())
+        .unwrap_or_else(|| format!("Published `{name}` to GitHub.")))
+}
+
+/// Generates a short lowercase hex nonce (`hex_len` chars, up to 16) for branch/worktree names.
+fn short_branch_nonce(hex_len: usize) -> String {
+    use std::collections::hash_map::RandomState;
+    use std::hash::{BuildHasher, Hash, Hasher};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    static COUNTER: AtomicU64 = AtomicU64::new(1);
+    let mut h = RandomState::new().build_hasher();
+    COUNTER.fetch_add(1, Ordering::Relaxed).hash(&mut h);
+    if let Ok(d) = SystemTime::now().duration_since(UNIX_EPOCH) {
+        d.as_nanos().hash(&mut h);
+    }
+    std::process::id().hash(&mut h);
+    let full = format!("{:016x}", h.finish());
+    full[..hex_len.min(full.len())].to_string()
+}
+
+/// Creates a persistent linked Git worktree for a chat thread under
+/// `<worktrees_dir>/<project_slug>/<folder_name>` on a new branch `as/<slug>-<nonce>`.
+pub async fn create_worktree(
+    main_root: &Path,
+    worktrees_dir: &Path,
+    project_slug: &str,
+    branch_hint: &str,
+    base_ref: Option<&str>,
+) -> anyhow::Result<WorktreeCreated> {
+    check_repo_git_config_safe(main_root)?;
+    check_repo_safe_for_unhardened_worktree(main_root)?;
+
+    let st = status(main_root).await;
+    if !st.is_repo {
+        bail!("Initialize Git in this project first before creating a worktree.");
+    }
+    let base_branch = base_ref
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| st.branch.clone())
+        .unwrap_or_else(|| "HEAD".into());
+
+    let proj_dir_name = slugify_branch_name(project_slug);
+    let slug = slugify_branch_name(branch_hint);
+    let suffix = short_branch_nonce(6);
+    let branch_name = validate_branch_name(&format!("as/{slug}-{suffix}"))?;
+    let folder_name = format!("{slug}-{suffix}");
+
+    let parent = worktrees_dir.join(&proj_dir_name);
+    std::fs::create_dir_all(&parent)
+        .with_context(|| format!("creating worktree directory {}", parent.display()))?;
+    let dest = parent.join(&folder_name);
+    let dest_str = dest
+        .to_str()
+        .context("worktree path is not valid UTF-8")?
+        .to_string();
+
+    let mut args = vec!["worktree", "add", "-b", &branch_name, &dest_str];
+    if base_branch != "HEAD" {
+        args.push(&base_branch);
+    }
+    let out = run_output("git", &args, main_root, GIT_TIMEOUT).await?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        bail!("Couldn't create Git worktree: {stderr}");
+    }
+    Ok(WorktreeCreated {
+        path: dest,
+        branch: branch_name,
+        base_branch,
+    })
+}
+
+/// Safely removes a linked Git worktree that lives under `worktrees_dir`.
+pub async fn remove_worktree(
+    main_root: &Path,
+    worktrees_dir: &Path,
+    worktree_path: &Path,
+    force: bool,
+) -> anyhow::Result<()> {
+    if !worktree_path.exists() {
+        let _ = run_output("git", &["worktree", "prune"], main_root, Duration::from_secs(10)).await;
+        return Ok(());
+    }
+    let wt_base = std::fs::canonicalize(worktrees_dir).unwrap_or_else(|_| worktrees_dir.to_path_buf());
+    let wt_canon = std::fs::canonicalize(worktree_path)
+        .with_context(|| format!("resolving worktree {}", worktree_path.display()))?;
+    if !wt_canon.starts_with(&wt_base) {
+        bail!("Refusing to remove worktree outside Agent Superviser's worktrees directory.");
+    }
+    let wt_str = wt_canon
+        .to_str()
+        .context("worktree path is not valid UTF-8")?
+        .to_string();
+    let args: Vec<&str> = if force {
+        vec!["worktree", "remove", "--force", &wt_str]
+    } else {
+        vec!["worktree", "remove", &wt_str]
+    };
+    let out = run_output("git", &args, main_root, GIT_TIMEOUT).await?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        bail!("Couldn't remove worktree: {stderr}");
+    }
+    let _ = run_output("git", &["worktree", "prune"], main_root, Duration::from_secs(10)).await;
+    Ok(())
+}
+
+/// Deterministic fallback commit message when no local model is loaded.
+fn fallback_commit_message(st: &GitStatus) -> String {
+    let count = st.dirty_files.len();
+    if count == 1 {
+        let f = &st.dirty_files[0];
+        let verb = match f.status.as_str() {
+            "A" | "?" => "Add",
+            "D" => "Remove",
+            _ => "Update",
+        };
+        format!("{verb} {}", f.path)
+    } else {
+        format!("Update {count} files")
+    }
+}
+
+/// One-click T3 Code–style workflow: optionally creates a feature branch when currently on
+/// `main`/`master`, drafts a commit message with the loaded model (or fallback), commits all
+/// changes, pushes the branch, and opens a GitHub PR with an AI-drafted title & description.
+pub async fn commit_push_and_pr(
+    app: &App,
+    root: &Path,
+    preferred_model_id: Option<&str>,
+    draft_pr: bool,
+) -> anyhow::Result<OneClickShipResult> {
+    let mut st = status(root).await;
+    if !st.is_repo {
+        bail!("This folder is not a Git repository.");
+    }
+    if st.detached {
+        bail!("Cannot ship from a detached HEAD. Switch to or create a branch first.");
+    }
+    if !st.has_remote {
+        bail!("No Git remote is configured yet. Publish to GitHub or add a remote first.");
+    }
+    let dirty = !st.dirty_files.is_empty();
+    let has_unpushed = st.ahead > 0 || st.upstream.is_none();
+    if !dirty && !has_unpushed && st.open_pr.is_some() {
+        bail!("Everything is already committed, pushed, and has an open PR.");
+    }
+
+    let commit_msg = if dirty {
+        match generate_commit_message(app, root, preferred_model_id).await {
+            Ok(msg) => msg,
+            Err(_) => fallback_commit_message(&st),
+        }
+    } else {
+        String::new()
+    };
+
+    let mut branch = st.branch.clone().unwrap_or_else(|| "main".into());
+    let mut created_branch = false;
+    if matches!(branch.as_str(), "main" | "master") {
+        let slug = slugify_branch_name(if !commit_msg.is_empty() {
+            &commit_msg
+        } else {
+            "changes"
+        });
+        let new_branch = format!("as/{slug}-{}", short_branch_nonce(4));
+        branch = checkout_branch(root, &new_branch, true).await?;
+        created_branch = true;
+    }
+
+    let commit_res = if dirty {
+        Some(commit(root, &commit_msg, true).await?)
+    } else {
+        None
+    };
+
+    let _push_res = push(root).await?;
+    st = status(root).await;
+
+    let pr = if st.gh_available {
+        if let Some(existing) = current_pr(root).await {
+            Some(existing)
+        } else {
+            let draft = generate_pr_draft(app, root, preferred_model_id).await?;
+            Some(create_pr(root, &draft.title, &draft.body, draft_pr).await?)
+        }
+    } else {
+        None
+    };
+
+    let summary = match (&commit_res, &pr) {
+        (Some(c), Some(p)) if p.number > 0 => {
+            format!("Committed {} · pushed `{branch}` · PR #{}", c.hash, p.number)
+        }
+        (Some(c), Some(_)) => format!("Committed {} · pushed `{branch}` · opened PR", c.hash),
+        (None, Some(p)) if p.number > 0 => format!("Pushed `{branch}` · PR #{}", p.number),
+        (Some(c), None) => format!("Committed {} & pushed `{branch}`", c.hash),
+        (None, _) => format!("Pushed `{branch}`"),
+    };
+
+    Ok(OneClickShipResult {
+        branch,
+        created_branch,
+        commit: commit_res,
+        pushed: true,
+        pr,
+        summary,
+    })
 }
 
 /// Checks GitHub for an existing pull request on the current branch via `gh pr view`.
@@ -2290,5 +2848,64 @@ new file mode 100644
         }
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn init_branches_discard_selective_commit_and_worktree_lifecycle() {
+        let base = std::env::temp_dir().join(format!(
+            "superviser-git-ux-test-{}",
+            std::process::id()
+        ));
+        let repo = base.join("repo");
+        let wts = base.join("worktrees");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::write(repo.join("hello.txt"), "hello\n").unwrap();
+
+        let msg = init_repo(&repo, true, true).await.unwrap();
+        assert!(msg.contains("Initialized"), "{msg}");
+        assert!(repo.join(".gitignore").exists());
+        let st = status(&repo).await;
+        assert!(st.is_repo);
+
+        let _ = run_output("git", &["config", "user.email", "test@example.com"], &repo, GIT_TIMEOUT).await;
+        let _ = run_output("git", &["config", "user.name", "Test"], &repo, GIT_TIMEOUT).await;
+        if !st.dirty_files.is_empty() {
+            commit(&repo, "Initial commit", true).await.unwrap();
+        }
+
+        checkout_branch(&repo, "feat/demo", true).await.unwrap();
+        let branches = list_branches(&repo).await.unwrap();
+        assert!(branches.iter().any(|b| b.name == "feat/demo" && b.is_current));
+
+        std::fs::write(repo.join("a.txt"), "one\n").unwrap();
+        std::fs::write(repo.join("b.txt"), "two\n").unwrap();
+        commit_selected(&repo, "Add a.txt", Some(&["a.txt".into()])).await.unwrap();
+        let st_after = status(&repo).await;
+        assert_eq!(st_after.dirty_files.len(), 1);
+        assert_eq!(st_after.dirty_files[0].path, "b.txt");
+        discard_file(&repo, "b.txt").await.unwrap();
+        assert!(status(&repo).await.dirty_files.is_empty());
+
+        let created = create_worktree(&repo, &wts, "demo-proj", "Add dark mode!", None)
+            .await
+            .unwrap();
+        assert!(created.path.is_dir());
+        assert!(created.branch.starts_with("as/add-dark-mode-"));
+        assert!(created.path.join("a.txt").exists());
+        remove_worktree(&repo, &wts, &created.path, false).await.unwrap();
+        assert!(!created.path.exists());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn validates_and_slugifies_branch_names() {
+        assert_eq!(slugify_branch_name("Add Dark Mode & Worktrees!"), "add-dark-mode-worktrees");
+        assert_eq!(slugify_branch_name("   "), "work");
+        assert!(validate_branch_name("feat/worktree-1").is_ok());
+        assert!(validate_branch_name("--exec=evil").is_err());
+        assert!(validate_branch_name("a..b").is_err());
+        assert!(validate_branch_name("bad branch").is_err());
     }
 }

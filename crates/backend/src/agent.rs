@@ -64,6 +64,8 @@ pub struct TurnOptions {
     pub web_search: Option<bool>,
     /// Optional per-chat provider override for `web_search` (switched via `/web-search <provider>`).
     pub web_search_provider: Option<WebSearchProviderKind>,
+    /// Optional pre-created linked Git worktree to attach when creating a brand-new chat.
+    pub worktree: Option<crate::ChatWorktree>,
 }
 
 /// Scope for an interactive approval grant in the built-in Entropy harness.
@@ -932,6 +934,9 @@ pub fn send_with_options(
         }
         None => {
             let created = Chat::new(&project.id);
+            if let Some(wt) = options.worktree.clone() {
+                app.set_chat_worktree(&project.id, &created.id, Some(wt))?;
+            }
             let session = app.chats.session_for(&created.id);
             let (stopped, steer_rx, follow_up_rx) = session.begin_turn(&created.id, &project.id)?;
             (session, stopped, steer_rx, follow_up_rx, created)
@@ -980,7 +985,9 @@ pub fn send_with_options(
             finished: false,
         };
         let cp_store = app.checkpoints.clone();
-        let cp_root = project.main().to_path_buf();
+        let cp_root = app
+            .effective_chat_root(&project.id, Some(&chat.id))
+            .unwrap_or_else(|| project.main().to_path_buf());
         let cp_project = project.id.clone();
         let cp_chat = chat.id.clone();
         if let Ok(Err(e)) = tokio::task::spawn_blocking(move || {
@@ -1635,8 +1642,11 @@ async fn run_project_turn(
         return Ok(());
     }
     let (model_alias, context_window, reasoning_effort) = model_info;
-    let main = std::fs::canonicalize(project.main())
-        .with_context(|| format!("{} is gone", project.main().display()))?;
+    let effective_main = app
+        .effective_chat_root(&project.id, Some(&chat.id))
+        .unwrap_or_else(|| project.main().to_path_buf());
+    let main = std::fs::canonicalize(&effective_main)
+        .with_context(|| format!("{} is gone", effective_main.display()))?;
     // Load global `~/.config/entropy/config.toml` merged with project `.entropy/config.toml`
     // via Entropy's SHA-256-pinned `WorkspaceTrustStore` (fail-closed for untrusted sensitive
     // fields). Superviser's own project isolation, network, approvals, blocked_programs, and
@@ -1682,6 +1692,11 @@ async fn run_project_turn(
     } = match project.isolation {
         Isolation::MacosSandbox => {
             let (runner, stateless_runner) = if commands {
+                let profile_stem = if app.chat_worktree(&project.id, &chat.id).is_some() {
+                    format!("chat-{}-{}", project.id, chat.id)
+                } else {
+                    format!("chat-{}", project.id)
+                };
                 let profile = seatbelt::write_project_profile_with_options(
                     &app.paths,
                     &main,
@@ -1690,7 +1705,7 @@ async fn run_project_turn(
                     &project.blocked_programs,
                     project.allow_common_dirs,
                     &[],
-                    &format!("chat-{}", project.id),
+                    &profile_stem,
                 )?;
                 let base_runner: Arc<dyn CommandRunner> = Arc::new(SeatbeltRunner {
                     profile: profile.clone(),
@@ -1952,6 +1967,12 @@ async fn run_project_turn(
     if let Some(kp) = &knowledge_provider {
         system_prompt.push_str(&kp.prompt_guidance());
     }
+    let global_custom_prompt = app.custom_system_prompt();
+    append_custom_system_prompts(
+        &mut system_prompt,
+        &global_custom_prompt,
+        &project.custom_system_prompt,
+    );
     if options.plan_mode {
         system_prompt.push_str(
             "\n\n## Plan Mode (Read-Only)\n\
@@ -2892,6 +2913,25 @@ async fn run_subagent(
     .await
 }
 
+/// Appends optional global and per-project user custom instructions to the built-in harness
+/// system prompt without overriding Entropy's base tool/safety instructions.
+fn append_custom_system_prompts(
+    system_prompt: &mut String,
+    global_prompt: &str,
+    project_prompt: &str,
+) {
+    let g = global_prompt.trim();
+    if !g.is_empty() {
+        system_prompt.push_str("\n\n## User Custom Instructions\n");
+        system_prompt.push_str(g);
+    }
+    let p = project_prompt.trim();
+    if !p.is_empty() {
+        system_prompt.push_str("\n\n## Project Custom Instructions\n");
+        system_prompt.push_str(p);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3725,5 +3765,16 @@ background = false
         assert!(profile.tier.is_local());
         assert_eq!(profile.context_window, 32_768);
         assert!(profile.subagent_steps_readonly >= 8);
+    }
+
+    #[test]
+    fn appends_global_and_project_custom_system_prompts_when_non_empty() {
+        let mut prompt = "Base prompt".to_string();
+        append_custom_system_prompts(&mut prompt, "   ", "");
+        assert_eq!(prompt, "Base prompt");
+
+        append_custom_system_prompts(&mut prompt, "Be concise.", "Use Rust 2024.");
+        assert!(prompt.starts_with("Base prompt\n\n## User Custom Instructions\nBe concise."));
+        assert!(prompt.ends_with("\n\n## Project Custom Instructions\nUse Rust 2024."));
     }
 }

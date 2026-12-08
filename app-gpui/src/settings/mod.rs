@@ -26,7 +26,7 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::Icon;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::checkbox::Checkbox;
-use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui_kit::component::popover::Popover;
 use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::tab::{Tab, TabBar};
@@ -132,7 +132,7 @@ struct PendingLoad {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum ProjectEditorTab {
+pub enum ProjectEditorTab {
     Folders,
     Capabilities,
     Safety,
@@ -159,6 +159,7 @@ pub(super) struct ProjectEditor {
     pub(super) hosts_input: Entity<InputState>,
     pub(super) allowed_commands_input: Entity<InputState>,
     pub(super) programs_input: Entity<InputState>,
+    pub(super) custom_prompt_input: Entity<TextareaState>,
     /// Cached per-project isolation probe (computed off the UI thread).
     pub(super) isolation_choices: Vec<sandbox::Choice>,
     /// Cached OpenCode MCP server names (read off the UI thread).
@@ -278,6 +279,7 @@ pub struct SettingsWindow {
     learn_concept_id: &'static str,
     learn_category: Option<crate::learn::ConceptCategory>,
     learn_cmd_input: Entity<InputState>,
+    global_prompt_input: Entity<TextareaState>,
     knowledge_search_input: Entity<InputState>,
     knowledge_searching: bool,
     knowledge_search_gen: u64,
@@ -369,6 +371,26 @@ impl SettingsWindow {
             |this, _, event: &InputEvent, _window, cx| {
                 if let InputEvent::PressEnter { .. } = event {
                     this.run_knowledge_search(cx);
+                }
+            },
+        );
+        let initial_global_prompt = backend.app.custom_system_prompt();
+        let global_prompt_input = cx.new(|cx| {
+            let mut s = TextareaState::new(window, cx)
+                .placeholder(
+                    "Optional instructions appended to every built-in chat (e.g. \"Prefer concise answers\", \"Always explain trade-offs before refactoring\")…",
+                )
+                .rows(3)
+                .auto_grow(3, 8);
+            s.set_value(initial_global_prompt, window, cx);
+            s
+        });
+        let global_prompt_sub = cx.subscribe_in(
+            &global_prompt_input,
+            window,
+            |_this, _, event: &InputEvent, _window, cx| {
+                if matches!(event, InputEvent::Change) {
+                    cx.notify();
                 }
             },
         );
@@ -512,6 +534,7 @@ impl SettingsWindow {
             learn_concept_id: "harness",
             learn_category: None,
             learn_cmd_input,
+            global_prompt_input,
             knowledge_search_input,
             knowledge_searching: false,
             knowledge_search_gen: 0,
@@ -523,7 +546,14 @@ impl SettingsWindow {
             confirm_delete_pack: None,
             pending_knowledge_swap: None,
             kiwix_info: None,
-            _subscriptions: vec![sub, hf_sub, safety_sub, learn_cmd_sub, knowledge_sub],
+            _subscriptions: vec![
+                sub,
+                hf_sub,
+                safety_sub,
+                learn_cmd_sub,
+                knowledge_sub,
+                global_prompt_sub,
+            ],
         };
         if eager_init {
             this.ensure_initialized(cx);
@@ -984,6 +1014,7 @@ impl SettingsWindow {
     pub fn open_project_settings(
         &mut self,
         project_id: &str,
+        tab: Option<ProjectEditorTab>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -993,7 +1024,7 @@ impl SettingsWindow {
         self.ensure_initialized(cx);
         self.active_tab = SettingsTab::Projects;
         if let Some(proj) = self.backend.app.project(project_id) {
-            self.start_editing_project(proj, window, cx);
+            self.start_editing_project(proj, tab.unwrap_or(ProjectEditorTab::Folders), window, cx);
         } else {
             cx.notify();
         }
@@ -1600,6 +1631,7 @@ impl SettingsWindow {
     fn start_editing_project(
         &mut self,
         project: Project,
+        initial_tab: ProjectEditorTab,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -1607,6 +1639,7 @@ impl SettingsWindow {
         let hosts_val = project.allowed_hosts.join(", ");
         let allowed_cmds_val = project.allowed_commands.join(", ");
         let programs_val = project.blocked_programs.join(", ");
+        let custom_prompt_val = project.custom_system_prompt.clone();
 
         let name_input = cx.new(|cx| {
             let mut s = InputState::new(window, cx).placeholder("Project name");
@@ -1614,7 +1647,7 @@ impl SettingsWindow {
             s
         });
         let hosts_input = cx.new(|cx| {
-            let mut s = InputState::new(window, cx).placeholder("e.g. docs.rs, crates.io");
+            let mut s = InputState::new(window, cx).placeholder("e.g. api.internal.company.com");
             s.set_value(hosts_val, window, cx);
             s
         });
@@ -1627,6 +1660,14 @@ impl SettingsWindow {
         let programs_input = cx.new(|cx| {
             let mut s = InputState::new(window, cx).placeholder("e.g. ssh, docker, sudo");
             s.set_value(programs_val, window, cx);
+            s
+        });
+        let custom_prompt_input = cx.new(|cx| {
+            let mut s = TextareaState::new(window, cx)
+                .placeholder("Optional instructions appended to built-in chats in this project…")
+                .rows(3)
+                .auto_grow(3, 8);
+            s.set_value(custom_prompt_val, window, cx);
             s
         });
 
@@ -1689,13 +1730,14 @@ impl SettingsWindow {
 
         self.editing_project = Some(ProjectEditor {
             project,
-            tab: ProjectEditorTab::Folders,
+            tab: initial_tab,
             scroll_handle: ScrollHandle::new(),
             show_common_dirs_detail: false,
             name_input,
             hosts_input,
             allowed_commands_input,
             programs_input,
+            custom_prompt_input,
             isolation_choices: initial_choices,
             mcp_servers: Vec::new(),
             _subs: vec![name_sub, hosts_sub, allowed_cmds_sub, programs_sub],
@@ -1751,6 +1793,7 @@ impl SettingsWindow {
         project.allowed_hosts = split_tokens(&editor.hosts_input.read(cx).value());
         project.allowed_commands = split_comma_list(&editor.allowed_commands_input.read(cx).value());
         project.blocked_programs = split_tokens(&editor.programs_input.read(cx).value());
+        project.custom_system_prompt = editor.custom_prompt_input.read(cx).value().trim().to_string();
 
         match self.backend.app.save_project(project) {
             Ok(saved) => {

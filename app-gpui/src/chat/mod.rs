@@ -39,18 +39,18 @@ use superviser_backend::skills::{self, Skill, SkillScope};
 use superviser_backend::subagents::{self, SubagentRecord, SubagentState};
 use superviser_backend::{
     AcpBackend, AcpEvent, AcpModelOption, AppEvent, ApprovalScope, ChatEvent, ChatSearchHit,
-    JudgeStatus, LoadState, ReasoningLevel, TaskItem, TaskStatus, TurnMetrics, TurnOptions,
-    WebSearchConfig, WebSearchProviderKind,
+    ChatWorktree, JudgeStatus, LoadState, ReasoningLevel, TaskItem, TaskStatus, TurnMetrics,
+    TurnOptions, WebSearchConfig, WebSearchProviderKind,
 };
-use superviser_core::project::Approvals;
+use superviser_core::project::{Approvals, Project, ProjectJudge};
 use superviser_core::providers::{
     self, AuthState as ProviderAuthState, ProviderProbe, ProviderUsageLimits, SubscriptionProvider,
 };
-use superviser_core::sandbox::{Isolation, Network};
+use superviser_core::sandbox::{self, Isolation, Network};
 use entropy::Chat;
 
 use crate::backend::{Backend, MutexExt};
-use crate::settings::SettingsTab;
+use crate::settings::{ProjectEditorTab, SettingsTab};
 use crate::theme::palette;
 use crate::windows::{
     choose_project_folder, open_project_settings, open_settings, open_settings_subscriptions,
@@ -213,6 +213,11 @@ pub struct ChatWindow {
     workspace_trust_dismissed_project: Option<String>,
     mcp_busy: bool,
     git_status: Option<GitStatus>,
+    git_branches: Vec<git::BranchInfo>,
+    new_branch_input: Entity<InputState>,
+    _new_branch_sub: Subscription,
+    draft_use_worktree: bool,
+    show_worktree_explainer: bool,
     git_gen: u64,
     git_panel: Option<GitPanel>,
     git_busy: Option<String>,
@@ -261,13 +266,15 @@ pub struct ChatWindow {
     transcript_find_input: Entity<InputState>,
     _transcript_find_sub: Subscription,
     transcript_find_idx: usize,
-    // Opening highlighted files (confirmation when default app may execute code, e.g. .html/.sh)
-    confirm_open_file: Option<(String, String)>,
+    // Opening highlighted files
     file_open_error: Option<String>,
     // Collapsible work sections (hammer groups + consecutive same-CLI command sub-groups)
     expanded_work_groups: HashSet<usize>,
     expanded_cli_groups: HashSet<usize>,
     show_shortcuts_help: bool,
+    show_judge_explainer: bool,
+    show_isolation_explainer: bool,
+    isolation_choices: HashMap<String, Vec<sandbox::Choice>>,
     // Streaming UI coalesce flag (prevents per-token full-window re-renders)
     stream_notify_pending: bool,
     initial_probes_started: bool,
@@ -418,6 +425,24 @@ impl ChatWindow {
                     this.step_transcript_find(!*shift, cx);
                 }
                 _ => {}
+            },
+        );
+
+        let new_branch_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("feat/my-branch")
+        });
+        let new_branch_sub = cx.subscribe_in(
+            &new_branch_input,
+            window,
+            |this, _, event: &InputEvent, window, cx| {
+                if let InputEvent::PressEnter { .. } = event {
+                    let val = this.new_branch_input.read(cx).value().trim().to_string();
+                    if !val.is_empty() {
+                        this.new_branch_input
+                            .update(cx, |s, cx| s.set_value("", window, cx));
+                        this.run_checkout_branch(val, true, cx);
+                    }
+                }
             },
         );
 
@@ -671,6 +696,11 @@ impl ChatWindow {
             workspace_trust_dismissed_project: None,
             mcp_busy: false,
             git_status: None,
+            git_branches: Vec::new(),
+            new_branch_input,
+            _new_branch_sub: new_branch_sub,
+            draft_use_worktree: false,
+            show_worktree_explainer: false,
             git_gen: 0,
             git_panel: None,
             git_busy: None,
@@ -712,11 +742,13 @@ impl ChatWindow {
             transcript_find_input,
             _transcript_find_sub: transcript_find_sub,
             transcript_find_idx: 0,
-            confirm_open_file: None,
             file_open_error: None,
             expanded_work_groups: HashSet::new(),
             expanded_cli_groups: HashSet::new(),
             show_shortcuts_help: false,
+            show_judge_explainer: false,
+            show_isolation_explainer: false,
+            isolation_choices: HashMap::new(),
             stream_notify_pending: false,
             initial_probes_started: false,
             mentioned_files_cache: std::cell::RefCell::new(HashMap::new()),
@@ -748,6 +780,7 @@ impl ChatWindow {
         self.probe_subscription_providers(cx);
         if self.selected_project.is_some() {
             self.refresh_workspace_files(cx);
+            self.refresh_isolation_choices(cx);
             self.refresh_sessions(cx);
             self.refresh_git(true, cx);
         }
@@ -1121,6 +1154,1269 @@ impl ChatWindow {
             })
             .into_any_element()
     }
+    pub(super) fn refresh_isolation_choices(&mut self, cx: &mut Context<Self>) {
+        let Some(pid) = self.selected_project.clone() else {
+            return;
+        };
+        let Some(proj) = self.backend.app.project(&pid) else {
+            return;
+        };
+        let main_dir = proj.main().to_path_buf();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.backend.tokio.spawn(async move {
+            let res = tokio::task::spawn_blocking(move || sandbox::choices(&main_dir)).await;
+            if let Ok(choices) = res {
+                let _ = tx.send(choices);
+            }
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(choices) = rx.await {
+                let _ = this.update(cx, |this, cx| {
+                    this.isolation_choices.insert(pid, choices);
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn set_active_project_isolation(&mut self, isolation: Isolation, cx: &mut Context<Self>) {
+        let Some(pid) = self.selected_project.clone() else {
+            return;
+        };
+        let Some(mut proj) = self.backend.app.project(&pid) else {
+            return;
+        };
+        if proj.isolation == isolation {
+            return;
+        }
+        proj.isolation = isolation;
+        let app = self.backend.app.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.backend.tokio.spawn(async move {
+            let res = tokio::task::spawn_blocking(move || {
+                app.save_project(proj).map_err(|e| format!("{e:#}"))
+            })
+            .await;
+            let mapped = match res {
+                Ok(inner) => inner,
+                Err(e) => Err(format!("Task failed: {e}")),
+            };
+            let _ = tx.send(mapped);
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(result) = rx.await {
+                let _ = this.update(cx, |this, cx| {
+                    match result {
+                        Ok(_) => {
+                            this.refresh_persistent_shell();
+                            this.refresh_isolation_choices(cx);
+                        }
+                        Err(err) => {
+                            this.blocks.push(ChatBlock::StatusNote {
+                                text: format!("Couldn't switch isolation backend: {err}"),
+                                is_error: true,
+                            });
+                            this.scroll_if_following();
+                        }
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn open_linux_vm_installer(&mut self, cx: &mut Context<Self>) {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.backend.tokio.spawn(async move {
+            let url = sandbox::container::installer_url().await;
+            let res = files::open_url(&url).map_err(|e| format!("{e}"));
+            let _ = tx.send(res);
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Err(err)) = rx.await {
+                let _ = this.update(cx, |this, cx| {
+                    this.blocks.push(ChatBlock::StatusNote {
+                        text: format!("Couldn't open Linux VM installer link: {err}"),
+                        is_error: true,
+                    });
+                    this.scroll_if_following();
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn set_active_project_network(&mut self, network: Network, cx: &mut Context<Self>) {
+        let Some(pid) = self.selected_project.clone() else {
+            return;
+        };
+        let Some(mut proj) = self.backend.app.project(&pid) else {
+            return;
+        };
+        if proj.network == network {
+            return;
+        }
+        proj.network = network;
+        if let Err(e) = self.backend.app.save_project(proj) {
+            self.blocks.push(ChatBlock::StatusNote {
+                text: format!("Couldn't update project network setting: {e:#}"),
+                is_error: true,
+            });
+        } else {
+            self.refresh_web_search();
+        }
+        cx.notify();
+    }
+
+    fn set_active_project_approvals(&mut self, approvals: Approvals, cx: &mut Context<Self>) {
+        let Some(pid) = self.selected_project.clone() else {
+            return;
+        };
+        let Some(mut proj) = self.backend.app.project(&pid) else {
+            return;
+        };
+        if proj.approvals == approvals {
+            return;
+        }
+        proj.approvals = approvals;
+        if let Err(e) = self.backend.app.save_project(proj) {
+            self.blocks.push(ChatBlock::StatusNote {
+                text: format!("Couldn't update project approvals setting: {e:#}"),
+                is_error: true,
+            });
+        }
+        cx.notify();
+    }
+
+    fn render_hero_project_switcher(
+        &self,
+        pr: &Project,
+        p: crate::theme::Palette,
+        is_dark: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let projects = self.backend.app.settings.lock_or_recover().projects.clone();
+        let active_id = pr.id.clone();
+        let entity = cx.entity().clone();
+        let trigger = HeroProjectTrigger {
+            label: pr.name.clone().into(),
+            text_color: p.accent,
+            hover_bg: p.chip,
+            selected: false,
+        };
+
+        Popover::new("hero-project-switcher-pop")
+            .anchor(Anchor::BottomLeft)
+            .arrow(true)
+            .trigger(trigger)
+            .content(move |_, _, _| {
+                let entity = entity.clone();
+                let active_id = active_id.clone();
+                let projects = projects.clone();
+                v_flex()
+                    .w(px(300.0))
+                    .gap_1p5()
+                    .child(
+                        div()
+                            .px_1()
+                            .text_xs()
+                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                            .text_color(p.muted)
+                            .child("Switch project"),
+                    )
+                    .child(
+                        v_flex()
+                            .max_h(px(260.0))
+                            .gap_0p5()
+                            .children(projects.into_iter().enumerate().map(|(i, item)| {
+                                let is_active = item.id == active_id;
+                                let pid = item.id.clone();
+                                let ent = entity.clone();
+                                let monogram = project_monogram(&item.name);
+                                let (badge_bg, badge_fg) =
+                                    project_badge_colors(&item.id, is_dark);
+                                let path_str = item.main().display().to_string();
+                                h_flex()
+                                    .id(("hero-proj-pick", i))
+                                    .w_full()
+                                    .cursor_pointer()
+                                    .px_2()
+                                    .py_1p5()
+                                    .gap_2()
+                                    .items_center()
+                                    .rounded(px(6.0))
+                                    .when(is_active, |row| row.bg(p.chip))
+                                    .hover(move |row| row.bg(p.chip))
+                                    .on_click(move |_, window, cx| {
+                                        ent.update(cx, |this, cx| {
+                                            this.start_new_chat_in_project(
+                                                pid.clone(),
+                                                window,
+                                                cx,
+                                            );
+                                        });
+                                    })
+                                    .child(
+                                        h_flex()
+                                            .size(px(20.0))
+                                            .flex_shrink_0()
+                                            .rounded(px(5.0))
+                                            .items_center()
+                                            .justify_center()
+                                            .bg(badge_bg)
+                                            .text_color(badge_fg)
+                                            .text_size(px(9.5))
+                                            .font_weight(gpui_kit::FontWeight::BOLD)
+                                            .child(monogram),
+                                    )
+                                    .child(
+                                        v_flex()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                                    .text_color(p.text)
+                                                    .truncate()
+                                                    .child(item.name),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(10.5))
+                                                    .font_family("Menlo")
+                                                    .text_color(p.muted)
+                                                    .truncate()
+                                                    .child(path_str),
+                                            ),
+                                    )
+                                    .when(is_active, |row| {
+                                        row.child(
+                                            Icon::new(IconName::Check)
+                                                .size(px(12.0))
+                                                .flex_shrink_0()
+                                                .text_color(p.accent),
+                                        )
+                                    })
+                            })),
+                    )
+                    .child(
+                        div()
+                            .pt_1p5()
+                            .border_t_1()
+                            .border_color(p.line)
+                            .child(
+                                Button::new("hero-pop-add-project")
+                                    .ghost()
+                                    .small()
+                                    .w_full()
+                                    .icon(IconName::Plus)
+                                    .label("Add project…")
+                                    .on_click(|_, _, cx| {
+                                        choose_project_folder(
+                                            "Choose a folder for the agent to work in",
+                                            true,
+                                            cx,
+                                        );
+                                    }),
+                            ),
+                    )
+            })
+    }
+
+    /// Quiet contextual footer bar directly below the composer (shown in both empty and active
+    /// threads): isolation info, Git branch diff trigger, and direct popovers for Network and
+    /// Approvals/Judge settings.
+    fn render_project_footer_bar(
+        &self,
+        pr: &Project,
+        git_st: Option<&GitStatus>,
+        id_prefix: &'static str,
+        p: crate::theme::Palette,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let iso_icon = match pr.isolation {
+            Isolation::MacosSandbox => IconName::ShieldCheck,
+            Isolation::LinuxVm => IconName::Container,
+        };
+        let iso_label = match pr.isolation {
+            Isolation::MacosSandbox => "macOS sandbox",
+            Isolation::LinuxVm => "Linux VM",
+        };
+        let net_is_on = pr.network == Network::Internet;
+        let net_label = if net_is_on { "Internet" } else { "Offline" };
+        let approvals_label = match pr.approvals {
+            Approvals::Commands => "Ask before commands",
+            Approvals::Everything => "Ask on commands & edits",
+            Approvals::Never => "Auto (guarded)",
+        };
+        let pid_iso = pr.id.clone();
+        let cur_isolation = pr.isolation;
+        let cached_iso_choices = self
+            .isolation_choices
+            .get(&pr.id)
+            .cloned()
+            .unwrap_or_else(|| {
+                vec![
+                    sandbox::Choice {
+                        isolation: Isolation::MacosSandbox,
+                        label: "macOS sandbox",
+                        unavailable: None,
+                        setup: None,
+                    },
+                    sandbox::Choice {
+                        isolation: Isolation::LinuxVm,
+                        label: "Linux VM",
+                        unavailable: (cur_isolation != Isolation::LinuxVm)
+                            .then(|| "Checking availability…".to_string()),
+                        setup: None,
+                    },
+                ]
+            });
+        let entity_iso = cx.entity().clone();
+        let iso_trigger = FooterPopoverTrigger {
+            id: SharedString::from(format!("{id_prefix}-iso-trig")),
+            icon: Some(iso_icon),
+            label: iso_label.into(),
+            text_color: if cur_isolation == Isolation::LinuxVm {
+                p.accent
+            } else {
+                p.muted
+            },
+            hover_bg: p.chip,
+            selected: false,
+        };
+
+        let pid_net = pr.id.clone();
+        let pid_appr_cap = pr.id.clone();
+        let pid_appr_safety = pr.id.clone();
+        let web_group_on = pr.allows("web");
+        let cur_approvals = pr.approvals;
+        let proj_judge = pr.judge;
+        let is_builtin = self.engine == ChatEngine::Builtin;
+        let web_search_on = self.web_search_available() && self.web_search_enabled();
+        let web_search_provider = self.effective_web_search_provider().as_str();
+        let global_judge_on = self.backend.app.settings.lock_or_recover().judge;
+        let judge_installed = self.backend.app.judge_installed().is_some();
+        let judge_fits = self.backend.app.judge_fits();
+        let judge_status = self.backend.app.judge_status.lock_or_recover().clone();
+        let (judge_label, judge_color) = if !judge_fits {
+            ("Unavailable (RAM)", p.muted)
+        } else if !judge_installed {
+            ("Not downloaded", p.muted)
+        } else {
+            match &judge_status {
+                JudgeStatus::Running => ("Running", p.good),
+                JudgeStatus::Loading => ("Loading…", p.accent),
+                JudgeStatus::Failed { .. } => ("Failed", p.bad),
+                JudgeStatus::Idle => match proj_judge {
+                    ProjectJudge::On => ("Ready (starts with model)", p.muted),
+                    ProjectJudge::Off => ("Off for project", p.muted),
+                    ProjectJudge::Default if global_judge_on => ("Ready (global on)", p.muted),
+                    ProjectJudge::Default => ("Off", p.muted),
+                },
+            }
+        };
+
+        let entity_net = cx.entity().clone();
+        let entity_appr = cx.entity().clone();
+
+        let net_trigger = FooterPopoverTrigger {
+            id: SharedString::from(format!("{id_prefix}-net-trig")),
+            icon: Some(IconName::Globe),
+            label: net_label.into(),
+            text_color: if net_is_on { p.text.opacity(0.85) } else { p.muted },
+            hover_bg: p.chip,
+            selected: false,
+        };
+        let appr_trigger = FooterPopoverTrigger {
+            id: SharedString::from(format!("{id_prefix}-appr-trig")),
+            icon: None,
+            label: approvals_label.into(),
+            text_color: p.muted,
+            hover_bg: p.chip,
+            selected: false,
+        };
+
+        let active_wt = self.active_chat_worktree();
+        let can_pick_worktree = git_st.is_some()
+            && self.active_session.is_none()
+            && is_builtin
+            && pr.isolation == Isolation::MacosSandbox;
+        let use_worktree = self.draft_use_worktree;
+        let entity_wt = cx.entity().clone();
+        let wt_trigger = FooterPopoverTrigger {
+            id: SharedString::from(format!("{id_prefix}-wt-trig")),
+            icon: Some(IconName::GitBranch),
+            label: if use_worktree {
+                "New worktree".into()
+            } else {
+                "Main checkout".into()
+            },
+            text_color: if use_worktree { p.accent } else { p.muted },
+            hover_bg: p.chip,
+            selected: false,
+        };
+        let git_busy = self.git_busy.is_some();
+
+        let branch_pill = git_st.map(|st| {
+            let dirty = st.dirty_count();
+            let branch_name = st.branch.as_deref().unwrap_or("HEAD");
+            let branch_txt = if dirty > 0 {
+                format!("{branch_name} · {dirty} changed")
+            } else {
+                branch_name.to_string()
+            };
+            let is_wt = active_wt.is_some();
+            h_flex()
+                .id(SharedString::from(format!("{id_prefix}-git-branch")))
+                .cursor_pointer()
+                .px_1p5()
+                .py(px(2.0))
+                .rounded(px(5.0))
+                .hover(move |d| d.bg(p.chip))
+                .items_center()
+                .gap_1()
+                .text_xs()
+                .text_color(if dirty > 0 { p.text } else { p.muted })
+                .tooltip(|w, cx| {
+                    Tooltip::new("Inspect Git diff & changes (⌘⇧D)").build(w, cx)
+                })
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.toggle_diff_drawer(None, cx);
+                }))
+                .child("⎇")
+                .child(branch_txt)
+                .when(is_wt, |row| {
+                    row.child(
+                        div()
+                            .px_1()
+                            .py(px(0.5))
+                            .rounded(px(4.0))
+                            .bg(p.accent.opacity(0.14))
+                            .text_size(px(10.0))
+                            .font_weight(gpui_kit::FontWeight::MEDIUM)
+                            .text_color(p.accent)
+                            .child("Worktree"),
+                    )
+                })
+        });
+
+        h_flex()
+            .w_full()
+            .px_2()
+            .items_center()
+            .justify_between()
+            .flex_wrap()
+            .gap_2()
+            .child(
+                h_flex()
+                    .items_center()
+                    .gap_3()
+                    .child(
+                        Popover::new(SharedString::from(format!("{id_prefix}-iso-pop")))
+                            .anchor(Anchor::TopLeft)
+                            .arrow(true)
+                            .trigger(iso_trigger)
+                            .content(move |_, _, cx| {
+                                let show_iso_info = entity_iso.read(cx).show_isolation_explainer;
+                                let ent_info_btn = entity_iso.clone();
+                                let pid_folders = pid_iso.clone();
+                                let choices = cached_iso_choices.clone();
+                                v_flex()
+                                    .w(px(340.0))
+                                    .gap_2p5()
+                                    .child(
+                                        v_flex()
+                                            .gap_0p5()
+                                            .child(
+                                                div()
+                                                    .text_sm()
+                                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                    .child("Project isolation"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(p.muted)
+                                                    .child("Choose how shell commands and tools are isolated for this project."),
+                                            ),
+                                    )
+                                    .child(v_flex().gap_1p5().children(
+                                        choices.into_iter().enumerate().map(|(i, choice)| {
+                                            let iso = choice.isolation;
+                                            let active = cur_isolation == iso;
+                                            let unavailable = choice.unavailable.clone();
+                                            let has_setup = choice.setup.is_some();
+                                            let disabled = unavailable.is_some() && !active;
+                                            let ent_pick = entity_iso.clone();
+                                            let ent_install = entity_iso.clone();
+                                            let (icon, title, desc) = match iso {
+                                                Isolation::MacosSandbox => (
+                                                    IconName::ShieldCheck,
+                                                    "macOS sandbox",
+                                                    "Lightweight Apple Seatbelt isolation. Starts instantly and uses your Mac's installed compilers and tools.",
+                                                ),
+                                                Isolation::LinuxVm => (
+                                                    IconName::Container,
+                                                    "Linux VM",
+                                                    "Isolated Linux container VM via Apple container. Stronger kernel boundary — never sees your Mac's home config or host binaries.",
+                                                ),
+                                            };
+                                            v_flex()
+                                                .gap_1()
+                                                .child(
+                                                    h_flex()
+                                                        .id(SharedString::from(format!(
+                                                            "{id_prefix}-iso-opt-{i}"
+                                                        )))
+                                                        .w_full()
+                                                        .when(!disabled, |d| d.cursor_pointer())
+                                                        .p_2()
+                                                        .gap_2()
+                                                        .items_start()
+                                                        .rounded(px(6.0))
+                                                        .border_1()
+                                                        .border_color(if active {
+                                                            p.accent
+                                                        } else {
+                                                            p.line
+                                                        })
+                                                        .bg(if active {
+                                                            p.accent.opacity(0.10)
+                                                        } else {
+                                                            p.bg
+                                                        })
+                                                        .when(!disabled, |d| {
+                                                            d.hover(move |d| d.border_color(p.accent))
+                                                                .on_click(move |_, _, cx| {
+                                                                    ent_pick.update(
+                                                                        cx,
+                                                                        |this, cx| {
+                                                                            this.set_active_project_isolation(iso, cx);
+                                                                        },
+                                                                    );
+                                                                })
+                                                        })
+                                                        .child(
+                                                            Icon::new(icon)
+                                                                .size(px(14.0))
+                                                                .flex_shrink_0()
+                                                                .text_color(if active {
+                                                                    p.accent
+                                                                } else {
+                                                                    p.muted
+                                                                }),
+                                                        )
+                                                        .child(
+                                                            v_flex()
+                                                                .flex_1()
+                                                                .min_w_0()
+                                                                .gap_0p5()
+                                                                .child(
+                                                                    div()
+                                                                        .text_xs()
+                                                                        .font_weight(
+                                                                            gpui_kit::FontWeight::SEMIBOLD,
+                                                                        )
+                                                                        .text_color(if disabled {
+                                                                            p.muted
+                                                                        } else {
+                                                                            p.text
+                                                                        })
+                                                                        .child(title),
+                                                                )
+                                                                .child(
+                                                                    div()
+                                                                        .text_size(px(11.0))
+                                                                        .text_color(p.muted)
+                                                                        .child(desc),
+                                                                )
+                                                                .when_some(unavailable, |col, why| {
+                                                                    col.child(
+                                                                        h_flex()
+                                                                            .pt_0p5()
+                                                                            .flex_wrap()
+                                                                            .items_center()
+                                                                            .gap_1p5()
+                                                                            .child(
+                                                                                div()
+                                                                                    .text_size(px(
+                                                                                        10.5,
+                                                                                    ))
+                                                                                    .text_color(
+                                                                                        p.warn,
+                                                                                    )
+                                                                                    .child(why),
+                                                                            )
+                                                                            .when(has_setup, |row| {
+                                                                                row.child(
+                                                                                    Button::new(SharedString::from(format!(
+                                                                                        "{id_prefix}-iso-inst-{i}"
+                                                                                    )))
+                                                                                    .link()
+                                                                                    .xsmall()
+                                                                                    .label("Get installer…")
+                                                                                    .on_click(move |_, _, cx| {
+                                                                                        cx.stop_propagation();
+                                                                                        ent_install.update(
+                                                                                            cx,
+                                                                                            |this, cx| {
+                                                                                                this.open_linux_vm_installer(cx);
+                                                                                            },
+                                                                                        );
+                                                                                    }),
+                                                                                )
+                                                                            }),
+                                                                    )
+                                                                }),
+                                                        )
+                                                        .when(active, |row| {
+                                                            row.child(
+                                                                Icon::new(IconName::Check)
+                                                                    .size(px(12.0))
+                                                                    .flex_shrink_0()
+                                                                    .text_color(p.accent),
+                                                            )
+                                                        }),
+                                                )
+                                        }),
+                                    ))
+                                    .when(show_iso_info, |col| {
+                                        col.child(crate::learn::render_concept_card(
+                                            &crate::learn::ISOLATION_MODES_CONCEPT,
+                                            p,
+                                        ))
+                                    })
+                                    .child(
+                                        h_flex()
+                                            .pt_1p5()
+                                            .border_t_1()
+                                            .border_color(p.line)
+                                            .justify_between()
+                                            .items_center()
+                                            .gap_1()
+                                            .child(
+                                                div()
+                                                    .id(SharedString::from(format!(
+                                                        "{id_prefix}-iso-how"
+                                                    )))
+                                                    .cursor_pointer()
+                                                    .px(px(2.0))
+                                                    .rounded(px(3.0))
+                                                    .border_b_1()
+                                                    .border_dashed()
+                                                    .border_color(p.accent.opacity(0.75))
+                                                    .text_size(px(11.0))
+                                                    .text_color(p.accent)
+                                                    .hover(move |d| d.bg(p.chip))
+                                                    .on_click(move |_, _, cx| {
+                                                        ent_info_btn.update(cx, |this, cx| {
+                                                            this.show_isolation_explainer =
+                                                                !this.show_isolation_explainer;
+                                                            cx.notify();
+                                                        });
+                                                    })
+                                                    .child(if show_iso_info {
+                                                        "Hide guide"
+                                                    } else {
+                                                        "Which should I pick?"
+                                                    }),
+                                            )
+                                            .child(
+                                                Button::new(SharedString::from(format!(
+                                                    "{id_prefix}-iso-folders"
+                                                )))
+                                                .ghost()
+                                                .xsmall()
+                                                .label("Folders & isolation…")
+                                                .on_click(move |_, _, cx| {
+                                                    open_project_settings(
+                                                        pid_folders.clone(),
+                                                        Some(ProjectEditorTab::Folders),
+                                                        cx,
+                                                    );
+                                                }),
+                                            ),
+                                    )
+                            }),
+                    )
+                    .when(can_pick_worktree, |left| {
+                        left.child(
+                            Popover::new(SharedString::from(format!("{id_prefix}-wt-pop")))
+                                .anchor(Anchor::TopLeft)
+                                .arrow(true)
+                                .trigger(wt_trigger)
+                                .content(move |_, _, cx| {
+                                    let show_wt_info = entity_wt.read(cx).show_worktree_explainer;
+                                    let ent_main = entity_wt.clone();
+                                    let ent_wt = entity_wt.clone();
+                                    let ent_info = entity_wt.clone();
+                                    let choices = [
+                                        (
+                                            false,
+                                            "Main checkout",
+                                            "Work directly in your project folder on the current branch.",
+                                        ),
+                                        (
+                                            true,
+                                            "New worktree",
+                                            "Create an isolated linked Git worktree and branch for this thread so it can run in parallel without touching your main checkout.",
+                                        ),
+                                    ];
+                                    v_flex()
+                                        .w(px(340.0))
+                                        .gap_2p5()
+                                        .child(
+                                            v_flex()
+                                                .gap_0p5()
+                                                .child(
+                                                    div()
+                                                        .text_sm()
+                                                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                        .child("Workspace checkout for this thread"),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(p.muted)
+                                                        .child("Choose whether this new chat edits your main checkout or gets its own Git worktree."),
+                                                ),
+                                        )
+                                        .child(v_flex().gap_1().children(
+                                            choices.into_iter().enumerate().map(
+                                                |(i, (val, title, desc))| {
+                                                    let active = use_worktree == val;
+                                                    let ent = if val {
+                                                        ent_wt.clone()
+                                                    } else {
+                                                        ent_main.clone()
+                                                    };
+                                                    h_flex()
+                                                        .id(SharedString::from(format!(
+                                                            "{id_prefix}-wt-opt-{i}"
+                                                        )))
+                                                        .w_full()
+                                                        .cursor_pointer()
+                                                        .p_2()
+                                                        .gap_2()
+                                                        .items_start()
+                                                        .rounded(px(6.0))
+                                                        .border_1()
+                                                        .border_color(if active {
+                                                            p.accent
+                                                        } else {
+                                                            p.line
+                                                        })
+                                                        .bg(if active {
+                                                            p.accent.opacity(0.10)
+                                                        } else {
+                                                            p.bg
+                                                        })
+                                                        .hover(move |d| d.border_color(p.accent))
+                                                        .on_click(move |_, _, cx| {
+                                                            ent.update(cx, |this, cx| {
+                                                                this.draft_use_worktree = val;
+                                                                cx.notify();
+                                                            });
+                                                        })
+                                                        .child(
+                                                            v_flex()
+                                                                .flex_1()
+                                                                .min_w_0()
+                                                                .gap_0p5()
+                                                                .child(
+                                                                    div()
+                                                                        .text_xs()
+                                                                        .font_weight(
+                                                                            gpui_kit::FontWeight::SEMIBOLD,
+                                                                        )
+                                                                        .text_color(p.text)
+                                                                        .child(title),
+                                                                )
+                                                                .child(
+                                                                    div()
+                                                                        .text_size(px(11.0))
+                                                                        .text_color(p.muted)
+                                                                        .child(desc),
+                                                                ),
+                                                        )
+                                                        .when(active, |row| {
+                                                            row.child(
+                                                                Icon::new(IconName::Check)
+                                                                    .size(px(12.0))
+                                                                    .flex_shrink_0()
+                                                                    .text_color(p.accent),
+                                                            )
+                                                        })
+                                                },
+                                            ),
+                                        ))
+                                        .when(show_wt_info, |col| {
+                                            col.child(crate::learn::render_concept_card(
+                                                &crate::learn::GIT_WORKTREES_CONCEPT,
+                                                p,
+                                            ))
+                                        })
+                                        .child(
+                                            h_flex()
+                                                .pt_1p5()
+                                                .border_t_1()
+                                                .border_color(p.line)
+                                                .justify_between()
+                                                .items_center()
+                                                .child(
+                                                    div()
+                                                        .id(SharedString::from(format!(
+                                                            "{id_prefix}-wt-how"
+                                                        )))
+                                                        .cursor_pointer()
+                                                        .px(px(2.0))
+                                                        .rounded(px(3.0))
+                                                        .border_b_1()
+                                                        .border_dashed()
+                                                        .border_color(p.accent.opacity(0.75))
+                                                        .text_size(px(11.0))
+                                                        .text_color(p.accent)
+                                                        .hover(move |d| d.bg(p.chip))
+                                                        .on_click(move |_, _, cx| {
+                                                            ent_info.update(cx, |this, cx| {
+                                                                this.show_worktree_explainer =
+                                                                    !this.show_worktree_explainer;
+                                                                cx.notify();
+                                                            });
+                                                        })
+                                                        .child(if show_wt_info {
+                                                            "Hide guide"
+                                                        } else {
+                                                            "What's a worktree?"
+                                                        }),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_size(px(10.5))
+                                                        .text_color(p.muted)
+                                                        .child("Deleting thread removes worktree"),
+                                                ),
+                                        )
+                                }),
+                        )
+                    })
+                    .when_some(branch_pill, |left, pill| left.child(pill))
+                    .when(git_st.is_none(), |left| {
+                        left.child(
+                            h_flex()
+                                .items_center()
+                                .gap_1p5()
+                                .child(
+                                    Button::new(SharedString::from(format!(
+                                        "{id_prefix}-init-git"
+                                    )))
+                                    .ghost()
+                                    .xsmall()
+                                    .disabled(git_busy)
+                                    .icon(IconName::GitBranch)
+                                    .label(if git_busy {
+                                        "Initializing…"
+                                    } else {
+                                        "Initialize Git"
+                                    })
+                                    .tooltip("Create a local Git repository with main branch and starter .gitignore")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.run_git_init(cx);
+                                    })),
+                                )
+                                .child(crate::learn::inline_explainer_popover(
+                                    SharedString::from(format!("{id_prefix}-init-git-why")),
+                                    "Why use Git?",
+                                    &crate::learn::GIT_SOURCE_CONTROL_CONCEPT,
+                                    None,
+                                    px(11.0),
+                                    gpui_kit::FontWeight::NORMAL,
+                                    p.muted,
+                                    p.muted.opacity(0.55),
+                                    p,
+                                )),
+                        )
+                    }),
+            )
+            .child(
+                h_flex()
+                    .items_center()
+                    .gap_1p5()
+                    .child(
+                        Popover::new(SharedString::from(format!("{id_prefix}-net-pop")))
+                            .anchor(Anchor::TopRight)
+                            .arrow(true)
+                            .trigger(net_trigger)
+                            .content(move |_, _, _| {
+                                let ent_on = entity_net.clone();
+                                let ent_off = entity_net.clone();
+                                let ent_ws = entity_net.clone();
+                                let pid_cap = pid_net.clone();
+                                v_flex()
+                                    .w(px(320.0))
+                                    .gap_2p5()
+                                    .child(
+                                        v_flex()
+                                            .gap_0p5()
+                                            .child(
+                                                div()
+                                                    .text_sm()
+                                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                    .child("Project internet access"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(p.muted)
+                                                    .child("Controls whether commands, web search, and web fetch can reach the internet inside the sandbox."),
+                                            ),
+                                    )
+                                    .child(
+                                        h_flex()
+                                            .gap_1p5()
+                                            .child(
+                                                Button::new(SharedString::from(format!(
+                                                    "{id_prefix}-net-offline"
+                                                )))
+                                                .small()
+                                                .flex_1()
+                                                .when(!net_is_on, |b| b.primary())
+                                                .label("Offline")
+                                                .on_click(move |_, _, cx| {
+                                                    ent_off.update(cx, |this, cx| {
+                                                        this.set_active_project_network(
+                                                            Network::LocalOnly,
+                                                            cx,
+                                                        );
+                                                    });
+                                                }),
+                                            )
+                                            .child(
+                                                Button::new(SharedString::from(format!(
+                                                    "{id_prefix}-net-online"
+                                                )))
+                                                .small()
+                                                .flex_1()
+                                                .when(net_is_on, |b| b.primary())
+                                                .label("Internet")
+                                                .on_click(move |_, _, cx| {
+                                                    ent_on.update(cx, |this, cx| {
+                                                        this.set_active_project_network(
+                                                            Network::Internet,
+                                                            cx,
+                                                        );
+                                                    });
+                                                }),
+                                            ),
+                                    )
+                                    .when(net_is_on && is_builtin, |col| {
+                                        col.child(
+                                            v_flex()
+                                                .p_2()
+                                                .gap_1()
+                                                .rounded(px(6.0))
+                                                .bg(p.bg)
+                                                .border_1()
+                                                .border_color(p.line)
+                                                .child(
+                                                    h_flex()
+                                                        .justify_between()
+                                                        .items_center()
+                                                        .gap_2()
+                                                        .child(
+                                                            div()
+                                                                .text_xs()
+                                                                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                                                .child(format!(
+                                                                    "Web search ({web_search_provider})"
+                                                                )),
+                                                        )
+                                                        .child(
+                                                            Button::new(SharedString::from(format!(
+                                                                "{id_prefix}-net-ws-toggle"
+                                                            )))
+                                                            .xsmall()
+                                                            .when(web_search_on, |b| b.primary())
+                                                            .disabled(!web_group_on)
+                                                            .label(if !web_group_on {
+                                                                "Disabled in tools"
+                                                            } else if web_search_on {
+                                                                "On"
+                                                            } else {
+                                                                "Off"
+                                                            })
+                                                            .on_click(move |_, _, cx| {
+                                                                ent_ws.update(cx, |this, cx| {
+                                                                    this.toggle_web_search(cx);
+                                                                });
+                                                            }),
+                                                        ),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_size(px(11.0))
+                                                        .text_color(p.muted)
+                                                        .child("Web search, URLs in chat, search results, and standard registries work automatically — no allowed websites needed."),
+                                                ),
+                                        )
+                                    })
+                                    .child(
+                                        h_flex()
+                                            .pt_1p5()
+                                            .border_t_1()
+                                            .border_color(p.line)
+                                            .justify_end()
+                                            .child(
+                                                Button::new(SharedString::from(format!(
+                                                    "{id_prefix}-net-more"
+                                                )))
+                                                .ghost()
+                                                .xsmall()
+                                                .label("Network & host settings…")
+                                                .on_click(move |_, _, cx| {
+                                                    open_project_settings(
+                                                        pid_cap.clone(),
+                                                        Some(ProjectEditorTab::Capabilities),
+                                                        cx,
+                                                    );
+                                                }),
+                                            ),
+                                    )
+                            }),
+                    )
+                    .child(
+                        Popover::new(SharedString::from(format!("{id_prefix}-appr-pop")))
+                            .anchor(Anchor::TopRight)
+                            .arrow(true)
+                            .trigger(appr_trigger)
+                            .content(move |_, _, cx| {
+                                let show_judge_info = entity_appr.read(cx).show_judge_explainer;
+                                let ent_judge_btn = entity_appr.clone();
+                                let pid_cap = pid_appr_cap.clone();
+                                let pid_safe = pid_appr_safety.clone();
+                                let modes = [
+                                    (
+                                        Approvals::Everything,
+                                        "Manual (commands & edits)",
+                                        "Ask before every shell command and file edit.",
+                                    ),
+                                    (
+                                        Approvals::Commands,
+                                        "Ask before commands",
+                                        "File edits go ahead; shell commands ask first.",
+                                    ),
+                                    (
+                                        Approvals::Never,
+                                        "Auto-approve (guarded)",
+                                        "Skip prompts — sandbox, scanner, and judge still protect you.",
+                                    ),
+                                ];
+                                v_flex()
+                                    .w(px(340.0))
+                                    .gap_2p5()
+                                    .child(
+                                        v_flex()
+                                            .gap_0p5()
+                                            .child(
+                                                div()
+                                                    .text_sm()
+                                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                    .child("Approvals & safety guard"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(p.muted)
+                                                    .child("Choose when the agent asks for permission. The sandbox and safety guard always stay active."),
+                                            ),
+                                    )
+                                    .child(v_flex().gap_1().children(
+                                        modes.into_iter().enumerate().map(
+                                            |(i, (val, title, desc))| {
+                                                let active = cur_approvals == val;
+                                                let ent = entity_appr.clone();
+                                                h_flex()
+                                                    .id(SharedString::from(format!(
+                                                        "{id_prefix}-appr-opt-{i}"
+                                                    )))
+                                                    .w_full()
+                                                    .cursor_pointer()
+                                                    .p_2()
+                                                    .gap_2()
+                                                    .items_start()
+                                                    .rounded(px(6.0))
+                                                    .border_1()
+                                                    .border_color(if active {
+                                                        p.accent
+                                                    } else {
+                                                        p.line
+                                                    })
+                                                    .bg(if active {
+                                                        p.accent.opacity(0.10)
+                                                    } else {
+                                                        p.bg
+                                                    })
+                                                    .hover(move |d| d.border_color(p.accent))
+                                                    .on_click(move |_, _, cx| {
+                                                        ent.update(cx, |this, cx| {
+                                                            this.set_active_project_approvals(
+                                                                val, cx,
+                                                            );
+                                                        });
+                                                    })
+                                                    .child(
+                                                        v_flex()
+                                                            .flex_1()
+                                                            .min_w_0()
+                                                            .gap_0p5()
+                                                            .child(
+                                                                div()
+                                                                    .text_xs()
+                                                                    .font_weight(
+                                                                        gpui_kit::FontWeight::SEMIBOLD,
+                                                                    )
+                                                                    .text_color(p.text)
+                                                                    .child(title),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .text_size(px(11.0))
+                                                                    .text_color(p.muted)
+                                                                    .child(desc),
+                                                            ),
+                                                    )
+                                                    .when(active, |row| {
+                                                        row.child(
+                                                            Icon::new(IconName::Check)
+                                                                .size(px(12.0))
+                                                                .flex_shrink_0()
+                                                                .text_color(p.accent),
+                                                        )
+                                                    })
+                                            },
+                                        ),
+                                    ))
+                                    // Decision judge status + inline explainer
+                                    .child(
+                                        v_flex()
+                                            .p_2()
+                                            .gap_1p5()
+                                            .rounded(px(6.0))
+                                            .bg(p.bg)
+                                            .border_1()
+                                            .border_color(p.line)
+                                            .child(
+                                                h_flex()
+                                                    .justify_between()
+                                                    .items_center()
+                                                    .gap_2()
+                                                    .child(
+                                                        h_flex()
+                                                            .gap_1p5()
+                                                            .items_center()
+                                                            .child(
+                                                                div()
+                                                                    .text_xs()
+                                                                    .font_weight(
+                                                                        gpui_kit::FontWeight::MEDIUM,
+                                                                    )
+                                                                    .child("Decision judge (d3-mini)"),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .id(SharedString::from(format!(
+                                                                        "{id_prefix}-judge-how"
+                                                                    )))
+                                                                    .cursor_pointer()
+                                                                    .px(px(2.0))
+                                                                    .rounded(px(3.0))
+                                                                    .border_b_1()
+                                                                    .border_dashed()
+                                                                    .border_color(
+                                                                        p.accent.opacity(0.75),
+                                                                    )
+                                                                    .text_size(px(11.0))
+                                                                    .text_color(p.accent)
+                                                                    .hover(move |d| d.bg(p.chip))
+                                                                    .on_click(move |_, _, cx| {
+                                                                        ent_judge_btn.update(
+                                                                            cx,
+                                                                            |this, cx| {
+                                                                                this.show_judge_explainer =
+                                                                                    !this.show_judge_explainer;
+                                                                                cx.notify();
+                                                                            },
+                                                                        );
+                                                                    })
+                                                                    .child(if show_judge_info {
+                                                                        "Hide"
+                                                                    } else {
+                                                                        "How it works"
+                                                                    }),
+                                                            ),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(11.0))
+                                                            .text_color(judge_color)
+                                                            .child(judge_label),
+                                                    ),
+                                            )
+                                            .when(show_judge_info, |card| {
+                                                card.child(crate::learn::render_concept_card(
+                                                    &crate::learn::DECISION_JUDGE_CONCEPT,
+                                                    p,
+                                                ))
+                                            }),
+                                    )
+                                    .child(
+                                        h_flex()
+                                            .pt_1p5()
+                                            .border_t_1()
+                                            .border_color(p.line)
+                                            .justify_between()
+                                            .gap_1()
+                                            .child(
+                                                Button::new(SharedString::from(format!(
+                                                    "{id_prefix}-appr-cap"
+                                                )))
+                                                .ghost()
+                                                .xsmall()
+                                                .label("Command rules…")
+                                                .on_click(move |_, _, cx| {
+                                                    open_project_settings(
+                                                        pid_cap.clone(),
+                                                        Some(ProjectEditorTab::Capabilities),
+                                                        cx,
+                                                    );
+                                                }),
+                                            )
+                                            .child(
+                                                Button::new(SharedString::from(format!(
+                                                    "{id_prefix}-appr-safety"
+                                                )))
+                                                .ghost()
+                                                .xsmall()
+                                                .label("Safety & Judge…")
+                                                .on_click(move |_, _, cx| {
+                                                    open_project_settings(
+                                                        pid_safe.clone(),
+                                                        Some(ProjectEditorTab::Safety),
+                                                        cx,
+                                                    );
+                                                }),
+                                            ),
+                                    )
+                            }),
+                    ),
+            )
+    }
+
     /// Renders the unified composer card (plus any attached autocomplete menus, drawers,
     /// active skill pill, image strip, and shared task checklist). Used both centered in an
     /// empty thread (T3 Code / Unsloth Desktop style) and docked at the bottom of active chats.
@@ -1622,7 +2918,21 @@ impl ChatWindow {
                                 } else {
                                     format!("Web search · OFF ({prov_label})")
                                 };
-                                let ws_body = "Opt-in web search tool for the built-in Entropy agent. Uses 0 schema tokens when turned off.";
+                                let ws_body = "The model itself has no live internet connection. Turning Search on lets the built-in harness query a web search backend on the model's behalf and return titles, URLs, and snippets.";
+                                let ws_points = vec![
+                                    (
+                                        SharedString::from("Backend"),
+                                        SharedString::from(format!(
+                                            "Currently using `{prov_label}` (DuckDuckGo needs no API key; switch anytime with `/web-search <duckduckgo|searxng|firecrawl|kagi|brave|tavily|exa>`)."
+                                        )),
+                                    ),
+                                    (
+                                        SharedString::from("Safety & context"),
+                                        SharedString::from(
+                                            "SSRF-protected and checked by the safety guard. Uses 0 schema tokens when turned off.",
+                                        ),
+                                    ),
+                                ];
                                 let ws_hint = if web_search_on {
                                     "Click or type /web-search off to disable · /web-search <provider> to switch"
                                 } else {
@@ -1663,7 +2973,7 @@ impl ChatWindow {
                                             build_info_tooltip(
                                                 ws_title.clone(),
                                                 ws_body,
-                                                Vec::new(),
+                                                ws_points.clone(),
                                                 ws_hint,
                                                 w,
                                                 cx,
@@ -2471,54 +3781,6 @@ impl Render for ChatWindow {
                                     .into_any_element(),
                             }),
                     )
-                    .when_some(
-                        self.confirm_delete_chat.clone(),
-                        |col, (cpid, cid, ctitle, cengine)| {
-                            col.child(
-                                v_flex()
-                                    .flex_shrink_0()
-                                    .p_2()
-                                    .gap_2()
-                                    .rounded(px(6.0))
-                                    .bg(p.bad.opacity(0.14))
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .child(format!("Delete \"{ctitle}\"?")),
-                                    )
-                                    .child(
-                                        h_flex()
-                                            .gap_1()
-                                            .child(
-                                                Button::new("confirm-del-chat")
-                                                    .danger()
-                                                    .xsmall()
-                                                    .label("Delete")
-                                                    .on_click(cx.listener(
-                                                        move |this, _, window, cx| {
-                                                            this.delete_chat(
-                                                                cpid.clone(),
-                                                                cid.clone(),
-                                                                cengine,
-                                                                window,
-                                                                cx,
-                                                            );
-                                                        },
-                                                    )),
-                                            )
-                                            .child(
-                                                Button::new("cancel-del-chat")
-                                                    .xsmall()
-                                                    .label("Cancel")
-                                                    .on_click(cx.listener(|this, _, _, cx| {
-                                                        this.confirm_delete_chat = None;
-                                                        cx.notify();
-                                                    })),
-                                            ),
-                                    ),
-                            )
-                        },
-                    )
                     .child(
                         div()
                             .id("chat-list")
@@ -2891,7 +4153,11 @@ impl Render for ChatWindow {
                                                             "Project settings for {pname} ({ppath})"
                                                         ))
                                                         .on_click(move |_, _, cx| {
-                                                            open_project_settings(pid.clone(), cx);
+                                                            open_project_settings(
+                                                                pid.clone(),
+                                                                None,
+                                                                cx,
+                                                            );
                                                         }),
                                                 )
                                             },
@@ -2966,11 +4232,15 @@ impl Render for ChatWindow {
                             )
                         },
                     )
-                    // Git bar (Commit, Push, PR) — runs on host outside the sandbox
+                    // Git bar (Branches, Diff, Commit, Push, 1-click Ship PR) — runs on host outside the sandbox
                     .when(!centered_empty || self.git_panel.is_some(), |col| {
-                        col.when_some(self.git_status.as_ref().filter(|s| s.is_repo), |col, st| {
+                        if let Some(st) = self.git_status.as_ref().filter(|s| s.is_repo) {
                             col.child(self.render_git_bar(st, p, window, cx))
-                        })
+                        } else if proj.is_some() {
+                            col.child(self.render_git_init_bar(p, cx))
+                        } else {
+                            col
+                        }
                     })
                     .when_some(self.git_panel.as_ref(), |col, panel| {
                         col.child(self.render_git_panel(panel, self.git_status.as_ref(), p, cx))
@@ -3055,84 +4325,6 @@ impl Render for ChatWindow {
                     // In-chat transcript find bar (⌘⌥F)
                     .when(self.show_transcript_find, |col| {
                         col.child(self.render_transcript_find_bar(p, cx))
-                    })
-                    // Explicit confirmation when opening a file whose default app may execute code (e.g. .html, .sh)
-                    .when_some(self.confirm_open_file.clone(), |col, (display_path, _resolved)| {
-                        let p_force = display_path.clone();
-                        let p_editor = display_path.clone();
-                        let p_finder = display_path.clone();
-                        let ed_label = self.effective_editor_label();
-                        col.child(
-                            h_flex()
-                                .flex_shrink_0()
-                                .px_4()
-                                .py_2()
-                                .gap_2()
-                                .items_center()
-                                .justify_between()
-                                .bg(p.warn.opacity(0.14))
-                                .border_b_1()
-                                .border_color(p.warn)
-                                .child(div().flex_1().text_xs().child(format!(
-                                    "\"{display_path}\" can run code or scripts outside the sandbox when opened in its default app."
-                                )))
-                                .child(
-                                    h_flex()
-                                        .flex_shrink_0()
-                                        .gap_1p5()
-                                        .items_center()
-                                        .child(
-                                            Button::new("confirm-open-default-app")
-                                                .primary()
-                                                .xsmall()
-                                                .label("Open in default app")
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.open_project_file(
-                                                        p_force.clone(),
-                                                        "default_force",
-                                                        cx,
-                                                    );
-                                                })),
-                                        )
-                                        .when_some(ed_label, |row, ed| {
-                                            row.child(
-                                                Button::new("confirm-open-in-editor")
-                                                    .xsmall()
-                                                    .label(format!("Open in {ed}"))
-                                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                                        this.open_project_file(
-                                                            p_editor.clone(),
-                                                            "editor",
-                                                            cx,
-                                                        );
-                                                    })),
-                                            )
-                                        })
-                                        .child(
-                                            Button::new("confirm-open-in-finder")
-                                                .xsmall()
-                                                .ghost()
-                                                .label("Finder")
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.open_project_file(
-                                                        p_finder.clone(),
-                                                        "finder",
-                                                        cx,
-                                                    );
-                                                })),
-                                        )
-                                        .child(
-                                            Button::new("cancel-open-file")
-                                                .xsmall()
-                                                .ghost()
-                                                .label("Cancel")
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.confirm_open_file = None;
-                                                    cx.notify();
-                                                })),
-                                        ),
-                                ),
-                        )
                     })
                     .when_some(self.file_open_error.clone(), |col, err| {
                         col.child(
@@ -3587,106 +4779,36 @@ impl Render for ChatWindow {
                                                                 .when_some(
                                                                     centered_project,
                                                                     |hero, pr| {
-                                                                        let pid_settings =
-                                                                            pr.id.clone();
-                                                                        let iso_icon = match pr.isolation {
-                                                                            Isolation::MacosSandbox => {
-                                                                                IconName::ShieldCheck
-                                                                            }
-                                                                            Isolation::LinuxVm => {
-                                                                                IconName::Container
-                                                                            }
-                                                                        };
-                                                                        let iso_label = match pr.isolation {
-                                                                            Isolation::MacosSandbox => {
-                                                                                "macOS sandbox"
-                                                                            }
-                                                                            Isolation::LinuxVm => {
-                                                                                "Linux VM"
-                                                                            }
-                                                                        };
-                                                                        let approvals_label = match pr.approvals {
-                                                                            Approvals::Commands => {
-                                                                                "Ask before commands"
-                                                                            }
-                                                                            Approvals::Everything => {
-                                                                                "Ask on commands & edits"
-                                                                            }
-                                                                            Approvals::Never => {
-                                                                                "Auto (guarded)"
-                                                                            }
-                                                                        };
-                                                                        let net_label = if pr.network
-                                                                            == Network::Internet
-                                                                        {
-                                                                            "Internet"
-                                                                        } else {
-                                                                            "Offline"
-                                                                        };
-                                                                        let pid_approvals =
-                                                                            pid_settings.clone();
-                                                                        let pid_net =
-                                                                            pid_settings.clone();
                                                                         hero
-                                                                            // Hero title & quick project switcher
+                                                                            // Hero title with clickable project switcher
                                                                             .child(
-                                                                                v_flex()
-                                                                                    .items_center()
-                                                                                    .gap_1p5()
+                                                                                h_flex()
                                                                                     .mb_1()
+                                                                                    .flex_wrap()
+                                                                                    .justify_center()
+                                                                                    .items_center()
+                                                                                    .gap_1()
                                                                                     .child(
-                                                                                        h_flex()
-                                                                                            .flex_wrap()
-                                                                                            .justify_center()
-                                                                                            .items_baseline()
-                                                                                            .gap_1p5()
-                                                                                            .child(
-                                                                                                div()
-                                                                                                    .text_size(px(26.0))
-                                                                                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                                                                                    .text_color(p.text)
-                                                                                                    .child("What should we build in"),
-                                                                                            )
-                                                                                            .child(
-                                                                                                div()
-                                                                                                    .text_size(px(26.0))
-                                                                                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                                                                                    .text_color(p.accent)
-                                                                                                    .child(format!("{}?", pr.name)),
-                                                                                            ),
+                                                                                        div()
+                                                                                            .text_size(px(26.0))
+                                                                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                                                            .text_color(p.text)
+                                                                                            .child("What should we build in"),
                                                                                     )
                                                                                     .child(
-                                                                                        h_flex()
-                                                                                            .items_center()
-                                                                                            .gap_1()
-                                                                                            .child(
-                                                                                                Button::new("hero-switch-project")
-                                                                                                    .ghost()
-                                                                                                    .xsmall()
-                                                                                                    .label("Switch project")
-                                                                                                    .on_click(cx.listener(|this, _, window, cx| {
-                                                                                                        this.open_new_chat_modal(window, cx);
-                                                                                                    })),
-                                                                                            )
-                                                                                            .child(
-                                                                                                div()
-                                                                                                    .text_xs()
-                                                                                                    .text_color(p.muted.opacity(0.6))
-                                                                                                    .child("·"),
-                                                                                            )
-                                                                                            .child(
-                                                                                                Button::new("hero-add-project")
-                                                                                                    .ghost()
-                                                                                                    .xsmall()
-                                                                                                    .label("Add project…")
-                                                                                                    .on_click(|_, _, cx| {
-                                                                                                        choose_project_folder(
-                                                                                                            "Choose a folder for the agent to work in",
-                                                                                                            true,
-                                                                                                            cx,
-                                                                                                        );
-                                                                                                    }),
-                                                                                            ),
+                                                                                        self.render_hero_project_switcher(
+                                                                                            &pr,
+                                                                                            p,
+                                                                                            is_dark,
+                                                                                            cx,
+                                                                                        ),
+                                                                                    )
+                                                                                    .child(
+                                                                                        div()
+                                                                                            .text_size(px(26.0))
+                                                                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                                                            .text_color(p.text)
+                                                                                            .child("?"),
                                                                                     ),
                                                                             )
                                                                             // Centered composer card
@@ -3696,105 +4818,15 @@ impl Render for ChatWindow {
                                                                                     hero.child(dock)
                                                                                 },
                                                                             )
-                                                                            // Quiet contextual footer bar directly under composer (T3 Code style)
+                                                                            // Quiet contextual footer bar directly under composer (with direct popovers)
                                                                             .child(
-                                                                                h_flex()
-                                                                                    .w_full()
-                                                                                    .px_2()
-                                                                                    .items_center()
-                                                                                    .justify_between()
-                                                                                    .flex_wrap()
-                                                                                    .gap_2()
-                                                                                    .child(
-                                                                                        h_flex()
-                                                                                            .items_center()
-                                                                                            .gap_3()
-                                                                                            .child(
-                                                                                                h_flex()
-                                                                                                    .items_center()
-                                                                                                    .gap_1()
-                                                                                                    .text_xs()
-                                                                                                    .text_color(p.muted)
-                                                                                                    .child(
-                                                                                                        Icon::new(iso_icon)
-                                                                                                            .size(px(12.0))
-                                                                                                            .text_color(p.muted),
-                                                                                                    )
-                                                                                                    .child(iso_label),
-                                                                                            )
-                                                                                            .when_some(
-                                                                                                centered_git,
-                                                                                                |left, st| {
-                                                                                                    let dirty = st.dirty_count();
-                                                                                                    let branch_name = st
-                                                                                                        .branch
-                                                                                                        .as_deref()
-                                                                                                        .unwrap_or("HEAD");
-                                                                                                    let branch_txt = if dirty > 0 {
-                                                                                                        format!("{branch_name} · {dirty} changed")
-                                                                                                    } else {
-                                                                                                        branch_name.to_string()
-                                                                                                    };
-                                                                                                    left.child(
-                                                                                                        h_flex()
-                                                                                                            .id("hero-git-branch")
-                                                                                                            .cursor_pointer()
-                                                                                                            .px_1p5()
-                                                                                                            .py(px(2.0))
-                                                                                                            .rounded(px(5.0))
-                                                                                                            .hover(move |d| d.bg(p.chip))
-                                                                                                            .items_center()
-                                                                                                            .gap_1()
-                                                                                                            .text_xs()
-                                                                                                            .text_color(if dirty > 0 { p.text } else { p.muted })
-                                                                                                            .tooltip(|w, cx| {
-                                                                                                                Tooltip::new("Inspect Git diff & changes (⌘⇧D)")
-                                                                                                                    .build(w, cx)
-                                                                                                            })
-                                                                                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                                                                                this.toggle_diff_drawer(None, cx);
-                                                                                                            }))
-                                                                                                            .child("⎇")
-                                                                                                            .child(branch_txt),
-                                                                                                    )
-                                                                                                },
-                                                                                            ),
-                                                                                    )
-                                                                                    .child(
-                                                                                        h_flex()
-                                                                                            .items_center()
-                                                                                            .gap_2()
-                                                                                            .child(
-                                                                                                div()
-                                                                                                    .id("hero-network-pill")
-                                                                                                    .cursor_pointer()
-                                                                                                    .px_1p5()
-                                                                                                    .py(px(2.0))
-                                                                                                    .rounded(px(5.0))
-                                                                                                    .hover(move |d| d.bg(p.chip))
-                                                                                                    .text_xs()
-                                                                                                    .text_color(p.muted)
-                                                                                                    .on_click(move |_, _, cx| {
-                                                                                                        open_project_settings(pid_net.clone(), cx);
-                                                                                                    })
-                                                                                                    .child(net_label),
-                                                                                            )
-                                                                                            .child(
-                                                                                                div()
-                                                                                                    .id("hero-approvals-pill")
-                                                                                                    .cursor_pointer()
-                                                                                                    .px_1p5()
-                                                                                                    .py(px(2.0))
-                                                                                                    .rounded(px(5.0))
-                                                                                                    .hover(move |d| d.bg(p.chip))
-                                                                                                    .text_xs()
-                                                                                                    .text_color(p.muted)
-                                                                                                    .on_click(move |_, _, cx| {
-                                                                                                        open_project_settings(pid_approvals.clone(), cx);
-                                                                                                    })
-                                                                                                    .child(approvals_label),
-                                                                                            ),
-                                                                                    ),
+                                                                                self.render_project_footer_bar(
+                                                                                    &pr,
+                                                                                    centered_git.as_ref(),
+                                                                                    "hero-foot",
+                                                                                    p,
+                                                                                    cx,
+                                                                                ),
                                                                             )
                                                                             // Starter prompt chips
                                                                             .child(
@@ -3922,18 +4954,21 @@ impl Render for ChatWindow {
                     })
                     // Docked bottom composer (when thread has messages or a subagent full-view is active)
                     .when(!centered_empty && (has_open_chat || proj.is_some()), |col| {
+                        let dock_proj = proj.clone();
+                        let dock_git = self.git_status.as_ref().filter(|s| s.is_repo).cloned();
                         col.child(
                             div()
                                 .w_full()
                                 .flex_shrink_0()
                                 .px_4()
                                 .pt_1p5()
-                                .pb_3()
+                                .pb_2p5()
                                 .child(
-                                    div()
+                                    v_flex()
                                         .w_full()
                                         .max_w(px(860.0))
                                         .mx_auto()
+                                        .gap_1p5()
                                         .child(self.render_composer_dock(
                                             false,
                                             can_send,
@@ -3943,7 +4978,16 @@ impl Render for ChatWindow {
                                             is_dark,
                                             window,
                                             cx,
-                                        )),
+                                        ))
+                                        .when_some(dock_proj, |stack, pr| {
+                                            stack.child(self.render_project_footer_bar(
+                                                &pr,
+                                                dock_git.as_ref(),
+                                                "dock-foot",
+                                                p,
+                                                cx,
+                                            ))
+                                        }),
                                 ),
                         )
                     }),

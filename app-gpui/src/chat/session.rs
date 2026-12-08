@@ -12,6 +12,8 @@ impl ChatWindow {
         self.git_panel = None;
         self.git_notice = None;
         self.git_status = None;
+        self.git_branches.clear();
+        self.draft_use_worktree = false;
         self.show_diff_drawer = false;
         self.diff_report = None;
         self.refresh_workspace_trust();
@@ -21,6 +23,7 @@ impl ChatWindow {
         self.refresh_web_search();
         self.refresh_project_memory();
         self.refresh_workspace_files(cx);
+        self.refresh_isolation_choices(cx);
     }
 
     pub fn select_project(
@@ -37,7 +40,6 @@ impl ChatWindow {
         self.show_chat(None, window, cx);
         self.refresh_sidebar_search(cx);
         self.refresh_sessions(cx);
-        self.refresh_git(true, cx);
     }
 
     pub(super) fn open_session(
@@ -70,7 +72,6 @@ impl ChatWindow {
         }
         if self.selected_project.as_deref() != Some(project_id.as_str()) {
             self.reset_for_project_switch(project_id, cx);
-            self.refresh_git(true, cx);
         }
         self.show_chat(Some(session_id), window, cx);
     }
@@ -158,6 +159,9 @@ impl ChatWindow {
                         let model_name = app_disk
                             .chat_model(&proj.id, &c.id)
                             .and_then(|mid| installed_names_disk.get(&mid).cloned());
+                        let worktree_branch = app_disk
+                            .chat_worktree(&proj.id, &c.id)
+                            .map(|wt| wt.branch);
                         sessions.push(SessionMeta {
                             id: c.id,
                             engine: ChatEngine::Builtin,
@@ -167,6 +171,7 @@ impl ChatWindow {
                             title: c.title,
                             updated_at: (c.updated > 0).then_some(c.updated),
                             model_name,
+                            worktree_branch,
                             parent_id: c.parent_id,
                             forked_at: c.forked_at,
                             message_count: c.message_count,
@@ -222,6 +227,7 @@ impl ChatWindow {
                                     title,
                                     updated_at,
                                     model_name,
+                                    worktree_branch: None,
                                     parent_id: None,
                                     forked_at: None,
                                     message_count: 0,
@@ -296,6 +302,7 @@ impl ChatWindow {
                                     title,
                                     updated_at,
                                     model_name,
+                                    worktree_branch: None,
                                     parent_id: None,
                                     forked_at: None,
                                     message_count: 0,
@@ -468,7 +475,15 @@ impl ChatWindow {
         self.transcript_find_idx = 0;
         self.active_session = session_id.clone();
         self.draft_open = false;
+        self.draft_use_worktree = false;
         self.active_parent_id = None;
+        if self.selected_project.is_some() {
+            self.refresh_git(true, cx);
+            self.refresh_workspace_files(cx);
+            if self.show_diff_drawer {
+                self.refresh_diff_drawer(cx);
+            }
+        }
         self.blocks.clear();
         self.clear_file_caches();
         self.builtin_msg_count = 0;
@@ -494,7 +509,6 @@ impl ChatWindow {
         self.inspected_image = None;
         self.attach_notice = None;
         self.confirm_delete_chat = None;
-        self.confirm_open_file = None;
         self.file_open_error = None;
         self.expanded_work_groups.clear();
         self.expanded_cli_groups.clear();
@@ -930,6 +944,8 @@ impl ChatWindow {
             self.show_chat(None, window, cx);
         }
         let app = self.backend.app.clone();
+        let wt_to_remove = app.chat_worktree(&pid, &chat_id);
+        let main_root_for_wt = app.project(&pid).map(|p| p.main().to_path_buf());
         let chat_id_for_cleanup = chat_id.clone();
         self.persistent_shell_overrides.remove(&chat_id_for_cleanup);
         let acp_cleanup_key = (pid.clone(), chat_id_for_cleanup);
@@ -960,13 +976,20 @@ impl ChatWindow {
                 .await,
                 ChatEngine::Builtin => {
                     app.chats.stop_and_delete(&chat_id);
-                    tokio::task::spawn_blocking(move || {
+                    let worktrees_dir = app.paths.worktrees_dir();
+                    let delete_res = tokio::task::spawn_blocking(move || {
                         Chat::delete_in(&app.paths.data, &pid, &chat_id)
                             .and_then(|_| app.forget_chat(&pid, &chat_id))
                             .map_err(|e| format!("{e:#}"))
                     })
                     .await
-                    .unwrap_or_else(|e| Err(format!("Chat delete task failed: {e}")))
+                    .unwrap_or_else(|e| Err(format!("Chat delete task failed: {e}")));
+                    if delete_res.is_ok()
+                        && let (Some(wt), Some(main_root)) = (wt_to_remove, main_root_for_wt)
+                    {
+                        let _ = git::remove_worktree(&main_root, &worktrees_dir, &wt.path, true).await;
+                    }
+                    delete_res
                 }
             };
             let _ = tx.send(res);
@@ -1416,7 +1439,10 @@ impl ChatWindow {
         let app = self.backend.app.clone();
         let engine = self.engine;
         let pid_task = pid.clone();
-        let turn_options = self.current_turn_options();
+        let mut turn_options = self.current_turn_options();
+        let use_worktree =
+            engine == ChatEngine::Builtin && start_session.is_none() && self.draft_use_worktree;
+        let wt_prompt_hint = display_text.clone();
         let send_cancelled_task = send_cancelled.clone();
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.backend.tokio.spawn(async move {
@@ -1565,7 +1591,43 @@ impl ChatWindow {
                         if is_cancelled() {
                             return Err("Stopped.".into());
                         }
-                        superviser_backend::agent::send_with_options(
+                        let mut created_wt_cleanup: Option<(PathBuf, PathBuf)> = None;
+                        if use_worktree {
+                            let proj = app
+                                .project(&pid_task)
+                                .ok_or_else(|| "that project no longer exists".to_string())?;
+                            if proj.isolation == Isolation::MacosSandbox {
+                                let created = git::create_worktree(
+                                    proj.main(),
+                                    &app.paths.worktrees_dir(),
+                                    &proj.name,
+                                    &wt_prompt_hint,
+                                    None,
+                                )
+                                .await
+                                .map_err(|e| format!("Could not create Git worktree: {e:#}"))?;
+                                created_wt_cleanup =
+                                    Some((proj.main().to_path_buf(), created.path.clone()));
+                                turn_options.worktree = Some(ChatWorktree {
+                                    path: created.path,
+                                    branch: created.branch,
+                                    base_branch: created.base_branch,
+                                });
+                            }
+                        }
+                        if is_cancelled() {
+                            if let Some((main_root, wt_path)) = created_wt_cleanup {
+                                let _ = git::remove_worktree(
+                                    &main_root,
+                                    &app.paths.worktrees_dir(),
+                                    &wt_path,
+                                    true,
+                                )
+                                .await;
+                            }
+                            return Err("Stopped.".into());
+                        }
+                        match superviser_backend::agent::send_with_options(
                             app.clone(),
                             &pid_task,
                             start_session.as_deref(),
@@ -1573,8 +1635,21 @@ impl ChatWindow {
                             &raw_images,
                             &model_id,
                             turn_options,
-                        )
-                        .map_err(|e| format!("{e:#}"))?
+                        ) {
+                            Ok(id) => id,
+                            Err(e) => {
+                                if let Some((main_root, wt_path)) = created_wt_cleanup {
+                                    let _ = git::remove_worktree(
+                                        &main_root,
+                                        &app.paths.worktrees_dir(),
+                                        &wt_path,
+                                        true,
+                                    )
+                                    .await;
+                                }
+                                return Err(format!("{e:#}"));
+                            }
+                        }
                     }
                 };
                 if !model_id.is_empty() {
@@ -1707,6 +1782,11 @@ impl ChatWindow {
                         }
                         this.active_session = Some(target_session.clone());
                         this.draft_open = false;
+                        this.draft_use_worktree = false;
+                        if use_worktree {
+                            this.refresh_git(true, cx);
+                            this.refresh_workspace_files(cx);
+                        }
                         this.subagents = this
                             .backend
                             .app
@@ -2674,6 +2754,7 @@ impl ChatWindow {
             persistent_shell: self.current_persistent_shell_override(),
             web_search: self.current_web_search_override(),
             web_search_provider: self.current_web_search_provider_override(),
+            worktree: None,
         }
     }
 
