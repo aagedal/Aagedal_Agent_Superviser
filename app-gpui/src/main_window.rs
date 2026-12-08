@@ -936,13 +936,37 @@ impl MainWindow {
                         .text_xs()
                         .text_color(text_col)
                         .tooltip(|w, cx| {
-                            Tooltip::new("Open Connect & live server statistics").build(w, cx)
+                            Tooltip::new("Open live server status & statistics").build(w, cx)
                         })
                         .on_click(cx.listener(|_, _, _, cx| {
-                            open_settings(Some(SettingsTab::Connect), cx);
+                            open_settings(Some(SettingsTab::Status), cx);
                         }))
                         .child(div().size(px(6.0)).rounded_full().bg(dot_col))
                         .child(label),
+                )
+            })
+            .when(guard_url.is_none(), |row| {
+                row.child(
+                    h_flex()
+                        .id("toolbar-server-stopped")
+                        .cursor_pointer()
+                        .gap_1p5()
+                        .items_center()
+                        .px_2()
+                        .py_0p5()
+                        .rounded(px(6.0))
+                        .bg(p.warn.opacity(0.16))
+                        .hover(|s| s.bg(p.warn.opacity(0.28)))
+                        .text_xs()
+                        .text_color(p.warn)
+                        .tooltip(|w, cx| {
+                            Tooltip::new("Server is stopped — open Status to start it").build(w, cx)
+                        })
+                        .on_click(cx.listener(|_, _, _, cx| {
+                            open_settings(Some(SettingsTab::Status), cx);
+                        }))
+                        .child(div().size(px(6.0)).rounded_full().bg(p.warn))
+                        .child("Stopped"),
                 )
             })
             .when_some(guard_url, |row, url| {

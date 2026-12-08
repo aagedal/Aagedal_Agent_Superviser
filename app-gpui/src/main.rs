@@ -89,6 +89,7 @@ gpui_kit::actions!(
         SelectTab3,
         SelectTab4,
         SelectTab5,
+        SelectTab6,
         PrevTab,
         NextTab,
         FocusSearch,
@@ -449,6 +450,14 @@ fn main() {
                                 let backend = cx.global::<AppGlobals>().backend.clone();
                                 backend.spawn_unload_model(None);
                             }
+                            TrayAction::StopServer => {
+                                let backend = cx.global::<AppGlobals>().backend.clone();
+                                backend.spawn_stop_server();
+                            }
+                            TrayAction::StartServer => {
+                                let backend = cx.global::<AppGlobals>().backend.clone();
+                                backend.spawn_start_server();
+                            }
                             TrayAction::Quit => {
                                 cx.quit();
                             }
@@ -501,6 +510,7 @@ fn app_key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("cmd-3", SelectTab3, Some("SettingsWindow")),
         KeyBinding::new("cmd-4", SelectTab4, Some("SettingsWindow")),
         KeyBinding::new("cmd-5", SelectTab5, Some("SettingsWindow")),
+        KeyBinding::new("cmd-6", SelectTab6, Some("SettingsWindow")),
         KeyBinding::new("cmd-shift-[", PrevTab, Some("SettingsWindow")),
         KeyBinding::new("ctrl-shift-tab", PrevTab, Some("SettingsWindow")),
         KeyBinding::new("cmd-shift-]", NextTab, Some("SettingsWindow")),

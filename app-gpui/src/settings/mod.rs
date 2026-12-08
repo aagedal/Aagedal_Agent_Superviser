@@ -18,6 +18,7 @@ mod learn_tab;
 mod models_tab;
 mod projects_tab;
 mod safety_tab;
+mod status_tab;
 
 use std::sync::Arc;
 use std::time::Instant;
@@ -67,11 +68,12 @@ use crate::windows::{
 };
 use crate::{
     Dismiss, FocusSearch, NextTab, PrevTab, SelectTab1, SelectTab2, SelectTab3, SelectTab4,
-    SelectTab5, ToggleShortcutsHelp,
+    SelectTab5, SelectTab6, ToggleShortcutsHelp,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingsTab {
+    Status,
     Models,
     Projects,
     Knowledge,
@@ -91,6 +93,7 @@ impl SettingsTab {
                 Self::Learn,
             ],
             AppMode::Server => &[
+                Self::Status,
                 Self::Models,
                 Self::Connect,
                 Self::Knowledge,
@@ -102,6 +105,7 @@ impl SettingsTab {
 
     pub fn label(self) -> &'static str {
         match self {
+            Self::Status => "Status",
             Self::Models => "Models",
             Self::Projects => "Projects",
             Self::Knowledge => "Knowledge",
@@ -117,7 +121,7 @@ impl SettingsTab {
             self
         } else {
             match (mode, self) {
-                (AppMode::Server, Self::Projects) => Self::Connect,
+                (AppMode::Server, Self::Projects) => Self::Status,
                 _ => Self::Models,
             }
         }
@@ -258,6 +262,8 @@ pub struct SettingsWindow {
     confirm_delete_project: Option<String>,
     confirm_clear_convs: bool,
     confirm_regen_key: bool,
+    confirm_stop_server: bool,
+    server_transitioning: bool,
     editing_project: Option<ProjectEditor>,
     connect_info: ConnectInfo,
     provider_probes: HashMap<SubscriptionProvider, ProviderProbe>,
@@ -510,6 +516,8 @@ impl SettingsWindow {
             confirm_delete_project: None,
             confirm_clear_convs: false,
             confirm_regen_key: false,
+            confirm_stop_server: false,
+            server_transitioning: false,
             editing_project: None,
             connect_info: ConnectInfo::default(),
             provider_probes: SubscriptionProvider::ALL
@@ -961,11 +969,12 @@ impl SettingsWindow {
     pub fn set_tab(&mut self, tab: SettingsTab, cx: &mut Context<Self>) {
         let mode = self.backend.app.mode();
         let next = tab.coerce_for_mode(mode);
+        let switched_to_status = next == SettingsTab::Status && self.active_tab != SettingsTab::Status;
         let switched_to_connect = next == SettingsTab::Connect && self.active_tab != SettingsTab::Connect;
         let switched_to_knowledge =
             next == SettingsTab::Knowledge && self.active_tab != SettingsTab::Knowledge;
         self.active_tab = next;
-        if switched_to_connect {
+        if switched_to_status || switched_to_connect {
             self.refresh_connect_info(cx);
             self.ensure_live_stats_ticker(cx);
         }
@@ -1297,6 +1306,7 @@ impl SettingsWindow {
             || self.editing_project.take().is_some()
             || std::mem::take(&mut self.confirm_clear_convs)
             || std::mem::take(&mut self.confirm_regen_key)
+            || std::mem::take(&mut self.confirm_stop_server)
         {
             self.focus_handle.focus(window, cx);
             cx.notify();
@@ -2409,6 +2419,9 @@ impl Render for SettingsWindow {
             .on_action(cx.listener(|this, _: &SelectTab5, _, cx| {
                 this.select_tab_index(4, cx);
             }))
+            .on_action(cx.listener(|this, _: &SelectTab6, _, cx| {
+                this.select_tab_index(5, cx);
+            }))
             .on_action(cx.listener(|this, _: &PrevTab, _, cx| {
                 this.cycle_tab(-1, cx);
             }))
@@ -2493,7 +2506,7 @@ impl Render for SettingsWindow {
                         "Shortcuts: ⌘1–5 switch tabs · ⌃Tab / ⌘⇧[ ] cycle tabs · ⌘F search models · ⌘S / ⌘↵ save project · Esc dismiss · Tab / ⇧Tab move focus"
                     }
                     AppMode::Server => {
-                        "Shortcuts: ⌘1–5 switch tabs · ⌃Tab / ⌘⇧[ ] cycle tabs · ⌘F search models · Esc dismiss · Tab / ⇧Tab move focus"
+                        "Shortcuts: ⌘1–6 switch tabs · ⌃Tab / ⌘⇧[ ] cycle tabs · ⌘F search models · Esc dismiss · Tab / ⇧Tab move focus"
                     }
                 };
                 col.child(
@@ -2534,6 +2547,7 @@ impl Render for SettingsWindow {
                             .size_full()
                             .overflow_y_scrollbar()
                             .child(v_flex().w_full().p_5().child(match active_tab {
+                                SettingsTab::Status => self.render_status_tab(cx).into_any_element(),
                                 SettingsTab::Models => self.render_models_tab(cx).into_any_element(),
                                 SettingsTab::Projects => {
                                     self.render_projects_tab(cx).into_any_element()
@@ -2636,6 +2650,7 @@ mod tests {
         assert_eq!(
             SettingsTab::for_mode(AppMode::Server),
             &[
+                SettingsTab::Status,
                 SettingsTab::Models,
                 SettingsTab::Connect,
                 SettingsTab::Knowledge,
@@ -2648,12 +2663,16 @@ mod tests {
     #[test]
     fn settings_tab_coercion_across_modes() {
         assert_eq!(
+            SettingsTab::Status.coerce_for_mode(AppMode::Chat),
+            SettingsTab::Models
+        );
+        assert_eq!(
             SettingsTab::Connect.coerce_for_mode(AppMode::Chat),
             SettingsTab::Models
         );
         assert_eq!(
             SettingsTab::Projects.coerce_for_mode(AppMode::Server),
-            SettingsTab::Connect
+            SettingsTab::Status
         );
         assert_eq!(
             SettingsTab::Safety.coerce_for_mode(AppMode::Chat),

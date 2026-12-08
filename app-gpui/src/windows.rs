@@ -43,6 +43,14 @@ pub fn main_window_title(mode: AppMode) -> &'static str {
     }
 }
 
+fn default_server_tab(backend: &Backend) -> SettingsTab {
+    if backend.app.installed().is_empty() {
+        SettingsTab::Models
+    } else {
+        SettingsTab::Status
+    }
+}
+
 /// Switches between integrated Chat mode and standalone Server mode, updating menus, tray,
 /// the unified main window, and persisted settings.
 pub fn switch_mode(mode: AppMode, open_primary: bool, cx: &mut App) {
@@ -50,15 +58,14 @@ pub fn switch_mode(mode: AppMode, open_primary: bool, cx: &mut App) {
     if let Err(e) = backend.app.set_mode(mode) {
         tracing::warn!("saving app mode: {e:#}");
     }
+    if mode == AppMode::Chat && !backend.app.guard_running() {
+        backend.spawn_start_server();
+    }
     crate::apply_app_menus(mode, cx);
     cx.global::<AppGlobals>().refresh_tray();
 
     cx.defer(move |cx| {
-        let server_tab = if backend.app.installed().is_empty() {
-            SettingsTab::Models
-        } else {
-            SettingsTab::Connect
-        };
+        let server_tab = default_server_tab(&backend);
 
         if let Some((handle, entity)) = cx.global::<AppGlobals>().main_window.clone() {
             let tab = (mode == AppMode::Server).then_some(server_tab);
@@ -404,8 +411,8 @@ pub fn open_settings_now(initial_tab: Option<SettingsTab>, cx: &mut App) {
     }
     let backend = cx.global::<AppGlobals>().backend.clone();
     let mode = backend.app.mode();
-    let default_tab = if mode == AppMode::Server && !backend.app.installed().is_empty() {
-        SettingsTab::Connect
+    let default_tab = if mode == AppMode::Server {
+        default_server_tab(&backend)
     } else {
         SettingsTab::Models
     };
@@ -483,8 +490,14 @@ pub fn toggle_settings_overlay(cx: &mut App) {
                 return;
             }
         }
-        let mode = cx.global::<AppGlobals>().backend.app.mode();
-        spawn_main_window(None, mode == AppMode::Chat, SettingsTab::Models, cx);
+        let backend = cx.global::<AppGlobals>().backend.clone();
+        let mode = backend.app.mode();
+        let default_tab = if mode == AppMode::Server {
+            default_server_tab(&backend)
+        } else {
+            SettingsTab::Models
+        };
+        spawn_main_window(None, mode == AppMode::Chat, default_tab, cx);
     });
 }
 
