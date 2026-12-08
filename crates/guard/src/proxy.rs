@@ -530,9 +530,14 @@ async fn forward_inner(state: &Arc<AppState>, request: Request) -> Response {
                     "compressed request bodies are not supported by the guard",
                 );
             }
-            let bytes = match axum::body::to_bytes(body, 1 << 20).await {
-                Ok(b) => b,
-                Err(e) => {
+            let bytes = match tokio::time::timeout(
+                std::time::Duration::from_secs(30),
+                axum::body::to_bytes(body, 1 << 20),
+            )
+            .await
+            {
+                Ok(Ok(b)) => b,
+                Ok(Err(e)) => {
                     let msg = e.to_string();
                     if msg.contains("length limit") {
                         return fail(tracker, StatusCode::PAYLOAD_TOO_LARGE, "MCP request body too large");
@@ -541,6 +546,13 @@ async fn forward_inner(state: &Arc<AppState>, request: Request) -> Response {
                         tracker,
                         StatusCode::BAD_REQUEST,
                         &format!("failed to read MCP request body: {e}"),
+                    );
+                }
+                Err(_) => {
+                    return fail(
+                        tracker,
+                        StatusCode::REQUEST_TIMEOUT,
+                        "timed out reading MCP request body",
                     );
                 }
             };
@@ -599,9 +611,14 @@ async fn forward_inner(state: &Arc<AppState>, request: Request) -> Response {
                     "compressed request bodies are not supported by the guard",
                 );
             }
-            let bytes = match axum::body::to_bytes(body, 1 << 20).await {
-                Ok(b) => b,
-                Err(e) => {
+            let bytes = match tokio::time::timeout(
+                std::time::Duration::from_secs(30),
+                axum::body::to_bytes(body, 1 << 20),
+            )
+            .await
+            {
+                Ok(Ok(b)) => b,
+                Ok(Err(e)) => {
                     let msg = e.to_string();
                     if msg.contains("length limit") {
                         return fail(tracker, StatusCode::PAYLOAD_TOO_LARGE, "MCP request body too large");
@@ -610,6 +627,13 @@ async fn forward_inner(state: &Arc<AppState>, request: Request) -> Response {
                         tracker,
                         StatusCode::BAD_REQUEST,
                         &format!("failed to read MCP request body: {e}"),
+                    );
+                }
+                Err(_) => {
+                    return fail(
+                        tracker,
+                        StatusCode::REQUEST_TIMEOUT,
+                        "timed out reading MCP request body",
                     );
                 }
             };

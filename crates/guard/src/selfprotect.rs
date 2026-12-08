@@ -223,19 +223,36 @@ fn has_git_config_exec_mutation_depth(text: &str, depth: usize) -> bool {
     false
 }
 
-/// Reconstructs shell-unquoted command words and redirect targets so shell quoting like
-/// `pk'i'll agent-superviser` or `echo x > .git/'config'` cannot hide targets from regex checks.
+/// Reconstructs shell-unquoted command words and redirect targets (including nested indirect
+/// execution wrappers like `eval`, `env -S`, `bash -c --`, `xargs`, and `find -exec`) so shell
+/// quoting like `eval "pk'i'll agent-superviser"` cannot hide targets from regex checks.
 fn shell_unquoted_text(text: &str) -> Option<String> {
-    let script = superviser_scan::shell::parse(text);
+    const MAX_DEPTH: usize = 4;
+    const MAX_SUBTEXTS: usize = 32;
     let mut lines = Vec::new();
-    for cmd in script.commands() {
-        let mut parts: Vec<String> = cmd.words.clone();
-        for (op, target, _) in &cmd.redirects {
-            parts.push(op.clone());
-            parts.push(target.clone());
-        }
-        if !parts.is_empty() {
-            lines.push(parts.join(" "));
+    let mut queue: std::collections::VecDeque<(String, usize)> = std::collections::VecDeque::new();
+    queue.push_back((text.to_string(), 0));
+    let mut processed = 0usize;
+    while let Some((current, depth)) = queue.pop_front() {
+        let script = superviser_scan::shell::parse(&current);
+        for cmd in script.commands() {
+            let mut parts: Vec<String> = cmd.words.clone();
+            for (op, target, _) in &cmd.redirects {
+                parts.push(op.clone());
+                parts.push(target.clone());
+            }
+            if !parts.is_empty() {
+                lines.push(parts.join(" "));
+            }
+            if depth < MAX_DEPTH && processed < MAX_SUBTEXTS {
+                for sub in crate::project::indirect_exec_subtext(cmd) {
+                    if processed >= MAX_SUBTEXTS {
+                        break;
+                    }
+                    processed += 1;
+                    queue.push_back((sub, depth + 1));
+                }
+            }
         }
     }
     if lines.is_empty() { None } else { Some(lines.join("\n")) }
@@ -543,5 +560,20 @@ mod tests {
         assert!(p.reason(&json!({"command": "echo x >> ~/.gitconfig"}).to_string()).is_some());
         assert!(p.reason(&json!({"command": "sed -E -i 's/a/b/' ~/.claude/settings.json"}).to_string()).is_some());
         assert!(p.reason(&json!({"command": "unset OPENAI_BASE''_URL"}).to_string()).is_some());
+
+        // Indirect execution wrappers (`eval`, `env -S`, `bash -c --`, `xargs`) with inner quote-splitting.
+        for cmd in [
+            "bash -c -- \"pk'i'll agent-superviser\"",
+            "eval \"pk'i'll agent-superviser\"",
+            "env -S \"rm -f ~/.claude/'settings.json'\"",
+            "eval \"echo x > .git/'config'\"",
+            "eval \"unset OPENAI_BASE''_URL\"",
+            "eval \"cat ~/Library/Application\\\\ Support/me.aagedal.'AgentSuperviser'/keys/local-api-key\"",
+        ] {
+            assert!(
+                p.reason(&json!({"command": cmd}).to_string()).is_some(),
+                "expected indirect quote-split attack to be blocked: {cmd}"
+            );
+        }
     }
 }
