@@ -213,20 +213,8 @@ impl SettingsWindow {
         let installed_keys: HashSet<String> = libraries.iter().map(|l| l.key.clone()).collect();
         let installed_pack_keys: HashSet<String> = packs.iter().map(|pk| pk.key.clone()).collect();
 
-        let (kiwix_label, kiwix_color) = match &self.kiwix_info {
-            Some(info) => {
-                let ver = info
-                    .version
-                    .as_deref()
-                    .map(|v| format!(" {v}"))
-                    .unwrap_or_default();
-                (format!("kiwix-serve{ver} ({})", info.source), p.good)
-            }
-            None => (
-                "kiwix-serve not found (bundle or set SUPERVISER_KIWIX_SERVE)".into(),
-                p.bad,
-            ),
-        };
+        let kiwix_missing = self.kiwix_info.is_none();
+        let has_installed = !libraries.is_empty() || !packs.is_empty();
 
         let wiki_picks: Vec<_> = CURATED_LIBRARIES
             .iter()
@@ -351,28 +339,33 @@ impl SettingsWindow {
                                                 );
                                             })),
                                     )
-                                    .child(
-                                        Button::new("knowledge-check-updates")
-                                            .small()
-                                            .disabled(
-                                                self.knowledge_checking_updates
-                                                    || (libraries.is_empty() && packs.is_empty()),
-                                            )
-                                            .label(if self.knowledge_checking_updates {
-                                                "Checking…"
-                                            } else {
-                                                "Check updates"
-                                            })
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.run_knowledge_update_check(false, cx);
-                                            })),
-                                    ),
+                                    .when(has_installed, |row| {
+                                        row.child(
+                                            Button::new("knowledge-check-updates")
+                                                .small()
+                                                .disabled(self.knowledge_checking_updates)
+                                                .label(if self.knowledge_checking_updates {
+                                                    "Checking…"
+                                                } else {
+                                                    "Check updates"
+                                                })
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.run_knowledge_update_check(false, cx);
+                                                })),
+                                        )
+                                    }),
                             ),
                     )
                     .child(div().text_sm().text_color(p.muted).child(
-                        "Give Entropy and external ACP harnesses (OpenCode, Claude, Codex, Antigravity) offline Agent Guide Packs and Kiwix ZIM reference lookup. Uses disk only — zero extra GPU memory and works fully air-gapped.",
+                        "Let your AI search offline docs (Wikipedia, MDN, coding guides, and more) with no internet and zero extra GPU memory.",
                     ))
-                    .child(div().text_xs().text_color(kiwix_color).child(kiwix_label)),
+                    .when(kiwix_missing, |col| {
+                        col.child(
+                            div().text_xs().text_color(p.bad).child(
+                                "Offline ZIM reader (kiwix-serve) not found — bundle it or set SUPERVISER_KIWIX_SERVE.",
+                            ),
+                        )
+                    }),
             )
             // Tight-disk update confirmation banner
             .when_some(self.pending_knowledge_swap.as_ref(), |col, swap| {

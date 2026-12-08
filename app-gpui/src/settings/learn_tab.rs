@@ -315,110 +315,157 @@ impl SettingsWindow {
                         )
                     }),
             )
-            // Section 3: Browse all concepts by category
+            // Section 3: Collapsible full glossary (keeps the map, spotlight, and command explainer focused)
             .child(
                 v_flex()
                     .gap_2()
                     .child(
                         h_flex()
-                            .justify_between()
-                            .items_center()
-                            .flex_wrap()
+                            .id("toggle-learn-glossary")
+                            .cursor_pointer()
+                            .px_3()
+                            .py_2()
                             .gap_2()
+                            .items_center()
+                            .justify_between()
+                            .rounded(px(10.0))
+                            .bg(p.panel)
+                            .border_1()
+                            .border_color(p.line)
+                            .hover(|d| d.bg(p.chip.opacity(0.6)))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.show_learn_glossary = !this.show_learn_glossary;
+                                cx.notify();
+                            }))
                             .child(
-                                div()
-                                    .text_sm()
-                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                    .child(format!("Glossary ({} concepts)", filtered_concepts.len())),
+                                h_flex()
+                                    .gap_1p5()
+                                    .items_center()
+                                    .child(
+                                        Icon::new(if self.show_learn_glossary {
+                                            IconName::ChevronDown
+                                        } else {
+                                            IconName::ChevronRight
+                                        })
+                                        .size(px(13.0))
+                                        .text_color(p.muted),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                            .child(format!(
+                                                "Browse full glossary ({} concepts)",
+                                                learn::ALL_CONCEPTS.len()
+                                            )),
+                                    ),
                             )
                             .child(
-                                h_flex()
-                                    .flex_wrap()
-                                    .gap_1()
-                                    .child(
-                                        Button::new("learn-cat-all")
-                                            .xsmall()
-                                            .when(active_category.is_none(), |b| b.primary())
-                                            .label("All")
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.learn_category = None;
-                                                cx.notify();
-                                            })),
-                                    )
-                                    .children(ConceptCategory::ALL.iter().copied().enumerate().map(
-                                        |(i, cat)| {
-                                            let is_active = active_category == Some(cat);
-                                            Button::new(("learn-cat", i))
-                                                .xsmall()
-                                                .when(is_active, |b| b.primary())
-                                                .label(cat.label())
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.learn_category = Some(cat);
-                                                    cx.notify();
-                                                }))
-                                        },
-                                    )),
+                                div()
+                                    .text_xs()
+                                    .text_color(p.muted)
+                                    .child(if self.show_learn_glossary {
+                                        "Hide list"
+                                    } else {
+                                        "Filter by category"
+                                    }),
                             ),
                     )
-                    .child(
-                        v_flex()
-                            .gap_1p5()
-                            .children(filtered_concepts.into_iter().map(|concept| {
-                                let cid = concept.id;
-                                let is_selected = cid == selected.id;
-                                h_flex()
-                                    .id(SharedString::from(format!("learn-row-{cid}")))
-                                    .cursor_pointer()
-                                    .p_2p5()
-                                    .gap_3()
-                                    .items_start()
-                                    .justify_between()
-                                    .rounded(px(8.0))
-                                    .bg(if is_selected {
-                                        p.accent.opacity(0.10)
-                                    } else {
-                                        p.panel
-                                    })
-                                    .border_1()
-                                    .border_color(if is_selected { p.accent } else { p.line })
-                                    .hover(|d| d.border_color(p.accent.opacity(0.75)))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.learn_concept_id = cid;
-                                        cx.notify();
-                                    }))
-                                    .child(
-                                        v_flex()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .gap_0p5()
-                                            .child(
-                                                h_flex()
-                                                    .gap_2()
-                                                    .items_center()
-                                                    .child(
-                                                        div()
-                                                            .text_xs()
-                                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                                            .text_color(p.text)
-                                                            .child(concept.short_name),
-                                                    )
-                                                    .child(Tag::secondary().small().child(concept.badge))
-                                                    .child(
-                                                        div()
-                                                            .text_size(px(10.5))
-                                                            .text_color(p.muted)
-                                                            .child(concept.category.label()),
-                                                    ),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_xs()
-                                                    .text_color(p.muted)
-                                                    .child(concept.summary),
-                                            ),
-                                    )
-                            })),
-                    ),
+                    .when(self.show_learn_glossary, |sec| {
+                        sec.child(
+                            h_flex()
+                                .flex_wrap()
+                                .gap_1()
+                                .child(
+                                    Button::new("learn-cat-all")
+                                        .xsmall()
+                                        .when(active_category.is_none(), |b| b.primary())
+                                        .label("All")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.learn_category = None;
+                                            cx.notify();
+                                        })),
+                                )
+                                .children(ConceptCategory::ALL.iter().copied().enumerate().map(
+                                    |(i, cat)| {
+                                        let is_active = active_category == Some(cat);
+                                        Button::new(("learn-cat", i))
+                                            .xsmall()
+                                            .when(is_active, |b| b.primary())
+                                            .label(cat.label())
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.learn_category = Some(cat);
+                                                cx.notify();
+                                            }))
+                                    },
+                                )),
+                        )
+                        .child(
+                            v_flex()
+                                .gap_1p5()
+                                .children(filtered_concepts.into_iter().map(|concept| {
+                                    let cid = concept.id;
+                                    let is_selected = cid == selected.id;
+                                    h_flex()
+                                        .id(SharedString::from(format!("learn-row-{cid}")))
+                                        .cursor_pointer()
+                                        .p_2p5()
+                                        .gap_3()
+                                        .items_start()
+                                        .justify_between()
+                                        .rounded(px(8.0))
+                                        .bg(if is_selected {
+                                            p.accent.opacity(0.10)
+                                        } else {
+                                            p.panel
+                                        })
+                                        .border_1()
+                                        .border_color(if is_selected { p.accent } else { p.line })
+                                        .hover(|d| d.border_color(p.accent.opacity(0.75)))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.learn_concept_id = cid;
+                                            cx.notify();
+                                        }))
+                                        .child(
+                                            v_flex()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .gap_0p5()
+                                                .child(
+                                                    h_flex()
+                                                        .gap_2()
+                                                        .items_center()
+                                                        .child(
+                                                            div()
+                                                                .text_xs()
+                                                                .font_weight(
+                                                                    gpui_kit::FontWeight::SEMIBOLD,
+                                                                )
+                                                                .text_color(p.text)
+                                                                .child(concept.short_name),
+                                                        )
+                                                        .child(
+                                                            Tag::secondary()
+                                                                .small()
+                                                                .child(concept.badge),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .text_size(px(10.5))
+                                                                .text_color(p.muted)
+                                                                .child(concept.category.label()),
+                                                        ),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(p.muted)
+                                                        .child(concept.summary),
+                                                ),
+                                        )
+                                })),
+                        )
+                    }),
             )
             // Section 4: Interactive Shell Command & Flag Explorer
             .child(
