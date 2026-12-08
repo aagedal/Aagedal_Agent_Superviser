@@ -54,7 +54,6 @@ use crate::settings::{ProjectEditorTab, SettingsTab};
 use crate::theme::palette;
 use crate::windows::{
     choose_project_folder, open_project_settings, open_settings, open_settings_subscriptions,
-    open_setup,
 };
 use crate::{
     AddProject, ArchiveActiveChat, AttachImage, Dismiss, FocusChatSearch, FocusComposer,
@@ -105,7 +104,6 @@ pub struct ChatWindow {
     new_chat_selected: usize,
     show_model_popover: bool,
     show_context_popover: bool,
-    show_spec_popover: bool,
     show_spec_how_explainer: bool,
     show_kv_cache_explainer: bool,
     show_tokens_explainer: bool,
@@ -600,7 +598,6 @@ impl ChatWindow {
             new_chat_selected: 0,
             show_model_popover: false,
             show_context_popover: false,
-            show_spec_popover: false,
             show_spec_how_explainer: false,
             show_kv_cache_explainer: false,
             show_tokens_explainer: false,
@@ -1123,13 +1120,11 @@ impl ChatWindow {
                 row.child(self.render_context_popover(
                     bd,
                     selected_is_running,
+                    selected_spec_badge.clone(),
                     p,
                     is_dark,
                     cx,
                 ))
-            })
-            .when_some(selected_spec_badge, |row, spec| {
-                row.child(self.render_speculative_popover(spec, p, is_dark, cx))
             })
             .child(self.render_model_thinking_popover(&loaded, p, cx))
             .when(selected_is_running, |row| {
@@ -2529,27 +2524,6 @@ impl ChatWindow {
             .flatten();
         let stop_fg: Hsla = rgb(if is_dark { 0x1a0706 } else { 0xffffff }).into();
 
-        // Compact inline model + reasoning label (T3 Code-style quick model badge).
-        let model_chip_label: Option<String> = self.selected_model_name().map(|name| {
-            if self.engine.is_subscription() {
-                name
-            } else {
-                let reasoning = self
-                    .selected_model
-                    .as_deref()
-                    .map(|id| self.backend.app.model_reasoning(id))
-                    .unwrap_or_default();
-                let suffix = match reasoning {
-                    ReasoningLevel::Default => "",
-                    ReasoningLevel::Off => " · Off",
-                    ReasoningLevel::Low => " · Low",
-                    ReasoningLevel::Medium => " · Med",
-                    ReasoningLevel::High => " · High",
-                };
-                format!("{name}{suffix}")
-            }
-        });
-
         let mut dock = v_flex().w_full().flex_shrink_0().gap_2();
 
         // Collapsible shared task checklist above the docked composer.
@@ -3039,9 +3013,48 @@ impl ChatWindow {
                                         };
                                         (title, body, points, hint)
                                     };
+                                let chk_bg = if active {
+                                    p.accent.opacity(0.16)
+                                } else {
+                                    p.panel.opacity(0.0)
+                                };
+                                let chk_fg = if in_plan {
+                                    p.muted.opacity(0.5)
+                                } else if active {
+                                    p.accent
+                                } else {
+                                    p.muted
+                                };
+                                let chk_border = if active {
+                                    p.accent.opacity(0.4)
+                                } else {
+                                    p.line.opacity(0.0)
+                                };
                                 row.child(
-                                    div()
-                                        .id("toggle-post-edit-check-wrap")
+                                    h_flex()
+                                        .id("toggle-post-edit-check-btn")
+                                        .px_2()
+                                        .py(px(3.0))
+                                        .gap_1()
+                                        .items_center()
+                                        .rounded(px(7.0))
+                                        .bg(chk_bg)
+                                        .border_1()
+                                        .border_color(chk_border)
+                                        .when(!in_plan, |el| {
+                                            el.cursor_pointer()
+                                                .hover(move |d| d.bg(p.chip))
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.toggle_post_edit_check(cx);
+                                                }))
+                                        })
+                                        .text_xs()
+                                        .font_weight(if active {
+                                            gpui_kit::FontWeight::MEDIUM
+                                        } else {
+                                            gpui_kit::FontWeight::NORMAL
+                                        })
+                                        .text_color(chk_fg)
                                         .tooltip(move |w, cx| {
                                             build_info_tooltip(
                                                 check_title,
@@ -3053,19 +3066,14 @@ impl ChatWindow {
                                             )
                                         })
                                         .child(
-                                            Button::new("toggle-post-edit-check-btn")
-                                                .when(active, |b| b.primary())
-                                                .when(!active, |b| b.ghost())
-                                                .disabled(in_plan)
-                                                .xsmall()
-                                                .icon(IconName::Check)
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.toggle_post_edit_check(cx);
-                                                })),
-                                        ),
+                                            Icon::new(IconName::Check)
+                                                .size(px(12.0))
+                                                .text_color(chk_fg),
+                                        )
+                                        .child("Check"),
                                 )
                             })
-                            // Project memory toggle button
+                            // Project memory pill toggle
                             .when(is_builtin && self.selected_project.is_some(), |row| {
                                 let mem_title = if mem_count == 1 {
                                     "Project memory · 1 note active".to_string()
@@ -3080,9 +3088,53 @@ impl ChatWindow {
                                 } else {
                                     "Click or type /memory to view or edit notes"
                                 };
+                                let mem_label = if mem_count > 0 {
+                                    format!("Memory ({mem_count})")
+                                } else {
+                                    "Memory".to_string()
+                                };
+                                let mem_open = self.show_memory_panel;
+                                let mem_bg = if mem_open {
+                                    p.accent.opacity(0.16)
+                                } else if mem_count > 0 {
+                                    p.chip.opacity(0.6)
+                                } else {
+                                    p.panel.opacity(0.0)
+                                };
+                                let mem_fg = if mem_open {
+                                    p.accent
+                                } else if mem_count > 0 {
+                                    p.text
+                                } else {
+                                    p.muted
+                                };
+                                let mem_border = if mem_open {
+                                    p.accent.opacity(0.4)
+                                } else if mem_count > 0 {
+                                    p.line
+                                } else {
+                                    p.line.opacity(0.0)
+                                };
                                 row.child(
-                                    div()
-                                        .id("toggle-project-memory-wrap")
+                                    h_flex()
+                                        .id("toggle-project-memory-btn")
+                                        .cursor_pointer()
+                                        .px_2()
+                                        .py(px(3.0))
+                                        .gap_1()
+                                        .items_center()
+                                        .rounded(px(7.0))
+                                        .bg(mem_bg)
+                                        .border_1()
+                                        .border_color(mem_border)
+                                        .hover(move |d| d.bg(p.chip))
+                                        .text_xs()
+                                        .font_weight(if mem_open || mem_count > 0 {
+                                            gpui_kit::FontWeight::MEDIUM
+                                        } else {
+                                            gpui_kit::FontWeight::NORMAL
+                                        })
+                                        .text_color(mem_fg)
                                         .tooltip(move |w, cx| {
                                             build_info_tooltip(
                                                 mem_title.clone(),
@@ -3093,22 +3145,15 @@ impl ChatWindow {
                                                 cx,
                                             )
                                         })
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.toggle_memory_panel(window, cx);
+                                        }))
                                         .child(
-                                            Button::new("toggle-project-memory-btn")
-                                                .when(
-                                                    self.show_memory_panel || mem_count > 0,
-                                                    |b| b.primary(),
-                                                )
-                                                .when(
-                                                    !self.show_memory_panel && mem_count == 0,
-                                                    |b| b.ghost(),
-                                                )
-                                                .xsmall()
-                                                .icon(IconName::Brain)
-                                                .on_click(cx.listener(|this, _, window, cx| {
-                                                    this.toggle_memory_panel(window, cx);
-                                                })),
-                                        ),
+                                            Icon::new(IconName::Brain)
+                                                .size(px(12.0))
+                                                .text_color(mem_fg),
+                                        )
+                                        .child(mem_label),
                                 )
                             })
                             .when(steer_supported, |row| {
@@ -3155,42 +3200,8 @@ impl ChatWindow {
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.show_context_popover = !this.show_context_popover;
                                             this.show_model_popover = false;
-                                            this.show_spec_popover = false;
                                             cx.notify();
                                         })),
-                                )
-                            })
-                            .when_some(model_chip_label, |row, label| {
-                                row.child(
-                                    h_flex()
-                                        .id("composer-model-chip")
-                                        .cursor_pointer()
-                                        .px_2()
-                                        .py(px(3.0))
-                                        .gap_1()
-                                        .items_center()
-                                        .rounded(px(7.0))
-                                        .hover(move |d| d.bg(p.chip))
-                                        .text_xs()
-                                        .text_color(p.muted)
-                                        .tooltip(|w, cx| {
-                                            Tooltip::new("Switch model, harness, or thinking effort (⌘M)")
-                                                .build(w, cx)
-                                        })
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.show_model_popover = !this.show_model_popover;
-                                            if this.show_model_popover {
-                                                this.show_context_popover = false;
-                                                this.show_spec_popover = false;
-                                            }
-                                            cx.notify();
-                                        }))
-                                        .child(
-                                            div()
-                                                .max_w(px(190.0))
-                                                .truncate()
-                                                .child(label),
-                                        ),
                                 )
                             })
                             .child(if self.busy {
@@ -3560,7 +3571,6 @@ impl Render for ChatWindow {
                 this.show_model_popover = !this.show_model_popover;
                 if this.show_model_popover {
                     this.show_context_popover = false;
-                    this.show_spec_popover = false;
                 }
                 cx.notify();
             }))
@@ -3568,7 +3578,6 @@ impl Render for ChatWindow {
                 this.show_model_popover = !this.show_model_popover;
                 if this.show_model_popover {
                     this.show_context_popover = false;
-                    this.show_spec_popover = false;
                 }
                 cx.notify();
             }))
@@ -4007,37 +4016,16 @@ impl Render for ChatWindow {
                             .w_full()
                             .flex_shrink_0()
                             .pt_2()
-                            .gap_1()
                             .items_center()
-                            .justify_between()
+                            .justify_end()
                             .border_t_1()
                             .border_color(p.line)
                             .child(
-                                h_flex()
-                                    .gap_1()
-                                    .items_center()
-                                    .child(
-                                        Button::new("open-settings")
-                                            .ghost()
-                                            .small()
-                                            .icon(IconName::Settings)
-                                            .tooltip("Projects & settings (⌘,)")
-                                            .on_click(|_, _, cx| open_settings(None, cx)),
-                                    )
-                                    .child(
-                                        Button::new("open-setup")
-                                            .ghost()
-                                            .small()
-                                            .icon(IconName::BookOpen)
-                                            .tooltip("Setup guide")
-                                            .on_click(|_, _, cx| open_setup(cx)),
-                                    ),
-                            )
-                            .child(
                                 Button::new("toggle-shortcuts-help")
                                     .ghost()
-                                    .small()
+                                    .xsmall()
                                     .icon(IconName::Keyboard)
+                                    .label("Shortcuts")
                                     .tooltip("Keyboard shortcuts (⌘/)")
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.show_shortcuts_help = !this.show_shortcuts_help;
@@ -4162,7 +4150,17 @@ impl Render for ChatWindow {
                                                 )
                                             },
                                         ),
-                                ),
+                                )
+                                // Inline Git controls on the right side of the unified header bar
+                                .when(!centered_empty || self.git_panel.is_some(), |hdr| {
+                                    if let Some(st) = self.git_status.as_ref().filter(|s| s.is_repo) {
+                                        hdr.child(self.render_git_header_controls(st, p, window, cx))
+                                    } else if proj.is_some() {
+                                        hdr.child(self.render_git_init_button(p, cx))
+                                    } else {
+                                        hdr
+                                    }
+                                }),
                         )
                     })
                     // External subscription harness sign-in prompt when unauthenticated
@@ -4232,16 +4230,6 @@ impl Render for ChatWindow {
                             )
                         },
                     )
-                    // Git bar (Branches, Diff, Commit, Push, 1-click Ship PR) — runs on host outside the sandbox
-                    .when(!centered_empty || self.git_panel.is_some(), |col| {
-                        if let Some(st) = self.git_status.as_ref().filter(|s| s.is_repo) {
-                            col.child(self.render_git_bar(st, p, window, cx))
-                        } else if proj.is_some() {
-                            col.child(self.render_git_init_bar(p, cx))
-                        } else {
-                            col
-                        }
-                    })
                     .when_some(self.git_panel.as_ref(), |col, panel| {
                         col.child(self.render_git_panel(panel, self.git_status.as_ref(), p, cx))
                     })
@@ -4571,8 +4559,8 @@ impl Render for ChatWindow {
                                 .child(
                                     div().flex_1().min_w_0().text_xs().text_color(p.text).child(
                                         format!(
-                                            "Model changed mid-thread ({} → {}): prompt/KV cache will reset on the next turn (slower first reply / extra input tokens) and context limits or tool behavior may differ.",
-                                            warn.from_name, warn.to_name
+                                            "Switched to {} — the next reply will re-read this chat once.",
+                                            warn.to_name
                                         ),
                                     ),
                                 )
@@ -4584,7 +4572,8 @@ impl Render for ChatWindow {
                                         .child(
                                             Button::new("revert-mid-thread-model")
                                                 .xsmall()
-                                                .label("Revert")
+                                                .label("Undo")
+                                                .tooltip(format!("Switch back to {}", warn.from_name))
                                                 .on_click(cx.listener(|this, _, _, cx| {
                                                     this.revert_mid_thread_model_change(cx);
                                                 })),
@@ -4593,7 +4582,7 @@ impl Render for ChatWindow {
                                             Button::new("dismiss-mid-thread-model")
                                                 .ghost()
                                                 .xsmall()
-                                                .label("Dismiss")
+                                                .label("×")
                                                 .on_click(cx.listener(|this, _, _, cx| {
                                                     this.mid_thread_model_warning = None;
                                                     cx.notify();

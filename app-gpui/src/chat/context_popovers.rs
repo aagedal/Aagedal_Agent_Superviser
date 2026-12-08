@@ -409,6 +409,7 @@ impl ChatWindow {
         &self,
         bd: &ContextBreakdown,
         selected_is_running: bool,
+        speculative: Option<String>,
         p: crate::theme::Palette,
         is_dark: bool,
         cx: &mut Context<Self>,
@@ -530,10 +531,10 @@ impl ChatWindow {
                         this.show_context_popover = open;
                         if open {
                             this.show_model_popover = false;
-                            this.show_spec_popover = false;
                         } else {
                             this.show_kv_cache_explainer = false;
                             this.show_tokens_explainer = false;
+                            this.show_spec_how_explainer = false;
                         }
                         cx.notify();
                     });
@@ -553,15 +554,21 @@ impl ChatWindow {
                 let view_for_compact = view.clone();
                 let view_for_kv = view.clone();
                 let view_for_tok = view.clone();
+                let view_for_spec = view.clone();
                 let pop_for_kv = pop_state.clone();
                 let pop_for_tok = pop_state.clone();
-                let (show_kv_explainer, show_tokens_explainer) = view
+                let pop_for_spec = pop_state.clone();
+                let (show_kv_explainer, show_tokens_explainer, show_spec_explainer) = view
                     .upgrade()
                     .map(|v| {
                         let r = v.read(cx);
-                        (r.show_kv_cache_explainer, r.show_tokens_explainer)
+                        (
+                            r.show_kv_cache_explainer,
+                            r.show_tokens_explainer,
+                            r.show_spec_how_explainer,
+                        )
                     })
-                    .unwrap_or((false, false));
+                    .unwrap_or((false, false, false));
                 let _ = state;
 
                 let kv_ratio = if prompt_tokens > 0 {
@@ -1099,266 +1106,86 @@ impl ChatWindow {
                                 )
                             }),
                     )
-            })
-    }
-
-    pub(super) fn render_speculative_popover(
-        &self,
-        spec: String,
-        p: crate::theme::Palette,
-        is_dark: bool,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let view = cx.entity().downgrade();
-        let view_for_open = view.clone();
-        let active_color: Hsla = rgb(if is_dark { 0x4ade80 } else { 0x16a34a }).into();
-        let tooltip: SharedString = format!(
-            "Speculative decoding active ({spec}) — click to learn how it works"
-        )
-        .into();
-
-        Popover::new("header-spec-popover")
-            .anchor(Anchor::TopRight)
-            .arrow(true)
-            .open(self.show_spec_popover)
-            .on_open_change(move |open, _window, cx| {
-                let open = *open;
-                if let Some(view) = view_for_open.upgrade() {
-                    view.update(cx, |this, cx| {
-                        this.show_spec_popover = open;
-                        if open {
-                            this.show_context_popover = false;
-                            this.show_model_popover = false;
-                        } else {
-                            this.show_spec_how_explainer = false;
-                        }
-                        cx.notify();
-                    });
-                }
-            })
-            .trigger(
-                Button::new("toolbar-spec-badge")
-                    .ghost()
-                    .xsmall()
-                    .icon(IconName::Zap)
-                    .tooltip(tooltip),
-            )
-            .content(move |_state, _window, cx| {
-                let pop_state = cx.entity().downgrade();
-                let view_for_how = view.clone();
-                let pop_for_how = pop_state.clone();
-                let show_how = view
-                    .upgrade()
-                    .map(|v| v.read(cx).show_spec_how_explainer)
-                    .unwrap_or(false);
-                let active_guides = crate::learn::active_speculative_concepts(&spec);
-                let has_neural_drafter = active_guides
-                    .iter()
-                    .any(|g| g.title != crate::learn::NGRAM_CONCEPT.title);
-
-                v_flex()
-                    .w(px(360.0))
-                    .gap_2p5()
-                    .child(
-                        v_flex()
-                            .gap_1()
-                            .child(
-                                h_flex()
-                                    .justify_between()
-                                    .items_center()
-                                    .gap_2()
-                                    .child(
-                                        h_flex()
-                                            .gap_1p5()
-                                            .items_center()
-                                            .child(
-                                                Icon::new(IconName::Zap)
-                                                    .size(px(14.0))
-                                                    .text_color(active_color),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_sm()
-                                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                                    .child("Speculative Decoding"),
-                                            ),
-                                    )
-                                    .child(
-                                        div()
-                                            .px_1p5()
-                                            .py(px(1.0))
-                                            .rounded(px(4.0))
-                                            .bg(active_color.opacity(0.16))
-                                            .text_xs()
-                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                            .text_color(active_color)
-                                            .child(spec.clone()),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(p.muted)
-                                    .child("Drafts upcoming tokens cheaply and lets the main model verify them all at once — faster replies with identical output."),
-                            ),
-                    )
-                    .child(
-                        v_flex()
-                            .gap_2()
-                            .children(active_guides.into_iter().map(|guide| {
-                                v_flex()
-                                    .p_2p5()
-                                    .gap_1p5()
-                                    .rounded(px(7.0))
-                                    .bg(p.chip.opacity(0.65))
-                                    .border_1()
-                                    .border_color(p.line)
-                                    .child(
-                                        h_flex()
-                                            .justify_between()
-                                            .items_center()
-                                            .gap_2()
-                                            .child(
-                                                div()
-                                                    .text_xs()
-                                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                                    .text_color(p.text)
-                                                    .child(guide.title),
-                                            )
-                                            .child(
-                                                h_flex()
-                                                    .gap_1()
-                                                    .items_center()
-                                                    .child(Tag::secondary().small().child(guide.badge))
-                                                    .child(
-                                                        div()
-                                                            .px_1p5()
-                                                            .py(px(1.0))
-                                                            .rounded(px(4.0))
-                                                            .bg(active_color.opacity(0.16))
-                                                            .text_size(px(10.0))
-                                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                                            .text_color(active_color)
-                                                            .child("Active"),
-                                                    ),
-                                            ),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(p.text)
-                                            .child(guide.summary),
-                                    )
-                                    .when(!guide.details.is_empty(), |card| {
-                                        card.child(
-                                            v_flex()
-                                                .gap_1()
-                                                .pl_2()
-                                                .border_l_2()
-                                                .border_color(p.line)
-                                                .children(guide.details.iter().map(|line| {
-                                                    div()
-                                                        .text_size(px(11.0))
-                                                        .text_color(p.muted)
-                                                        .child(*line)
-                                                })),
-                                        )
-                                    })
-                            }))
-                            .when(!has_neural_drafter, |col| {
-                                let mtp = &crate::learn::MTP_CONCEPT;
-                                col.child(
-                                    v_flex()
-                                        .p_2()
-                                        .gap_1()
-                                        .rounded(px(7.0))
-                                        .bg(p.bg)
-                                        .border_1()
-                                        .border_color(p.line)
+                    .when_some(speculative.clone(), |col, spec| {
+                        let active_guides = crate::learn::active_speculative_concepts(&spec);
+                        col.child(
+                            v_flex()
+                                .pt_2()
+                                .gap_1p5()
+                                .border_t_1()
+                                .border_color(p.line)
+                                .child(
+                                    h_flex()
+                                        .id("ctx-spec-learn")
+                                        .cursor_pointer()
+                                        .justify_between()
+                                        .items_center()
+                                        .gap_2()
+                                        .rounded(px(4.0))
+                                        .py(px(2.0))
+                                        .hover(|d| d.bg(p.chip))
+                                        .on_click(move |_, _, cx| {
+                                            if let Some(v) = view_for_spec.upgrade() {
+                                                v.update(cx, |this, cx| {
+                                                    this.show_spec_how_explainer =
+                                                        !this.show_spec_how_explainer;
+                                                    cx.notify();
+                                                });
+                                            }
+                                            if let Some(pop) = pop_for_spec.upgrade() {
+                                                pop.update(cx, |_, cx| cx.notify());
+                                            }
+                                        })
                                         .child(
                                             h_flex()
-                                                .justify_between()
+                                                .gap_1p5()
                                                 .items_center()
-                                                .gap_2()
+                                                .child(
+                                                    Icon::new(if show_spec_explainer {
+                                                        IconName::ChevronDown
+                                                    } else {
+                                                        IconName::ChevronRight
+                                                    })
+                                                    .size(px(12.0))
+                                                    .text_color(p.muted),
+                                                )
                                                 .child(
                                                     div()
                                                         .text_xs()
                                                         .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                                        .text_color(p.muted)
-                                                        .child(mtp.title),
-                                                )
-                                                .child(
-                                                    Tag::secondary()
-                                                        .small()
-                                                        .child("Not on this model"),
+                                                        .text_color(p.text)
+                                                        .child("Speculative speedup"),
                                                 ),
                                         )
                                         .child(
                                             div()
-                                                .text_size(px(11.0))
-                                                .text_color(p.muted)
-                                                .child(mtp.summary),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_size(px(10.5))
-                                                .text_color(p.muted.opacity(0.85))
-                                                .child("Models with embedded MTP layers or a companion mtp-*.gguf / dspark file stack it automatically on top of n-gram."),
+                                                .px_1p5()
+                                                .py(px(1.0))
+                                                .rounded(px(4.0))
+                                                .bg(p.good.opacity(0.14))
+                                                .text_size(px(10.0))
+                                                .font_family("Menlo")
+                                                .text_color(p.good)
+                                                .child(spec),
                                         ),
                                 )
-                            }),
-                    )
-                    .child(
-                        v_flex()
-                            .pt_2()
-                            .gap_1p5()
-                            .border_t_1()
-                            .border_color(p.line)
-                            .child(
-                                h_flex()
-                                    .id("spec-how-learn")
-                                    .cursor_pointer()
-                                    .items_center()
-                                    .gap_1p5()
-                                    .rounded(px(4.0))
-                                    .py(px(2.0))
-                                    .hover(|d| d.bg(p.chip))
-                                    .on_click(move |_, _, cx| {
-                                        if let Some(v) = view_for_how.upgrade() {
-                                            v.update(cx, |this, cx| {
-                                                this.show_spec_how_explainer =
-                                                    !this.show_spec_how_explainer;
-                                                cx.notify();
-                                            });
-                                        }
-                                        if let Some(pop) = pop_for_how.upgrade() {
-                                            pop.update(cx, |_, cx| cx.notify());
-                                        }
-                                    })
-                                    .child(
-                                        Icon::new(if show_how {
-                                            IconName::ChevronDown
-                                        } else {
-                                            IconName::ChevronRight
-                                        })
-                                        .size(px(12.0))
-                                        .text_color(p.muted),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                            .text_color(p.text)
-                                            .child("How does speculative decoding stay lossless?"),
-                                    ),
-                            )
-                            .when(show_how, |col| {
-                                col.child(crate::learn::render_concept_card(
-                                    &crate::learn::SPECULATIVE_DECODING_CONCEPT,
-                                    p,
-                                ))
-                            }),
-                    )
+                                .when(show_spec_explainer, |inner| {
+                                    inner
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(p.muted)
+                                                .child("Drafts upcoming tokens cheaply and lets the main model verify them all at once — faster replies with identical output."),
+                                        )
+                                        .children(active_guides.into_iter().map(|guide| {
+                                            div()
+                                                .text_size(px(11.0))
+                                                .text_color(p.muted)
+                                                .child(format!("• {}: {}", guide.title, guide.summary))
+                                        }))
+                                }),
+                        )
+                    })
             })
     }
 
@@ -1558,7 +1385,6 @@ impl ChatWindow {
                         this.show_model_popover = open;
                         if open {
                             this.show_context_popover = false;
-                            this.show_spec_popover = false;
                             this.refresh_enabled_provider_usage(false, cx);
                         }
                         cx.notify();
