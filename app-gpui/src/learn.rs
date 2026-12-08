@@ -966,6 +966,22 @@ pub const TOOL_SWITCH_MODE_GUIDE: ConceptGuide = ConceptGuide {
     related: &["harness", "agent-tools"],
 };
 
+pub const TOOL_PR_WATCH_GUIDE: ConceptGuide = ConceptGuide {
+    id: "tool-pr-watch",
+    short_name: "PR Watch",
+    category: ConceptCategory::Core,
+    title: "Pull request watch & CI automation",
+    badge: "Host-side GitHub tool",
+    summary: "Inspects GitHub pull requests, fetches failed CI logs, watches CI and review states in the background, and runs gated push-fix or merge actions on the host.",
+    details: &[
+        "Security boundary: all `gh` and `git push` operations execute on the host outside the agent's sandbox, so SSH keys and GitHub tokens are never exposed inside the sandbox.",
+        "Read & watch tools (`pr_status`, `pr_ci_logs`, `watch_pull_request`, `unwatch_pull_request`) let the agent monitor CI checks, review requests, and merge conflicts without polling loops.",
+        "Write actions (`pr_push_fix`, `pr_merge`) require your approval unless you explicitly opt in on that PR watch (auto-push / auto-merge).",
+    ],
+    tip: Some("Tip: Use the Watch pill in the Git toolbar or `/watch-pr` to choose whether automatic CI fixes run in the current thread or a new thread."),
+    related: &["git-source-control", "agent-tools", "safety-guard"],
+};
+
 pub const TOOL_GENERIC_GUIDE: ConceptGuide = ConceptGuide {
     id: "tool-generic",
     short_name: "Agent Tool",
@@ -1008,6 +1024,29 @@ pub fn resolve_tool_guide(
             || lower.ends_with(":knowledge_read")
         {
             return Some(&TOOL_KNOWLEDGE_READ_GUIDE);
+        }
+        if matches!(
+            lower.as_str(),
+            "pr_status"
+                | "pr_ci_logs"
+                | "watch_pull_request"
+                | "unwatch_pull_request"
+                | "pr_push_fix"
+                | "pr_merge"
+        ) || lower.ends_with("__pr_status")
+            || lower.ends_with("__pr_ci_logs")
+            || lower.ends_with("__watch_pull_request")
+            || lower.ends_with("__unwatch_pull_request")
+            || lower.ends_with("__pr_push_fix")
+            || lower.ends_with("__pr_merge")
+            || lower.ends_with(":pr_status")
+            || lower.ends_with(":pr_ci_logs")
+            || lower.ends_with(":watch_pull_request")
+            || lower.ends_with(":unwatch_pull_request")
+            || lower.ends_with(":pr_push_fix")
+            || lower.ends_with(":pr_merge")
+        {
+            return Some(&TOOL_PR_WATCH_GUIDE);
         }
         match lower.as_str() {
             "web_search" | "websearch" | "search_web" => Some(&TOOL_WEB_SEARCH_GUIDE),
@@ -1063,13 +1102,14 @@ pub fn resolve_tool_guide(
 }
 
 /// Maps a Project Settings [`TOOL_GROUPS`] key (`"commands"`, `"edits"`, `"web"`, `"knowledge"`,
-/// `"subagents"`) to its corresponding plain-English explainer.
+/// `"pr"`, `"subagents"`) to its corresponding plain-English explainer.
 pub fn tool_group_guide(key: &str) -> Option<&'static ConceptGuide> {
     match key {
         "commands" => Some(&TOOL_EXECUTE_GUIDE),
         "edits" => Some(&TOOL_EDIT_GUIDE),
         "web" => Some(&WEB_SEARCH_CONCEPT),
         "knowledge" => Some(&OFFLINE_KNOWLEDGE_CONCEPT),
+        "pr" => Some(&TOOL_PR_WATCH_GUIDE),
         "subagents" => Some(&SUBAGENTS_CONCEPT),
         _ => None,
     }
@@ -1499,6 +1539,14 @@ mod tests {
         assert_eq!(
             resolve_tool_guide("other", Some("tasks"), None).id,
             TOOL_TASKS_GUIDE.id
+        );
+        assert_eq!(
+            resolve_tool_guide("other", Some("watch_pull_request"), None).id,
+            TOOL_PR_WATCH_GUIDE.id
+        );
+        assert_eq!(
+            resolve_tool_guide("other", Some("mcp__superviser-pr__pr_ci_logs"), None).id,
+            TOOL_PR_WATCH_GUIDE.id
         );
         assert_eq!(
             resolve_tool_guide("other", Some("subagent"), None).id,
