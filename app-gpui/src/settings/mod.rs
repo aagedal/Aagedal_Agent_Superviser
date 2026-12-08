@@ -281,6 +281,7 @@ pub struct SettingsWindow {
     reveal_key: bool,
     copied_field: Option<&'static str>,
     show_all_models: bool,
+    show_model_storage_settings: bool,
     show_shortcuts_help: bool,
     learn_concept_id: &'static str,
     learn_category: Option<crate::learn::ConceptCategory>,
@@ -538,6 +539,7 @@ impl SettingsWindow {
             reveal_key: false,
             copied_field: None,
             show_all_models: false,
+            show_model_storage_settings: false,
             show_shortcuts_help: false,
             learn_concept_id: "harness",
             learn_category: None,
@@ -2335,7 +2337,7 @@ impl SettingsWindow {
                             Button::new((key_prefix, idx))
                                 .primary()
                                 .small()
-                                .label("Start")
+                                .label("Load")
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.request_load_model(lid.clone(), lname.clone(), cx);
                                 })),
