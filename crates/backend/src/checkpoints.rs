@@ -755,7 +755,14 @@ fn seed_temp_index(root: &Path, tmp_index: &Path) {
                 opts.mode(0o600);
             }
             let mut dst = opts.open(tmp_index).ok()?;
-            std::io::copy(&mut src, &mut dst).ok()
+            std::io::copy(&mut src, &mut dst).ok()?;
+            // Preserve `.git/index`'s mtime so Git's racy-git detector still catches same-second,
+            // same-size edits made after the index was last written (even when `seed_temp_index`
+            // runs in a later second).
+            if let Ok(mtime) = meta.modified() {
+                let _ = dst.set_modified(mtime);
+            }
+            Some(())
         })
         .is_some();
     if !copied {
@@ -968,6 +975,32 @@ mod tests {
         // Undo steps back to v1 again.
         store.undo_latest(&dir, "proj", "chat1").unwrap();
         assert_eq!(std::fs::read_to_string(dir.join("a.txt")).unwrap(), "v1\n");
+
+        // Regression test: `seed_temp_index` must preserve `.git/index`'s mtime so Git's
+        // racy-git detector still catches same-second, same-size edits even when the temp
+        // index is created in a later second.
+        let idx_mtime = std::fs::metadata(dir.join(".git/index")).unwrap().modified().unwrap();
+        let probe_tmp = TempIndexGuard::new_in(Some(&store_dir), "mtime-probe");
+        seed_temp_index(&dir, probe_tmp.path());
+        assert_eq!(
+            std::fs::metadata(probe_tmp.path()).unwrap().modified().unwrap(),
+            idx_mtime,
+            "seeded temp index must preserve .git/index mtime"
+        );
+        drop(probe_tmp);
+
+        let orig_mtime = std::fs::metadata(dir.join("a.txt")).unwrap().modified().unwrap();
+        std::fs::write(dir.join("a.txt"), "v3\n").unwrap();
+        let _ = std::fs::OpenOptions::new()
+            .write(true)
+            .open(dir.join("a.txt"))
+            .unwrap()
+            .set_modified(orig_mtime);
+        let racy_diff = store.diff_since_chat_start(&dir, "proj", "chat1").unwrap().unwrap();
+        assert!(
+            racy_diff.contains("-v1") && racy_diff.contains("+v3"),
+            "same-size racy edit must appear in diff: {racy_diff}"
+        );
         assert!(!dir.join("nested/sub/new.txt").exists());
         assert!(store.can_redo("proj", "chat1"));
 
