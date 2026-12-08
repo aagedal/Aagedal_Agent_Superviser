@@ -1580,10 +1580,22 @@ pub async fn init_repo(
         }
     }
     let gitignore_path = root.join(".gitignore");
-    let wrote_ignore = if create_gitignore && !gitignore_path.exists() {
-        std::fs::write(&gitignore_path, STARTER_GITIGNORE)
-            .with_context(|| format!("writing {}", gitignore_path.display()))?;
-        true
+    let wrote_ignore = if create_gitignore {
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&gitignore_path)
+        {
+            Ok(mut f) => {
+                std::io::Write::write_all(&mut f, STARTER_GITIGNORE.as_bytes())
+                    .with_context(|| format!("writing {}", gitignore_path.display()))?;
+                true
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => false,
+            Err(e) => {
+                return Err(e).with_context(|| format!("writing {}", gitignore_path.display()));
+            }
+        }
     } else {
         false
     };
@@ -1670,23 +1682,71 @@ pub async fn pull_ff(root: &Path) -> anyhow::Result<String> {
 }
 
 /// Safely discards uncommitted changes to a single project-relative path (restoring tracked files
-/// with `git checkout --` or removing an untracked file strictly inside `root`).
+/// with `git checkout --`, removing staged-only new files with `git rm -f --`, or removing an
+/// untracked file strictly inside `root` without traversing symlinks or touching `.git`).
 pub async fn discard_file(root: &Path, rel_path: &str) -> anyhow::Result<()> {
     let rel_trimmed = rel_path.trim();
-    if rel_trimmed.is_empty() || rel_trimmed.starts_with('/') || rel_trimmed.contains("..") {
+    if rel_trimmed.is_empty() {
         bail!("Refusing invalid file path `{rel_trimmed}`.");
     }
+    let rel = Path::new(rel_trimmed);
+    let mut components = rel.components();
+    let Some(first) = components.next() else {
+        bail!("Refusing invalid file path `{rel_trimmed}`.");
+    };
+    let std::path::Component::Normal(first_os) = first else {
+        bail!("Refusing invalid file path `{rel_trimmed}`.");
+    };
+    if first_os == ".git" {
+        bail!("Refusing to discard Git metadata path `{rel_trimmed}`.");
+    }
+    for comp in components {
+        if !matches!(comp, std::path::Component::Normal(_)) {
+            bail!("Refusing invalid file path `{rel_trimmed}`.");
+        }
+    }
+
     let root_canon = std::fs::canonicalize(root).context("resolving repository root")?;
-    let target = root_canon.join(rel_trimmed);
-    if target.exists() {
-        let meta = std::fs::symlink_metadata(&target)?;
-        if !meta.file_type().is_symlink() {
-            let target_canon = std::fs::canonicalize(&target)?;
-            if !target_canon.starts_with(&root_canon) {
-                bail!("Refusing to discard path outside the repository.");
+    // Walk parent directories from `root_canon` refusing any symlinked parent so neither
+    // regular files nor symlinks can be unlinked outside `root`.
+    let mut cur = root_canon.clone();
+    let rel_components: Vec<&std::ffi::OsStr> = rel
+        .components()
+        .filter_map(|c| match c {
+            std::path::Component::Normal(s) => Some(s),
+            _ => None,
+        })
+        .collect();
+    if let Some((_, parents)) = rel_components.split_last() {
+        for parent_comp in parents {
+            cur.push(parent_comp);
+            match std::fs::symlink_metadata(&cur) {
+                Ok(meta) => {
+                    if meta.file_type().is_symlink() {
+                        bail!("Refusing to discard path through symlinked parent `{}`.", cur.display());
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+                Err(e) => return Err(e.into()),
             }
         }
     }
+
+    let target = root_canon.join(rel);
+    let target_meta = match std::fs::symlink_metadata(&target) {
+        Ok(meta) => {
+            if !meta.file_type().is_symlink() {
+                let target_canon = std::fs::canonicalize(&target)?;
+                if !target_canon.starts_with(&root_canon) || target_canon == root_canon {
+                    bail!("Refusing to discard path outside the repository.");
+                }
+            }
+            Some(meta)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e.into()),
+    };
+
     let tracked = run_output(
         "git",
         &["ls-files", "--error-unmatch", "--", rel_trimmed],
@@ -1697,14 +1757,31 @@ pub async fn discard_file(root: &Path, rel_path: &str) -> anyhow::Result<()> {
     .is_ok_and(|o| o.status.success());
 
     if tracked {
-        let _ = run_output("git", &["reset", "HEAD", "--", rel_trimmed], root, GIT_TIMEOUT).await;
-        let out = run_output("git", &["checkout", "--", rel_trimmed], root, GIT_TIMEOUT).await?;
-        if !out.status.success() {
-            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-            bail!("Couldn't discard `{rel_trimmed}`: {stderr}");
+        let in_head = run_output(
+            "git",
+            &["ls-tree", "--error-unmatch", "HEAD", "--", rel_trimmed],
+            root,
+            Duration::from_secs(5),
+        )
+        .await
+        .is_ok_and(|o| o.status.success());
+
+        if in_head {
+            let _ = run_output("git", &["reset", "HEAD", "--", rel_trimmed], root, GIT_TIMEOUT).await;
+            let out = run_output("git", &["checkout", "--", rel_trimmed], root, GIT_TIMEOUT).await?;
+            if !out.status.success() {
+                let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                bail!("Couldn't discard `{rel_trimmed}`: {stderr}");
+            }
+        } else {
+            // Newly staged file not present in HEAD: remove from index and working tree.
+            let out = run_output("git", &["rm", "-f", "--", rel_trimmed], root, GIT_TIMEOUT).await?;
+            if !out.status.success() {
+                let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                bail!("Couldn't discard newly staged `{rel_trimmed}`: {stderr}");
+            }
         }
-    } else if target.exists() {
-        let meta = std::fs::symlink_metadata(&target)?;
+    } else if let Some(meta) = target_meta {
         if meta.is_dir() && !meta.file_type().is_symlink() {
             std::fs::remove_dir_all(&target)?;
         } else {
@@ -1731,7 +1808,23 @@ pub async fn commit_selected(
     if message.is_empty() {
         bail!("Enter a commit message first.");
     }
-    let _ = run_output("git", &["reset"], root, GIT_TIMEOUT).await;
+    let has_head = run_output(
+        "git",
+        &["rev-parse", "--verify", "--quiet", "HEAD"],
+        root,
+        Duration::from_secs(5),
+    )
+    .await
+    .is_ok_and(|o| o.status.success());
+    let reset_out = if has_head {
+        run_output("git", &["reset"], root, GIT_TIMEOUT).await?
+    } else {
+        run_output("git", &["read-tree", "--empty"], root, GIT_TIMEOUT).await?
+    };
+    if !reset_out.status.success() {
+        let err = String::from_utf8_lossy(&reset_out.stderr).trim().to_string();
+        bail!("Failed to clear Git staging area before selective commit: {err}");
+    }
     let mut add_args: Vec<&str> = Vec::with_capacity(paths.len() + 2);
     add_args.push("add");
     add_args.push("--");
@@ -1818,12 +1911,17 @@ pub async fn create_worktree(
     if !st.is_repo {
         bail!("Initialize Git in this project first before creating a worktree.");
     }
-    let base_branch = base_ref
+    let raw_base_branch = base_ref
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string)
         .or_else(|| st.branch.clone())
         .unwrap_or_else(|| "HEAD".into());
+    let base_branch = if raw_base_branch == "HEAD" {
+        raw_base_branch
+    } else {
+        validate_branch_name(&raw_base_branch)?
+    };
 
     let proj_dir_name = slugify_branch_name(project_slug);
     let slug = slugify_branch_name(branch_hint);
@@ -1840,7 +1938,7 @@ pub async fn create_worktree(
         .context("worktree path is not valid UTF-8")?
         .to_string();
 
-    let mut args = vec!["worktree", "add", "-b", &branch_name, &dest_str];
+    let mut args = vec!["worktree", "add", "-b", &branch_name, "--", &dest_str];
     if base_branch != "HEAD" {
         args.push(&base_branch);
     }
@@ -1928,8 +2026,14 @@ pub async fn commit_push_and_pr(
     }
     let dirty = !st.dirty_files.is_empty();
     let has_unpushed = st.ahead > 0 || st.upstream.is_none();
-    if !dirty && !has_unpushed && st.open_pr.is_some() {
-        bail!("Everything is already committed, pushed, and has an open PR.");
+    let on_default_branch = matches!(st.branch.as_deref(), Some("main" | "master"));
+    if !dirty && !has_unpushed {
+        if on_default_branch {
+            bail!("There are no uncommitted or unpushed changes to ship.");
+        }
+        if st.gh_available && current_pr(root).await.is_some() {
+            bail!("Everything is already committed, pushed, and has an open PR.");
+        }
     }
 
     let commit_msg = if dirty {
@@ -1943,7 +2047,7 @@ pub async fn commit_push_and_pr(
 
     let mut branch = st.branch.clone().unwrap_or_else(|| "main".into());
     let mut created_branch = false;
-    if matches!(branch.as_str(), "main" | "master") {
+    if on_default_branch {
         let slug = slugify_branch_name(if !commit_msg.is_empty() {
             &commit_msg
         } else {
@@ -1960,7 +2064,9 @@ pub async fn commit_push_and_pr(
         None
     };
 
-    let _push_res = push(root).await?;
+    if dirty || has_unpushed || created_branch {
+        let _push_res = push(root).await?;
+    }
     st = status(root).await;
 
     let pr = if st.gh_available {
@@ -2024,14 +2130,109 @@ pub async fn current_pr(root: &Path) -> Option<PullRequestInfo> {
     })
 }
 
+/// Parses a validated `https://<host>/<owner>/<repo>/pull/<num>` URL into
+/// `(host_lower, owner_lower, repo_lower, pr_number)`.
+pub fn parse_pr_url_repo(raw: &str) -> Option<(String, String, String, u64)> {
+    let url = reqwest::Url::parse(raw).ok()?;
+    if url.scheme() != "https"
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return None;
+    }
+    let host = url.host_str()?.trim().to_ascii_lowercase();
+    if host.is_empty() {
+        return None;
+    }
+    let mut segs: Vec<&str> = url.path_segments()?.collect();
+    while segs.last() == Some(&"") {
+        segs.pop();
+    }
+    if segs.len() != 4 || segs[0].is_empty() || segs[1].is_empty() || segs[2] != "pull" {
+        return None;
+    }
+    let num = segs[3].parse::<u64>().ok().filter(|&n| n > 0)?;
+    Some((
+        host,
+        segs[0].to_ascii_lowercase(),
+        segs[1].trim_end_matches(".git").to_ascii_lowercase(),
+        num,
+    ))
+}
+
+/// Parses a Git remote URL (HTTPS, `ssh://`, or SCP-style `git@host:owner/repo.git`) into
+/// `(host_lower, owner_lower, repo_lower)`.
+fn parse_git_remote_slug(raw: &str) -> Option<(String, String, String)> {
+    let trimmed = raw.trim();
+    if let Ok(url) = reqwest::Url::parse(trimmed)
+        && matches!(url.scheme(), "https" | "http" | "ssh" | "git")
+    {
+        let host = url.host_str()?.trim().to_ascii_lowercase();
+        let segs: Vec<&str> = url.path_segments()?.filter(|s| !s.is_empty()).collect();
+        if segs.len() >= 2 {
+            let owner = segs[0].to_ascii_lowercase();
+            let repo = segs[1].trim_end_matches(".git").to_ascii_lowercase();
+            if !host.is_empty() && !owner.is_empty() && !repo.is_empty() {
+                return Some((host, owner, repo));
+            }
+        }
+        return None;
+    }
+    // SCP-like syntax: `[user@]host:owner/repo[.git]`
+    let after_at = trimmed.rsplit_once('@').map(|(_, rest)| rest).unwrap_or(trimmed);
+    let (host, path) = after_at.split_once(':')?;
+    if host.is_empty() || host.contains('/') {
+        return None;
+    }
+    let mut parts = path.trim_start_matches('/').split('/').filter(|s| !s.is_empty());
+    let owner = parts.next()?.to_ascii_lowercase();
+    let repo = parts.next()?.trim_end_matches(".git").to_ascii_lowercase();
+    if owner.is_empty() || repo.is_empty() {
+        return None;
+    }
+    Some((host.to_ascii_lowercase(), owner, repo))
+}
+
+/// Verifies that a validated PR reference (if given as a URL) targets a configured Git remote
+/// of `root`, returning the repo-scoped numeric PR reference to pass to `gh`.
+async fn scope_pr_ref_to_repo(root: &Path, validated_ref: &str) -> anyhow::Result<String> {
+    if validated_ref.chars().all(|c| c.is_ascii_digit()) {
+        return Ok(validated_ref.to_string());
+    }
+    let Some((host, owner, repo, num)) = parse_pr_url_repo(validated_ref) else {
+        bail!("Invalid pull request URL `{validated_ref}`.");
+    };
+    let out = run_output("git", &["remote", "-v"], root, Duration::from_secs(5)).await?;
+    if !out.status.success() {
+        bail!("Could not inspect repository remotes to verify pull request URL `{validated_ref}`.");
+    }
+    let matches_remote = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|line| line.split_whitespace().nth(1))
+        .filter_map(parse_git_remote_slug)
+        .any(|(rh, ro, rr)| rh == host && ro == owner && rr == repo);
+    if !matches_remote {
+        bail!(
+            "Refusing cross-repository pull request URL `{validated_ref}`: `{host}/{owner}/{repo}` does not match any Git remote of this repository."
+        );
+    }
+    Ok(num.to_string())
+}
+
 /// Validates an optional PR reference (numeric PR number, `#123`, or `https://github.com/.../pull/123`)
-/// so untrusted input can never inject `gh` CLI flags.
+/// so untrusted input can never inject `gh` CLI flags or cleartext/malformed URLs.
 pub fn validate_pr_ref(raw: &str) -> anyhow::Result<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         bail!("Pull request reference must not be empty.");
     }
-    if trimmed.starts_with('-') {
+    if trimmed.starts_with('-')
+        || trimmed
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control())
+    {
         bail!("Invalid pull request reference `{trimmed}`.");
     }
     if let Ok(num) = trimmed.strip_prefix('#').unwrap_or(trimmed).parse::<u64>() {
@@ -2040,13 +2241,12 @@ pub fn validate_pr_ref(raw: &str) -> anyhow::Result<String> {
         }
         return Ok(num.to_string());
     }
-    if (trimmed.starts_with("https://") || trimmed.starts_with("http://"))
-        && !trimmed.chars().any(char::is_whitespace)
-        && trimmed.contains("/pull/")
-    {
-        return Ok(trimmed.to_string());
+    if let Some((host, owner, repo, num)) = parse_pr_url_repo(trimmed) {
+        return Ok(format!("https://{host}/{owner}/{repo}/pull/{num}"));
     }
-    bail!("Expected a PR number (e.g. `42`) or GitHub pull request URL, got `{trimmed}`.");
+    bail!(
+        "Expected a PR number (e.g. `42`) or HTTPS pull request URL (`https://<host>/<owner>/<repo>/pull/<number>`), got `{trimmed}`."
+    );
 }
 
 /// Extracts a GitHub Actions workflow run ID from a check run `detailsUrl` such as
@@ -2110,12 +2310,13 @@ fn parse_check_item(item: &Value) -> Option<PrCheckItem> {
     let state = if matches!(
         status.as_str(),
         "QUEUED" | "IN_PROGRESS" | "PENDING" | "WAITING" | "REQUESTED"
-    ) || conclusion.is_empty()
-    {
-        if conclusion.is_empty() && !matches!(status.as_str(), "COMPLETED") {
-            PrCheckState::Pending
-        } else {
+    ) {
+        PrCheckState::Pending
+    } else if conclusion.is_empty() {
+        if status == "COMPLETED" {
             PrCheckState::Neutral
+        } else {
+            PrCheckState::Pending
         }
     } else {
         match conclusion.as_str() {
@@ -2241,7 +2442,10 @@ pub async fn pr_snapshot(root: &Path, pr_ref: Option<&str>) -> anyhow::Result<Pr
         );
     }
     let validated = match pr_ref.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(r) => Some(validate_pr_ref(r)?),
+        Some(r) => {
+            let v = validate_pr_ref(r)?;
+            Some(scope_pr_ref_to_repo(root, &v).await?)
+        }
         None => None,
     };
     let fields = "number,url,title,state,isDraft,headRefName,baseRefName,headRefOid,mergeable,mergeStateStatus,reviewDecision,statusCheckRollup,reviews";
@@ -2380,7 +2584,10 @@ pub async fn merge_pr(
         bail!("GitHub CLI (`gh`) was not found on your PATH.");
     }
     let validated = match pr_ref.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(r) => Some(validate_pr_ref(r)?),
+        Some(r) => {
+            let v = validate_pr_ref(r)?;
+            Some(scope_pr_ref_to_repo(root, &v).await?)
+        }
         None => None,
     };
     let mut args = vec!["pr", "merge"];
@@ -3638,6 +3845,10 @@ new file mode 100644
             validate_pr_ref("https://github.com/org/repo/pull/42").unwrap(),
             "https://github.com/org/repo/pull/42"
         );
+        assert!(validate_pr_ref("http://github.com/org/repo/pull/42").is_err());
+        assert!(validate_pr_ref("https://user:pass@github.com/org/repo/pull/42").is_err());
+        assert!(validate_pr_ref("https://github.com/org/repo/pull/0").is_err());
+        assert!(validate_pr_ref("https://github.com/org/repo/pull/42?x=1").is_err());
         assert!(validate_pr_ref("--repo=evil").is_err());
         assert!(validate_pr_ref("0").is_err());
         assert!(validate_pr_ref("not a pr").is_err());
@@ -3646,5 +3857,80 @@ new file mode 100644
             Some(12345678)
         );
         assert_eq!(extract_actions_run_id("https://example.com/status"), None);
+
+        // Active check run with stale conclusion must remain Pending (not Neutral/Passing).
+        let active_with_conclusion = json!({
+            "__typename": "CheckRun",
+            "name": "ci",
+            "status": "IN_PROGRESS",
+            "conclusion": "SUCCESS"
+        });
+        assert_eq!(
+            parse_check_item(&active_with_conclusion).unwrap().state,
+            PrCheckState::Pending
+        );
+    }
+
+    #[tokio::test]
+    async fn discard_file_protects_git_and_handles_newly_staged_and_cross_repo_pr_url() {
+        let base = std::env::temp_dir().join(format!(
+            "as-git-hardening-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let repo = base.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+
+        init_repo(&repo, true, false).await.unwrap();
+        assert!(discard_file(&repo, ".git").await.is_err());
+        assert!(discard_file(&repo, ".git/config").await.is_err());
+        assert!(discard_file(&repo, ".").await.is_err());
+        assert!(repo.join(".git").is_dir());
+
+        // Unborn repo selective commit clears previously staged files.
+        std::fs::write(repo.join("keep.txt"), "keep\n").unwrap();
+        std::fs::write(repo.join("skip.txt"), "skip\n").unwrap();
+        let _ = run_output("git", &["add", "skip.txt"], &repo, GIT_TIMEOUT).await.unwrap();
+        let _ = run_output("git", &["config", "user.email", "t@e.com"], &repo, GIT_TIMEOUT).await;
+        let _ = run_output("git", &["config", "user.name", "Test"], &repo, GIT_TIMEOUT).await;
+        commit_selected(&repo, "only keep", Some(&["keep.txt".into()])).await.unwrap();
+        let committed = run_output("git", &["ls-tree", "--name-only", "HEAD"], &repo, GIT_TIMEOUT)
+            .await
+            .unwrap();
+        let committed_str = String::from_utf8_lossy(&committed.stdout);
+        assert!(committed_str.contains("keep.txt"));
+        assert!(!committed_str.contains("skip.txt"));
+
+        // Newly staged file not in HEAD can be discarded cleanly.
+        std::fs::write(repo.join("staged_only.txt"), "new\n").unwrap();
+        let _ = run_output("git", &["add", "staged_only.txt"], &repo, GIT_TIMEOUT).await.unwrap();
+        discard_file(&repo, "staged_only.txt").await.unwrap();
+        assert!(!repo.join("staged_only.txt").exists());
+
+        // create_worktree rejects flag-like base_ref.
+        let wts = base.join("wts");
+        assert!(create_worktree(&repo, &wts, "proj", "feat", Some("--orphan")).await.is_err());
+
+        // Cross-repo PR URL is rejected against repo remote.
+        let _ = run_output(
+            "git",
+            &["remote", "add", "origin", "git@github.com:org/local-repo.git"],
+            &repo,
+            GIT_TIMEOUT,
+        )
+        .await;
+        assert_eq!(
+            scope_pr_ref_to_repo(&repo, "https://github.com/org/local-repo/pull/7")
+                .await
+                .unwrap(),
+            "7"
+        );
+        assert!(
+            scope_pr_ref_to_repo(&repo, "https://github.com/other/secret-repo/pull/7")
+                .await
+                .is_err()
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

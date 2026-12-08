@@ -39,6 +39,13 @@ const RUNS_CODE: &[&str] = &[
     "url", "webloc", "inetloc", "fileloc", "ftploc", "mailloc", "afploc", "vncloc", "news", "osax",
     "prefpane", "kext", "plugin", "bundle", "dylib", "so", "mobileconfig", "appex", "xpc", "saver",
     "qlgenerator", "mdimporter", "wdgt", "xcodeproj", "xcworkspace", "html", "htm", "svg",
+    "desktop", "exe", "bat", "cmd", "ps1", "vbs", "vbe", "msi", "lnk", "com", "scr", "wsf", "hta",
+    #[cfg(target_os = "windows")]
+    "js",
+    #[cfg(target_os = "windows")]
+    "jse",
+    #[cfg(target_os = "windows")]
+    "mjs",
 ];
 
 fn installed_app(name: &str) -> bool {
