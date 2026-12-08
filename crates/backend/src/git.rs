@@ -2034,7 +2034,7 @@ pub fn validate_pr_ref(raw: &str) -> anyhow::Result<String> {
     if trimmed.starts_with('-') {
         bail!("Invalid pull request reference `{trimmed}`.");
     }
-    if let Some(num) = trimmed.strip_prefix('#').unwrap_or(trimmed).parse::<u64>().ok() {
+    if let Ok(num) = trimmed.strip_prefix('#').unwrap_or(trimmed).parse::<u64>() {
         if num == 0 {
             bail!("Pull request number must be greater than zero.");
         }
