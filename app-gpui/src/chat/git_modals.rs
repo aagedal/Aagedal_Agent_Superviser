@@ -968,7 +968,7 @@ impl ChatWindow {
 
     /// Quiet top bar shown for non-Git project folders so users can initialize Git in one click
     /// with a beginner-friendly explainer.
-    pub(super) fn render_git_init_bar(
+    pub(super) fn render_git_init_button(
         &self,
         p: crate::theme::Palette,
         cx: &mut Context<Self>,
@@ -976,53 +976,26 @@ impl ChatWindow {
         let busy = self.git_busy.is_some();
         h_flex()
             .flex_shrink_0()
-            .px_4()
-            .py(px(5.0))
-            .gap_2()
+            .gap_1p5()
             .items_center()
-            .justify_between()
-            .bg(p.bg)
-            .border_b_1()
-            .border_color(p.line)
-            .child(
-                h_flex()
-                    .gap_2()
-                    .items_center()
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(p.muted)
-                            .child("Not a Git repository"),
-                    )
-                    .child(crate::learn::inline_explainer_popover(
-                        "git-init-bar-exp",
-                        "Why use Git?",
-                        &crate::learn::GIT_SOURCE_CONTROL_CONCEPT,
-                        None,
-                        px(11.5),
-                        gpui_kit::FontWeight::NORMAL,
-                        p.muted,
-                        p.muted.opacity(0.55),
-                        p,
-                    ))
-                    .when_some(self.git_busy.clone(), |row, msg| {
-                        row.child(div().text_xs().text_color(p.accent).child(msg))
-                    }),
-            )
+            .when_some(self.git_busy.clone(), |row, msg| {
+                row.child(div().text_xs().text_color(p.accent).child(msg))
+            })
             .child(
                 Button::new("git-init-repo-btn")
+                    .ghost()
                     .xsmall()
                     .disabled(busy)
                     .icon(IconName::GitBranch)
-                    .label("Initialize Git")
-                    .tooltip("Create a local Git repository (main branch + starter .gitignore)")
+                    .label("Init Git")
+                    .tooltip("Initialize a local Git repository for checkpoints, diffs, and undo")
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.run_git_init(cx);
                     })),
             )
     }
 
-    pub(super) fn render_git_bar(
+    pub(super) fn render_git_header_controls(
         &self,
         st: &GitStatus,
         p: crate::theme::Palette,
@@ -1038,7 +1011,8 @@ impl ChatWindow {
         let git_busy = self.git_busy.is_some();
         let can_commit = dirty > 0 && !git_busy;
         let can_push = st.has_remote && !st.detached && !git_busy;
-        let push_highlighted = dirty == 0 && (st.ahead > 0 || st.upstream.is_none()) && can_push;
+        let push_actionable = st.ahead > 0 || (st.upstream.is_none() && st.has_remote);
+        let push_highlighted = dirty == 0 && push_actionable && can_push;
 
         let commit_label = if dirty > 0 {
             format!("Commit ({dirty})")
@@ -1077,25 +1051,14 @@ impl ChatWindow {
 
         h_flex()
             .flex_shrink_0()
-            .px_4()
-            .py(px(5.0))
-            .gap_2()
+            .gap_1p5()
             .items_center()
-            .justify_between()
-            .bg(p.bg)
-            .border_b_1()
-            .border_color(p.line)
             .child(
-                h_flex()
-                    .gap_2()
-                    .items_center()
-                    .min_w_0()
-                    .child(
-                        Popover::new("git-branch-switcher-pop")
-                            .anchor(Anchor::BottomLeft)
-                            .arrow(true)
-                            .trigger(branch_trigger)
-                            .content(move |_, _, _| {
+                Popover::new("git-branch-switcher-pop")
+                    .anchor(Anchor::BottomRight)
+                    .arrow(true)
+                    .trigger(branch_trigger)
+                    .content(move |_, _, _| {
                                 let ent_create = entity_branch.clone();
                                 let ent_refresh = entity_branch.clone();
                                 let input_ref = new_branch_input.clone();
@@ -1303,17 +1266,16 @@ impl ChatWindow {
                         )
                     })
                     .when(dirty == 0 && st.ahead == 0 && st.behind == 0, |row| {
-                        row.child(div().text_xs().text_color(p.muted).child("Clean"))
-                            .child(
-                                Button::new("git-open-diff-clean")
-                                    .ghost()
-                                    .xsmall()
-                                    .label("Diff")
-                                    .tooltip("Open Diff Review Drawer (⌘⇧D)")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.toggle_diff_drawer(None, cx);
-                                    })),
-                            )
+                        row.child(
+                            Button::new("git-open-diff-clean")
+                                .ghost()
+                                .xsmall()
+                                .label("Diff")
+                                .tooltip("Open Diff Review Drawer (⌘⇧D)")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.toggle_diff_drawer(None, cx);
+                                })),
+                        )
                     })
                     .when(st.ahead > 0, |row| {
                         row.child(
@@ -1338,19 +1300,13 @@ impl ChatWindow {
                     })
                     .when_some(self.git_busy.clone(), |row, msg| {
                         row.child(div().text_xs().text_color(p.accent).child(msg))
-                    }),
-            )
-            .child(
-                h_flex()
-                    .flex_shrink_0()
-                    .gap_1()
-                    .items_center()
+                    })
                     .when(!st.has_remote && st.gh_available, |row| {
                         row.child(
                             Button::new("git-publish-btn")
                                 .xsmall()
                                 .disabled(git_busy)
-                                .label("Publish to GitHub")
+                                .label("Publish")
                                 .tooltip("Create a GitHub repository and push this branch via gh")
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.toggle_publish_panel(window, cx);
@@ -1363,24 +1319,26 @@ impl ChatWindow {
                                 .xsmall()
                                 .primary()
                                 .disabled(git_busy)
-                                .label("Commit, Push & PR")
+                                .label("Commit & PR")
                                 .tooltip("One-click AI ship: branches off main if needed, writes commit & PR messages, commits, pushes, and opens a GitHub PR")
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.run_one_click_ship(false, window, cx);
                                 })),
                         )
                     })
-                    .child(
-                        Button::new("git-commit-btn")
-                            .xsmall()
-                            .when(dirty > 0 && !can_one_click_ship, |b| b.primary())
-                            .disabled(!can_commit)
-                            .label(commit_label)
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.toggle_commit_panel(window, cx);
-                            })),
-                    )
-                    .when(st.has_remote, |row| {
+                    .when(dirty > 0, |row| {
+                        row.child(
+                            Button::new("git-commit-btn")
+                                .xsmall()
+                                .when(!can_one_click_ship, |b| b.primary())
+                                .disabled(!can_commit)
+                                .label(commit_label)
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.toggle_commit_panel(window, cx);
+                                })),
+                        )
+                    })
+                    .when(st.has_remote && push_actionable, |row| {
                         row.child(
                             Button::new("git-push-btn")
                                 .xsmall()
@@ -1391,15 +1349,18 @@ impl ChatWindow {
                                     this.run_git_push(cx);
                                 })),
                         )
-                        .child(match open_pr {
-                            Some(pr) => {
-                                let url = pr.url.clone();
-                                let label = if pr.number > 0 {
-                                    format!("PR #{} ↗", pr.number)
-                                } else {
-                                    "Open PR ↗".into()
-                                };
+                    })
+                    .when(st.has_remote, |row| match open_pr {
+                        Some(pr) => {
+                            let url = pr.url.clone();
+                            let label = if pr.number > 0 {
+                                format!("PR #{} ↗", pr.number)
+                            } else {
+                                "Open PR ↗".into()
+                            };
+                            row.child(
                                 Button::new("git-pr-btn")
+                                    .ghost()
                                     .xsmall()
                                     .label(label)
                                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -1411,18 +1372,21 @@ impl ChatWindow {
                                             });
                                             cx.notify();
                                         }
-                                    }))
-                            }
-                            None => Button::new("git-pr-btn")
+                                    })),
+                            )
+                        }
+                        None if dirty > 0 || push_actionable => row.child(
+                            Button::new("git-pr-btn")
+                                .ghost()
                                 .xsmall()
                                 .disabled(!can_pr)
                                 .label("PR")
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.toggle_pr_panel(window, cx);
                                 })),
-                        })
-                    }),
-            )
+                        ),
+                        None => row,
+                    })
     }
 
     pub(super) fn render_git_panel(

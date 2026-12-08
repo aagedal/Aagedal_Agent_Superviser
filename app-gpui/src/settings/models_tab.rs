@@ -31,6 +31,12 @@ impl SettingsWindow {
         let installed = self.backend.app.installed();
         let loaded = self.backend.app.models();
 
+        let is_chat_mode = self.backend.app.mode() == AppMode::Chat;
+        let active_filter = if is_chat_mode {
+            self.model_filter
+        } else {
+            self.model_filter.min(1)
+        };
         let enabled_providers = self.backend.app.enabled_subscription_providers();
         let local_label = if installed.is_empty() {
             "On this Mac".to_string()
@@ -95,10 +101,10 @@ impl SettingsWindow {
                 )
             })
             .child(
-                h_flex().child(
-                    TabBar::new("model-filter")
+                h_flex().child({
+                    let mut bar = TabBar::new("model-filter")
                         .segmented()
-                        .selected_index(self.model_filter)
+                        .selected_index(active_filter)
                         .on_click(cx.listener(|this, ix, _, cx| {
                             this.model_filter = *ix;
                             if *ix == 1 {
@@ -109,11 +115,14 @@ impl SettingsWindow {
                             cx.notify();
                         }))
                         .child(Tab::new().label("Suggested"))
-                        .child(Tab::new().label(local_label))
-                        .child(Tab::new().label(subs_label)),
-                ),
+                        .child(Tab::new().label(local_label));
+                    if is_chat_mode {
+                        bar = bar.child(Tab::new().label(subs_label));
+                    }
+                    bar
+                }),
             )
-            .when(self.model_filter == 0, |col| {
+            .when(active_filter == 0, |col| {
                 let kind = if hw.unified_memory {
                     "This Mac"
                 } else {
@@ -524,7 +533,7 @@ impl SettingsWindow {
                         }),
                 )
             })
-            .when(self.model_filter == 1, |col| {
+            .when(active_filter == 1, |col| {
                 let discovery = self.backend.app.discovery.lock_or_recover();
                 let found_gguf = discovery.models.iter().filter(|m| !m.model.format.is_mlx()).count();
                 let found_mlx = discovery.models.iter().filter(|m| m.model.format.is_mlx()).count();
@@ -693,7 +702,7 @@ impl SettingsWindow {
                                                     .ghost()
                                                     .small()
                                                     .label(if addons_expanded { "Hide add-ons" } else { "Add-ons" })
-                                                    .tooltip("Download or remove optional vision projector (mmproj) and high-precision Engram (--ple) tables")
+                                                    .tooltip("Download or remove optional image support (--mmproj) and higher-precision memory tables (--ple Engram)")
                                                     .on_click(cx.listener(move |this, _, _, cx| {
                                                         this.toggle_model_addons(mid_a.clone(), cx);
                                                     })),
@@ -803,7 +812,7 @@ impl SettingsWindow {
                                                             div()
                                                                 .text_xs()
                                                                 .font_weight(gpui_kit::FontWeight::MEDIUM)
-                                                                .child("Vision (--mmproj):"),
+                                                                .child("Image support (Vision):"),
                                                         )
                                                         .when_some(installed_mmproj.as_ref(), |row, path| {
                                                             let fname = path
@@ -867,7 +876,7 @@ impl SettingsWindow {
                                                             div()
                                                                 .text_xs()
                                                                 .font_weight(gpui_kit::FontWeight::MEDIUM)
-                                                                .child("Engram precision (--ple):"),
+                                                                .child("Higher-precision memory table (Engram):"),
                                                         )
                                                         .when_some(installed_engram.as_ref(), |row, engram| {
                                                             let desc = format!(
@@ -969,48 +978,137 @@ impl SettingsWindow {
                             )
                         })
                 }))
-                // Other apps discovery settings
-                .child(
+                // Collapsible Engine & storage settings (keeps the installed models list front and center)
+                .child({
+                    let mut summary_parts = Vec::new();
+                    if let Some(info) = self.llama_info.as_ref() {
+                        summary_parts.push(match info.version.as_deref() {
+                            Some(v) => format!("llama.cpp {v}"),
+                            None => "llama.cpp".into(),
+                        });
+                    }
+                    if let Some(mins) = idle_unload {
+                        let lbl = if mins >= 60 && mins % 60 == 0 {
+                            format!("{}h", mins / 60)
+                        } else {
+                            format!("{mins}m")
+                        };
+                        summary_parts.push(format!("auto-unload {lbl}"));
+                    }
+                    if conv_summary.count > 0 {
+                        summary_parts.push(format!(
+                            "{} resume cache ({})",
+                            conv_summary.count,
+                            gib(conv_summary.bytes)
+                        ));
+                    }
+                    if self.connect_info.hf_token_set {
+                        summary_parts.push("HF token saved".into());
+                    }
+                    let summary_text = if summary_parts.is_empty() {
+                        "Other apps, local runtimes, resume cache, auto-unload & HF token".to_string()
+                    } else {
+                        summary_parts.join(" · ")
+                    };
+                    let expanded = self.show_model_storage_settings;
+
                     v_flex()
-                        .p_3()
+                        .pt_1()
                         .gap_2()
-                        .rounded(px(10.0))
-                        .bg(p.panel)
-                        .border_1()
-                        .border_color(p.line)
                         .child(
                             h_flex()
-                                .justify_between()
+                                .id("toggle-engine-storage")
+                                .cursor_pointer()
+                                .px_3()
+                                .py_2()
+                                .gap_2()
                                 .items_center()
+                                .justify_between()
+                                .rounded(px(10.0))
+                                .bg(p.panel)
+                                .border_1()
+                                .border_color(p.line)
+                                .hover(|s| s.bg(p.chip.opacity(0.6)))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.show_model_storage_settings =
+                                        !this.show_model_storage_settings;
+                                    cx.notify();
+                                }))
                                 .child(
-                                    Checkbox::new("use-other-apps")
-                                        .checked(use_other)
-                                        .label("Use models other apps already downloaded (LM Studio, Ollama, oMLX, HF cache)")
-                                        .on_click(cx.listener(|this, checked, _, cx| {
-                                            this.backend.app.settings.lock_or_recover().use_other_apps = *checked;
-                                            if let Err(e) = this.backend.app.save_settings() {
-                                                this.set_notice(format!("{e:#}"), true, cx);
-                                                return;
-                                            }
-                                            this.trigger_rescan(cx);
-                                        })),
+                                    h_flex()
+                                        .gap_1p5()
+                                        .items_center()
+                                        .child(
+                                            Icon::new(if expanded {
+                                                IconName::ChevronDown
+                                            } else {
+                                                IconName::ChevronRight
+                                            })
+                                            .size(px(13.0))
+                                            .text_color(p.muted),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_sm()
+                                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                .child("Engine & storage"),
+                                        ),
                                 )
                                 .child(
-                                    Button::new("rescan-models")
-                                        .small()
-                                        .disabled(self.rescanning)
-                                        .label(if self.rescanning { "Scanning…" } else { "Rescan" })
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.trigger_rescan(cx);
-                                        })),
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .text_right()
+                                        .text_xs()
+                                        .text_color(p.muted)
+                                        .truncate()
+                                        .child(summary_text),
                                 ),
                         )
-                        .child(div().text_xs().text_color(p.muted).child(format!(
-                            "Found {found_gguf} usable GGUF models and {found_mlx} usable MLX models from other apps."
-                        ))),
-                )
-                // Local runtimes card (llama.cpp + Apple Silicon MLX + weekly auto-update)
-                .child({
+                        .when(expanded, |sec| {
+                            sec
+                                // Other apps discovery settings
+                                .child(
+                                    v_flex()
+                                        .p_3()
+                                        .gap_2()
+                                        .rounded(px(10.0))
+                                        .bg(p.panel)
+                                        .border_1()
+                                        .border_color(p.line)
+                                        .child(
+                                            h_flex()
+                                                .justify_between()
+                                                .items_center()
+                                                .child(
+                                                    Checkbox::new("use-other-apps")
+                                                        .checked(use_other)
+                                                        .label("Use models other apps already downloaded (LM Studio, Ollama, oMLX, HF cache)")
+                                                        .on_click(cx.listener(|this, checked, _, cx| {
+                                                            this.backend.app.settings.lock_or_recover().use_other_apps = *checked;
+                                                            if let Err(e) = this.backend.app.save_settings() {
+                                                                this.set_notice(format!("{e:#}"), true, cx);
+                                                                return;
+                                                            }
+                                                            this.trigger_rescan(cx);
+                                                        })),
+                                                )
+                                                .child(
+                                                    Button::new("rescan-models")
+                                                        .small()
+                                                        .disabled(self.rescanning)
+                                                        .label(if self.rescanning { "Scanning…" } else { "Rescan" })
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            this.trigger_rescan(cx);
+                                                        })),
+                                                ),
+                                        )
+                                        .child(div().text_xs().text_color(p.muted).child(format!(
+                                            "Found {found_gguf} usable GGUF models and {found_mlx} usable MLX models from other apps."
+                                        ))),
+                                )
+                                // Local runtimes card (llama.cpp + Apple Silicon MLX + weekly auto-update)
+                                .child({
                     let installing = self.installing_mlx;
                     let checking = self.checking_updates;
                     let auto_update = self
@@ -1293,12 +1391,12 @@ impl SettingsWindow {
                             }),
                         ),
                 )
+                                .child(self.render_hf_token_card(cx))
+                        })
+                })
             })
-            .when(self.model_filter == 2, |col| {
+            .when(active_filter == 2, |col| {
                 col.child(self.render_subscriptions_section(&enabled_providers, p, cx))
-            })
-            .when(self.model_filter != 2, |col| {
-                col.child(self.render_hf_token_card(cx))
             })
     }
 
@@ -1309,7 +1407,6 @@ impl SettingsWindow {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let any_checking = !self.providers_checking.is_empty();
-        let is_server_mode = self.backend.app.mode() == AppMode::Server;
 
         v_flex()
             .gap_3()
@@ -1377,34 +1474,12 @@ impl SettingsWindow {
                         Button::new("subs-goto-server-connect")
                             .ghost()
                             .xsmall()
-                            .label(if is_server_mode {
-                                "Open Connect →"
-                            } else {
-                                "Server → Connect"
-                            })
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                if this.backend.app.mode() == AppMode::Server {
-                                    this.set_tab(SettingsTab::Connect, cx);
-                                } else {
-                                    open_server_connect(cx);
-                                }
+                            .label("Server → Connect")
+                            .on_click(cx.listener(|_this, _, _, cx| {
+                                open_server_connect(cx);
                             })),
                     ),
             )
-            .when(is_server_mode, |col| {
-                col.child(
-                    div()
-                        .px_3()
-                        .py_2()
-                        .rounded(px(8.0))
-                        .bg(p.accent.opacity(0.1))
-                        .border_1()
-                        .border_color(p.accent.opacity(0.35))
-                        .text_xs()
-                        .text_color(p.text)
-                        .child("You are currently in Server Mode. Adding a subscription harness makes it available in Chat Mode — click “Use in Chat” on any provider below to switch straight into Chat."),
-                )
-            })
             .child(
                 v_flex()
                     .gap_2()

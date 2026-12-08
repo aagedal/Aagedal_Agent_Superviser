@@ -9,6 +9,7 @@
 //!   cargo run -p agent-superviser-gpui
 //!   cargo run -p agent-superviser-gpui -- --tray-only
 
+mod about;
 mod backend;
 mod chat;
 mod learn;
@@ -27,7 +28,7 @@ use crate::backend::Backend;
 use crate::theme::apply_theme;
 use crate::tray::{TrayAction, TrayController};
 use crate::windows::{
-    AppGlobals, choose_project_folder, on_window_closed, open_chat, open_chat_now,
+    AppGlobals, choose_project_folder, on_window_closed, open_about, open_chat, open_chat_now,
     open_logs_folder, open_settings, open_setup, set_app_display_name, set_app_icon, switch_mode,
     toggle_settings_overlay,
 };
@@ -65,8 +66,10 @@ gpui_kit::actions!(
         CloseWindow,
         MinimizeWindow,
         HideApp,
+        OpenAboutAction,
         OpenSettingsAction,
         OpenChatAction,
+        OpenSetupAction,
         OpenLogsFolder,
         SwitchModeAction,
         NewChat,
@@ -89,6 +92,7 @@ gpui_kit::actions!(
         SelectTab3,
         SelectTab4,
         SelectTab5,
+        SelectTab6,
         PrevTab,
         NextTab,
         FocusSearch,
@@ -106,6 +110,8 @@ pub fn apply_app_menus(mode: AppMode, cx: &mut gpui_kit::App) {
         name: "Agent Superviser".into(),
         disabled: false,
         items: vec![
+            MenuItem::action("About Agent Superviser", OpenAboutAction),
+            MenuItem::separator(),
             MenuItem::action(
                 match mode {
                     AppMode::Chat => "Settings…",
@@ -120,6 +126,7 @@ pub fn apply_app_menus(mode: AppMode, cx: &mut gpui_kit::App) {
                 },
                 SwitchModeAction,
             ),
+            MenuItem::action("Setup Guide…", OpenSetupAction),
             MenuItem::action("Open Logs Folder", OpenLogsFolder),
             MenuItem::separator(),
             MenuItem::action("Hide Agent Superviser", HideApp),
@@ -274,11 +281,17 @@ fn main() {
             cx.on_action(|_: &HideApp, cx| {
                 cx.hide();
             });
+            cx.on_action(|_: &OpenAboutAction, cx| {
+                open_about(cx);
+            });
             cx.on_action(|_: &OpenSettingsAction, cx| {
                 toggle_settings_overlay(cx);
             });
             cx.on_action(|_: &OpenChatAction, cx| {
                 open_chat(None, cx);
+            });
+            cx.on_action(|_: &OpenSetupAction, cx| {
+                open_setup(cx);
             });
             cx.on_action(|_: &OpenLogsFolder, cx| {
                 open_logs_folder(cx);
@@ -311,6 +324,7 @@ fn main() {
                 tray,
                 main_window: None,
                 setup: None,
+                about: None,
                 icon_refresh_gen: 0,
             });
 
@@ -416,6 +430,7 @@ fn main() {
                             TrayAction::OpenChat(project) => open_chat(project, cx),
                             TrayAction::OpenSettings(tab) => open_settings(tab, cx),
                             TrayAction::OpenSetup => open_setup(cx),
+                            TrayAction::OpenAbout => open_about(cx),
                             TrayAction::OpenLogs => open_logs_folder(cx),
                             TrayAction::ChooseProjectFolder => {
                                 choose_project_folder("Choose a project folder", true, cx);
@@ -448,6 +463,14 @@ fn main() {
                             TrayAction::UnloadAll => {
                                 let backend = cx.global::<AppGlobals>().backend.clone();
                                 backend.spawn_unload_model(None);
+                            }
+                            TrayAction::StopServer => {
+                                let backend = cx.global::<AppGlobals>().backend.clone();
+                                backend.spawn_stop_server();
+                            }
+                            TrayAction::StartServer => {
+                                let backend = cx.global::<AppGlobals>().backend.clone();
+                                backend.spawn_start_server();
                             }
                             TrayAction::Quit => {
                                 cx.quit();
@@ -501,6 +524,7 @@ fn app_key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("cmd-3", SelectTab3, Some("SettingsWindow")),
         KeyBinding::new("cmd-4", SelectTab4, Some("SettingsWindow")),
         KeyBinding::new("cmd-5", SelectTab5, Some("SettingsWindow")),
+        KeyBinding::new("cmd-6", SelectTab6, Some("SettingsWindow")),
         KeyBinding::new("cmd-shift-[", PrevTab, Some("SettingsWindow")),
         KeyBinding::new("ctrl-shift-tab", PrevTab, Some("SettingsWindow")),
         KeyBinding::new("cmd-shift-]", NextTab, Some("SettingsWindow")),
@@ -518,6 +542,7 @@ fn app_key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("cmd-]", NextStep, Some("SetupWindow")),
         KeyBinding::new("alt-right", NextStep, Some("SetupWindow")),
         KeyBinding::new("escape", Dismiss, Some("SetupWindow")),
+        KeyBinding::new("escape", Dismiss, Some("AboutWindow")),
     ]
 }
 

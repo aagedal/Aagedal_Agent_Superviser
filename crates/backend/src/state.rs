@@ -1615,9 +1615,43 @@ impl App {
             tracing::warn!("guard socket {}: {e}", self.paths.guard_socket().display());
         }
         *self.guard.lock().unwrap() = Some(server);
+        let active_judge = self.active_judge.lock().unwrap().clone();
+        let judge_default_on = self.settings.lock().unwrap().judge;
+        if let Some(guard) = self.guard.lock().unwrap().as_ref() {
+            guard.set_judge_with_default(active_judge, judge_default_on);
+        }
         self.sync_projects();
-        self.sync_available_models();
+        self.sync_upstreams().await;
+        self.bus.emit(AppEvent::ProxyStats);
+        self.bus.emit(AppEvent::Status(self.status()));
         Ok(())
+    }
+
+    /// Whether the local guarded API server is currently listening.
+    pub fn guard_running(&self) -> bool {
+        self.guard.lock().unwrap().is_some()
+    }
+
+    /// Starts the local guarded API server if it is currently stopped.
+    pub async fn start_server(self: &Arc<Self>) -> anyhow::Result<()> {
+        if self.guard_running() {
+            return Ok(());
+        }
+        self.start_guard(Vec::new()).await
+    }
+
+    /// Stops all loaded/loading models and shuts down the local guarded API listener without
+    /// exiting the app, so the server can be started again later from the Status tab or tray.
+    pub async fn stop_server(&self) {
+        self.unload_model(None).await;
+        if let Some(mut guard) = self.guard.lock().unwrap().take() {
+            guard.stop();
+        }
+        // Let the Axum listener task finish dropping the TCP socket so an immediate restart
+        // rebinds the configured port cleanly.
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        self.bus.emit(AppEvent::ProxyStats);
+        self.bus.emit(AppEvent::Status(self.status()));
     }
 
     /// Gives the guard every project's rules.
@@ -5269,6 +5303,35 @@ mod tests {
         assert_eq!(app.unloading_used("model-b"), (4_000_000_000, 5_000_000_000));
         assert_eq!(app.unloading_used("model-a"), (0, 0));
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn server_can_stop_and_restart_cleanly() {
+        let dir = std::env::temp_dir().join(format!("superviser-server-toggle-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let app = Arc::new(App::new_with_paths(Paths::at(&dir), false).unwrap());
+        // Use an ephemeral port so this test never collides with a running instance.
+        app.settings.lock().unwrap().guard_port = 0;
+
+        assert!(!app.guard_running());
+        assert!(app.guard_url().is_none());
+
+        app.start_server().await.unwrap();
+        assert!(app.guard_running());
+        assert!(app.guard_url().is_some());
+        assert!(app.proxy_stats().is_some());
+
+        app.stop_server().await;
+        assert!(!app.guard_running());
+        assert!(app.guard_url().is_none());
+        assert!(app.proxy_stats().is_none());
+
+        app.start_server().await.unwrap();
+        assert!(app.guard_running());
+        assert!(app.guard_url().is_some());
+
+        app.stop_server().await;
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

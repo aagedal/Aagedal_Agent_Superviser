@@ -18,6 +18,7 @@ mod learn_tab;
 mod models_tab;
 mod projects_tab;
 mod safety_tab;
+mod status_tab;
 
 use std::sync::Arc;
 use std::time::Instant;
@@ -67,11 +68,12 @@ use crate::windows::{
 };
 use crate::{
     Dismiss, FocusSearch, NextTab, PrevTab, SelectTab1, SelectTab2, SelectTab3, SelectTab4,
-    SelectTab5, ToggleShortcutsHelp,
+    SelectTab5, SelectTab6, ToggleShortcutsHelp,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingsTab {
+    Status,
     Models,
     Projects,
     Knowledge,
@@ -91,6 +93,7 @@ impl SettingsTab {
                 Self::Learn,
             ],
             AppMode::Server => &[
+                Self::Status,
                 Self::Models,
                 Self::Connect,
                 Self::Knowledge,
@@ -102,6 +105,7 @@ impl SettingsTab {
 
     pub fn label(self) -> &'static str {
         match self {
+            Self::Status => "Status",
             Self::Models => "Models",
             Self::Projects => "Projects",
             Self::Knowledge => "Knowledge",
@@ -117,7 +121,7 @@ impl SettingsTab {
             self
         } else {
             match (mode, self) {
-                (AppMode::Server, Self::Projects) => Self::Connect,
+                (AppMode::Server, Self::Projects) => Self::Status,
                 _ => Self::Models,
             }
         }
@@ -213,11 +217,25 @@ impl SafetyFilter {
 }
 
 fn format_event_time(epoch_secs: f64) -> String {
-    let secs = epoch_secs.max(0.0) as u64;
-    let h = (secs / 3600) % 24;
-    let m = (secs / 60) % 60;
-    let s = secs % 60;
-    format!("{h:02}:{m:02}:{s:02} UTC")
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0.0, |d| d.as_secs_f64());
+    format_event_time_at(epoch_secs, now)
+}
+
+fn format_event_time_at(epoch_secs: f64, now_secs: f64) -> String {
+    let diff = (now_secs - epoch_secs).max(0.0) as u64;
+    if diff < 5 {
+        "just now".into()
+    } else if diff < 60 {
+        format!("{diff}s ago")
+    } else if diff < 3600 {
+        format!("{}m ago", diff / 60)
+    } else if diff < 86_400 {
+        format!("{}h ago", diff / 3600)
+    } else {
+        format!("{}d ago", diff / 86_400)
+    }
 }
 
 pub struct SettingsWindow {
@@ -258,6 +276,8 @@ pub struct SettingsWindow {
     confirm_delete_project: Option<String>,
     confirm_clear_convs: bool,
     confirm_regen_key: bool,
+    confirm_stop_server: bool,
+    server_transitioning: bool,
     editing_project: Option<ProjectEditor>,
     connect_info: ConnectInfo,
     provider_probes: HashMap<SubscriptionProvider, ProviderProbe>,
@@ -275,9 +295,11 @@ pub struct SettingsWindow {
     reveal_key: bool,
     copied_field: Option<&'static str>,
     show_all_models: bool,
+    show_model_storage_settings: bool,
     show_shortcuts_help: bool,
     learn_concept_id: &'static str,
     learn_category: Option<crate::learn::ConceptCategory>,
+    show_learn_glossary: bool,
     learn_cmd_input: Entity<InputState>,
     global_prompt_input: Entity<TextareaState>,
     knowledge_search_input: Entity<InputState>,
@@ -510,6 +532,8 @@ impl SettingsWindow {
             confirm_delete_project: None,
             confirm_clear_convs: false,
             confirm_regen_key: false,
+            confirm_stop_server: false,
+            server_transitioning: false,
             editing_project: None,
             connect_info: ConnectInfo::default(),
             provider_probes: SubscriptionProvider::ALL
@@ -530,9 +554,11 @@ impl SettingsWindow {
             reveal_key: false,
             copied_field: None,
             show_all_models: false,
+            show_model_storage_settings: false,
             show_shortcuts_help: false,
             learn_concept_id: "harness",
             learn_category: None,
+            show_learn_glossary: false,
             learn_cmd_input,
             global_prompt_input,
             knowledge_search_input,
@@ -961,11 +987,12 @@ impl SettingsWindow {
     pub fn set_tab(&mut self, tab: SettingsTab, cx: &mut Context<Self>) {
         let mode = self.backend.app.mode();
         let next = tab.coerce_for_mode(mode);
+        let switched_to_status = next == SettingsTab::Status && self.active_tab != SettingsTab::Status;
         let switched_to_connect = next == SettingsTab::Connect && self.active_tab != SettingsTab::Connect;
         let switched_to_knowledge =
             next == SettingsTab::Knowledge && self.active_tab != SettingsTab::Knowledge;
         self.active_tab = next;
-        if switched_to_connect {
+        if switched_to_status || switched_to_connect {
             self.refresh_connect_info(cx);
             self.ensure_live_stats_ticker(cx);
         }
@@ -1002,6 +1029,9 @@ impl SettingsWindow {
     pub fn on_mode_changed(&mut self, mode: AppMode, cx: &mut Context<Self>) {
         self.active_tab = self.active_tab.coerce_for_mode(mode);
         if mode == AppMode::Server {
+            if self.model_filter == 2 {
+                self.model_filter = 0;
+            }
             self.editing_project = None;
             self.confirm_delete_project = None;
             if !self.ensure_initialized(cx) {
@@ -1297,6 +1327,7 @@ impl SettingsWindow {
             || self.editing_project.take().is_some()
             || std::mem::take(&mut self.confirm_clear_convs)
             || std::mem::take(&mut self.confirm_regen_key)
+            || std::mem::take(&mut self.confirm_stop_server)
         {
             self.focus_handle.focus(window, cx);
             cx.notify();
@@ -2322,7 +2353,7 @@ impl SettingsWindow {
                             Button::new((key_prefix, idx))
                                 .primary()
                                 .small()
-                                .label("Start")
+                                .label("Load")
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.request_load_model(lid.clone(), lname.clone(), cx);
                                 })),
@@ -2409,6 +2440,9 @@ impl Render for SettingsWindow {
             .on_action(cx.listener(|this, _: &SelectTab5, _, cx| {
                 this.select_tab_index(4, cx);
             }))
+            .on_action(cx.listener(|this, _: &SelectTab6, _, cx| {
+                this.select_tab_index(5, cx);
+            }))
             .on_action(cx.listener(|this, _: &PrevTab, _, cx| {
                 this.cycle_tab(-1, cx);
             }))
@@ -2467,13 +2501,15 @@ impl Render for SettingsWindow {
                             .gap_2()
                             .pb_1()
                             .items_center()
-                            .child(
-                                Button::new("nav-setup")
-                                    .ghost()
-                                    .small()
-                                    .label("Setup guide")
-                                    .on_click(|_, _, cx| open_setup(cx)),
-                            )
+                            .when(self.backend.app.needs_setup(), |row| {
+                                row.child(
+                                    Button::new("nav-setup")
+                                        .ghost()
+                                        .small()
+                                        .label("Setup guide")
+                                        .on_click(|_, _, cx| open_setup(cx)),
+                                )
+                            })
                             .when(mode == AppMode::Chat, |row| {
                                 row.child(
                                     Button::new("close-settings-overlay")
@@ -2493,7 +2529,7 @@ impl Render for SettingsWindow {
                         "Shortcuts: ⌘1–5 switch tabs · ⌃Tab / ⌘⇧[ ] cycle tabs · ⌘F search models · ⌘S / ⌘↵ save project · Esc dismiss · Tab / ⇧Tab move focus"
                     }
                     AppMode::Server => {
-                        "Shortcuts: ⌘1–5 switch tabs · ⌃Tab / ⌘⇧[ ] cycle tabs · ⌘F search models · Esc dismiss · Tab / ⇧Tab move focus"
+                        "Shortcuts: ⌘1–6 switch tabs · ⌃Tab / ⌘⇧[ ] cycle tabs · ⌘F search models · Esc dismiss · Tab / ⇧Tab move focus"
                     }
                 };
                 col.child(
@@ -2534,6 +2570,7 @@ impl Render for SettingsWindow {
                             .size_full()
                             .overflow_y_scrollbar()
                             .child(v_flex().w_full().p_5().child(match active_tab {
+                                SettingsTab::Status => self.render_status_tab(cx).into_any_element(),
                                 SettingsTab::Models => self.render_models_tab(cx).into_any_element(),
                                 SettingsTab::Projects => {
                                     self.render_projects_tab(cx).into_any_element()
@@ -2636,6 +2673,7 @@ mod tests {
         assert_eq!(
             SettingsTab::for_mode(AppMode::Server),
             &[
+                SettingsTab::Status,
                 SettingsTab::Models,
                 SettingsTab::Connect,
                 SettingsTab::Knowledge,
@@ -2648,12 +2686,16 @@ mod tests {
     #[test]
     fn settings_tab_coercion_across_modes() {
         assert_eq!(
+            SettingsTab::Status.coerce_for_mode(AppMode::Chat),
+            SettingsTab::Models
+        );
+        assert_eq!(
             SettingsTab::Connect.coerce_for_mode(AppMode::Chat),
             SettingsTab::Models
         );
         assert_eq!(
             SettingsTab::Projects.coerce_for_mode(AppMode::Server),
-            SettingsTab::Connect
+            SettingsTab::Status
         );
         assert_eq!(
             SettingsTab::Safety.coerce_for_mode(AppMode::Chat),
@@ -2687,10 +2729,13 @@ mod tests {
     }
 
     #[test]
-    fn formats_utc_event_timestamps() {
-        assert_eq!(format_event_time(0.0), "00:00:00 UTC");
-        assert_eq!(format_event_time(3661.0), "01:01:01 UTC");
-        assert_eq!(format_event_time(86_399.0), "23:59:59 UTC");
+    fn formats_relative_event_timestamps() {
+        let now = 100_000.0;
+        assert_eq!(format_event_time_at(now - 2.0, now), "just now");
+        assert_eq!(format_event_time_at(now - 42.0, now), "42s ago");
+        assert_eq!(format_event_time_at(now - 180.0, now), "3m ago");
+        assert_eq!(format_event_time_at(now - 7200.0, now), "2h ago");
+        assert_eq!(format_event_time_at(now - 90_000.0, now), "1d ago");
     }
 
     #[test]

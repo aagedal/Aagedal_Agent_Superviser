@@ -250,7 +250,7 @@ impl SetupWindow {
                 AppMode::Chat => open_chat_and_close_setup(first_project_id, cx),
                 AppMode::Server => {
                     let tab = if has_model {
-                        SettingsTab::Connect
+                        SettingsTab::Status
                     } else {
                         SettingsTab::Models
                     };

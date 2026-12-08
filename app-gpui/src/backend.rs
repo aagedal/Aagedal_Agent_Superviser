@@ -205,6 +205,48 @@ impl Backend {
         });
     }
 
+    /// Stops all loaded models and shuts down the local guarded API server without quitting.
+    pub fn stop_server(self: &Arc<Self>) -> tokio::sync::oneshot::Receiver<()> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let app = self.app.clone();
+        self.tokio.spawn(async move {
+            app.stop_server().await;
+            let _ = tx.send(());
+        });
+        rx
+    }
+
+    /// Starts the local guarded API server if stopped.
+    pub fn start_server(
+        self: &Arc<Self>,
+    ) -> tokio::sync::oneshot::Receiver<std::result::Result<(), String>> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let app = self.app.clone();
+        self.tokio.spawn(async move {
+            let res = app.start_server().await.map_err(|e| format!("{e:#}"));
+            let _ = tx.send(res);
+        });
+        rx
+    }
+
+    /// Fire-and-forget stop-server helper (used by the menu bar tray).
+    pub fn spawn_stop_server(self: &Arc<Self>) {
+        let app = self.app.clone();
+        self.tokio.spawn(async move {
+            app.stop_server().await;
+        });
+    }
+
+    /// Fire-and-forget start-server helper (used by the menu bar tray and Chat-mode return).
+    pub fn spawn_start_server(self: &Arc<Self>) {
+        let app = self.app.clone();
+        self.tokio.spawn(async move {
+            if let Err(e) = app.start_server().await {
+                tracing::warn!("restarting guard server: {e:#}");
+            }
+        });
+    }
+
     /// Starts downloading `model` on Tokio (entered into runtime context so `tokio::spawn` works).
     pub fn start_download_model(&self, model: CatalogModel) -> std::result::Result<String, String> {
         let _guard = self.tokio.enter();

@@ -20,11 +20,14 @@ pub enum TrayAction {
     OpenChat(Option<String>),
     OpenSettings(Option<SettingsTab>),
     OpenSetup,
+    OpenAbout,
     OpenLogs,
     ChooseProjectFolder,
     SwitchMode(AppMode),
     ToggleModel(String),
     UnloadAll,
+    StopServer,
+    StartServer,
     Quit,
 }
 
@@ -84,15 +87,19 @@ fn parse_menu_id(id: &str) -> Option<TrayAction> {
         "quit" => Some(TrayAction::Quit),
         "chat" => Some(TrayAction::OpenChat(None)),
         "settings" => Some(TrayAction::OpenSettings(None)),
+        "server-status" => Some(TrayAction::OpenSettings(None)),
         "server-models" => Some(TrayAction::OpenSettings(Some(SettingsTab::Models))),
         "connect" => Some(TrayAction::OpenSettings(Some(SettingsTab::Connect))),
         "safety" => Some(TrayAction::OpenSettings(Some(SettingsTab::Safety))),
         "setup" => Some(TrayAction::OpenSetup),
+        "about" => Some(TrayAction::OpenAbout),
         "logs" => Some(TrayAction::OpenLogs),
         "choose-project" => Some(TrayAction::ChooseProjectFolder),
         "mode:chat" => Some(TrayAction::SwitchMode(AppMode::Chat)),
         "mode:server" => Some(TrayAction::SwitchMode(AppMode::Server)),
         "stop" => Some(TrayAction::UnloadAll),
+        "stop-server" => Some(TrayAction::StopServer),
+        "start-server" => Some(TrayAction::StartServer),
         _ => {
             if let Some(proj) = id.strip_prefix("chat:") {
                 Some(TrayAction::OpenChat(Some(proj.to_string())))
@@ -149,7 +156,8 @@ fn build_menu(app: &App) -> Result<Menu> {
         }
         (AppMode::Server, Some(url)) => format!("API at {url} · {blocked} blocked"),
         (AppMode::Chat, Some(_)) => format!("Guard active · {blocked} blocked"),
-        (_, None) => "Guard is not running".into(),
+        (AppMode::Server, None) => "Server is stopped".into(),
+        (AppMode::Chat, None) => "Guard is not running".into(),
     };
 
     let status_item = MenuItem::with_id("status", status_text, false, None);
@@ -210,10 +218,10 @@ fn build_menu(app: &App) -> Result<Menu> {
         AppMode::Server => MenuItem::with_id("mode:chat", "Switch to Chat Mode", true, None),
     };
     let logs_item = MenuItem::with_id("logs", "Open Logs Folder", true, None);
-    let version_item = MenuItem::with_id(
-        "version",
-        format!("Agent Superviser v{}", env!("CARGO_PKG_VERSION")),
-        false,
+    let about_item = MenuItem::with_id(
+        "about",
+        format!("About Agent Superviser (v{})", env!("CARGO_PKG_VERSION")),
+        true,
         None,
     );
     let quit_item = MenuItem::with_id("quit", "Quit Agent Superviser", true, None);
@@ -261,11 +269,25 @@ fn build_menu(app: &App) -> Result<Menu> {
             menu.append_items(&[&code_sub, &chat_item, &settings_item])?;
         }
         AppMode::Server => {
-            let server_item = MenuItem::with_id("server-models", "Open Server Window…", true, None);
+            let server_running = app.guard_running();
+            let toggle_server_item = if server_running {
+                MenuItem::with_id("stop-server", "Stop Server", true, None)
+            } else {
+                MenuItem::with_id("start-server", "Start Server", true, None)
+            };
+            let status_win_item = MenuItem::with_id("server-status", "Server Status…", true, None);
+            let models_win_item = MenuItem::with_id("server-models", "Models…", true, None);
             let connect_item =
                 MenuItem::with_id("connect", "Connect External Harness…", true, None);
             let safety_item = MenuItem::with_id("safety", "Safety & Guard…", true, None);
-            menu.append_items(&[&server_item, &connect_item, &safety_item])?;
+            menu.append_items(&[
+                &toggle_server_item,
+                &PredefinedMenuItem::separator(),
+                &status_win_item,
+                &models_win_item,
+                &connect_item,
+                &safety_item,
+            ])?;
         }
     }
 
@@ -274,7 +296,7 @@ fn build_menu(app: &App) -> Result<Menu> {
         &switch_mode_item,
         &logs_item,
         &PredefinedMenuItem::separator(),
-        &version_item,
+        &about_item,
         &quit_item,
     ])?;
     Ok(menu)

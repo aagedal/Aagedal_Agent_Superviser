@@ -311,50 +311,52 @@ impl SettingsWindow {
                                     ),
                             ),
                     )
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .items_center()
-                            .flex_wrap()
-                            .child(
-                                h_flex()
-                                    .gap_1()
-                                    .child(filter_pill(
-                                        "safety-filter-all",
-                                        format!("All ({total_count})"),
-                                        SafetyFilter::All,
-                                        self.safety_verdict_filter == SafetyFilter::All,
-                                        cx,
-                                    ))
-                                    .child(filter_pill(
-                                        "safety-filter-blocked",
-                                        format!("Blocked ({blocked_count})"),
-                                        SafetyFilter::Blocked,
-                                        self.safety_verdict_filter == SafetyFilter::Blocked,
-                                        cx,
-                                    ))
-                                    .child(filter_pill(
-                                        "safety-filter-warn",
-                                        format!("Warn ({warn_count})"),
-                                        SafetyFilter::Warn,
-                                        self.safety_verdict_filter == SafetyFilter::Warn,
-                                        cx,
-                                    ))
-                                    .child(filter_pill(
-                                        "safety-filter-pass",
-                                        format!("Pass ({pass_count})"),
-                                        SafetyFilter::Passed,
-                                        self.safety_verdict_filter == SafetyFilter::Passed,
-                                        cx,
-                                    )),
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w(px(180.0))
-                                    .child(Input::new(&self.safety_search_input).small()),
-                            ),
-                    )
+                    .when(total_count > 0, |sec| {
+                        sec.child(
+                            h_flex()
+                                .gap_2()
+                                .items_center()
+                                .flex_wrap()
+                                .child(
+                                    h_flex()
+                                        .gap_1()
+                                        .child(filter_pill(
+                                            "safety-filter-all",
+                                            format!("All ({total_count})"),
+                                            SafetyFilter::All,
+                                            self.safety_verdict_filter == SafetyFilter::All,
+                                            cx,
+                                        ))
+                                        .child(filter_pill(
+                                            "safety-filter-blocked",
+                                            format!("Blocked ({blocked_count})"),
+                                            SafetyFilter::Blocked,
+                                            self.safety_verdict_filter == SafetyFilter::Blocked,
+                                            cx,
+                                        ))
+                                        .child(filter_pill(
+                                            "safety-filter-warn",
+                                            format!("Warn ({warn_count})"),
+                                            SafetyFilter::Warn,
+                                            self.safety_verdict_filter == SafetyFilter::Warn,
+                                            cx,
+                                        ))
+                                        .child(filter_pill(
+                                            "safety-filter-pass",
+                                            format!("Pass ({pass_count})"),
+                                            SafetyFilter::Passed,
+                                            self.safety_verdict_filter == SafetyFilter::Passed,
+                                            cx,
+                                        )),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w(px(180.0))
+                                        .child(Input::new(&self.safety_search_input).small()),
+                                ),
+                        )
+                    })
                     .when(filtered.is_empty(), |box_| {
                         box_.child(
                             div()
@@ -501,16 +503,6 @@ impl SettingsWindow {
                                 )),
                         )
                     })
-                    .child(
-                        div()
-                            .pt_3()
-                            .text_xs()
-                            .text_color(p.muted)
-                            .child(format!(
-                                "Agent Superviser v{}",
-                                env!("CARGO_PKG_VERSION")
-                            )),
-                    )
             })
     }
 

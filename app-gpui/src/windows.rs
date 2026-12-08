@@ -11,6 +11,7 @@ use gpui_kit::{
 use superviser_backend::AppMode;
 use superviser_core::providers::SubscriptionProvider;
 
+use crate::about::AboutWindow;
 use crate::backend::Backend;
 use crate::main_window::MainWindow;
 use crate::settings::{ProjectEditorTab, SettingsTab};
@@ -23,6 +24,7 @@ pub struct AppGlobals {
     pub tray: Option<TrayController>,
     pub main_window: Option<(AnyWindowHandle, Entity<MainWindow>)>,
     pub setup: Option<(AnyWindowHandle, Entity<SetupWindow>)>,
+    pub about: Option<(AnyWindowHandle, Entity<AboutWindow>)>,
     pub icon_refresh_gen: u64,
 }
 
@@ -43,6 +45,14 @@ pub fn main_window_title(mode: AppMode) -> &'static str {
     }
 }
 
+fn default_server_tab(backend: &Backend) -> SettingsTab {
+    if backend.app.installed().is_empty() {
+        SettingsTab::Models
+    } else {
+        SettingsTab::Status
+    }
+}
+
 /// Switches between integrated Chat mode and standalone Server mode, updating menus, tray,
 /// the unified main window, and persisted settings.
 pub fn switch_mode(mode: AppMode, open_primary: bool, cx: &mut App) {
@@ -50,15 +60,14 @@ pub fn switch_mode(mode: AppMode, open_primary: bool, cx: &mut App) {
     if let Err(e) = backend.app.set_mode(mode) {
         tracing::warn!("saving app mode: {e:#}");
     }
+    if mode == AppMode::Chat && !backend.app.guard_running() {
+        backend.spawn_start_server();
+    }
     crate::apply_app_menus(mode, cx);
     cx.global::<AppGlobals>().refresh_tray();
 
     cx.defer(move |cx| {
-        let server_tab = if backend.app.installed().is_empty() {
-            SettingsTab::Models
-        } else {
-            SettingsTab::Connect
-        };
+        let server_tab = default_server_tab(&backend);
 
         if let Some((handle, entity)) = cx.global::<AppGlobals>().main_window.clone() {
             let tab = (mode == AppMode::Server).then_some(server_tab);
@@ -284,6 +293,13 @@ pub fn on_window_closed(closed_id: WindowId, cx: &mut App) {
         {
             globals.setup = None;
         }
+        if globals
+            .about
+            .as_ref()
+            .is_some_and(|(h, _)| h.window_id() == closed_id)
+        {
+            globals.about = None;
+        }
     }
     let has_other_windows = cx.windows().iter().any(|w| w.window_id() != closed_id);
     if has_other_windows {
@@ -404,8 +420,8 @@ pub fn open_settings_now(initial_tab: Option<SettingsTab>, cx: &mut App) {
     }
     let backend = cx.global::<AppGlobals>().backend.clone();
     let mode = backend.app.mode();
-    let default_tab = if mode == AppMode::Server && !backend.app.installed().is_empty() {
-        SettingsTab::Connect
+    let default_tab = if mode == AppMode::Server {
+        default_server_tab(&backend)
     } else {
         SettingsTab::Models
     };
@@ -483,8 +499,14 @@ pub fn toggle_settings_overlay(cx: &mut App) {
                 return;
             }
         }
-        let mode = cx.global::<AppGlobals>().backend.app.mode();
-        spawn_main_window(None, mode == AppMode::Chat, SettingsTab::Models, cx);
+        let backend = cx.global::<AppGlobals>().backend.clone();
+        let mode = backend.app.mode();
+        let default_tab = if mode == AppMode::Server {
+            default_server_tab(&backend)
+        } else {
+            SettingsTab::Models
+        };
+        spawn_main_window(None, mode == AppMode::Chat, default_tab, cx);
     });
 }
 
@@ -650,6 +672,48 @@ pub fn open_setup(cx: &mut App) {
             cx.global_mut::<AppGlobals>().setup = Some((handle, entity));
         }
         Err(e) => tracing::warn!("opening setup window: {e:#}"),
+    }
+}
+
+pub fn open_about(cx: &mut App) {
+    activate_regular(cx);
+
+    if let Some((handle, _)) = cx.global::<AppGlobals>().about.clone()
+        && handle
+            .update(cx, |_, window, _| window.activate_window())
+            .is_ok()
+    {
+        return;
+    }
+
+    let backend = cx.global::<AppGlobals>().backend.clone();
+    let bounds = Bounds::centered(None, size(px(440.0), px(430.0)), cx);
+    let options = WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(bounds)),
+        titlebar: Some(gpui_kit::TitlebarOptions {
+            title: Some("About Agent Superviser".into()),
+            ..Default::default()
+        }),
+        window_min_size: Some(size(px(380.0), px(380.0))),
+        is_resizable: false,
+        focus: true,
+        show: true,
+        ..Default::default()
+    };
+    match gpui_kit::open_window(options, cx, |window, cx| {
+        apply_theme(Some(window), cx);
+        window
+            .observe_window_appearance(|window, cx| {
+                apply_theme(Some(window), cx);
+                window.refresh();
+            })
+            .detach();
+        cx.new(|cx| AboutWindow::new(backend, window, cx))
+    }) {
+        Ok((handle, entity)) => {
+            cx.global_mut::<AppGlobals>().about = Some((handle, entity));
+        }
+        Err(e) => tracing::warn!("opening about window: {e:#}"),
     }
 }
 
