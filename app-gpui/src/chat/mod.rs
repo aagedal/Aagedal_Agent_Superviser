@@ -1721,14 +1721,18 @@ impl ChatWindow {
                             .anchor(Anchor::BottomLeft)
                             .arrow(true)
                             .trigger(iso_trigger)
-                            .content(move |_, _, cx| {
+                            .content(move |_, window, cx| {
                                 let pop_iso = cx.entity().downgrade();
                                 let show_iso_info = entity_iso.read(cx).show_isolation_explainer;
                                 let ent_info_btn = entity_iso.clone();
                                 let pid_folders = pid_iso.clone();
                                 let choices = cached_iso_choices.clone();
+                                let max_body_h = px(
+                                    (window.viewport_size().height.as_f32() - 210.0)
+                                        .clamp(160.0, 420.0),
+                                );
                                 v_flex()
-                                    .w(px(340.0))
+                                    .w(px(360.0))
                                     .gap_2p5()
                                     .child(
                                         v_flex()
@@ -1746,8 +1750,21 @@ impl ChatWindow {
                                                     .child("Choose how shell commands and tools are isolated for this project."),
                                             ),
                                     )
-                                    .child(v_flex().gap_1p5().children(
-                                        choices.into_iter().enumerate().map(|(i, choice)| {
+                                    .child(
+                                        div()
+                                            .id(SharedString::from(format!(
+                                                "{id_prefix}-iso-scroll"
+                                            )))
+                                            .w_full()
+                                            .max_h(max_body_h)
+                                            .overflow_y_scroll()
+                                            .pr_1()
+                                            .child(
+                                                v_flex()
+                                                    .w_full()
+                                                    .gap_2()
+                                                    .child(v_flex().gap_1p5().children(
+                                                        choices.into_iter().enumerate().map(|(i, choice)| {
                                             let iso = choice.isolation;
                                             let active = cur_isolation == iso;
                                             let unavailable = choice.unavailable.clone();
@@ -1879,19 +1896,21 @@ impl ChatWindow {
                                                             row.child(
                                                                 Icon::new(IconName::Check)
                                                                     .size(px(12.0))
-                                                                    .flex_shrink_0()
-                                                                    .text_color(p.accent),
-                                                            )
-                                                        }),
-                                                )
-                                        }),
-                                    ))
-                                    .when(show_iso_info, |col| {
-                                        col.child(crate::learn::render_concept_card(
-                                            &crate::learn::ISOLATION_MODES_CONCEPT,
-                                            p,
+                                                                        .flex_shrink_0()
+                                                                        .text_color(p.accent),
+                                                                )
+                                                            }),
+                                                    )
+                                            }),
                                         ))
-                                    })
+                                        .when(show_iso_info, |col| {
+                                            col.child(crate::learn::render_concept_card(
+                                                &crate::learn::ISOLATION_MODES_CONCEPT,
+                                                p,
+                                            ))
+                                        }),
+                                    ),
+                                )
                                     .child(
                                         h_flex()
                                             .pt_1p5()
@@ -1956,12 +1975,16 @@ impl ChatWindow {
                                 .anchor(Anchor::BottomLeft)
                                 .arrow(true)
                                 .trigger(wt_trigger)
-                                .content(move |_, _, cx| {
+                                .content(move |_, window, cx| {
                                     let pop_wt = cx.entity().downgrade();
                                     let show_wt_info = entity_wt.read(cx).show_worktree_explainer;
                                     let ent_main = entity_wt.clone();
                                     let ent_wt = entity_wt.clone();
                                     let ent_info = entity_wt.clone();
+                                    let max_body_h = px(
+                                        (window.viewport_size().height.as_f32() - 210.0)
+                                            .clamp(160.0, 420.0),
+                                    );
                                     let choices = [
                                         (
                                             false,
@@ -1975,7 +1998,7 @@ impl ChatWindow {
                                         ),
                                     ];
                                     v_flex()
-                                        .w(px(340.0))
+                                        .w(px(360.0))
                                         .gap_2p5()
                                         .child(
                                             v_flex()
@@ -1993,8 +2016,21 @@ impl ChatWindow {
                                                         .child("Choose whether this new chat edits your main checkout or gets its own Git worktree."),
                                                 ),
                                         )
-                                        .child(v_flex().gap_1().children(
-                                            choices.into_iter().enumerate().map(
+                                        .child(
+                                            div()
+                                                .id(SharedString::from(format!(
+                                                    "{id_prefix}-wt-scroll"
+                                                )))
+                                                .w_full()
+                                                .max_h(max_body_h)
+                                                .overflow_y_scroll()
+                                                .pr_1()
+                                                .child(
+                                                    v_flex()
+                                                        .w_full()
+                                                        .gap_2()
+                                                        .child(v_flex().gap_1().children(
+                                                            choices.into_iter().enumerate().map(
                                                 |(i, (val, title, desc))| {
                                                     let active = use_worktree == val;
                                                     let ent = if val {
@@ -2073,7 +2109,9 @@ impl ChatWindow {
                                                 &crate::learn::GIT_WORKTREES_CONCEPT,
                                                 p,
                                             ))
-                                        })
+                                        }),
+                                        ),
+                                        )
                                         .child(
                                             h_flex()
                                                 .pt_1p5()
@@ -2313,13 +2351,17 @@ impl ChatWindow {
                             .anchor(Anchor::BottomRight)
                             .arrow(true)
                             .trigger(appr_trigger)
-                            .content(move |_, _, cx| {
+                            .content(move |_, window, cx| {
                                 let pop_appr_cap = cx.entity().downgrade();
                                 let pop_appr_safe = pop_appr_cap.clone();
                                 let show_judge_info = entity_appr.read(cx).show_judge_explainer;
                                 let ent_judge_btn = entity_appr.clone();
                                 let pid_cap = pid_appr_cap.clone();
                                 let pid_safe = pid_appr_safety.clone();
+                                let max_body_h = px(
+                                    (window.viewport_size().height.as_f32() - 210.0)
+                                        .clamp(160.0, 420.0),
+                                );
                                 let modes = [
                                     (
                                         Approvals::Everything,
@@ -2338,7 +2380,7 @@ impl ChatWindow {
                                     ),
                                 ];
                                 v_flex()
-                                    .w(px(340.0))
+                                    .w(px(360.0))
                                     .gap_2p5()
                                     .child(
                                         v_flex()
@@ -2356,8 +2398,21 @@ impl ChatWindow {
                                                     .child("Choose when the agent asks for permission. The sandbox and safety guard always stay active."),
                                             ),
                                     )
-                                    .child(v_flex().gap_1().children(
-                                        modes.into_iter().enumerate().map(
+                                    .child(
+                                        div()
+                                            .id(SharedString::from(format!(
+                                                "{id_prefix}-appr-scroll"
+                                            )))
+                                            .w_full()
+                                            .max_h(max_body_h)
+                                            .overflow_y_scroll()
+                                            .pr_1()
+                                            .child(
+                                                v_flex()
+                                                    .w_full()
+                                                    .gap_2()
+                                                    .child(v_flex().gap_1().children(
+                                                        modes.into_iter().enumerate().map(
                                             |(i, (val, title, desc))| {
                                                 let active = cur_approvals == val;
                                                 let ent = entity_appr.clone();
@@ -2494,6 +2549,8 @@ impl ChatWindow {
                                                     p,
                                                 ))
                                             }),
+                                    ),
+                                    ),
                                     )
                                     .child(
                                         h_flex()

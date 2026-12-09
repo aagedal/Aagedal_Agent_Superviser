@@ -562,7 +562,9 @@ impl ChatWindow {
                 tooltip,
                 selected: self.show_context_popover,
             })
-            .content(move |state, _window, cx| {
+            .content(move |state, window, cx| {
+                let max_pop_h =
+                    px((window.viewport_size().height.as_f32() - 100.0).clamp(240.0, 620.0));
                 let pop_state = cx.entity().downgrade();
                 let view_for_compact = view.clone();
                 let view_for_kv = view.clone();
@@ -641,18 +643,25 @@ impl ChatWindow {
                     None
                 };
 
-                v_flex()
+                div()
+                    .id("header-context-popover-scroll")
                     .w(px(348.0))
-                    .gap_3()
+                    .max_h(max_pop_h)
+                    .overflow_y_scroll()
+                    .pr_1()
                     .child(
                         v_flex()
-                            .gap_1p5()
+                            .w_full()
+                            .gap_3()
                             .child(
-                                h_flex()
-                                    .justify_between()
-                                    .items_center()
+                                v_flex()
+                                    .gap_1p5()
                                     .child(
-                                        div()
+                                        h_flex()
+                                            .justify_between()
+                                            .items_center()
+                                            .child(
+                                                div()
                                             .text_sm()
                                             .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                             .child("Context Window"),
@@ -1217,7 +1226,8 @@ impl ChatWindow {
                                         }))
                                 }),
                         )
-                    })
+                    }),
+                )
             })
     }
 

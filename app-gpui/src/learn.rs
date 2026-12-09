@@ -1271,26 +1271,35 @@ pub fn inline_explainer_popover(
                 .anchor(Anchor::BottomLeft)
                 .arrow(true)
                 .trigger(trigger)
-                .content(move |_, _, _| {
+                .content(move |_, window, _| {
                     let note = context_note.clone();
-                    v_flex()
+                    let max_h = px((window.viewport_size().height.as_f32() - 120.0).clamp(180.0, 440.0));
+                    div()
+                        .id(SharedString::from(format!("{id_str}-scroll")))
                         .w(px(340.0))
-                        .gap_2()
-                        .child(render_concept_body(concept, p))
-                        .when_some(note, |col, note| {
-                            col.child(
-                                div()
-                                    .px_2()
-                                    .py_1()
-                                    .rounded(px(5.0))
-                                    .bg(p.chip)
-                                    .border_1()
-                                    .border_color(p.line)
-                                    .text_xs()
-                                    .text_color(p.muted)
-                                    .child(note),
-                            )
-                        })
+                        .max_h(max_h)
+                        .overflow_y_scroll()
+                        .pr_1()
+                        .child(
+                            v_flex()
+                                .w_full()
+                                .gap_2()
+                                .child(render_concept_body(concept, p))
+                                .when_some(note, |col, note| {
+                                    col.child(
+                                        div()
+                                            .px_2()
+                                            .py_1()
+                                            .rounded(px(5.0))
+                                            .bg(p.chip)
+                                            .border_1()
+                                            .border_color(p.line)
+                                            .text_xs()
+                                            .text_color(p.muted)
+                                            .child(note),
+                                    )
+                                }),
+                        )
                 }),
         )
 }
@@ -1298,20 +1307,29 @@ pub fn inline_explainer_popover(
 /// Renders the structured body of a [`ConceptGuide`] (shared by popovers and inline disclosures).
 pub fn render_concept_body(concept: &'static ConceptGuide, p: Palette) -> impl IntoElement {
     v_flex()
+        .w_full()
+        .min_w_0()
         .gap_2()
         .child(
             h_flex()
+                .w_full()
                 .justify_between()
-                .items_center()
+                .items_start()
                 .gap_2()
                 .child(
                     div()
+                        .flex_1()
+                        .min_w_0()
                         .text_sm()
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(p.text)
                         .child(concept.title),
                 )
-                .child(Tag::secondary().small().child(concept.badge)),
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .child(Tag::secondary().small().child(concept.badge)),
+                ),
         )
         .child(div().text_xs().text_color(p.text).child(concept.summary))
         .when(!concept.details.is_empty(), |col| {
