@@ -1604,28 +1604,41 @@ impl ChatWindow {
                         )
                     })
                     .when(dirty > 0, |row| {
+                        let diff_open = self.show_diff_drawer;
+                        let diff_tip = if diff_open {
+                            "Hide Diff Review (⌘⇧D)".to_string()
+                        } else {
+                            format!(
+                                "{dirty} changed file{} · Open Diff Review (⌘⇧D)",
+                                if dirty == 1 { "" } else { "s" }
+                            )
+                        };
                         row.child(
                             h_flex()
                                 .id("git-open-diff-dirty")
                                 .cursor_pointer()
                                 .px_1p5()
                                 .py(px(2.0))
-                                .gap_1p5()
+                                .gap_1()
                                 .items_center()
-                                .rounded(px(5.0))
-                                .hover(move |d| d.bg(p.chip))
-                                .tooltip(|w, cx| {
-                                    Tooltip::new("Review working-tree and per-chat diffs (⌘⇧D)")
-                                        .build(w, cx)
-                                })
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.toggle_diff_drawer(Some(DiffScope::WorkingTree), cx);
+                                .rounded(crate::design::radius::SM)
+                                .when(diff_open, |d| d.bg(p.selected))
+                                .hover(move |d| d.bg(p.hover))
+                                .tooltip(move |w, cx| Tooltip::new(diff_tip.clone()).build(w, cx))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    if this.show_diff_drawer {
+                                        this.show_diff_drawer = false;
+                                        this.focus_composer(window, cx);
+                                        cx.notify();
+                                    } else {
+                                        this.toggle_diff_drawer(Some(DiffScope::WorkingTree), cx);
+                                    }
                                 }))
                                 .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(p.text)
-                                        .child(format!("{dirty} changed")),
+                                    Icon::new(IconName::FileDiff)
+                                        .size(px(12.5))
+                                        .flex_shrink_0()
+                                        .text_color(if diff_open { p.text } else { p.muted }),
                                 )
                                 .when(has_diff_stats, |pill| {
                                     pill.child(
@@ -1645,18 +1658,35 @@ impl ChatWindow {
                                             ),
                                     )
                                 })
-                                .child(div().text_xs().text_color(p.muted).child("▸")),
+                                .when(!has_diff_stats, |pill| {
+                                    pill.child(
+                                        div().text_xs().text_color(p.muted).child("Diff"),
+                                    )
+                                }),
                         )
                     })
                     .when(dirty == 0 && st.ahead == 0 && st.behind == 0, |row| {
+                        let diff_open = self.show_diff_drawer;
                         row.child(
                             Button::new("git-open-diff-clean")
-                                .ghost()
+                                .when(diff_open, |b| b.primary())
+                                .when(!diff_open, |b| b.ghost())
                                 .xsmall()
+                                .icon(IconName::FileDiff)
                                 .label("Diff")
-                                .tooltip("Open Diff Review Drawer (⌘⇧D)")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.toggle_diff_drawer(None, cx);
+                                .tooltip(if diff_open {
+                                    "Hide Diff Review (⌘⇧D)"
+                                } else {
+                                    "Open Diff Review (⌘⇧D)"
+                                })
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    if this.show_diff_drawer {
+                                        this.show_diff_drawer = false;
+                                        this.focus_composer(window, cx);
+                                        cx.notify();
+                                    } else {
+                                        this.toggle_diff_drawer(None, cx);
+                                    }
                                 })),
                         )
                     })

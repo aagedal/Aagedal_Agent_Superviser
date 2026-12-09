@@ -1653,6 +1653,7 @@ impl ChatWindow {
         pr: &Project,
         git_st: Option<&GitStatus>,
         id_prefix: &'static str,
+        show_git: bool,
         p: crate::theme::Palette,
         cx: &mut Context<Self>,
     ) -> Div {
@@ -1704,7 +1705,7 @@ impl ChatWindow {
             } else {
                 p.muted
             },
-            hover_bg: p.chip,
+            hover_bg: p.hover,
             selected: false,
         };
 
@@ -1747,7 +1748,7 @@ impl ChatWindow {
             icon: Some(IconName::Globe),
             label: net_label.into(),
             text_color: if net_is_on { p.text.opacity(0.85) } else { p.muted },
-            hover_bg: p.chip,
+            hover_bg: p.hover,
             selected: false,
         };
         let appr_trigger = FooterPopoverTrigger {
@@ -1755,12 +1756,13 @@ impl ChatWindow {
             icon: None,
             label: approvals_label.into(),
             text_color: p.muted,
-            hover_bg: p.chip,
+            hover_bg: p.hover,
             selected: false,
         };
 
         let active_wt = self.active_chat_worktree();
-        let can_pick_worktree = git_st.is_some()
+        let can_pick_worktree = show_git
+            && git_st.is_some()
             && self.active_session.is_none()
             && is_builtin
             && pr.isolation == Isolation::MacosSandbox;
@@ -1775,29 +1777,27 @@ impl ChatWindow {
                 "Main checkout".into()
             },
             text_color: if use_worktree { p.accent } else { p.muted },
-            hover_bg: p.chip,
+            hover_bg: p.hover,
             selected: false,
         };
         let git_busy = self.git_busy.is_some();
 
-        let branch_pill = git_st.map(|st| {
+        let branch_pill = show_git.then_some(()).and_then(|_| git_st).map(|st| {
             let dirty = st.dirty_count();
-            let branch_name = st.branch.as_deref().unwrap_or("HEAD");
-            let branch_txt = if dirty > 0 {
-                format!("{branch_name} · {dirty} changed")
-            } else {
-                branch_name.to_string()
-            };
+            let has_stats = st.total_added > 0 || st.total_removed > 0;
+            let added = st.total_added;
+            let removed = st.total_removed;
+            let branch_name = st.branch.as_deref().unwrap_or("HEAD").to_string();
             let is_wt = active_wt.is_some();
             h_flex()
                 .id(SharedString::from(format!("{id_prefix}-git-branch")))
                 .cursor_pointer()
                 .px_1p5()
                 .py(px(2.0))
-                .rounded(px(5.0))
-                .hover(move |d| d.bg(p.chip))
+                .rounded(crate::design::radius::SM)
+                .hover(move |d| d.bg(p.hover))
                 .items_center()
-                .gap_1()
+                .gap_1p5()
                 .text_xs()
                 .text_color(if dirty > 0 { p.text } else { p.muted })
                 .tooltip(|w, cx| {
@@ -1806,15 +1806,24 @@ impl ChatWindow {
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.toggle_diff_drawer(None, cx);
                 }))
-                .child("⎇")
-                .child(branch_txt)
+                .child(format!("⎇ {branch_name}"))
+                .when(has_stats, |row| {
+                    row.child(
+                        h_flex()
+                            .gap_1()
+                            .font_family("Menlo")
+                            .text_size(px(11.0))
+                            .child(div().text_color(p.good).child(format!("+{added}")))
+                            .child(div().text_color(p.bad).child(format!("-{removed}"))),
+                    )
+                })
                 .when(is_wt, |row| {
                     row.child(
                         div()
                             .px_1()
                             .py(px(0.5))
-                            .rounded(px(4.0))
-                            .bg(p.accent.opacity(0.14))
+                            .rounded(crate::design::radius::XS)
+                            .bg(p.accent.opacity(0.11))
                             .text_size(px(10.0))
                             .font_weight(gpui_kit::FontWeight::MEDIUM)
                             .text_color(p.accent)
@@ -2275,7 +2284,7 @@ impl ChatWindow {
                         )
                     })
                     .when_some(branch_pill, |left, pill| left.child(pill))
-                    .when(git_st.is_none(), |left| {
+                    .when(show_git && git_st.is_none(), |left| {
                         left.child(
                             h_flex()
                                 .items_center()
@@ -4533,19 +4542,21 @@ impl Render for ChatWindow {
                     row_idx += group_items.len();
                 }
 
+                let proj_hdr_grp: SharedString = format!("proj-hdr-{gi}").into();
                 sections.push(
                     v_flex()
                         .w_full()
-                        .gap_1()
-                        .when(gi > 0, |col| col.mt_1p5())
+                        .gap_0p5()
+                        .when(gi > 0, |col| col.mt_2())
                         .child(
                             h_flex()
+                                .group(proj_hdr_grp.clone())
                                 .w_full()
                                 .items_center()
                                 .justify_between()
                                 .gap_1()
-                                .px_1()
-                                .py(px(2.0))
+                                .px_1p5()
+                                .py(px(3.0))
                                 .rounded(crate::design::radius::SM)
                                 .hover(|d| d.bg(p.hover))
                                 .child(
@@ -4563,17 +4574,20 @@ impl Render for ChatWindow {
                                             cx.notify();
                                         }))
                                         .child(
-                                            div()
-                                                .flex_shrink_0()
-                                                .text_size(px(10.0))
-                                                .text_color(p.muted)
-                                                .child(if is_collapsed { "▸" } else { "▾" }),
+                                            Icon::new(if is_collapsed {
+                                                IconName::ChevronRight
+                                            } else {
+                                                IconName::ChevronDown
+                                            })
+                                            .size(px(11.0))
+                                            .flex_shrink_0()
+                                            .text_color(p.muted.opacity(0.8)),
                                         )
                                         .child(
                                             h_flex()
                                                 .size(px(16.0))
                                                 .flex_shrink_0()
-                                                .rounded(px(4.0))
+                                                .rounded(crate::design::radius::XS)
                                                 .items_center()
                                                 .justify_center()
                                                 .bg(badge_bg)
@@ -4588,7 +4602,7 @@ impl Render for ChatWindow {
                                                 .min_w_0()
                                                 .text_xs()
                                                 .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                                .text_color(p.text.opacity(0.88))
+                                                .text_color(p.text.opacity(0.86))
                                                 .truncate()
                                                 .child(pname),
                                         )
@@ -4625,35 +4639,48 @@ impl Render for ChatWindow {
                                 )
                                 .when_some(proj_folder, |row, folder| {
                                     let tip = format!("Open {} in Finder", folder.display());
+                                    let grp_open = proj_hdr_grp.clone();
                                     row.child(
-                                        Button::new(("proj-group-open", gi))
-                                            .ghost()
-                                            .xsmall()
-                                            .icon(IconName::FolderOpen)
-                                            .tooltip(tip)
-                                            .on_click(move |_, _, _| {
-                                                open_folder_in_file_manager(&folder);
-                                            }),
+                                        div()
+                                            .flex_shrink_0()
+                                            .opacity(0.0)
+                                            .group_hover(grp_open, |s| s.opacity(1.0))
+                                            .child(
+                                                Button::new(("proj-group-open", gi))
+                                                    .ghost()
+                                                    .xsmall()
+                                                    .icon(IconName::FolderOpen)
+                                                    .tooltip(tip)
+                                                    .on_click(move |_, _, _| {
+                                                        open_folder_in_file_manager(&folder);
+                                                    }),
+                                            ),
                                     )
                                 })
                                 .child(
-                                    Button::new(("proj-group-new", gi))
-                                        .ghost()
-                                        .xsmall()
-                                        .icon(IconName::Plus)
-                                        .tooltip(new_tip)
-                                        .on_click(cx.listener(move |this, _, window, cx| {
-                                            this.collapsed_projects.remove(&pid_new);
-                                            this.start_new_chat_in_project(
-                                                pid_new.clone(),
-                                                window,
-                                                cx,
-                                            );
-                                        })),
+                                    div()
+                                        .flex_shrink_0()
+                                        .opacity(0.55)
+                                        .group_hover(proj_hdr_grp, |s| s.opacity(1.0))
+                                        .child(
+                                            Button::new(("proj-group-new", gi))
+                                                .ghost()
+                                                .xsmall()
+                                                .icon(IconName::Plus)
+                                                .tooltip(new_tip)
+                                                .on_click(cx.listener(move |this, _, window, cx| {
+                                                    this.collapsed_projects.remove(&pid_new);
+                                                    this.start_new_chat_in_project(
+                                                        pid_new.clone(),
+                                                        window,
+                                                        cx,
+                                                    );
+                                                })),
+                                        ),
                                 ),
                         )
                         .when(!is_collapsed && !group_rows.is_empty(), |col| {
-                            col.child(v_flex().w_full().pl_1p5().gap_1().children(group_rows))
+                            col.child(v_flex().w_full().pl_1p5().gap_0p5().children(group_rows))
                         })
                         .into_any_element(),
                 );
@@ -5210,7 +5237,7 @@ impl Render for ChatWindow {
                             .child(
                                 v_flex()
                                     .w_full()
-                                    .gap_1p5()
+                                    .gap_1()
                                     .when_some(self.starting_note.clone(), |col, note| {
                                         col.child(
                                             div()
@@ -5365,7 +5392,7 @@ impl Render for ChatWindow {
                                 .border_t_1()
                                 .border_color(p.line.opacity(0.7))
                                 .child(
-                                    div()
+                                    h_flex()
                                         .id("toggle-archived")
                                         .track_focus(&archived_toggle_focus)
                                         .tab_stop(true)
@@ -5373,6 +5400,8 @@ impl Render for ChatWindow {
                                         .cursor_pointer()
                                         .px_2()
                                         .py_1()
+                                        .gap_1p5()
+                                        .items_center()
                                         .rounded(crate::design::radius::SM)
                                         .border_1()
                                         .border_color(if archived_toggle_focused {
@@ -5383,10 +5412,17 @@ impl Render for ChatWindow {
                                         .hover(|d| d.bg(p.hover))
                                         .text_xs()
                                         .text_color(p.muted)
-                                        .child(format!(
-                                            "{} Archived ({archived_count})",
-                                            if archived_expanded { "▾" } else { "▸" }
-                                        ))
+                                        .child(
+                                            Icon::new(if archived_expanded {
+                                                IconName::ChevronDown
+                                            } else {
+                                                IconName::ChevronRight
+                                            })
+                                            .size(px(11.0))
+                                            .flex_shrink_0()
+                                            .text_color(p.muted.opacity(0.8)),
+                                        )
+                                        .child(format!("Archived ({archived_count})"))
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.show_archived = !this.show_archived;
                                             cx.notify();
@@ -5432,9 +5468,26 @@ impl Render for ChatWindow {
                             .flex_shrink_0()
                             .pt_2()
                             .items_center()
-                            .justify_end()
+                            .justify_between()
                             .border_t_1()
                             .border_color(p.line.opacity(0.7))
+                            .child({
+                                let overlay_open = self.settings_overlay_open;
+                                Button::new("toolbar-settings-toggle")
+                                    .xsmall()
+                                    .icon(IconName::Settings)
+                                    .label("Settings")
+                                    .when(overlay_open, |b| b.primary())
+                                    .when(!overlay_open, |b| b.ghost())
+                                    .tooltip(if overlay_open {
+                                        "Close Settings (⌘, / Esc)"
+                                    } else {
+                                        "Settings (⌘,)"
+                                    })
+                                    .on_click(|_, _, cx| {
+                                        crate::windows::toggle_settings_overlay(cx);
+                                    })
+                            })
                             .child(
                                 Button::new("toggle-shortcuts-help")
                                     .ghost()
@@ -5465,7 +5518,6 @@ impl Render for ChatWindow {
                         let show_git_in_header =
                             show_header && (!centered_empty || self.git_panel.is_some());
                         let show_breadcrumb = show_header && !centered_empty;
-                        let overlay_open = self.settings_overlay_open;
                         crate::design::window_drag_strip("chat-workspace-header", window, cx)
                             .flex_shrink_0()
                             .w_full()
@@ -5491,35 +5543,21 @@ impl Render for ChatWindow {
                                             |row, (mono, pname, _, bg, fg)| {
                                                 row.child(
                                                     h_flex()
+                                                        .id("header-proj-monogram")
+                                                        .size(px(20.0))
                                                         .flex_shrink_0()
+                                                        .rounded(crate::design::radius::XS)
                                                         .items_center()
-                                                        .gap_1p5()
-                                                        .child(
-                                                            h_flex()
-                                                                .size(px(20.0))
-                                                                .rounded(px(4.0))
-                                                                .items_center()
-                                                                .justify_center()
-                                                                .bg(bg)
-                                                                .text_color(fg)
-                                                                .text_size(px(10.0))
-                                                                .font_weight(
-                                                                    gpui_kit::FontWeight::BOLD,
-                                                                )
-                                                                .child(mono),
-                                                        )
-                                                        .child(
-                                                            div()
-                                                                .text_xs()
-                                                                .text_color(p.muted)
-                                                                .child(pname),
-                                                        )
-                                                        .child(
-                                                            div()
-                                                                .text_xs()
-                                                                .text_color(p.muted.opacity(0.6))
-                                                                .child("/"),
-                                                        ),
+                                                        .justify_center()
+                                                        .bg(bg)
+                                                        .text_color(fg)
+                                                        .text_size(px(9.5))
+                                                        .font_weight(gpui_kit::FontWeight::BOLD)
+                                                        .tooltip(move |w, cx| {
+                                                            Tooltip::new(pname.clone())
+                                                                .build(w, cx)
+                                                        })
+                                                        .child(mono),
                                                 )
                                             },
                                         )
@@ -5620,7 +5658,7 @@ impl Render for ChatWindow {
                                         )
                                     }),
                             )
-                            // Unified right-side controls: Git + Context/Unload + Settings
+                            // Unified right-side controls: Git + Context/Unload
                             .child({
                                 let toolbar_controls = self.render_toolbar_controls(cx);
                                 let has_git = show_git_in_header
@@ -5641,39 +5679,19 @@ impl Render for ChatWindow {
                                         } else {
                                             row.child(self.render_git_init_button(p, cx))
                                         };
-                                        row.child(
-                                            div()
-                                                .w(px(1.0))
-                                                .h(px(16.0))
-                                                .mx_0p5()
-                                                .bg(p.line.opacity(0.7)),
-                                        )
+                                        row.when(has_toolbar, |r| {
+                                            r.child(
+                                                div()
+                                                    .w(px(1.0))
+                                                    .h(px(16.0))
+                                                    .mx_0p5()
+                                                    .bg(p.line.opacity(0.7)),
+                                            )
+                                        })
                                     })
                                     .when_some(toolbar_controls, |row, controls| {
-                                        row.child(controls).child(
-                                            div()
-                                                .w(px(1.0))
-                                                .h(px(16.0))
-                                                .mx_0p5()
-                                                .bg(p.line.opacity(0.7)),
-                                        )
+                                        row.child(controls)
                                     })
-                                    .when(!has_git && !has_toolbar, |row| row)
-                                    .child(
-                                        Button::new("toolbar-settings-toggle")
-                                            .small()
-                                            .icon(IconName::Settings)
-                                            .when(overlay_open, |b| b.primary())
-                                            .when(!overlay_open, |b| b.ghost())
-                                            .tooltip(if overlay_open {
-                                                "Close Settings (⌘, / Esc)"
-                                            } else {
-                                                "Settings (⌘,)"
-                                            })
-                                            .on_click(|_, _, cx| {
-                                                crate::windows::toggle_settings_overlay(cx);
-                                            }),
-                                    )
                             })
                     })
                     // External subscription harness sign-in prompt when unauthenticated
@@ -6338,6 +6356,7 @@ impl Render for ChatWindow {
                                                                                     &pr,
                                                                                     centered_git.as_ref(),
                                                                                     "hero-foot",
+                                                                                    true,
                                                                                     p,
                                                                                     cx,
                                                                                 ),
@@ -6365,11 +6384,12 @@ impl Render for ChatWindow {
                                                                 .child(self.render_empty_state(cx))
                                                         })
                                                         .when(!is_empty, |box_| {
-                                                            box_.max_w(px(860.0))
+                                                            box_.max_w(px(780.0))
                                                                 .mx_auto()
-                                                                .px_5()
-                                                                .py_4()
-                                                                .gap_3()
+                                                                .px_6()
+                                                                .pt_5()
+                                                                .pb_6()
+                                                                .gap_4()
                                                                 .children(rendered_blocks)
                                                         }),
                                                 )
@@ -6393,9 +6413,9 @@ impl Render for ChatWindow {
                             h_flex()
                                 .flex_shrink_0()
                                 .w_full()
-                                .max_w(px(860.0))
+                                .max_w(px(780.0))
                                 .mx_auto()
-                                .px_5()
+                                .px_6()
                                 .py_1()
                                 .gap_2()
                                 .items_center()
@@ -6455,7 +6475,7 @@ impl Render for ChatWindow {
                                 .child(
                                     v_flex()
                                         .w_full()
-                                        .max_w(px(860.0))
+                                        .max_w(px(780.0))
                                         .mx_auto()
                                         .gap_1p5()
                                         .child(self.render_composer_dock(
@@ -6473,6 +6493,7 @@ impl Render for ChatWindow {
                                                 &pr,
                                                 dock_git.as_ref(),
                                                 "dock-foot",
+                                                false,
                                                 p,
                                                 cx,
                                             ))
