@@ -275,6 +275,10 @@ impl ChatWindow {
                     4u8.hash(&mut hasher);
                     tc.call_id.len().hash(&mut hasher);
                     tc.status.len().hash(&mut hasher);
+                    tc.raw.get("rawInput").is_some_and(|v| !v.is_null()).hash(&mut hasher);
+                    if let Some(obj) = tc.raw.get("rawInput").and_then(|v| v.as_object()) {
+                        obj.len().hash(&mut hasher);
+                    }
                     tc.output.as_ref().map_or(0usize, String::len).hash(&mut hasher);
                 }
                 ChatBlock::StatusNote { .. } => {}
@@ -353,7 +357,7 @@ impl ChatWindow {
                 } else if image_tokens > 0 {
                     // Never show more estimated image tokens than the real total minus text & output.
                     let headroom = u.used.saturating_sub(output_tokens.saturating_add(input_tokens));
-                    image_tokens = image_tokens.min(headroom.max(u.used.saturating_sub(output_tokens)));
+                    image_tokens = image_tokens.min(headroom);
                 }
                 let kv_prompt = if !u.estimated && u.prompt > 0 {
                     u.prompt
@@ -1697,7 +1701,11 @@ impl ChatWindow {
                                     )
                                     .children(rows_to_render.into_iter().map(|(title, win)| {
                                         let pct = win.remaining_rounded();
-                                        let ratio = (win.remaining_pct / 100.0).clamp(0.0, 1.0);
+                                        let ratio = if win.remaining_pct.is_finite() {
+                                            (win.remaining_pct / 100.0).clamp(0.0, 1.0)
+                                        } else {
+                                            0.0
+                                        };
                                         let bar_color = if pct < 10 {
                                             p.bad
                                         } else if pct < 25 {

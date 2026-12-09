@@ -156,11 +156,12 @@ impl IntoElement for ContextRingTrigger {
     type Element = Stateful<Div>;
 
     fn into_element(self) -> Self::Element {
-        let ratio = (self.pct / 100.0).clamp(0.0, 1.0) as f32;
+        let safe_pct = if self.pct.is_finite() { self.pct } else { 0.0 };
+        let ratio = (safe_pct / 100.0).clamp(0.0, 1.0) as f32;
         let ring_color = self.ring_color;
         let track_color = self.track_color;
         let hover_bg = self.hover_bg;
-        let pct_label = format!("{}%", self.pct.round().clamp(0.0, 100.0) as u64);
+        let pct_label = format!("{}%", safe_pct.round().clamp(0.0, 100.0) as u64);
         let tip = self.tooltip;
 
         div()
