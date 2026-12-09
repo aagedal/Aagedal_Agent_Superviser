@@ -3,6 +3,7 @@
 //! coding harnesses at the guard.
 
 pub mod antigravity;
+pub mod autostart;
 pub mod awake;
 pub mod catalog;
 pub mod connect;

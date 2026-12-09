@@ -74,6 +74,7 @@ mod session;
 mod skills_panel;
 mod subagents_panel;
 mod types;
+mod visuals;
 mod workspace;
 
 use helpers::*;
@@ -112,6 +113,7 @@ pub struct ChatWindow {
     selected_model: Option<String>,
     sessions: Vec<SessionMeta>,
     archived: HashSet<(String, String)>,
+    collapsed_projects: HashSet<String>,
     show_archived: bool,
     sidebar_search: Entity<InputState>,
     _sidebar_search_sub: Subscription,
@@ -608,6 +610,7 @@ impl ChatWindow {
             selected_model,
             sessions: Vec::new(),
             archived: HashSet::new(),
+            collapsed_projects: HashSet::new(),
             show_archived: false,
             sidebar_search,
             _sidebar_search_sub: sidebar_search_sub,
@@ -1118,6 +1121,9 @@ impl ChatWindow {
             })
         };
 
+        let composer_visible =
+            self.active_session.is_some() || self.draft_open || self.selected_project.is_some();
+
         h_flex()
             .flex_shrink_0()
             .gap_1p5()
@@ -1132,7 +1138,9 @@ impl ChatWindow {
                     cx,
                 ))
             })
-            .child(self.render_model_thinking_popover(&loaded, p, cx))
+            .when(!composer_visible, |row| {
+                row.child(self.render_model_thinking_popover(&loaded, false, p, cx))
+            })
             .when(selected_is_running, |row| {
                 let mid = self.selected_model.clone();
                 let unload_tip = mid
@@ -2465,6 +2473,277 @@ impl ChatWindow {
             )
     }
 
+    /// Sticky approval card rendered directly above the composer whenever the agent is paused
+    /// awaiting permission, so beginners never miss it even when scrolled up.
+    fn render_sticky_approval_dock(
+        &self,
+        steer_supported: bool,
+        p: crate::theme::Palette,
+        cx: &mut Context<Self>,
+    ) -> Option<Div> {
+        let tc = self.blocks.iter().find_map(|b| match b {
+            ChatBlock::ToolCall(tc) if tc.approval.is_some() => Some(tc),
+            _ => None,
+        })?;
+        let pending = tc.approval.as_ref()?.clone();
+        let block_id = tc.id;
+        let req_id = pending.request_id.clone();
+        let kind = tc.kind.clone();
+        let subject = tc.subject.clone();
+        let diff_adds = tc
+            .diff
+            .iter()
+            .filter(|l| l.kind == DiffKind::Add)
+            .count();
+        let diff_dels = tc
+            .diff
+            .iter()
+            .filter(|l| l.kind == DiffKind::Del)
+            .count();
+        let project_name = self
+            .selected_project
+            .as_deref()
+            .and_then(|id| self.backend.app.project(id))
+            .map(|pr| pr.name)
+            .unwrap_or_else(|| "this folder".into());
+
+        let question = match kind.as_str() {
+            "execute" => "Run this command?",
+            "edit" => "Edit this file?",
+            "delete" => "Delete this file?",
+            "move" => "Move this file?",
+            "fetch" => "Fetch this page?",
+            _ => "Allow this action?",
+        };
+        let why = match kind.as_str() {
+            "execute" => format!(
+                "Runs in the sandbox — only files in {project_name} can change, and the guard has checked it."
+            ),
+            "edit" => format!("Only files inside {project_name} can change."),
+            "delete" => format!("Only files inside {project_name} can be deleted."),
+            "fetch" => "The guard has checked this address.".into(),
+            _ => format!("Checked by the safety guard for {project_name}."),
+        };
+
+        let allow_opt = pending
+            .options
+            .iter()
+            .find(|o| o.kind == "allow_once")
+            .cloned()
+            .or_else(|| pending.options.first().cloned());
+        let deny_opt = pending
+            .options
+            .iter()
+            .find(|o| o.kind == "reject_once" || o.kind == "reject_always")
+            .cloned();
+        let extra_opts: Vec<PermissionOption> = pending
+            .options
+            .iter()
+            .filter(|o| {
+                allow_opt.as_ref().is_none_or(|a| a.option_id != o.option_id)
+                    && deny_opt.as_ref().is_none_or(|d| d.option_id != o.option_id)
+            })
+            .cloned()
+            .collect();
+
+        let entity_more = cx.entity().downgrade();
+        let req_for_more = req_id.clone();
+
+        Some(
+            v_flex()
+                .w_full()
+                .px_3p5()
+                .py_2p5()
+                .gap_2()
+                .rounded(px(12.0))
+                .bg(p.warn.opacity(0.10))
+                .border_1()
+                .border_color(p.warn.opacity(0.6))
+                .child(
+                    h_flex()
+                        .w_full()
+                        .items_start()
+                        .justify_between()
+                        .gap_3()
+                        .child(
+                            v_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .gap_1()
+                                .child(
+                                    h_flex()
+                                        .items_center()
+                                        .gap_1p5()
+                                        .child(
+                                            Icon::new(tool_kind_icon(&kind))
+                                                .size(px(13.0))
+                                                .flex_shrink_0()
+                                                .text_color(p.warn),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_sm()
+                                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                .text_color(p.text)
+                                                .child(question),
+                                        )
+                                        .when(diff_adds > 0 || diff_dels > 0, |row| {
+                                            row.child(
+                                                h_flex()
+                                                    .gap_1()
+                                                    .px_1p5()
+                                                    .py(px(1.0))
+                                                    .rounded(px(5.0))
+                                                    .bg(p.panel)
+                                                    .border_1()
+                                                    .border_color(p.line)
+                                                    .text_size(px(10.5))
+                                                    .font_family("Menlo")
+                                                    .child(
+                                                        div()
+                                                            .text_color(p.good)
+                                                            .child(format!("+{diff_adds}")),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_color(p.bad)
+                                                            .child(format!("-{diff_dels}")),
+                                                    ),
+                                            )
+                                        }),
+                                )
+                                .when(!subject.trim().is_empty(), |col| {
+                                    col.child(
+                                        div()
+                                            .w_full()
+                                            .px_2()
+                                            .py_1()
+                                            .rounded(px(6.0))
+                                            .bg(p.bg.opacity(0.85))
+                                            .border_1()
+                                            .border_color(p.line)
+                                            .font_family("Menlo")
+                                            .text_xs()
+                                            .text_color(p.text)
+                                            .truncate()
+                                            .child(thought_preview(&subject)),
+                                    )
+                                })
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(p.muted)
+                                        .child(if steer_supported {
+                                            format!(
+                                                "{why} Or type below and press Enter to decline and guide the agent."
+                                            )
+                                        } else {
+                                            why
+                                        }),
+                                ),
+                        )
+                        .child(
+                            h_flex()
+                                .flex_shrink_0()
+                                .items_center()
+                                .gap_1p5()
+                                .when_some(allow_opt, |row, opt| {
+                                    let req = req_id.clone();
+                                    row.child(
+                                        Button::new("sticky-perm-allow")
+                                            .primary()
+                                            .small()
+                                            .label("Allow")
+                                            .tooltip("Allow this once (⌘↵)")
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.answer_permission(
+                                                    block_id,
+                                                    req.clone(),
+                                                    opt.clone(),
+                                                    cx,
+                                                );
+                                            })),
+                                    )
+                                })
+                                .when_some(deny_opt, |row, opt| {
+                                    let req = req_id.clone();
+                                    row.child(
+                                        Button::new("sticky-perm-deny")
+                                            .small()
+                                            .label("Deny")
+                                            .tooltip("Decline this request (⌘⌫)")
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.answer_permission(
+                                                    block_id,
+                                                    req.clone(),
+                                                    opt.clone(),
+                                                    cx,
+                                                );
+                                            })),
+                                    )
+                                })
+                                .when(!extra_opts.is_empty(), |row| {
+                                    row.child(
+                                        Popover::new("sticky-perm-more-pop")
+                                            .anchor(Anchor::TopRight)
+                                            .arrow(true)
+                                            .trigger(FooterPopoverTrigger {
+                                                id: "sticky-perm-more-trig".into(),
+                                                icon: None,
+                                                label: "Always… ▾".into(),
+                                                text_color: p.muted,
+                                                hover_bg: p.chip,
+                                                selected: false,
+                                            })
+                                            .content(move |_, _, cx| {
+                                                let pop_s = cx.entity().downgrade();
+                                                let ent = entity_more.clone();
+                                                let req_base = req_for_more.clone();
+                                                let opts = extra_opts.clone();
+                                                v_flex().w(px(230.0)).gap_1().children(
+                                                    opts.into_iter().enumerate().map(|(i, opt)| {
+                                                        let pop_i = pop_s.clone();
+                                                        let ent_i = ent.clone();
+                                                        let req_i = req_base.clone();
+                                                        let label = opt.label.clone();
+                                                        h_flex()
+                                                            .id(("sticky-perm-extra", i))
+                                                            .w_full()
+                                                            .cursor_pointer()
+                                                            .px_2()
+                                                            .py_1p5()
+                                                            .rounded(px(6.0))
+                                                            .hover(move |d| d.bg(p.chip))
+                                                            .text_xs()
+                                                            .text_color(p.text)
+                                                            .on_click(move |_, window, cx| {
+                                                                if let Some(pop) = pop_i.upgrade() {
+                                                                    pop.update(cx, |s, cx| {
+                                                                        s.dismiss(window, cx)
+                                                                    });
+                                                                }
+                                                                if let Some(v) = ent_i.upgrade() {
+                                                                    v.update(cx, |this, cx| {
+                                                                        this.answer_permission(
+                                                                            block_id,
+                                                                            req_i.clone(),
+                                                                            opt.clone(),
+                                                                            cx,
+                                                                        );
+                                                                    });
+                                                                }
+                                                            })
+                                                            .child(label)
+                                                    }),
+                                                )
+                                            }),
+                                    )
+                                }),
+                        ),
+                ),
+        )
+    }
+
     /// Renders the unified composer card (plus any attached autocomplete menus, drawers,
     /// active skill pill, image strip, and shared task checklist). Used both centered in an
     /// empty thread (T3 Code / Unsloth Desktop style) and docked at the bottom of active chats.
@@ -2500,6 +2779,10 @@ impl ChatWindow {
             || !self.pending_images.is_empty()
             || self.active_skill.is_some();
         let can_steer = steer_supported && has_draft;
+        let has_pending_approval = self
+            .blocks
+            .iter()
+            .any(|b| matches!(b, ChatBlock::ToolCall(tc) if tc.approval.is_some()));
         let is_builtin = self.engine == ChatEngine::Builtin;
         let (check_enabled, check_cmd) = if is_builtin {
             self.post_edit_check_state()
@@ -2568,13 +2851,14 @@ impl ChatWindow {
             p.line
         };
         let card_bg = if is_dark { p.panel } else { p.bg };
-        let metrics_pill = (!self.busy && is_builtin)
+        let metrics_pill = (!centered && !self.busy && is_builtin)
             .then(|| {
                 self.last_turn_metrics
                     .as_ref()
                     .and_then(format_turn_metrics_pill)
             })
             .flatten();
+        let loaded_models = self.backend.app.models();
         let stop_fg: Hsla = rgb(if is_dark { 0x1a0706 } else { 0xffffff }).into();
 
         let mut dock = v_flex().w_full().flex_shrink_0().gap_2();
@@ -2582,6 +2866,13 @@ impl ChatWindow {
         // Collapsible shared task checklist above the docked composer.
         if !centered && !self.tasks.is_empty() {
             dock = dock.child(self.render_tasks_strip(p, cx));
+        }
+
+        // Sticky approval card right above the composer whenever the agent awaits permission.
+        if !centered
+            && let Some(approval_card) = self.render_sticky_approval_dock(steer_supported, p, cx)
+        {
+            dock = dock.child(approval_card);
         }
 
         // Keyboard shortcuts help panel (⌘/)
@@ -2853,21 +3144,350 @@ impl ChatWindow {
                     .gap_2()
                     .items_center()
                     .justify_between()
-                    // Left controls
-                    .child(
+                    // Left controls: clean `+` menu + Build/Plan + active-only status pills
+                    .child({
+                        let plus_entity = cx.entity().downgrade();
+                        let plus_web_avail = web_search_avail;
+                        let plus_web_on = web_search_on;
+                        let plus_web_prov = web_search_provider.as_str().to_string();
+                        let plus_check_cmd = check_cmd.clone();
+                        let plus_check_on = !self.plan_mode && check_enabled;
+                        let plus_in_plan = self.plan_mode;
+                        let plus_has_proj = self.selected_project.is_some();
+                        let plus_mem_count = mem_count;
+                        let plus_skill_count = self.skills.len();
                         h_flex()
                             .items_center()
                             .flex_wrap()
                             .gap_1()
                             .child(
-                                Button::new("attach-image-btn")
-                                    .ghost()
-                                    .xsmall()
-                                    .icon(IconName::Paperclip)
-                                    .tooltip("Attach image (⌘⇧I, or drag & drop / ⌘V)")
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.choose_images(window, cx);
-                                    })),
+                                Popover::new("composer-plus-popover")
+                                    .anchor(Anchor::TopLeft)
+                                    .arrow(true)
+                                    .trigger(ComposerPlusTrigger {
+                                        text_color: p.muted,
+                                        hover_bg: p.chip,
+                                        border_color: p.line,
+                                        selected: false,
+                                    })
+                                    .content(move |_, _, cx| {
+                                        let pop_state = cx.entity().downgrade();
+                                        let ent_img = plus_entity.clone();
+                                        let ent_ws = plus_entity.clone();
+                                        let ent_chk = plus_entity.clone();
+                                        let ent_mem = plus_entity.clone();
+                                        let ent_skills = plus_entity.clone();
+                                        let chk_cmd = plus_check_cmd.clone();
+                                        let ws_prov = plus_web_prov.clone();
+                                        v_flex()
+                                            .w(px(236.0))
+                                            .gap_1()
+                                            .child(
+                                                h_flex()
+                                                    .id("plus-opt-attach-img")
+                                                    .w_full()
+                                                    .cursor_pointer()
+                                                    .px_2()
+                                                    .py_1p5()
+                                                    .gap_2()
+                                                    .items_center()
+                                                    .justify_between()
+                                                    .rounded(px(6.0))
+                                                    .hover(move |d| d.bg(p.chip))
+                                                    .on_click(move |_, window, cx| {
+                                                        if let Some(pop) = pop_state.upgrade() {
+                                                            pop.update(cx, |s, cx| s.dismiss(window, cx));
+                                                        }
+                                                        if let Some(v) = ent_img.upgrade() {
+                                                            v.update(cx, |this, cx| {
+                                                                this.choose_images(window, cx);
+                                                            });
+                                                        }
+                                                    })
+                                                    .child(
+                                                        h_flex()
+                                                            .gap_2()
+                                                            .items_center()
+                                                            .child(
+                                                                Icon::new(IconName::Paperclip)
+                                                                    .size(px(13.0))
+                                                                    .text_color(p.muted),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .text_xs()
+                                                                    .text_color(p.text)
+                                                                    .child("Attach image…"),
+                                                            ),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(10.5))
+                                                            .text_color(p.muted)
+                                                            .child("⌘⇧I"),
+                                                    ),
+                                            )
+                                            .when(plus_web_avail, |col| {
+                                                let pop_ws = cx.entity().downgrade();
+                                                col.child(
+                                                    h_flex()
+                                                        .id("plus-opt-web-search")
+                                                        .w_full()
+                                                        .cursor_pointer()
+                                                        .px_2()
+                                                        .py_1p5()
+                                                        .gap_2()
+                                                        .items_center()
+                                                        .justify_between()
+                                                        .rounded(px(6.0))
+                                                        .hover(move |d| d.bg(p.chip))
+                                                        .on_click(move |_, window, cx| {
+                                                            if let Some(pop) = pop_ws.upgrade() {
+                                                                pop.update(cx, |s, cx| s.dismiss(window, cx));
+                                                            }
+                                                            if let Some(v) = ent_ws.upgrade() {
+                                                                v.update(cx, |this, cx| {
+                                                                    this.toggle_web_search(cx);
+                                                                });
+                                                            }
+                                                        })
+                                                        .child(
+                                                            h_flex()
+                                                                .gap_2()
+                                                                .items_center()
+                                                                .child(
+                                                                    Icon::new(IconName::Globe)
+                                                                        .size(px(13.0))
+                                                                        .text_color(if plus_web_on {
+                                                                            p.accent
+                                                                        } else {
+                                                                            p.muted
+                                                                        }),
+                                                                )
+                                                                .child(
+                                                                    v_flex()
+                                                                        .child(
+                                                                            div()
+                                                                                .text_xs()
+                                                                                .text_color(p.text)
+                                                                                .child("Web search"),
+                                                                        )
+                                                                        .child(
+                                                                            div()
+                                                                                .text_size(px(10.0))
+                                                                                .text_color(p.muted)
+                                                                                .child(ws_prov),
+                                                                        ),
+                                                                ),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .text_size(px(10.5))
+                                                                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                                                .text_color(if plus_web_on {
+                                                                    p.accent
+                                                                } else {
+                                                                    p.muted
+                                                                })
+                                                                .child(if plus_web_on { "On" } else { "Off" }),
+                                                        ),
+                                                )
+                                            })
+                                            .when_some(
+                                                (is_builtin && !plus_in_plan)
+                                                    .then_some(chk_cmd)
+                                                    .flatten(),
+                                                |col, cmd| {
+                                                    let pop_chk = cx.entity().downgrade();
+                                                    let subtitle = if cmd == "lsp" {
+                                                        "LSP diagnostics".to_string()
+                                                    } else {
+                                                        cmd
+                                                    };
+                                                    col.child(
+                                                        h_flex()
+                                                            .id("plus-opt-auto-check")
+                                                            .w_full()
+                                                            .cursor_pointer()
+                                                            .px_2()
+                                                            .py_1p5()
+                                                            .gap_2()
+                                                            .items_center()
+                                                            .justify_between()
+                                                            .rounded(px(6.0))
+                                                            .hover(move |d| d.bg(p.chip))
+                                                            .on_click(move |_, window, cx| {
+                                                                if let Some(pop) = pop_chk.upgrade() {
+                                                                    pop.update(cx, |s, cx| s.dismiss(window, cx));
+                                                                }
+                                                                if let Some(v) = ent_chk.upgrade() {
+                                                                    v.update(cx, |this, cx| {
+                                                                        this.toggle_post_edit_check(cx);
+                                                                    });
+                                                                }
+                                                            })
+                                                            .child(
+                                                                h_flex()
+                                                                    .flex_1()
+                                                                    .min_w_0()
+                                                                    .gap_2()
+                                                                    .items_center()
+                                                                    .child(
+                                                                        Icon::new(IconName::Check)
+                                                                            .size(px(13.0))
+                                                                            .text_color(if plus_check_on {
+                                                                                p.accent
+                                                                            } else {
+                                                                                p.muted
+                                                                            }),
+                                                                    )
+                                                                    .child(
+                                                                        v_flex()
+                                                                            .flex_1()
+                                                                            .min_w_0()
+                                                                            .child(
+                                                                                div()
+                                                                                    .text_xs()
+                                                                                    .text_color(p.text)
+                                                                                    .child("Auto-check edits"),
+                                                                            )
+                                                                            .child(
+                                                                                div()
+                                                                                    .text_size(px(10.0))
+                                                                                    .text_color(p.muted)
+                                                                                    .truncate()
+                                                                                    .child(subtitle),
+                                                                            ),
+                                                                    ),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .flex_shrink_0()
+                                                                    .text_size(px(10.5))
+                                                                    .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                                                    .text_color(if plus_check_on {
+                                                                        p.accent
+                                                                    } else {
+                                                                        p.muted
+                                                                    })
+                                                                    .child(if plus_check_on { "On" } else { "Off" }),
+                                                            ),
+                                                    )
+                                                },
+                                            )
+                                            .when(is_builtin && plus_has_proj, |col| {
+                                                let pop_mem = cx.entity().downgrade();
+                                                let mem_right = if plus_mem_count > 0 {
+                                                    format!("{plus_mem_count}")
+                                                } else {
+                                                    "Empty".to_string()
+                                                };
+                                                col.child(
+                                                    h_flex()
+                                                        .id("plus-opt-memory")
+                                                        .w_full()
+                                                        .cursor_pointer()
+                                                        .px_2()
+                                                        .py_1p5()
+                                                        .gap_2()
+                                                        .items_center()
+                                                        .justify_between()
+                                                        .rounded(px(6.0))
+                                                        .hover(move |d| d.bg(p.chip))
+                                                        .on_click(move |_, window, cx| {
+                                                            if let Some(pop) = pop_mem.upgrade() {
+                                                                pop.update(cx, |s, cx| s.dismiss(window, cx));
+                                                            }
+                                                            if let Some(v) = ent_mem.upgrade() {
+                                                                v.update(cx, |this, cx| {
+                                                                    this.toggle_memory_panel(window, cx);
+                                                                });
+                                                            }
+                                                        })
+                                                        .child(
+                                                            h_flex()
+                                                                .gap_2()
+                                                                .items_center()
+                                                                .child(
+                                                                    Icon::new(IconName::Brain)
+                                                                        .size(px(13.0))
+                                                                        .text_color(if plus_mem_count > 0 {
+                                                                            p.accent
+                                                                        } else {
+                                                                            p.muted
+                                                                        }),
+                                                                )
+                                                                .child(
+                                                                    div()
+                                                                        .text_xs()
+                                                                        .text_color(p.text)
+                                                                        .child("Project memory"),
+                                                                ),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .text_size(px(10.5))
+                                                                .text_color(p.muted)
+                                                                .child(mem_right),
+                                                        ),
+                                                )
+                                            })
+                                            .child({
+                                                let pop_sk = cx.entity().downgrade();
+                                                let sk_right = if plus_skill_count > 0 {
+                                                    format!("{plus_skill_count}")
+                                                } else {
+                                                    "/".to_string()
+                                                };
+                                                h_flex()
+                                                    .id("plus-opt-skills")
+                                                    .w_full()
+                                                    .cursor_pointer()
+                                                    .px_2()
+                                                    .py_1p5()
+                                                    .gap_2()
+                                                    .items_center()
+                                                    .justify_between()
+                                                    .rounded(px(6.0))
+                                                    .hover(move |d| d.bg(p.chip))
+                                                    .on_click(move |_, window, cx| {
+                                                        if let Some(pop) = pop_sk.upgrade() {
+                                                            pop.update(cx, |s, cx| s.dismiss(window, cx));
+                                                        }
+                                                        if let Some(v) = ent_skills.upgrade() {
+                                                            v.update(cx, |this, cx| {
+                                                                this.refresh_skills();
+                                                                this.show_skills_panel = !this.show_skills_panel;
+                                                                this.show_memory_panel = false;
+                                                                this.skill_editor = None;
+                                                                cx.notify();
+                                                            });
+                                                        }
+                                                    })
+                                                    .child(
+                                                        h_flex()
+                                                            .gap_2()
+                                                            .items_center()
+                                                            .child(
+                                                                Icon::new(IconName::Sparkles)
+                                                                    .size(px(13.0))
+                                                                    .text_color(p.muted),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .text_xs()
+                                                                    .text_color(p.text)
+                                                                    .child("Skills & commands"),
+                                                            ),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(10.5))
+                                                            .text_color(p.muted)
+                                                            .child(sk_right),
+                                                    )
+                                            })
+                                    }),
                             )
                             // Compact Build / Plan pill toggle
                             .when(is_builtin, |row| {
@@ -2937,45 +3557,11 @@ impl ChatWindow {
                                         .child(if self.plan_mode { "Plan" } else { "Build" }),
                                 )
                             })
-                            // Unsloth-style quick Web Search toggle pill (Entropy v0.8 zero-idle-cost web_search)
-                            .when(web_search_avail, |row| {
+                            // Active-only inline Web Search pill (toggled via `+` menu or `/web-search`)
+                            .when(web_search_on, |row| {
                                 let prov_label = web_search_provider.as_str();
-                                let ws_title = if web_search_on {
-                                    format!("Web search · ON ({prov_label})")
-                                } else {
-                                    format!("Web search · OFF ({prov_label})")
-                                };
-                                let ws_body = "The model itself has no live internet connection. Turning Search on lets the built-in harness query a web search backend on the model's behalf and return titles, URLs, and snippets.";
-                                let ws_points = vec![
-                                    (
-                                        SharedString::from("Backend"),
-                                        SharedString::from(format!(
-                                            "Currently using `{prov_label}` (DuckDuckGo needs no API key; switch anytime with `/web-search <duckduckgo|searxng|firecrawl|kagi|brave|tavily|exa>`)."
-                                        )),
-                                    ),
-                                    (
-                                        SharedString::from("Safety & context"),
-                                        SharedString::from(
-                                            "SSRF-protected and checked by the safety guard. Uses 0 schema tokens when turned off.",
-                                        ),
-                                    ),
-                                ];
-                                let ws_hint = if web_search_on {
-                                    "Click or type /web-search off to disable · /web-search <provider> to switch"
-                                } else {
-                                    "Click or type /web-search on to enable · /web-search <provider> to switch"
-                                };
-                                let ws_bg = if web_search_on {
-                                    p.accent.opacity(0.16)
-                                } else {
-                                    p.panel.opacity(0.0)
-                                };
-                                let ws_fg = if web_search_on { p.accent } else { p.muted };
-                                let ws_border = if web_search_on {
-                                    p.accent.opacity(0.4)
-                                } else {
-                                    p.line.opacity(0.0)
-                                };
+                                let ws_title = format!("Web search · ON ({prov_label})");
+                                let ws_body = "The built-in harness can query web search on the model's behalf and return titles, URLs, and snippets.";
                                 row.child(
                                     h_flex()
                                         .id("toggle-web-search-btn")
@@ -2985,23 +3571,19 @@ impl ChatWindow {
                                         .gap_1()
                                         .items_center()
                                         .rounded(px(7.0))
-                                        .bg(ws_bg)
+                                        .bg(p.accent.opacity(0.16))
                                         .border_1()
-                                        .border_color(ws_border)
+                                        .border_color(p.accent.opacity(0.4))
                                         .hover(move |d| d.bg(p.chip))
                                         .text_xs()
-                                        .font_weight(if web_search_on {
-                                            gpui_kit::FontWeight::MEDIUM
-                                        } else {
-                                            gpui_kit::FontWeight::NORMAL
-                                        })
-                                        .text_color(ws_fg)
+                                        .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                        .text_color(p.accent)
                                         .tooltip(move |w, cx| {
                                             build_info_tooltip(
                                                 ws_title.clone(),
                                                 ws_body,
-                                                ws_points.clone(),
-                                                ws_hint,
+                                                Vec::new(),
+                                                "Click or type /web-search off to turn off",
                                                 w,
                                                 cx,
                                             )
@@ -3012,134 +3594,73 @@ impl ChatWindow {
                                         .child(
                                             Icon::new(IconName::Globe)
                                                 .size(px(12.0))
-                                                .text_color(ws_fg),
+                                                .text_color(p.accent),
                                         )
                                         .child("Search"),
                                 )
                             })
-                            // Auto-check toggle button
-                            .when(is_builtin && check_cmd.is_some(), |row| {
+                            // Active-only inline Auto-check pill (toggled via `+` menu or `/check`)
+                            .when(is_builtin && !self.plan_mode && check_enabled && check_cmd.is_some(), |row| {
                                 let cmd_label = check_cmd.clone().unwrap_or_default();
                                 let is_lsp = cmd_label == "lsp";
-                                let in_plan = self.plan_mode;
-                                let active = !in_plan && check_enabled;
-                                let (check_title, check_body, check_points, check_hint) =
-                                    if in_plan {
-                                        (
-                                            "Auto-check · Unavailable in Plan mode",
-                                            "Plan mode is read-only so no files are edited. Switch to Build mode to automatically check code for errors after each edit.".to_string(),
-                                            Vec::new(),
-                                            "Switch to Build mode to enable · /check",
-                                        )
+                                let title = if is_lsp {
+                                    "Auto-check · ON (LSP)"
+                                } else {
+                                    "Auto-check · ON"
+                                };
+                                let body = format!(
+                                    "Automatically runs {} after edits so the agent catches errors on its own.",
+                                    if is_lsp {
+                                        "language-server diagnostics".to_string()
                                     } else {
-                                        let checker_desc = if is_lsp {
-                                            "fast language-server (LSP) diagnostics".to_string()
-                                        } else {
-                                            format!("`{cmd_label}`")
-                                        };
-                                        let title = if check_enabled {
-                                            if is_lsp {
-                                                "Auto-check · ON (LSP)"
-                                            } else {
-                                                "Auto-check · ON"
-                                            }
-                                        } else {
-                                            "Auto-check · OFF"
-                                        };
-                                        let body = format!(
-                                            "Automatically runs {checker_desc} right after the agent edits a file so it can spot and fix compiler or syntax errors on its own."
-                                        );
-                                        let points = vec![
-                                            (
-                                                SharedString::from("Why turn ON"),
-                                                SharedString::from("Catches broken code immediately and lets the agent self-correct without back-and-forth."),
-                                            ),
-                                            (
-                                                SharedString::from("Why leave OFF"),
-                                                SharedString::from("Keeps turns faster on slow builds or while making quick rough drafts."),
-                                            ),
-                                        ];
-                                        let hint = if check_enabled {
-                                            "Click or type /check to turn off"
-                                        } else {
-                                            "Click or type /check to turn on"
-                                        };
-                                        (title, body, points, hint)
-                                    };
-                                let chk_bg = if active {
-                                    p.accent.opacity(0.16)
-                                } else {
-                                    p.panel.opacity(0.0)
-                                };
-                                let chk_fg = if in_plan {
-                                    p.muted.opacity(0.5)
-                                } else if active {
-                                    p.accent
-                                } else {
-                                    p.muted
-                                };
-                                let chk_border = if active {
-                                    p.accent.opacity(0.4)
-                                } else {
-                                    p.line.opacity(0.0)
-                                };
+                                        format!("`{cmd_label}`")
+                                    }
+                                );
                                 row.child(
                                     h_flex()
                                         .id("toggle-post-edit-check-btn")
+                                        .cursor_pointer()
                                         .px_2()
                                         .py(px(3.0))
                                         .gap_1()
                                         .items_center()
                                         .rounded(px(7.0))
-                                        .bg(chk_bg)
+                                        .bg(p.accent.opacity(0.16))
                                         .border_1()
-                                        .border_color(chk_border)
-                                        .when(!in_plan, |el| {
-                                            el.cursor_pointer()
-                                                .hover(move |d| d.bg(p.chip))
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.toggle_post_edit_check(cx);
-                                                }))
-                                        })
+                                        .border_color(p.accent.opacity(0.4))
+                                        .hover(move |d| d.bg(p.chip))
                                         .text_xs()
-                                        .font_weight(if active {
-                                            gpui_kit::FontWeight::MEDIUM
-                                        } else {
-                                            gpui_kit::FontWeight::NORMAL
-                                        })
-                                        .text_color(chk_fg)
+                                        .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                        .text_color(p.accent)
                                         .tooltip(move |w, cx| {
                                             build_info_tooltip(
-                                                check_title,
-                                                check_body.clone(),
-                                                check_points.clone(),
-                                                check_hint,
+                                                title,
+                                                body.clone(),
+                                                Vec::new(),
+                                                "Click or type /check to turn off",
                                                 w,
                                                 cx,
                                             )
                                         })
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.toggle_post_edit_check(cx);
+                                        }))
                                         .child(
                                             Icon::new(IconName::Check)
                                                 .size(px(12.0))
-                                                .text_color(chk_fg),
+                                                .text_color(p.accent),
                                         )
                                         .child("Check"),
                                 )
                             })
-                            // Project memory pill toggle
-                            .when(is_builtin && self.selected_project.is_some(), |row| {
+                            // Active-only inline Project Memory pill (shown when notes exist or panel is open)
+                            .when(is_builtin && self.selected_project.is_some() && (mem_count > 0 || self.show_memory_panel), |row| {
                                 let mem_title = if mem_count == 1 {
                                     "Project memory · 1 note active".to_string()
                                 } else if mem_count > 1 {
                                     format!("Project memory · {mem_count} notes active")
                                 } else {
                                     "Project memory · Empty".to_string()
-                                };
-                                let mem_body = "Short notes saved in .entropy/MEMORY.md that are automatically included in every chat for this project.";
-                                let mem_hint = if self.show_memory_panel {
-                                    "Click or type /memory to hide notes"
-                                } else {
-                                    "Click or type /memory to view or edit notes"
                                 };
                                 let mem_label = if mem_count > 0 {
                                     format!("Memory ({mem_count})")
@@ -3149,24 +3670,14 @@ impl ChatWindow {
                                 let mem_open = self.show_memory_panel;
                                 let mem_bg = if mem_open {
                                     p.accent.opacity(0.16)
-                                } else if mem_count > 0 {
+                                } else {
                                     p.chip.opacity(0.6)
-                                } else {
-                                    p.panel.opacity(0.0)
                                 };
-                                let mem_fg = if mem_open {
-                                    p.accent
-                                } else if mem_count > 0 {
-                                    p.text
-                                } else {
-                                    p.muted
-                                };
+                                let mem_fg = if mem_open { p.accent } else { p.text };
                                 let mem_border = if mem_open {
                                     p.accent.opacity(0.4)
-                                } else if mem_count > 0 {
-                                    p.line
                                 } else {
-                                    p.line.opacity(0.0)
+                                    p.line
                                 };
                                 row.child(
                                     h_flex()
@@ -3182,18 +3693,14 @@ impl ChatWindow {
                                         .border_color(mem_border)
                                         .hover(move |d| d.bg(p.chip))
                                         .text_xs()
-                                        .font_weight(if mem_open || mem_count > 0 {
-                                            gpui_kit::FontWeight::MEDIUM
-                                        } else {
-                                            gpui_kit::FontWeight::NORMAL
-                                        })
+                                        .font_weight(gpui_kit::FontWeight::MEDIUM)
                                         .text_color(mem_fg)
                                         .tooltip(move |w, cx| {
                                             build_info_tooltip(
                                                 mem_title.clone(),
-                                                mem_body,
+                                                "Short notes saved in .entropy/MEMORY.md that are automatically included in every chat for this project.",
                                                 Vec::new(),
-                                                mem_hint,
+                                                "Click or type /memory to view or edit notes",
                                                 w,
                                                 cx,
                                             )
@@ -3214,12 +3721,20 @@ impl ChatWindow {
                                     div()
                                         .pl_1()
                                         .text_xs()
-                                        .text_color(p.muted)
-                                        .child("Enter steers · ⌥↵ queues"),
+                                        .text_color(if has_pending_approval {
+                                            p.warn
+                                        } else {
+                                            p.muted
+                                        })
+                                        .child(if has_pending_approval {
+                                            "Enter declines & guides"
+                                        } else {
+                                            "Enter steers · ⌥↵ queues"
+                                        }),
                                 )
-                            }),
-                    )
-                    // Right controls: session overrides, metrics, model badge, Send/Stop
+                            })
+                    })
+                    // Right controls: session overrides, metrics, Model & Thinking chip, Send/Stop
                     .child(
                         h_flex()
                             .flex_shrink_0()
@@ -3257,6 +3772,7 @@ impl ChatWindow {
                                         })),
                                 )
                             })
+                            .child(self.render_model_thinking_popover(&loaded_models, true, p, cx))
                             .child(if self.busy {
                                 if can_steer {
                                     h_flex()
@@ -3266,8 +3782,16 @@ impl ChatWindow {
                                             Button::new("steer-btn")
                                                 .primary()
                                                 .xsmall()
-                                                .label("Steer")
-                                                .tooltip("Guide the running agent mid-turn (Enter)")
+                                                .label(if has_pending_approval {
+                                                    "Decline & guide"
+                                                } else {
+                                                    "Steer"
+                                                })
+                                                .tooltip(if has_pending_approval {
+                                                    "Decline the pending request and guide the agent instead (Enter)"
+                                                } else {
+                                                    "Guide the running agent mid-turn (Enter)"
+                                                })
                                                 .on_click(cx.listener(|this, _, window, cx| {
                                                     this.send_current(window, cx);
                                                 })),
@@ -3475,24 +3999,266 @@ impl Render for ChatWindow {
             || archived_sessions
                 .iter()
                 .any(|(s, _)| self.active_session.as_deref() == Some(s.id.as_str()));
-        let rendered_active_sessions: Vec<gpui_kit::AnyElement> = active_sessions
-            .iter()
-            .enumerate()
-            .map(|(i, (s, depth))| {
-                self.render_session_row(
-                    i,
-                    s,
-                    *depth,
-                    false,
-                    &active_subagents,
-                    &active_pr_watches,
-                    p,
-                    window,
-                    cx,
-                )
-                .into_any_element()
-            })
-            .collect();
+        let group_by_project = search_empty && self.filter_project.is_none();
+        let all_projects = self.backend.app.settings.lock_or_recover().projects.clone();
+        let draft_model = if self.engine.is_subscription() {
+            self.selected_model_name()
+        } else {
+            self.selected_model
+                .as_deref()
+                .map(|id| self.model_name(id))
+        };
+
+        let rendered_active_sessions: Vec<gpui_kit::AnyElement> = if group_by_project {
+            // Order projects by most-recently-active chat, then append any remaining configured projects.
+            let mut project_order: Vec<(String, String, Isolation)> = Vec::new();
+            for (s, _) in &active_sessions {
+                if !project_order.iter().any(|(pid, _, _)| pid == &s.project_id) {
+                    project_order.push((s.project_id.clone(), s.project_name.clone(), s.isolation));
+                }
+            }
+            for pr in &all_projects {
+                if !project_order.iter().any(|(pid, _, _)| pid == &pr.id) {
+                    project_order.push((pr.id.clone(), pr.name.clone(), pr.isolation));
+                }
+            }
+
+            let mut sections: Vec<gpui_kit::AnyElement> = Vec::new();
+            let mut row_idx = 0usize;
+            for (gi, (pid, pname, piso)) in project_order.into_iter().enumerate() {
+                let group_items: Vec<&(SessionMeta, usize)> = active_sessions
+                    .iter()
+                    .filter(|(s, _)| s.project_id == pid)
+                    .collect();
+                let has_draft_here = self.active_session.is_none()
+                    && self.draft_open
+                    && self.selected_project.as_deref() == Some(pid.as_str());
+                let is_collapsed =
+                    self.collapsed_projects.contains(&pid) && !has_draft_here;
+                let has_waiting_approval = group_items.iter().any(|(s, _)| {
+                    self.pending_approvals_by_session
+                        .get(&s.id)
+                        .is_some_and(|list| !list.is_empty())
+                });
+                let has_busy = group_items
+                    .iter()
+                    .any(|(s, _)| self.working_since_by_session.contains_key(&s.id));
+                let monogram = project_monogram(&pname);
+                let (badge_bg, badge_fg) = project_badge_colors(&pid, is_dark);
+                let pid_toggle = pid.clone();
+                let pid_new = pid.clone();
+                let new_tip = format!("New chat in {pname}");
+                let count = group_items.len();
+
+                let mut group_rows: Vec<gpui_kit::AnyElement> = Vec::new();
+                if !is_collapsed {
+                    if has_draft_here {
+                        group_rows.push(
+                            v_flex()
+                                .flex_shrink_0()
+                                .w_full()
+                                .px_2p5()
+                                .py_2()
+                                .gap_1()
+                                .rounded(px(8.0))
+                                .border_1()
+                                .border_color(p.accent.opacity(0.6))
+                                .bg(p.chip)
+                                .child(
+                                    h_flex()
+                                        .w_full()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .text_sm()
+                                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                .child("New chat"),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(p.accent)
+                                                .child("Draft"),
+                                        ),
+                                )
+                                .child(
+                                    h_flex()
+                                        .items_center()
+                                        .gap_1p5()
+                                        .child(render_isolation_icon("draft-iso-grp", piso, p))
+                                        .when_some(draft_model.clone(), |row, model| {
+                                            row.child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .text_xs()
+                                                    .text_color(p.muted)
+                                                    .truncate()
+                                                    .child(model),
+                                            )
+                                        }),
+                                )
+                                .into_any_element(),
+                        );
+                    }
+                    for (s, depth) in &group_items {
+                        group_rows.push(
+                            self.render_session_row(
+                                row_idx,
+                                s,
+                                *depth,
+                                false,
+                                false,
+                                &active_subagents,
+                                &active_pr_watches,
+                                p,
+                                window,
+                                cx,
+                            )
+                            .into_any_element(),
+                        );
+                        row_idx += 1;
+                    }
+                } else {
+                    row_idx += group_items.len();
+                }
+
+                sections.push(
+                    v_flex()
+                        .w_full()
+                        .gap_1()
+                        .when(gi > 0, |col| col.mt_1p5())
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .items_center()
+                                .justify_between()
+                                .gap_1()
+                                .px_1()
+                                .py(px(2.0))
+                                .rounded(px(6.0))
+                                .hover(|d| d.bg(p.chip.opacity(0.6)))
+                                .child(
+                                    h_flex()
+                                        .id(("proj-group-hdr", gi))
+                                        .flex_1()
+                                        .min_w_0()
+                                        .cursor_pointer()
+                                        .items_center()
+                                        .gap_1p5()
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            if !this.collapsed_projects.remove(&pid_toggle) {
+                                                this.collapsed_projects.insert(pid_toggle.clone());
+                                            }
+                                            cx.notify();
+                                        }))
+                                        .child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .text_size(px(10.0))
+                                                .text_color(p.muted)
+                                                .child(if is_collapsed { "▸" } else { "▾" }),
+                                        )
+                                        .child(
+                                            h_flex()
+                                                .size(px(16.0))
+                                                .flex_shrink_0()
+                                                .rounded(px(4.0))
+                                                .items_center()
+                                                .justify_center()
+                                                .bg(badge_bg)
+                                                .text_color(badge_fg)
+                                                .text_size(px(8.5))
+                                                .font_weight(gpui_kit::FontWeight::BOLD)
+                                                .child(monogram),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .text_xs()
+                                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                .text_color(p.text.opacity(0.88))
+                                                .truncate()
+                                                .child(pname),
+                                        )
+                                        .when(is_collapsed && has_waiting_approval, |row| {
+                                            row.child(
+                                                div()
+                                                    .flex_shrink_0()
+                                                    .text_size(px(10.5))
+                                                    .text_color(p.warn)
+                                                    .child("⚠"),
+                                            )
+                                        })
+                                        .when(
+                                            is_collapsed && !has_waiting_approval && has_busy,
+                                            |row| {
+                                                row.child(
+                                                    div()
+                                                        .size(px(6.0))
+                                                        .flex_shrink_0()
+                                                        .rounded_full()
+                                                        .bg(p.accent),
+                                                )
+                                            },
+                                        )
+                                        .when(is_collapsed && count > 0, |row| {
+                                            row.child(
+                                                div()
+                                                    .flex_shrink_0()
+                                                    .text_size(px(10.5))
+                                                    .text_color(p.muted)
+                                                    .child(format!("{count}")),
+                                            )
+                                        }),
+                                )
+                                .child(
+                                    Button::new(("proj-group-new", gi))
+                                        .ghost()
+                                        .xsmall()
+                                        .icon(IconName::Plus)
+                                        .tooltip(new_tip)
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.collapsed_projects.remove(&pid_new);
+                                            this.start_new_chat_in_project(
+                                                pid_new.clone(),
+                                                window,
+                                                cx,
+                                            );
+                                        })),
+                                ),
+                        )
+                        .when(!is_collapsed && !group_rows.is_empty(), |col| {
+                            col.child(v_flex().w_full().pl_1p5().gap_1().children(group_rows))
+                        })
+                        .into_any_element(),
+                );
+            }
+            sections
+        } else {
+            active_sessions
+                .iter()
+                .enumerate()
+                .map(|(i, (s, depth))| {
+                    self.render_session_row(
+                        i,
+                        s,
+                        *depth,
+                        false,
+                        true,
+                        &active_subagents,
+                        &active_pr_watches,
+                        p,
+                        window,
+                        cx,
+                    )
+                    .into_any_element()
+                })
+                .collect()
+        };
         let rendered_archived_sessions: Vec<gpui_kit::AnyElement> = if archived_expanded {
             archived_sessions
                 .iter()
@@ -3502,6 +4268,7 @@ impl Render for ChatWindow {
                         10_000 + i,
                         s,
                         *depth,
+                        true,
                         true,
                         &active_subagents,
                         &active_pr_watches,
@@ -3887,8 +4654,13 @@ impl Render for ChatWindow {
                                                 .child(err),
                                         )
                                     })
-                                    // Highlighted draft card only when the user explicitly opened a new chat
-                                    .when(self.active_session.is_none() && self.draft_open && search_empty, |col| {
+                                    // Highlighted draft card when not grouped (grouped mode places it inside its project)
+                                    .when(
+                                        !group_by_project
+                                            && self.active_session.is_none()
+                                            && self.draft_open
+                                            && search_empty,
+                                        |col| {
                                         col.when_some(
                                             active_proj_badge.clone(),
                                             |col, (mono, pname, iso, bg, fg)| {

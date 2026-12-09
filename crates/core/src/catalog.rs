@@ -15,7 +15,9 @@ use crate::quant;
 /// Contexts we try, largest first. Our built-in harness uses under 1k tokens for its system
 /// prompt and tools, leaving nearly the entire window for code and conversation history, while
 /// external harnesses connected over the local API (like OpenCode) also need at least 32k.
-pub const CONTEXTS: &[u64] = &[65_536, 32_768];
+/// Including an intermediate 48k step avoids dropping straight from 64k to 32k when a model
+/// barely misses 64k on memory-constrained Macs.
+pub const CONTEXTS: &[u64] = &[65_536, 49_152, 32_768];
 pub const MIN_CONTEXT: u64 = 32_768;
 
 /// Assumed KV bytes per token when a header can't be read: a dense 8B model without much
@@ -137,15 +139,19 @@ fn one() -> f32 {
     1.0
 }
 
-/// How llama-server stores the KV cache. 8-bit (q8_0: 32 values in 34 bytes) takes 17/32 of
-/// 16-bit's memory, so models get the full context on smaller Macs and more fit at once. It
-/// reads prompts a little slower (7% on Gemma 3 4B at 24k tokens on an M5 Pro), and its error
-/// is far below the 4-bit weights'. The GGUF header gives the 16-bit size.
+/// How llama-server stores the KV cache.
+/// - `Q8`: 8-bit (`q8_0` for K and V: 32 values in 34 bytes = 17/32 of F16). Default balance of
+///   precision and memory.
+/// - `Q8K4V`: asymmetric 8-bit Keys + 4-bit Values (`q8_0` K, `q4_0` V: (34 + 18) / 128 = 13/32 of
+///   F16). Keeps attention-score accuracy close to pure 8-bit while cutting KV cache RAM ~25% when
+///   a model barely misses 64k on a memory-constrained Mac.
+/// - `F16`: unquantized 16-bit fallback for architectures that reject quantized KV caches.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum KvType {
     #[default]
     Q8,
+    Q8K4V,
     F16,
 }
 
@@ -154,17 +160,57 @@ impl KvType {
     pub fn bytes(self, f16: u64) -> u64 {
         match self {
             Self::Q8 => ((u128::from(f16) * 17) / 32).min(u128::from(u64::MAX)) as u64,
+            Self::Q8K4V => ((u128::from(f16) * 13) / 32).min(u128::from(u64::MAX)) as u64,
             Self::F16 => f16,
         }
     }
 
-    /// llama-server's name for it (`--cache-type-k`, `--cache-type-v`).
-    pub fn llama_name(self) -> &'static str {
+    /// llama-server's name for `--cache-type-k`.
+    pub fn llama_k_name(self) -> &'static str {
         match self {
-            Self::Q8 => "q8_0",
+            Self::Q8 | Self::Q8K4V => "q8_0",
             Self::F16 => "f16",
         }
     }
+
+    /// llama-server's name for `--cache-type-v`.
+    pub fn llama_v_name(self) -> &'static str {
+        match self {
+            Self::Q8 => "q8_0",
+            Self::Q8K4V => "q4_0",
+            Self::F16 => "f16",
+        }
+    }
+
+    /// Short human-readable label for UI indicators.
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::Q8 => "8-bit",
+            Self::Q8K4V => "8/4-bit",
+            Self::F16 => "16-bit",
+        }
+    }
+
+    /// Next safer (higher-precision) KV type when a runtime rejects the current quantization.
+    pub fn safer_fallback(self) -> Option<Self> {
+        match self {
+            Self::Q8K4V => Some(Self::Q8),
+            Self::Q8 => Some(Self::F16),
+            Self::F16 => None,
+        }
+    }
+}
+
+/// User-facing KV cache quantization policy.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum KvCachePolicy {
+    /// Recommended: use 8-bit (`q8_0`) by default, and step Value cache down to 4-bit
+    /// (`K=q8_0 / V=q4_0`) only when needed to reach 64k context (or fit at all) on GGUF models.
+    #[default]
+    Auto,
+    /// Never drop below 8-bit (`q8_0`); prefer a shorter context (48k/32k) over 4-bit Values.
+    AlwaysQ8,
 }
 
 /// How a model would run here.
@@ -230,16 +276,22 @@ impl Catalog {
         self.models.iter().find(|m| m.repo.eq_ignore_ascii_case(repo))
     }
 
-    /// The models that fit `hardware`: the recommended one, then the rest largest first.
-    /// Models that don't fit (or MLX models on non-Apple-Silicon hardware) are left out.
+    /// The models that fit `hardware` under [`KvCachePolicy::Auto`]: the recommended one, then the
+    /// rest largest first. Models that don't fit (or MLX models on non-Apple-Silicon hardware) are
+    /// left out.
     pub fn offers(&self, hardware: &Hardware) -> Vec<Offer> {
+        self.offers_with_policy(hardware, KvCachePolicy::Auto)
+    }
+
+    /// The models that fit `hardware` under `policy`.
+    pub fn offers_with_policy(&self, hardware: &Hardware, policy: KvCachePolicy) -> Vec<Offer> {
         let apple_silicon = hardware.os == "macos" && hardware.arch == "aarch64";
         let mut offers: Vec<Offer> = self
             .models
             .iter()
             .filter(|model| !model.format.is_mlx() || apple_silicon)
             .filter_map(|model| {
-                let fit = model.fit(hardware.model_budget)?;
+                let fit = model.fit_with_policy(hardware.model_budget, policy)?;
                 Some(Offer { model: model.clone(), fit, recommended: false, fast: model.fast() })
             })
             .collect();
@@ -324,7 +376,34 @@ impl CatalogModel {
 
     /// How it fits `budget` with the default (8-bit) KV cache.
     pub fn fit(&self, budget: u64) -> Option<Fit> {
-        self.fit_with(budget, KvType::default())
+        self.fit_with_policy(budget, KvCachePolicy::Auto)
+    }
+
+    /// Fits this model under `policy`:
+    /// - `AlwaysQ8`: strictly 8-bit KV cache (`q8_0`) across `64k → 48k → 32k`.
+    /// - `Auto`: prefers 8-bit at `64k`; if that barely misses `64k` on a GGUF model, tries
+    ///   asymmetric `K=q8_0 / V=q4_0` at `64k`, then `8-bit` at `48k → 32k`, and finally
+    ///   `K=q8_0 / V=q4_0` at `48k → 32k`. MLX stays on 8-bit since `mlx-lm` uses symmetric KV bits.
+    pub fn fit_with_policy(&self, budget: u64, policy: KvCachePolicy) -> Option<Fit> {
+        let q8 = self.fit_with(budget, KvType::Q8);
+        if policy == KvCachePolicy::AlwaysQ8 || self.format.is_mlx() {
+            return q8;
+        }
+        let target_full = self.context_length.map_or(CONTEXTS[0], |c| CONTEXTS[0].min(c));
+        if let Some(f) = q8
+            && f.context >= target_full
+        {
+            return Some(f);
+        }
+        // Only step Values down to 4-bit when it unlocks a larger context tier than pure 8-bit
+        // (or allows a tight model to fit at all).
+        let q8k4v = self.fit_with(budget, KvType::Q8K4V);
+        match (q8, q8k4v) {
+            (Some(a), Some(b)) if b.context > a.context => Some(b),
+            (Some(a), _) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        }
     }
 
     pub fn fit_with(&self, budget: u64, kv: KvType) -> Option<Fit> {
@@ -493,7 +572,30 @@ mod tests {
         let fit = fit(5 * GIB, Some(32 * 1024), Some(262_144), 7 * GIB, KvType::Q8).unwrap();
         assert_eq!((fit.context, fit.kv), (65_536, KvType::Q8));
         assert_eq!(KvType::Q8.bytes(32 * 1024), 17 * 1024);
+        assert_eq!(KvType::Q8K4V.bytes(32 * 1024), 13 * 1024);
         assert_eq!(KvType::default(), KvType::Q8);
+    }
+
+    #[test]
+    fn intermediate_48k_step_and_asymmetric_q8k4v_auto_fallback() {
+        // 5 GiB weights + ~0.66 GiB overhead = ~5.66 GiB.
+        // At 32 KiB/tok F16: 48k F16 needs 1.5 GiB (7.16 GiB total) — fits in 7.5 GiB!
+        let fit48 = fit(5 * GIB, Some(32 * 1024), Some(262_144), 7 * GIB + 512 * (1 << 20), KvType::F16).unwrap();
+        assert_eq!(fit48.context, 49_152);
+
+        // Build a synthetic GGUF model that fits 48k at Q8 and 64k at Q8K4V.
+        let mut model = Catalog::bundled().models.into_iter().find(|m| !m.format.is_mlx()).unwrap();
+        model.quant.size = 5 * GIB;
+        model.lazy_bytes = 0;
+        model.kv_fixed_bytes = 0;
+        model.kv_bytes_per_token = Some(64 * 1024);
+        model.context_length = Some(131_072);
+        // 64k Q8 needs ~5.66 + 2.125 = 7.785 GiB; 64k Q8K4V needs ~5.66 + 1.625 = 7.285 GiB.
+        let tight_budget = 7 * GIB + 512 * (1 << 20);
+        let auto_fit = model.fit_with_policy(tight_budget, KvCachePolicy::Auto).unwrap();
+        assert_eq!((auto_fit.context, auto_fit.kv), (65_536, KvType::Q8K4V));
+        let strict_fit = model.fit_with_policy(tight_budget, KvCachePolicy::AlwaysQ8).unwrap();
+        assert_eq!((strict_fit.context, strict_fit.kv), (49_152, KvType::Q8));
     }
 
     #[test]

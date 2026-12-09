@@ -38,6 +38,7 @@ async fn main() -> anyhow::Result<()> {
         sampling: catalog.curated(&model.model.repo).and_then(|m| m.sampling),
         reasoning_budget: catalog.curated(&model.model.repo).and_then(|m| m.reasoning_budget),
         kv: superviser_core::catalog::KvType::Q8,
+        ubatch_size: None,
         slot_dir: None,
         speculative,
         lazy_engram: superviser_core::runtime::LazyEngram::None,

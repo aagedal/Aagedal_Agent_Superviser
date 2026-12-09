@@ -496,6 +496,8 @@ pub struct ServerConfig {
     /// Thinking tokens before the model is told to answer; `None` is unlimited.
     pub reasoning_budget: Option<u32>,
     pub kv: KvType,
+    /// Optional micro-batch size (`--ubatch-size`) to keep prefill scratch memory lean on ≤ 16 GB Macs.
+    pub ubatch_size: Option<u32>,
     /// Where it may save its conversation and load it back ([`LlamaServer::save_slot`]).
     pub slot_dir: Option<PathBuf>,
 }
@@ -928,10 +930,14 @@ pub fn args(config: &ServerConfig) -> Vec<String> {
         config.api_key_file.display().to_string(),
     ];
     if config.kv != KvType::F16 {
-        args.extend(["--flash-attn".into(), "on".into()]);
-        for flag in ["--cache-type-k", "--cache-type-v"] {
-            args.extend([flag.to_string(), config.kv.llama_name().to_string()]);
-        }
+        args.extend([
+            "--flash-attn".into(),
+            "on".into(),
+            "--cache-type-k".into(),
+            config.kv.llama_k_name().to_string(),
+            "--cache-type-v".into(),
+            config.kv.llama_v_name().to_string(),
+        ]);
     }
     if let Some(dir) = &config.slot_dir {
         args.extend(["--slot-save-path".into(), dir.display().to_string()]);
@@ -946,6 +952,8 @@ pub fn args(config: &ServerConfig) -> Vec<String> {
         for flag in ["--batch-size", "--ubatch-size"] {
             args.extend([flag.to_string(), config.context.to_string()]);
         }
+    } else if let Some(ub) = config.ubatch_size {
+        args.extend(["--ubatch-size".into(), ub.to_string()]);
     }
     match config.lazy_engram {
         LazyEngram::None => {}
@@ -983,9 +991,12 @@ pub fn args(config: &ServerConfig) -> Vec<String> {
             if let Some(draft_path) = model_path {
                 args.extend(["--spec-draft-model".into(), draft_path.display().to_string()]);
                 if config.kv != KvType::F16 {
-                    for flag in ["--spec-draft-type-k", "--spec-draft-type-v"] {
-                        args.extend([flag.to_string(), config.kv.llama_name().to_string()]);
-                    }
+                    args.extend([
+                        "--spec-draft-type-k".into(),
+                        config.kv.llama_k_name().to_string(),
+                        "--spec-draft-type-v".into(),
+                        config.kv.llama_v_name().to_string(),
+                    ]);
                 }
             }
         }
@@ -1349,6 +1360,7 @@ mod tests {
             lazy_engram: LazyEngram::None,
             reasoning_budget: None,
             kv: KvType::F16,
+            ubatch_size: None,
             slot_dir: None,
         };
         assert!(!args(&config).iter().any(|a| a == "--ubatch-size"));
@@ -1369,6 +1381,10 @@ mod tests {
         let q8 = args(&ServerConfig { kv: KvType::Q8, slot_dir: Some("/c/slots".into()), ..config.clone() });
         for pair in [["--flash-attn", "on"], ["--cache-type-k", "q8_0"], ["--cache-type-v", "q8_0"], ["--slot-save-path", "/c/slots"]] {
             assert!(q8.windows(2).any(|w| w == pair), "{pair:?} in {q8:?}");
+        }
+        let q8k4v = args(&ServerConfig { kv: KvType::Q8K4V, ubatch_size: Some(256), ..config.clone() });
+        for pair in [["--flash-attn", "on"], ["--cache-type-k", "q8_0"], ["--cache-type-v", "q4_0"], ["--ubatch-size", "256"]] {
+            assert!(q8k4v.windows(2).any(|w| w == pair), "{pair:?} in {q8k4v:?}");
         }
         let decision = args(&ServerConfig { decision: true, ..config.clone() });
         assert!(decision.windows(2).any(|w| w == ["--ubatch-size", "32768"]));
@@ -1400,6 +1416,7 @@ mod tests {
             lazy_engram: LazyEngram::None,
             reasoning_budget: Some(16384),
             kv: KvType::Q8,
+            ubatch_size: None,
             slot_dir: None,
         };
         let args = args(&config);
@@ -1433,6 +1450,7 @@ mod tests {
             lazy_engram: LazyEngram::None,
             reasoning_budget: None,
             kv: KvType::Q8,
+            ubatch_size: None,
             slot_dir: None,
         };
         let built = args(&config);
@@ -1703,6 +1721,7 @@ mod tests {
             lazy_engram: LazyEngram::None,
             reasoning_budget: None,
             kv: KvType::F16,
+            ubatch_size: None,
             slot_dir: None,
         };
 

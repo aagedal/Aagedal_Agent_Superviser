@@ -1343,6 +1343,9 @@ impl ChatWindow {
         };
 
         if is_steer {
+            // T3 Code-style "type to redirect": if the agent is paused waiting for a tool
+            // approval, sending a message automatically declines that request and redirects it.
+            let _ = self.respond_pending_permission(false, cx);
             self.active_skill = None;
             self.show_slash_menu = false;
             self.attach_notice = None;

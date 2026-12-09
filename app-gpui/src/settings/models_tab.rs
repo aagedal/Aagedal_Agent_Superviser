@@ -8,7 +8,7 @@ impl SettingsWindow {
         let p = palette(is_dark);
         let hw = &self.backend.app.hardware;
         let model_hw = self.backend.app.model_hardware();
-        let all_offers = self.backend.app.catalog.offers(&model_hw);
+        let all_offers = self.backend.app.catalog_offers();
         let offers: Vec<_> = all_offers
             .iter()
             .filter(|o| match self.suggested_format {
@@ -18,7 +18,17 @@ impl SettingsWindow {
             })
             .cloned()
             .collect();
-        let picks = Catalog::picks(&offers, hw.total_memory);
+        // Suggested picks stay simple for beginners: auto-pick from all fitting models without
+        // duplicating the same model name across GGUF and MLX formats.
+        let mut picks = Catalog::picks(&all_offers, hw.total_memory);
+        let primary_names: std::collections::HashSet<String> = picks
+            .iter()
+            .filter(|p| p.role != Role::Mlx)
+            .map(|p| p.offer.model.name.to_ascii_lowercase())
+            .collect();
+        picks.retain(|p| {
+            p.role != Role::Mlx || !primary_names.contains(&p.offer.model.name.to_ascii_lowercase())
+        });
         let hidden = self
             .backend
             .app
@@ -132,46 +142,10 @@ impl SettingsWindow {
                     v_flex()
                         .gap_1()
                         .child(
-                            h_flex()
-                                .justify_between()
-                                .items_center()
-                                .gap_2()
-                                .child(
-                                    div()
-                                        .text_lg()
-                                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                        .child("Pick a model"),
-                                )
-                                .when(mlx::is_supported_platform(), |row| {
-                                    let fmt = self.suggested_format;
-                                    row.child(
-                                        h_flex()
-                                            .gap_1()
-                                            .items_center()
-                                            .children(
-                                                [
-                                                    ("All", SearchFormat::All, "sug-fmt-all"),
-                                                    ("GGUF", SearchFormat::Gguf, "sug-fmt-gguf"),
-                                                    ("MLX", SearchFormat::Mlx, "sug-fmt-mlx"),
-                                                ]
-                                                .into_iter()
-                                                .map(|(lbl, target, id)| {
-                                                    let btn = Button::new(id).xsmall().label(lbl);
-                                                    let btn = if fmt == target {
-                                                        btn.primary()
-                                                    } else {
-                                                        btn.ghost()
-                                                    };
-                                                    btn.on_click(cx.listener(
-                                                        move |this, _, _, cx| {
-                                                            this.suggested_format = target;
-                                                            cx.notify();
-                                                        },
-                                                    ))
-                                                }),
-                                            ),
-                                    )
-                                }),
+                            div()
+                                .text_lg()
+                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                .child("Pick a model"),
                         )
                         .child(div().text_sm().text_color(p.muted).child(format!(
                             "{kind} has {} of memory. Up to {} can go to a model. Only models that fit are shown.",
@@ -231,12 +205,7 @@ impl SettingsWindow {
                                                         .text_xs()
                                                         .text_color(p.muted)
                                                         .child(pick.offer.model.name.clone()),
-                                                )
-                                                .child(crate::learn::format_badge(
-                                                    ("pick-fmt", i),
-                                                    pick.offer.model.format,
-                                                    p,
-                                                )),
+                                                ),
                                         )
                                         .child(div().text_xs().text_color(p.muted).child(summary))
                                         .when(suggested, |body| {
@@ -276,13 +245,13 @@ impl SettingsWindow {
                                 .small()
                                 .label(if self.show_all_models {
                                     format!(
-                                        "▾ Hide all {} catalog models & Hugging Face search",
-                                        offers.len()
+                                        "▾ Hide all {} catalog models, formats & Hugging Face search",
+                                        all_offers.len()
                                     )
                                 } else {
                                     format!(
-                                        "▸ All {} catalog models & Hugging Face search ({hidden} too large)",
-                                        offers.len()
+                                        "▸ More models, formats & Hugging Face search ({} fit, {hidden} too large)",
+                                        all_offers.len()
                                     )
                                 })
                                 .on_click(cx.listener(|this, _, _, cx| {
@@ -291,7 +260,49 @@ impl SettingsWindow {
                                 })),
                         )
                         .when(self.show_all_models, |more| {
-                            more.child(
+                            more.when(mlx::is_supported_platform(), |col| {
+                                let fmt = self.suggested_format;
+                                col.child(
+                                    h_flex()
+                                        .justify_between()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(p.muted)
+                                                .child("Filter catalog format:"),
+                                        )
+                                        .child(
+                                            h_flex()
+                                                .gap_1()
+                                                .items_center()
+                                                .children(
+                                                    [
+                                                        ("All", SearchFormat::All, "sug-fmt-all"),
+                                                        ("GGUF", SearchFormat::Gguf, "sug-fmt-gguf"),
+                                                        ("MLX", SearchFormat::Mlx, "sug-fmt-mlx"),
+                                                    ]
+                                                    .into_iter()
+                                                    .map(|(lbl, target, id)| {
+                                                        let btn = Button::new(id).xsmall().label(lbl);
+                                                        let btn = if fmt == target {
+                                                            btn.primary()
+                                                        } else {
+                                                            btn.ghost()
+                                                        };
+                                                        btn.on_click(cx.listener(
+                                                            move |this, _, _, cx| {
+                                                                this.suggested_format = target;
+                                                                cx.notify();
+                                                            },
+                                                        ))
+                                                    }),
+                                                ),
+                                        ),
+                                )
+                            })
+                            .child(
                                 v_flex()
                                     .gap_2()
                                     .children(offers.iter().enumerate().map(|(i, offer)| {
@@ -539,10 +550,12 @@ impl SettingsWindow {
                 let found_mlx = discovery.models.iter().filter(|m| m.model.format.is_mlx()).count();
                 drop(discovery);
                 let mlx_status = self.mlx_status.clone();
-                let (use_other, save_convs, idle_unload) = {
+                let (use_other, save_convs, notify_idle_unload) = {
                     let s = self.backend.app.settings.lock_or_recover();
-                    (s.use_other_apps, s.save_conversations, s.idle_unload_minutes)
+                    (s.use_other_apps, s.save_conversations, s.notify_idle_unload)
                 };
+                let idle_unload = self.backend.app.idle_unload_minutes();
+                let kv_policy = self.backend.app.kv_cache_policy();
                 let conv_summary = &self.conv_summary;
 
                 col.child(
@@ -1388,6 +1401,78 @@ impl SettingsWindow {
                                     "Unloads any model with no active requests or running chats after {m} minutes to free memory (conversations are saved first when enabled above)."
                                 ),
                                 None => "Models stay loaded in memory until you unload them manually or load another model that needs room.".into(),
+                            }),
+                        )
+                        .when(idle_unload.is_some(), |card| {
+                            card.child(
+                                Checkbox::new("notify-idle-unload")
+                                    .checked(notify_idle_unload)
+                                    .label("Show a system notification when a model is auto-unloaded")
+                                    .on_click(cx.listener(|this, checked, _, cx| {
+                                        if let Err(e) =
+                                            this.backend.app.set_notify_idle_unload(*checked)
+                                        {
+                                            this.set_notice(format!("{e:#}"), true, cx);
+                                        } else {
+                                            cx.notify();
+                                        }
+                                    })),
+                            )
+                        }),
+                )
+                // KV cache precision card
+                .child(
+                    v_flex()
+                        .p_3()
+                        .gap_2()
+                        .rounded(px(10.0))
+                        .bg(p.panel)
+                        .border_1()
+                        .border_color(p.line)
+                        .child(
+                            h_flex()
+                                .justify_between()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                        .child("KV cache precision"),
+                                )
+                                .child(
+                                    h_flex().gap_1().children(
+                                        [
+                                            (KvCachePolicy::Auto, "Auto (Recommended)"),
+                                            (KvCachePolicy::AlwaysQ8, "Always 8-bit"),
+                                        ]
+                                        .into_iter()
+                                        .enumerate()
+                                        .map(|(ix, (policy, label))| {
+                                            let selected = kv_policy == policy;
+                                            let mut btn = Button::new(("kv-policy", ix))
+                                                .small()
+                                                .label(label);
+                                            if selected {
+                                                btn = btn.primary();
+                                            }
+                                            btn.on_click(cx.listener(move |this, _, _, cx| {
+                                                if let Err(e) =
+                                                    this.backend.app.set_kv_cache_policy(policy)
+                                                {
+                                                    this.set_notice(format!("{e:#}"), true, cx);
+                                                } else {
+                                                    cx.notify();
+                                                }
+                                            }))
+                                        }),
+                                    ),
+                                ),
+                        )
+                        .child(
+                            div().text_xs().text_color(p.muted).child(match kv_policy {
+                                KvCachePolicy::Auto => "Uses 8-bit KV cache by default and only steps the Value cache to 4-bit (K=8-bit / V=4-bit) when needed for a GGUF model to reach 64k context. Applies next time a model loads.",
+                                KvCachePolicy::AlwaysQ8 => "Always keeps 8-bit KV cache precision for GGUF models; steps down context length (48k / 32k) instead of compressing the Value cache. Applies next time a model loads.",
                             }),
                         ),
                 )

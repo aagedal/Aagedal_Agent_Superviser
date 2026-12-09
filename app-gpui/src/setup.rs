@@ -631,7 +631,44 @@ impl Render for SetupWindow {
         let chat_already_ready = setup_done || (ready.is_some() && project.is_some());
         let server_already_ready = setup_done || ready.is_some();
 
+        let offers = self.backend.app.catalog_offers();
+        let mut picks = superviser_core::catalog::Catalog::picks(
+            &offers,
+            self.backend.app.hardware.total_memory,
+        );
+        let primary_names: std::collections::HashSet<String> = picks
+            .iter()
+            .filter(|p| p.role != Role::Mlx)
+            .map(|p| p.offer.model.name.to_ascii_lowercase())
+            .collect();
+        picks.retain(|p| {
+            p.role != Role::Mlx || !primary_names.contains(&p.offer.model.name.to_ascii_lowercase())
+        });
+
+        let downloading_model = self
+            .downloads
+            .values()
+            .find(|(d, _)| is_chat_model_download(&d.id))
+            .map(|(d, _)| d.name.clone());
+
         if !mode_chosen {
+            let top_pick = picks.first().cloned();
+            let top_pick_local = top_pick.as_ref().and_then(|pk| {
+                installed
+                    .iter()
+                    .find(|m| m.model.repo.eq_ignore_ascii_case(&pk.offer.model.repo))
+                    .cloned()
+            });
+            let top_pick_downloading = top_pick.as_ref().is_some_and(|pk| {
+                self.downloads
+                    .contains_key(&installed::model_id(&pk.offer.model))
+            });
+            let model_ok = ready.is_some() || downloading_model.is_some();
+            let proj_id = project.as_ref().map(|pr| pr.id.clone());
+            let model_id = ready.as_ref().map(|(id, _, _)| id.clone());
+            let can_quick_start = model_ok && proj_id.is_some();
+            let _ = (chat_already_ready, server_already_ready);
+
             return v_flex()
                 .size_full()
                 .bg(p.bg)
@@ -652,6 +689,8 @@ impl Render for SetupWindow {
                             .child(
                                 v_flex()
                                     .w_full()
+                                    .max_w(px(620.0))
+                                    .mx_auto()
                                     .p_6()
                                     .gap_5()
                                     .child(
@@ -667,91 +706,320 @@ impl Render for SetupWindow {
                                                 div()
                                                     .text_sm()
                                                     .text_color(p.muted)
-                                                    .child("Choose how you want to use Agent Superviser. Both modes run local models behind the safety guard, and you can switch modes at any time."),
+                                                    .child("Run a private local coding assistant on your Mac, safely inside a sandbox. Two quick steps and you're ready."),
                                             ),
                                     )
                                     .when_some(self.render_downloads_banner(cx), |col, banner| {
                                         col.child(banner)
                                     })
+                                    // Step 1: AI Model
+                                    .child(
+                                        v_flex()
+                                            .p_4()
+                                            .gap_3()
+                                            .rounded(px(12.0))
+                                            .bg(p.panel)
+                                            .border_1()
+                                            .border_color(if model_ok { p.good.opacity(0.6) } else { p.line })
+                                            .child(
+                                                h_flex()
+                                                    .justify_between()
+                                                    .items_center()
+                                                    .gap_2()
+                                                    .child(
+                                                        h_flex()
+                                                            .gap_2()
+                                                            .items_center()
+                                                            .child(
+                                                                h_flex()
+                                                                    .size(px(22.0))
+                                                                    .rounded_full()
+                                                                    .items_center()
+                                                                    .justify_center()
+                                                                    .text_xs()
+                                                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                                    .bg(if model_ok { p.good.opacity(0.18) } else { p.accent.opacity(0.16) })
+                                                                    .text_color(if model_ok { p.good } else { p.accent })
+                                                                    .child(if model_ok { "✓" } else { "1" }),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .text_sm()
+                                                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                                    .child("AI model for this Mac"),
+                                                            ),
+                                                    )
+                                                    .child(
+                                                        Button::new("quick-other-models")
+                                                            .link()
+                                                            .xsmall()
+                                                            .label("See other models…")
+                                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                                switch_mode(AppMode::Chat, false, cx);
+                                                                window.set_window_title("Set Up Agent Superviser");
+                                                                this.step = 1;
+                                                                cx.notify();
+                                                            })),
+                                                    ),
+                                            )
+                                            .child(if let Some((_, ref name, _)) = ready {
+                                                h_flex()
+                                                    .justify_between()
+                                                    .items_center()
+                                                    .gap_2()
+                                                    .child(
+                                                        div()
+                                                            .text_sm()
+                                                            .text_color(p.good)
+                                                            .child(format!("{name} is ready on this Mac.")),
+                                                    )
+                                                    .child(Tag::success().small().child("Ready ✓"))
+                                                    .into_any_element()
+                                            } else if let Some(ref dl_name) = downloading_model {
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(p.muted)
+                                                    .child(format!("Downloading {dl_name}… You can pick your folder and open Chat right away."))
+                                                    .into_any_element()
+                                            } else if let Some(pick) = top_pick {
+                                                let left = self
+                                                    .backend
+                                                    .app
+                                                    .hardware
+                                                    .total_memory
+                                                    .saturating_sub(pick.offer.fit.required);
+                                                let model_to_dl = pick.offer.model.clone();
+                                                let local_id = top_pick_local.map(|m| m.id);
+                                                h_flex()
+                                                    .justify_between()
+                                                    .items_center()
+                                                    .gap_3()
+                                                    .child(
+                                                        v_flex()
+                                                            .flex_1()
+                                                            .min_w_0()
+                                                            .gap_0p5()
+                                                            .child(
+                                                                h_flex()
+                                                                    .gap_1p5()
+                                                                    .items_center()
+                                                                    .child(
+                                                                        div()
+                                                                            .text_sm()
+                                                                            .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                                                            .child(pick.offer.model.name.clone()),
+                                                                    )
+                                                                    .child(
+                                                                        Tag::primary()
+                                                                            .small()
+                                                                            .child("Good place to start"),
+                                                                    ),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .text_xs()
+                                                                    .text_color(p.muted)
+                                                                    .child(format!(
+                                                                        "{} · Leaves {} for your other apps",
+                                                                        if pick.offer.fast {
+                                                                            "Quick replies"
+                                                                        } else {
+                                                                            "Slower replies"
+                                                                        },
+                                                                        whole_gib(left)
+                                                                    )),
+                                                            ),
+                                                    )
+                                                    .child(if let Some(lid) = local_id {
+                                                        Button::new("quick-use-top")
+                                                            .primary()
+                                                            .small()
+                                                            .label("Use this")
+                                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                                this.chosen_model = Some(lid.clone());
+                                                                cx.notify();
+                                                            }))
+                                                            .into_any_element()
+                                                    } else if top_pick_downloading {
+                                                        Tag::secondary()
+                                                            .small()
+                                                            .child("Downloading…")
+                                                            .into_any_element()
+                                                    } else {
+                                                        Button::new("quick-dl-top")
+                                                            .primary()
+                                                            .small()
+                                                            .label(format!(
+                                                                "Download ({})",
+                                                                whole_gib(pick.offer.model.quant.size)
+                                                            ))
+                                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                                this.error = None;
+                                                                match this.backend.start_download_model(model_to_dl.clone()) {
+                                                                    Ok(id) => {
+                                                                        this.chosen_model = Some(id);
+                                                                    }
+                                                                    Err(e) => {
+                                                                        this.error = Some(e);
+                                                                    }
+                                                                }
+                                                                cx.notify();
+                                                            }))
+                                                            .into_any_element()
+                                                    })
+                                                    .into_any_element()
+                                            } else {
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(p.muted)
+                                                    .child("Open Settings → Models to pick a model for this machine.")
+                                                    .into_any_element()
+                                            }),
+                                    )
+                                    // Step 2: Project folder
+                                    .child(
+                                        v_flex()
+                                            .p_4()
+                                            .gap_3()
+                                            .rounded(px(12.0))
+                                            .bg(p.panel)
+                                            .border_1()
+                                            .border_color(if project.is_some() { p.good.opacity(0.6) } else { p.line })
+                                            .child(
+                                                h_flex()
+                                                    .gap_2()
+                                                    .items_center()
+                                                    .child(
+                                                        h_flex()
+                                                            .size(px(22.0))
+                                                            .rounded_full()
+                                                            .items_center()
+                                                            .justify_center()
+                                                            .text_xs()
+                                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                            .bg(if project.is_some() { p.good.opacity(0.18) } else { p.accent.opacity(0.16) })
+                                                            .text_color(if project.is_some() { p.good } else { p.accent })
+                                                            .child(if project.is_some() { "✓" } else { "2" }),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_sm()
+                                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                            .child("Project folder"),
+                                                    ),
+                                            )
+                                            .child(
+                                                h_flex()
+                                                    .justify_between()
+                                                    .items_center()
+                                                    .gap_3()
+                                                    .child(
+                                                        v_flex()
+                                                            .flex_1()
+                                                            .min_w_0()
+                                                            .gap_0p5()
+                                                            .child(
+                                                                div()
+                                                                    .text_sm()
+                                                                    .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                                                    .truncate()
+                                                                    .child(
+                                                                        project
+                                                                            .as_ref()
+                                                                            .map(|pr| pr.name.clone())
+                                                                            .unwrap_or_else(|| "Pick a folder to work in".into()),
+                                                                    ),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .text_xs()
+                                                                    .text_color(p.muted)
+                                                                    .truncate()
+                                                                    .child(
+                                                                        project
+                                                                            .as_ref()
+                                                                            .map(|pr| pr.main().display().to_string())
+                                                                            .unwrap_or_else(|| "Only files inside this folder can change. Passwords and SSH keys stay hidden.".into()),
+                                                                    ),
+                                                            ),
+                                                    )
+                                                    .child(
+                                                        Button::new("quick-choose-folder")
+                                                            .when(project.is_none(), |b| b.primary())
+                                                            .small()
+                                                            .label(if project.is_some() {
+                                                                "Change…"
+                                                            } else {
+                                                                "Choose folder…"
+                                                            })
+                                                            .on_click(cx.listener(|_this, _, _, cx| {
+                                                                let entity = cx.entity().downgrade();
+                                                                choose_folder(
+                                                                    "Choose your project's main folder",
+                                                                    move |folder, cx| {
+                                                                        let app = cx.global::<AppGlobals>().backend.app.clone();
+                                                                        let res = app.project_for_folder(&folder);
+                                                                        cx.global::<AppGlobals>().refresh_tray();
+                                                                        let _ = entity.update(cx, |this, cx| match res {
+                                                                            Ok(proj) => {
+                                                                                this.chosen_project = Some(proj.id);
+                                                                                this.error = None;
+                                                                                cx.notify();
+                                                                            }
+                                                                            Err(e) => {
+                                                                                this.error = Some(format!("Couldn't add folder: {e:#}"));
+                                                                                cx.notify();
+                                                                            }
+                                                                        });
+                                                                    },
+                                                                    cx,
+                                                                );
+                                                            })),
+                                                    ),
+                                            ),
+                                    )
+                                    // Bottom bar: Start chatting + quiet Server Mode link
                                     .child(
                                         h_flex()
-                                            .gap_4()
-                                            .items_stretch()
-                                            .child(self.mode_card(
-                                                ModeCardSpec {
-                                                    id: "welcome-mode-chat",
-                                                    btn_id: "welcome-btn-chat",
-                                                    icon: IconName::Bot,
-                                                    mode: AppMode::Chat,
-                                                    selected: false,
-                                                    first_launch: true,
-                                                    cta_label: if chat_already_ready {
-                                                        "Open Chat Mode →"
+                                            .pt_2()
+                                            .justify_between()
+                                            .items_center()
+                                            .gap_3()
+                                            .child(
+                                                Button::new("quick-server-mode")
+                                                    .link()
+                                                    .xsmall()
+                                                    .label("Just want a local API server? Switch to Server Mode →")
+                                                    .on_click(cx.listener(|this, _, window, cx| {
+                                                        this.choose_initial_mode(AppMode::Server, window, cx);
+                                                    })),
+                                            )
+                                            .child(
+                                                Button::new("quick-start-chat")
+                                                    .primary()
+                                                    .disabled(!can_quick_start)
+                                                    .label(if downloading_model.is_some() && ready.is_none() {
+                                                        "Open Chat while downloading →"
                                                     } else {
-                                                        "Continue in Chat Mode →"
-                                                    },
-                                                    title: "Chat Mode",
-                                                    subtitle: "Everything integrated into one app.",
-                                                    bullets: &[
-                                                        "Built-in Entropy coding agent and chat window",
-                                                        "Sandboxed projects with per-folder permissions",
-                                                        "Local models managed automatically behind the guard",
-                                                    ],
-                                                },
-                                                p,
-                                                cx,
-                                            ))
-                                            .child(self.mode_card(
-                                                ModeCardSpec {
-                                                    id: "welcome-mode-server",
-                                                    btn_id: "welcome-btn-server",
-                                                    icon: IconName::Globe,
-                                                    mode: AppMode::Server,
-                                                    selected: false,
-                                                    first_launch: true,
-                                                    cta_label: if server_already_ready {
-                                                        "Open Server Mode →"
-                                                    } else {
-                                                        "Continue in Server Mode →"
-                                                    },
-                                                    title: "Server Mode",
-                                                    subtitle: "Use your own harness or Chat UI.",
-                                                    bullets: &[
-                                                        "Guarded OpenAI-compatible local API",
-                                                        "Copyable configs for Pi, OpenCode, Codex CLI & more",
-                                                        "Focused server UI without chat or project management",
-                                                    ],
-                                                },
-                                                p,
-                                                cx,
-                                            )),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(p.muted)
-                                            .child("Tip: You can switch between Chat Mode and Server Mode anytime from the top bar or the menu bar icon."),
+                                                        "Start chatting →"
+                                                    })
+                                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                                        switch_mode(AppMode::Chat, false, cx);
+                                                        this.finish_setup(
+                                                            FinishTarget::Chat,
+                                                            proj_id.clone(),
+                                                            model_id.clone(),
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    })),
+                                            ),
                                     ),
                             ),
                     ),
                 )
                 .into_any_element();
         }
-        let offers = self
-            .backend
-            .app
-            .catalog
-            .offers(&self.backend.app.model_hardware());
-        let picks = superviser_core::catalog::Catalog::picks(
-            &offers,
-            self.backend.app.hardware.total_memory,
-        );
-
-        let downloading_model = self
-            .downloads
-            .values()
-            .find(|(d, _)| is_chat_model_download(&d.id))
-            .map(|(d, _)| d.name.clone());
 
         let step_color = |i: usize, total: usize| -> (gpui_kit::Hsla, gpui_kit::Hsla) {
             if i == 0 {
@@ -1182,12 +1450,7 @@ impl Render for SetupWindow {
                                                                                 .name
                                                                                 .clone(),
                                                                         ),
-                                                                )
-                                                                .child(crate::learn::format_badge(
-                                                                    ("setup-pick-fmt", i),
-                                                                    pick.offer.model.format,
-                                                                    p,
-                                                                )),
+                                                                ),
                                                         )
                                                         .child(
                                                             div()

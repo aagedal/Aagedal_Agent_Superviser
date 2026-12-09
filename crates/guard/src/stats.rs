@@ -8,7 +8,7 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use axum::http::{HeaderMap, header};
 use serde::Serialize;
@@ -402,8 +402,10 @@ pub struct ProxyStatsSnapshot {
     pub cached_tokens: u64,
     pub bytes_in: u64,
     pub bytes_out: u64,
+    pub live_tok_per_sec: Option<f64>,
     pub last_tok_per_sec: Option<f64>,
     pub avg_tok_per_sec: Option<f64>,
+    pub max_tok_per_sec: Option<f64>,
     pub avg_ttft_ms: Option<u64>,
     pub avg_latency_ms: Option<u64>,
     pub last_request_unix_secs: Option<f64>,
@@ -423,6 +425,8 @@ struct ActiveEntry {
     project: Option<String>,
     streaming: bool,
     started_at: Instant,
+    live_tok_per_sec: Option<f64>,
+    last_token_at: Option<Instant>,
 }
 
 #[derive(Default)]
@@ -454,6 +458,7 @@ struct StatsInner {
     bytes_in: u64,
     bytes_out: u64,
     last_tok_per_sec: Option<f64>,
+    max_tok_per_sec: Option<f64>,
     tps_sum: f64,
     tps_count: u64,
     ttft_sum_ms: u64,
@@ -493,6 +498,7 @@ impl ProxyStats {
                 bytes_in: 0,
                 bytes_out: 0,
                 last_tok_per_sec: None,
+                max_tok_per_sec: None,
                 tps_sum: 0.0,
                 tps_count: 0,
                 ttft_sum_ms: 0,
@@ -537,6 +543,8 @@ impl ProxyStats {
                 project: None,
                 streaming: false,
                 started_at,
+                live_tok_per_sec: None,
+                last_token_at: None,
             });
         }
         self.notify();
@@ -559,6 +567,8 @@ impl ProxyStats {
             bytes_in: 0,
             bytes_out: 0,
             usage: UsageSample::default(),
+            recent_token_samples: VecDeque::new(),
+            last_live_notify: None,
             error: None,
             finished: false,
         }
@@ -612,6 +622,20 @@ impl ProxyStats {
                 .unwrap_or(std::cmp::Ordering::Equal)
         });
 
+        let live_sum: f64 = inner
+            .active
+            .iter()
+            .filter_map(|a| {
+                let tps = a.live_tok_per_sec?;
+                let last = a.last_token_at?;
+                (now.saturating_duration_since(last) <= Duration::from_millis(2500)
+                    && tps.is_finite()
+                    && tps > 0.0)
+                    .then_some(tps)
+            })
+            .sum();
+        let live_tok_per_sec = (live_sum > 0.0).then_some(live_sum);
+
         ProxyStatsSnapshot {
             listen_addr: inner.listen_addr,
             unix_socket: inner.unix_socket.clone(),
@@ -627,8 +651,10 @@ impl ProxyStats {
             cached_tokens: inner.cached_tokens,
             bytes_in: inner.bytes_in,
             bytes_out: inner.bytes_out,
+            live_tok_per_sec,
             last_tok_per_sec: inner.last_tok_per_sec,
             avg_tok_per_sec: (inner.tps_count > 0).then(|| inner.tps_sum / inner.tps_count as f64),
+            max_tok_per_sec: inner.max_tok_per_sec,
             avg_ttft_ms: (inner.ttft_count > 0).then(|| inner.ttft_sum_ms / inner.ttft_count),
             avg_latency_ms: (inner.latency_count > 0)
                 .then(|| inner.latency_sum_ms / inner.latency_count),
@@ -655,6 +681,7 @@ impl ProxyStats {
             inner.bytes_in = 0;
             inner.bytes_out = 0;
             inner.last_tok_per_sec = None;
+            inner.max_tok_per_sec = None;
             inner.tps_sum = 0.0;
             inner.tps_count = 0;
             inner.ttft_sum_ms = 0;
@@ -696,6 +723,8 @@ pub struct RequestTracker {
     bytes_in: u64,
     bytes_out: u64,
     usage: UsageSample,
+    recent_token_samples: VecDeque<(Instant, u64)>,
+    last_live_notify: Option<Instant>,
     error: Option<String>,
     finished: bool,
 }
@@ -767,6 +796,73 @@ impl RequestTracker {
 
     pub fn absorb_usage(&mut self, sample: &UsageSample) {
         self.usage.merge(sample);
+    }
+
+    /// Updates the rolling live tokens-per-second telemetry for an active streaming response.
+    /// Uses a 1.5s sliding window of emitted token counts and throttles UI notifications so
+    /// the Server Status speedometer updates smoothly without overwhelming the event bus.
+    pub fn update_stream_tokens(&mut self, streamed_tokens: u64) {
+        let total = self.usage.completion_tokens.unwrap_or(0).max(streamed_tokens);
+        if total == 0 {
+            return;
+        }
+        let now = Instant::now();
+        if self
+            .recent_token_samples
+            .back()
+            .is_some_and(|&(_, prev)| prev == total)
+        {
+            return;
+        }
+        if self.recent_token_samples.is_empty()
+            && let Some(ft) = self.first_token_at
+            && ft < now
+        {
+            self.recent_token_samples.push_back((ft, 0));
+        }
+        self.recent_token_samples.push_back((now, total));
+        let window = Duration::from_millis(1500);
+        while self.recent_token_samples.len() > 2
+            && self
+                .recent_token_samples
+                .front()
+                .is_some_and(|&(t, _)| now.saturating_duration_since(t) > window)
+        {
+            self.recent_token_samples.pop_front();
+        }
+
+        let live_tps = self
+            .recent_token_samples
+            .front()
+            .and_then(|&(oldest_t, oldest_n)| {
+                let dt = now.saturating_duration_since(oldest_t).as_secs_f64();
+                let dn = total.saturating_sub(oldest_n);
+                (dt >= 0.05 && dn >= 2).then(|| dn as f64 / dt)
+            })
+            .filter(|v| v.is_finite() && *v > 0.0);
+
+        let should_publish = self
+            .last_live_notify
+            .is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_millis(120));
+        if !should_publish {
+            return;
+        }
+        self.last_live_notify = Some(now);
+        {
+            let mut inner = self.stats.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(entry) = inner.active.iter_mut().find(|e| e.id == self.id) {
+                entry.last_token_at = Some(now);
+                if let Some(tps) = live_tps {
+                    entry.live_tok_per_sec = Some(tps);
+                }
+            }
+            if let Some(tps) = live_tps
+                && total >= 6
+            {
+                inner.max_tok_per_sec = Some(inner.max_tok_per_sec.map_or(tps, |m| m.max(tps)));
+            }
+        }
+        self.stats.notify();
     }
 
     pub fn set_error(&mut self, err: impl Into<String>) {
@@ -847,6 +943,7 @@ impl RequestTracker {
 
             if let Some(tps) = tok_per_sec {
                 inner.last_tok_per_sec = Some(tps);
+                inner.max_tok_per_sec = Some(inner.max_tok_per_sec.map_or(tps, |m| m.max(tps)));
                 inner.tps_sum += tps;
                 inner.tps_count = inner.tps_count.saturating_add(1);
             }
@@ -1054,5 +1151,60 @@ mod tests {
         assert!(has_delta_token(&json!({"choices":[{"delta":{"reasoning_content":"hmm"}}]})));
         assert!(has_delta_token(&json!({"type":"content_block_delta","delta":{"type":"text_delta","text":"hi"}})));
         assert!(has_delta_token(&json!({"type":"response.output_text.delta","delta":"hi"})));
+    }
+
+    #[test]
+    fn tracks_live_average_and_max_tok_per_sec() {
+        let addr: SocketAddr = "127.0.0.1:8787".parse().unwrap();
+        let stats = Arc::new(ProxyStats::new(addr, None));
+        let headers = HeaderMap::new();
+
+        // First completed request at 40 t/s.
+        let mut t1 = stats.begin_request(&headers, "POST", "/v1/chat/completions".into());
+        t1.set_status(200);
+        t1.set_model_request(true);
+        t1.absorb_usage(&UsageSample {
+            prompt_tokens: Some(100),
+            completion_tokens: Some(40),
+            cached_tokens: None,
+            predicted_per_second: Some(40.0),
+        });
+        t1.finish();
+
+        // Second completed request at 80 t/s.
+        let mut t2 = stats.begin_request(&headers, "POST", "/v1/chat/completions".into());
+        t2.set_status(200);
+        t2.set_model_request(true);
+        t2.absorb_usage(&UsageSample {
+            prompt_tokens: Some(100),
+            completion_tokens: Some(80),
+            cached_tokens: None,
+            predicted_per_second: Some(80.0),
+        });
+        t2.finish();
+
+        let snap = stats.snapshot();
+        assert_eq!(snap.live_tok_per_sec, None);
+        assert_eq!(snap.last_tok_per_sec, Some(80.0));
+        assert_eq!(snap.avg_tok_per_sec, Some(60.0));
+        assert_eq!(snap.max_tok_per_sec, Some(80.0));
+
+        // Active streaming request publishes live tok/s.
+        let mut t3 = stats.begin_request(&headers, "POST", "/v1/chat/completions".into());
+        t3.set_streaming(true);
+        t3.set_first_token_at(Some(Instant::now() - Duration::from_millis(500)));
+        t3.update_stream_tokens(25);
+        let live_snap = stats.snapshot();
+        let live = live_snap.live_tok_per_sec.expect("live tok/s should be present");
+        assert!(live > 20.0 && live < 100.0, "unexpected live tps: {live}");
+        t3.set_status(200);
+        t3.finish();
+
+        // Reset clears session averages and max.
+        stats.reset();
+        let after = stats.snapshot();
+        assert_eq!(after.live_tok_per_sec, None);
+        assert_eq!(after.avg_tok_per_sec, None);
+        assert_eq!(after.max_tok_per_sec, None);
     }
 }

@@ -1460,6 +1460,7 @@ pub struct SseRewriter {
     max_buffer_bytes: usize,
     usage: crate::stats::UsageSample,
     first_token_at: Option<std::time::Instant>,
+    streamed_tokens: u64,
 }
 
 impl SseRewriter {
@@ -1474,6 +1475,7 @@ impl SseRewriter {
             max_buffer_bytes: MAX_STREAM_BUFFER_BYTES,
             usage: crate::stats::UsageSample::default(),
             first_token_at: None,
+            streamed_tokens: 0,
         }
     }
 
@@ -1494,6 +1496,10 @@ impl SseRewriter {
 
     pub fn first_token_at(&self) -> Option<std::time::Instant> {
         self.first_token_at
+    }
+
+    pub fn streamed_tokens(&self) -> u64 {
+        self.streamed_tokens
     }
 
     /// Feeds a chunk and returns the bytes to send downstream.
@@ -1641,8 +1647,11 @@ impl SseRewriter {
             return Vec::new();
         };
         self.usage.absorb_json(&event);
-        if self.first_token_at.is_none() && crate::stats::has_delta_token(&event) {
-            self.first_token_at = Some(std::time::Instant::now());
+        if crate::stats::has_delta_token(&event) {
+            self.streamed_tokens = self.streamed_tokens.saturating_add(1);
+            if self.first_token_at.is_none() {
+                self.first_token_at = Some(std::time::Instant::now());
+            }
         }
         match self.stream.event(event, raw).await {
             None => raw.to_vec(),
