@@ -437,6 +437,11 @@ impl ChatWindow {
                 .read(cx)
                 .focus_handle(cx)
                 .is_focused(window)
+            || self
+                .new_project_name_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
         {
             return true;
         }
@@ -544,6 +549,15 @@ impl ChatWindow {
             }
             // Swallow non-command keys so typing / Enter doesn't leak into the hidden composer.
             return !mods.platform && !mods.control;
+        }
+
+        // -2.5. New Project modal traps global shortcuts (Cmd+Enter/Cmd+Backspace) while open.
+        if self.show_new_project_modal {
+            if key == "escape" && !mods.platform && !mods.control && !mods.alt {
+                self.close_new_project_modal(window, cx);
+                return true;
+            }
+            return false;
         }
 
         // -2. New Chat project-picker modal navigation.

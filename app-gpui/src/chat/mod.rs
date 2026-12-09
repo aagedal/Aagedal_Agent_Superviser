@@ -5927,6 +5927,7 @@ impl Render for ChatWindow {
                                         .small()
                                         .label("Unload & send")
                                         .on_click(cx.listener(move |this, _, window, cx| {
+                                            let _ = this.pending_send.take();
                                             if from_composer {
                                                 this.composer.update(cx, |s, cx| {
                                                     s.set_value("", window, cx);

@@ -741,7 +741,7 @@ impl SettingsWindow {
                                     .bg(if mem_ratio > 0.9 { p.warn } else { p.accent }),
                             ),
                     )
-                    .child(if active_models.is_empty() {
+                    .child(if loaded.is_empty() {
                         h_flex()
                             .justify_between()
                             .items_center()
@@ -798,8 +798,10 @@ impl SettingsWindow {
                     } else {
                         v_flex()
                             .gap_1()
-                            .children(active_models.iter().enumerate().map(|(ix, m)| {
+                            .children(loaded.iter().enumerate().map(|(ix, m)| {
                                 let mid = m.id.clone();
+                                let mname = m.name.clone();
+                                let is_failed = matches!(m.state, LoadState::Failed { .. });
                                 let (active_calls, idle_secs) =
                                     self.backend.app.model_runtime_activity(&m.id);
                                 let (dot, state_text) = match &m.state {
@@ -827,7 +829,10 @@ impl SettingsWindow {
                                         let st = stage.as_deref().unwrap_or("Loading…");
                                         (p.accent, format!("{st} {pct}").trim().to_string())
                                     }
-                                    LoadState::Failed { error } => (p.bad, error.clone()),
+                                    LoadState::Failed { error } => {
+                                        let (clean, _) = split_notice_log_path(error);
+                                        (p.bad, clean)
+                                    }
                                 };
                                 h_flex()
                                     .px_2p5()
@@ -838,7 +843,9 @@ impl SettingsWindow {
                                     .rounded(px(6.0))
                                     .bg(p.bg)
                                     .border_1()
-                                    .border_color(if active_calls > 0 {
+                                    .border_color(if is_failed {
+                                        p.bad.opacity(0.6)
+                                    } else if active_calls > 0 {
                                         p.accent.opacity(0.6)
                                     } else {
                                         p.line
@@ -905,20 +912,47 @@ impl SettingsWindow {
                                             .items_center()
                                             .child(
                                                 div()
+                                                    .max_w(px(360.0))
+                                                    .truncate()
                                                     .text_size(px(11.0))
                                                     .font_family("Menlo")
-                                                    .text_color(if active_calls > 0 {
+                                                    .text_color(if is_failed {
+                                                        p.bad
+                                                    } else if active_calls > 0 {
                                                         p.accent
                                                     } else {
                                                         p.muted
                                                     })
                                                     .child(state_text),
                                             )
+                                            .when(is_failed, |row| {
+                                                let retry_id = mid.clone();
+                                                let retry_name = mname.clone();
+                                                row.child(
+                                                    Button::new(("status-retry-model", ix))
+                                                        .primary()
+                                                        .xsmall()
+                                                        .label("Retry")
+                                                        .on_click(cx.listener(
+                                                            move |this, _, _, cx| {
+                                                                this.request_load_model(
+                                                                    retry_id.clone(),
+                                                                    retry_name.clone(),
+                                                                    cx,
+                                                                );
+                                                            },
+                                                        )),
+                                                )
+                                            })
                                             .child(
                                                 Button::new(("status-unload-model", ix))
                                                     .ghost()
                                                     .xsmall()
-                                                    .label("Unload")
+                                                    .label(if is_failed {
+                                                        "Dismiss"
+                                                    } else {
+                                                        "Unload"
+                                                    })
                                                     .on_click(cx.listener(
                                                         move |this, _, _, cx| {
                                                             this.dispatch_unload(
