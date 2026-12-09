@@ -3330,24 +3330,41 @@ impl ChatWindow {
             // Borderless auto-growing textarea with subtle clickable rotating placeholder ideas
             .child({
                 let composer_is_empty = self.composer.read(cx).value().is_empty();
-                let show_rotating_ideas = composer_is_empty
-                    && self.blocks.is_empty()
-                    && self.active_session.is_none()
+                let composer_idle_ready = composer_is_empty
                     && !self.busy
                     && self.selected_project.is_some()
                     && self.pending_images.is_empty()
-                    && self.active_skill.is_none()
+                    && self.active_skill.is_none();
+                let has_dirty_git = self
+                    .git_status
+                    .as_ref()
+                    .is_some_and(|s| s.is_repo && s.dirty_count() > 0);
+                let diff_drawer_has_changes = self.show_diff_drawer
+                    && (has_dirty_git
+                        || self
+                            .diff_report
+                            .as_ref()
+                            .is_some_and(|r| !r.files.is_empty()));
+                let show_rotating_ideas = composer_idle_ready
+                    && self.blocks.is_empty()
+                    && self.active_session.is_none()
                     && self.empty_hint_phase > 0;
                 let project_has_files = self.workspace_files_project == self.selected_project
                     && !self.workspace_files.is_empty();
-                let idea_pair = show_rotating_ideas.then(|| {
-                    let pool = if project_has_files {
+                let idea_pair = if composer_idle_ready && diff_drawer_has_changes {
+                    Some(DIFF_REVIEW_IDEA_PAIR)
+                } else if show_rotating_ideas {
+                    let pool = if project_has_files && has_dirty_git {
+                        DIRTY_PROJECT_IDEAS
+                    } else if project_has_files {
                         POPULATED_PROJECT_IDEAS
                     } else {
                         EMPTY_FOLDER_IDEAS
                     };
-                    pool[(self.empty_hint_phase - 1) % pool.len()]
-                });
+                    Some(pool[(self.empty_hint_phase - 1) % pool.len()])
+                } else {
+                    None
+                };
                 let placeholder_color = p.muted.opacity(0.68);
                 let link_underline = p.muted.opacity(0.55);
 

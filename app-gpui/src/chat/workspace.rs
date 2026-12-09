@@ -829,21 +829,6 @@ impl ChatWindow {
                                     .gap_1()
                                     .items_center()
                                     .child(
-                                        Button::new("diff-ask-review")
-                                            .xsmall()
-                                            .primary()
-                                            .disabled(self.busy)
-                                            .label("Review changes")
-                                            .tooltip("Ask the agent to review these changes for bugs & edge cases")
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                let prompt = "Review the current git diff for bugs, edge cases, regressions, and missed tests. Report concrete findings with file paths and line numbers before changing anything.";
-                                                this.composer.update(cx, |s, cx| {
-                                                    s.set_value(prompt, window, cx)
-                                                });
-                                                this.send_current(window, cx);
-                                            })),
-                                    )
-                                    .child(
                                         Button::new("diff-refresh")
                                             .xsmall()
                                             .ghost()

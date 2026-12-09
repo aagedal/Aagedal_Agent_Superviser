@@ -842,9 +842,22 @@ impl IntoElement for GitBranchTrigger {
 
 pub(super) type PromptIdeaPair = ((&'static str, &'static str), (&'static str, &'static str));
 
+/// Contextual composer placeholder suggestion shown when Diff Review is open with changes.
+pub(super) const DIFF_REVIEW_IDEA_PAIR: PromptIdeaPair = (
+    (
+        "Code review",
+        "Review the current git diff for bugs, edge cases, regressions, and missed tests. Report concrete findings with file paths and line numbers before changing anything.",
+    ),
+    (
+        "Explain these changes",
+        "Summarize the current git diff and explain the intent and impact of each change before modifying anything.",
+    ),
+);
+
 /// Rotating placeholder prompt pairs shown inside an idle empty chat input when the active
-/// project folder already contains files.
-pub(super) const POPULATED_PROJECT_IDEAS: &[PromptIdeaPair] = &[
+/// project folder has uncommitted Git changes.
+pub(super) const DIRTY_PROJECT_IDEAS: &[PromptIdeaPair] = &[
+    DIFF_REVIEW_IDEA_PAIR,
     (
         (
             "Look for bugs",
@@ -861,14 +874,39 @@ pub(super) const POPULATED_PROJECT_IDEAS: &[PromptIdeaPair] = &[
             "Explain what this project does and how its main files fit together. Don't change anything.",
         ),
         (
-            "Write a README",
-            "Write a README.md that explains what this project is, how to set it up, and how to run it.",
+            "Add unit tests",
+            "Inspect this project for untested critical logic and add focused unit tests.",
+        ),
+    ),
+];
+
+/// Rotating placeholder prompt pairs shown inside an idle empty chat input when the active
+/// project folder already contains files.
+pub(super) const POPULATED_PROJECT_IDEAS: &[PromptIdeaPair] = &[
+    (
+        (
+            "Look for bugs",
+            "Look through this project for bugs. Tell me what you find and how you'd fix each one before changing anything.",
+        ),
+        (
+            "Make an HTML presentation",
+            "Create a clean, interactive single-file HTML presentation summarizing this project's architecture and key features.",
         ),
     ),
     (
         (
-            "Suggest improvements",
-            "Review this project and suggest the highest-impact improvements to reliability, UX, or code quality before changing anything.",
+            "Code review",
+            "Do a code review of this project for bugs, edge cases, and maintainability issues. Report concrete findings with file paths and line numbers before changing anything.",
+        ),
+        (
+            "Explain this project",
+            "Explain what this project does and how its main files fit together. Don't change anything.",
+        ),
+    ),
+    (
+        (
+            "Write a README",
+            "Write a README.md that explains what this project is, how to set it up, and how to run it.",
         ),
         (
             "Add unit tests",
