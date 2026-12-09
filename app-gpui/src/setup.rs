@@ -9,14 +9,16 @@ use std::time::Instant;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::checkbox::Checkbox;
+use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::tag::Tag;
 use gpui_kit::component::theme::{ActiveTheme, ThemeMode};
 use gpui_kit::component::{Disableable, Icon, Sizable, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    App, Context, FocusHandle, Focusable, InteractiveElement, IntoElement, KeyDownEvent,
-    ParentElement, Render, StatefulInteractiveElement, Styled, Window, div, px,
+    App, AppContext as _, Context, Entity, FocusHandle, Focusable, InteractiveElement,
+    IntoElement, KeyDownEvent, ParentElement, Render, StatefulInteractiveElement, Styled,
+    Subscription, Window, div, px,
 };
 use superviser_backend::{AppEvent, AppMode, DownloadEvent, JUDGE_DOWNLOAD};
 use superviser_core::catalog::Role;
@@ -26,8 +28,8 @@ use crate::backend::{Backend, MutexExt};
 use crate::settings::SettingsTab;
 use crate::theme::{gib, palette, whole_gib};
 use crate::windows::{
-    AppGlobals, choose_folder, open_chat_and_close_setup, open_settings_and_close_setup,
-    switch_mode,
+    AppGlobals, choose_folder, open_chat_and_close_setup, open_folder_in_file_manager,
+    open_settings_and_close_setup, switch_mode,
 };
 use crate::{Dismiss, NextStep, PrevStep, SelectStep1, SelectStep2, SelectStep3, SelectStep4};
 
@@ -91,6 +93,9 @@ pub struct SetupWindow {
     step: usize,
     chosen_model: Option<String>,
     chosen_project: Option<String>,
+    project_name_input: Entity<InputState>,
+    pending_core_folder_warning: Option<(std::path::PathBuf, String)>,
+    _project_name_sub: Subscription,
     downloads: HashMap<String, (DownloadEvent, Instant, u64)>,
     last_progress_notify: Instant,
     progress_notify_pending: bool,
@@ -113,6 +118,26 @@ impl SetupWindow {
             cx.focus_handle(),
         ];
         focus_handle.focus(window, cx);
+
+        let project_name_input = cx.new(|cx| {
+            let mut s = InputState::new(window, cx).placeholder("e.g. my-project");
+            s.set_value("my-project", window, cx);
+            s
+        });
+        let project_name_sub = cx.subscribe_in(
+            &project_name_input,
+            window,
+            |this, _, event: &InputEvent, _window, cx| match event {
+                InputEvent::Change => {
+                    this.error = None;
+                    cx.notify();
+                }
+                InputEvent::PressEnter { .. } => {
+                    this.create_developer_project(cx);
+                }
+                _ => {}
+            },
+        );
 
         let mut downloads = HashMap::new();
         for dl in backend.app.active_downloads() {
@@ -180,6 +205,9 @@ impl SetupWindow {
             step: 0,
             chosen_model: None,
             chosen_project: None,
+            project_name_input,
+            pending_core_folder_warning: None,
+            _project_name_sub: project_name_sub,
             downloads,
             last_progress_notify: Instant::now(),
             progress_notify_pending: false,
@@ -210,6 +238,137 @@ impl SetupWindow {
             })
             .detach();
         }
+    }
+
+    fn create_developer_project(&mut self, cx: &mut Context<Self>) {
+        let name = self.project_name_input.read(cx).value().trim().to_string();
+        match self.backend.app.create_project_in_developer(&name) {
+            Ok(proj) => {
+                cx.global::<AppGlobals>().refresh_tray();
+                self.chosen_project = Some(proj.id);
+                self.pending_core_folder_warning = None;
+                self.error = None;
+                cx.notify();
+            }
+            Err(e) => {
+                self.error = Some(format!("Couldn't create project folder: {e:#}"));
+                cx.notify();
+            }
+        }
+    }
+
+    fn choose_existing_folder(&mut self, cx: &mut Context<Self>) {
+        let entity = cx.entity().downgrade();
+        choose_folder(
+            "Choose an existing project folder",
+            move |folder, cx| {
+                if let Some(warning) = superviser_core::project::core_folder_warning(&folder) {
+                    let _ = entity.update(cx, |this, cx| {
+                        this.pending_core_folder_warning = Some((folder, warning));
+                        this.error = None;
+                        cx.notify();
+                    });
+                    return;
+                }
+                let _ = entity.update(cx, |this, cx| {
+                    this.confirm_folder(folder, cx);
+                });
+            },
+            cx,
+        );
+    }
+
+    fn confirm_folder(&mut self, folder: std::path::PathBuf, cx: &mut Context<Self>) {
+        let res = self.backend.app.project_for_folder(&folder);
+        cx.global::<AppGlobals>().refresh_tray();
+        match res {
+            Ok(proj) => {
+                self.chosen_project = Some(proj.id);
+                self.pending_core_folder_warning = None;
+                self.error = None;
+                cx.notify();
+            }
+            Err(e) => {
+                self.error = Some(format!("Couldn't add folder: {e:#}"));
+                cx.notify();
+            }
+        }
+    }
+
+    fn render_core_folder_warning_card(
+        &self,
+        id_prefix: &'static str,
+        p: crate::theme::Palette,
+        cx: &mut Context<Self>,
+    ) -> Option<impl IntoElement> {
+        let (folder, warning) = self.pending_core_folder_warning.clone()?;
+        let folder_confirm = folder.clone();
+        Some(
+            v_flex()
+                .p_3()
+                .gap_2()
+                .rounded(px(8.0))
+                .bg(p.warn.opacity(0.12))
+                .border_1()
+                .border_color(p.warn)
+                .child(
+                    h_flex()
+                        .items_start()
+                        .gap_2()
+                        .child(
+                            Icon::new(IconName::TriangleAlert)
+                                .size(px(15.0))
+                                .flex_shrink_0()
+                                .text_color(p.warn),
+                        )
+                        .child(
+                            v_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                        .text_color(p.text)
+                                        .child(format!("Core folder selected: {}", folder.display())),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(p.text.opacity(0.9))
+                                        .child(warning),
+                                ),
+                        ),
+                )
+                .child(
+                    h_flex()
+                        .justify_end()
+                        .gap_2()
+                        .child(
+                            Button::new(gpui_kit::SharedString::from(format!(
+                                "{id_prefix}-pick-other"
+                            )))
+                            .ghost()
+                            .xsmall()
+                            .label("Pick another folder…")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.choose_existing_folder(cx);
+                            })),
+                        )
+                        .child(
+                            Button::new(gpui_kit::SharedString::from(format!(
+                                "{id_prefix}-use-anyway"
+                            )))
+                            .danger()
+                            .xsmall()
+                            .label("Use anyway")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.confirm_folder(folder_confirm.clone(), cx);
+                            })),
+                        ),
+                ),
+        )
     }
 
     fn resolved_project(&self) -> Option<superviser_core::project::Project> {
@@ -950,7 +1109,7 @@ impl Render for SetupWindow {
                                                         v_flex()
                                                             .flex_1()
                                                             .min_w_0()
-                                                            .gap_0p5()
+                                                            .gap_1()
                                                             .child(
                                                                 div()
                                                                     .text_sm()
@@ -960,7 +1119,7 @@ impl Render for SetupWindow {
                                                                         project
                                                                             .as_ref()
                                                                             .map(|pr| pr.name.clone())
-                                                                            .unwrap_or_else(|| "Pick a folder to work in".into()),
+                                                                            .unwrap_or_else(|| "Create a project folder in ~/Developer".into()),
                                                                     ),
                                                             )
                                                             .child(
@@ -972,43 +1131,73 @@ impl Render for SetupWindow {
                                                                         project
                                                                             .as_ref()
                                                                             .map(|pr| pr.main().display().to_string())
-                                                                            .unwrap_or_else(|| "Only files inside this folder can change. Passwords and SSH keys stay hidden.".into()),
+                                                                            .unwrap_or_else(|| "Keeps your projects organized in ~/Developer. Passwords and SSH keys stay hidden.".into()),
                                                                     ),
+                                                            )
+                                                            .when(project.is_none(), |col| {
+                                                                col.child(
+                                                                    h_flex()
+                                                                        .pt_1()
+                                                                        .gap_1p5()
+                                                                        .items_center()
+                                                                        .child(
+                                                                            div()
+                                                                                .w(px(170.0))
+                                                                                .child(
+                                                                                    Input::new(&self.project_name_input)
+                                                                                        .small(),
+                                                                                ),
+                                                                        )
+                                                                        .child(
+                                                                            Button::new("quick-create-dev-folder")
+                                                                                .primary()
+                                                                                .small()
+                                                                                .label("Create in ~/Developer")
+                                                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                                                    this.create_developer_project(cx);
+                                                                                })),
+                                                                        )
+                                                                        .child(
+                                                                            Button::new("quick-choose-folder")
+                                                                                .ghost()
+                                                                                .small()
+                                                                                .label("Use existing…")
+                                                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                                                    this.choose_existing_folder(cx);
+                                                                                })),
+                                                                        ),
+                                                                )
+                                                            })
+                                                            .when_some(
+                                                                self.render_core_folder_warning_card("quick-core", p, cx),
+                                                                |col, warn_card| col.child(warn_card),
                                                             ),
                                                     )
-                                                    .child(
-                                                        Button::new("quick-choose-folder")
-                                                            .when(project.is_none(), |b| b.primary())
-                                                            .small()
-                                                            .label(if project.is_some() {
-                                                                "Change…"
-                                                            } else {
-                                                                "Choose folder…"
-                                                            })
-                                                            .on_click(cx.listener(|_this, _, _, cx| {
-                                                                let entity = cx.entity().downgrade();
-                                                                choose_folder(
-                                                                    "Choose your project's main folder",
-                                                                    move |folder, cx| {
-                                                                        let app = cx.global::<AppGlobals>().backend.app.clone();
-                                                                        let res = app.project_for_folder(&folder);
-                                                                        cx.global::<AppGlobals>().refresh_tray();
-                                                                        let _ = entity.update(cx, |this, cx| match res {
-                                                                            Ok(proj) => {
-                                                                                this.chosen_project = Some(proj.id);
-                                                                                this.error = None;
-                                                                                cx.notify();
-                                                                            }
-                                                                            Err(e) => {
-                                                                                this.error = Some(format!("Couldn't add folder: {e:#}"));
-                                                                                cx.notify();
-                                                                            }
-                                                                        });
-                                                                    },
-                                                                    cx,
-                                                                );
-                                                            })),
-                                                    ),
+                                                    .when_some(project.clone(), |row, pr| {
+                                                        let folder_open = pr.main().to_path_buf();
+                                                        row.child(
+                                                            h_flex()
+                                                                .gap_1()
+                                                                .child(
+                                                                    Button::new("quick-open-folder")
+                                                                        .ghost()
+                                                                        .small()
+                                                                        .icon(IconName::FolderOpen)
+                                                                        .tooltip("Open project folder in Finder")
+                                                                        .on_click(move |_, _, _| {
+                                                                            open_folder_in_file_manager(&folder_open);
+                                                                        }),
+                                                                )
+                                                                .child(
+                                                                    Button::new("quick-change-folder")
+                                                                        .small()
+                                                                        .label("Change…")
+                                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                                            this.choose_existing_folder(cx);
+                                                                        })),
+                                                                ),
+                                                        )
+                                                    }),
                                             ),
                                     )
                                     // Bottom bar: Start chatting + quiet Server Mode link
@@ -1571,63 +1760,102 @@ impl Render for SetupWindow {
                                                 .child("Where should the agent work?"),
                                         )
                                         .child(div().text_sm().text_color(p.muted).child(
-                                            "Pick the folder with your code. The agent can change files only in this folder and can't read your passwords or SSH keys.",
+                                            "Create a dedicated folder inside ~/Developer (recommended) or pick an existing project folder. The agent can change files only inside its project folder.",
                                         ))
                                         .when_some(project.clone(), |col, pr| {
+                                            let folder_open = pr.main().to_path_buf();
                                             col.child(
-                                                v_flex()
+                                                h_flex()
                                                     .p_3()
+                                                    .gap_2()
+                                                    .justify_between()
+                                                    .items_center()
                                                     .rounded(px(10.0))
                                                     .bg(p.panel)
                                                     .border_1()
                                                     .border_color(p.line)
                                                     .child(
-                                                        div()
-                                                            .text_sm()
-                                                            .font_weight(
-                                                                gpui_kit::FontWeight::SEMIBOLD,
+                                                        v_flex()
+                                                            .flex_1()
+                                                            .min_w_0()
+                                                            .child(
+                                                                div()
+                                                                    .text_sm()
+                                                                    .font_weight(
+                                                                        gpui_kit::FontWeight::SEMIBOLD,
+                                                                    )
+                                                                    .child(pr.name.clone()),
                                                             )
-                                                            .child(pr.name.clone()),
+                                                            .child(
+                                                                div()
+                                                                    .text_xs()
+                                                                    .text_color(p.muted)
+                                                                    .truncate()
+                                                                    .child(pr.main().display().to_string()),
+                                                            ),
                                                     )
                                                     .child(
-                                                        div()
-                                                            .text_xs()
-                                                            .text_color(p.muted)
-                                                            .child(pr.main().display().to_string()),
+                                                        Button::new("setup-open-folder")
+                                                            .ghost()
+                                                            .small()
+                                                            .icon(IconName::FolderOpen)
+                                                            .label("Open in Finder")
+                                                            .on_click(move |_, _, _| {
+                                                                open_folder_in_file_manager(&folder_open);
+                                                            }),
                                                     ),
                                             )
                                         })
                                         .child(
+                                            v_flex()
+                                                .p_3()
+                                                .gap_2()
+                                                .rounded(px(10.0))
+                                                .bg(p.panel)
+                                                .border_1()
+                                                .border_color(p.line)
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                        .child("Create a new folder in ~/Developer"),
+                                                )
+                                                .child(
+                                                    h_flex()
+                                                        .gap_2()
+                                                        .items_center()
+                                                        .child(
+                                                            div()
+                                                                .flex_1()
+                                                                .min_w_0()
+                                                                .child(Input::new(
+                                                                    &self.project_name_input,
+                                                                )),
+                                                        )
+                                                        .child(
+                                                            Button::new("setup-create-dev-folder")
+                                                                .primary()
+                                                                .label("Create in ~/Developer")
+                                                                .on_click(cx.listener(
+                                                                    |this, _, _, cx| {
+                                                                        this.create_developer_project(cx);
+                                                                    },
+                                                                )),
+                                                        ),
+                                                ),
+                                        )
+                                        .when_some(
+                                            self.render_core_folder_warning_card("step-core", p, cx),
+                                            |col, warn_card| col.child(warn_card),
+                                        )
+                                        .child(
                                             h_flex().child(
                                                 Button::new("choose-folder")
-                                                    .primary()
-                                                    .label(if project.is_some() {
-                                                        "Choose another folder…"
-                                                    } else {
-                                                        "Choose folder…"
-                                                    })
-                                                    .on_click(cx.listener(|_this, _, _, cx| {
-                                                        let entity = cx.entity().downgrade();
-                                                        choose_folder(
-                                                            "Choose your project's main folder",
-                                                            move |folder, cx| {
-                                                                let app = cx.global::<AppGlobals>().backend.app.clone();
-                                                                let res = app.project_for_folder(&folder);
-                                                                cx.global::<AppGlobals>().refresh_tray();
-                                                                let _ = entity.update(cx, |this, cx| match res {
-                                                                    Ok(proj) => {
-                                                                        this.chosen_project = Some(proj.id);
-                                                                        this.error = None;
-                                                                        cx.notify();
-                                                                    }
-                                                                    Err(e) => {
-                                                                        this.error = Some(format!("Couldn't add folder: {e:#}"));
-                                                                        cx.notify();
-                                                                    }
-                                                                });
-                                                            },
-                                                            cx,
-                                                        );
+                                                    .ghost()
+                                                    .icon(IconName::FolderOpen)
+                                                    .label("Or choose an existing folder…")
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.choose_existing_folder(cx);
                                                     })),
                                             ),
                                         )

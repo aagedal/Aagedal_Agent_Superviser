@@ -3075,10 +3075,8 @@ impl ChatWindow {
                             .cursor_pointer()
                             .when(selected == 0, |d| d.bg(p.chip))
                             .hover(|d| d.bg(p.chip))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.show_projects_popout = false;
-                                cx.notify();
-                                choose_project_folder("Add a project folder", true, cx);
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.open_new_project_modal(window, cx);
                             }))
                             .child(
                                 h_flex()
@@ -3439,14 +3437,8 @@ impl ChatWindow {
                                             .border_color(p.line)
                                             .when(selected == add_idx, |d| d.bg(p.chip))
                                             .hover(|d| d.bg(p.chip))
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.show_new_chat_modal = false;
-                                                cx.notify();
-                                                choose_project_folder(
-                                                    "Add a project folder",
-                                                    true,
-                                                    cx,
-                                                );
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.open_new_project_modal(window, cx);
                                             }))
                                             .child(
                                                 h_flex()
@@ -3503,6 +3495,262 @@ impl ChatWindow {
                             .child("Enter Select")
                             .child("⌘1–9 Quick pick")
                             .child("Esc Close"),
+                    ),
+            )
+    }
+
+    pub(super) fn render_new_project_modal(
+        &self,
+        p: crate::theme::Palette,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let typed = self.new_project_name_input.read(cx).value().to_string();
+        let preview_path = if typed.trim().is_empty() {
+            "~/Developer/my-project".to_string()
+        } else {
+            match superviser_core::project::sanitize_project_folder_name(&typed) {
+                Ok(clean) => format!("~/Developer/{clean}"),
+                Err(_) => "~/Developer/…".to_string(),
+            }
+        };
+        let can_create = superviser_core::project::sanitize_project_folder_name(&typed).is_ok();
+        let warning_state = self.pending_core_folder_warning.clone();
+        let error_msg = self.new_project_error.clone();
+
+        div()
+            .id("new-project-backdrop")
+            .absolute()
+            .inset_0()
+            .bg(gpui_kit::black().opacity(0.45))
+            .flex()
+            .items_start()
+            .justify_center()
+            .pt(px(84.0))
+            .px_4()
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.close_new_project_modal(window, cx);
+            }))
+            .child(
+                v_flex()
+                    .id("new-project-card")
+                    .w(px(460.0))
+                    .max_w_full()
+                    .rounded(px(12.0))
+                    .bg(p.panel)
+                    .border_1()
+                    .border_color(p.line)
+                    .shadow_lg()
+                    .overflow_hidden()
+                    .on_click(|_, _, cx| cx.stop_propagation())
+                    // Header
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .px_4()
+                            .py_3()
+                            .justify_between()
+                            .items_center()
+                            .border_b_1()
+                            .border_color(p.line)
+                            .child(
+                                v_flex()
+                                    .gap_0p5()
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                            .text_color(p.text)
+                                            .child("New project"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(p.muted)
+                                            .child("Creates a dedicated folder in ~/Developer to keep your projects organized."),
+                                    ),
+                            )
+                            .child(
+                                Button::new("new-project-close")
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(IconName::Close)
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.close_new_project_modal(window, cx);
+                                    })),
+                            ),
+                    )
+                    // Body
+                    .child(
+                        v_flex()
+                            .w_full()
+                            .p_4()
+                            .gap_3()
+                            // Primary option: create new folder in ~/Developer
+                            .child(
+                                v_flex()
+                                    .gap_1p5()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                            .text_color(p.text)
+                                            .child("Project name"),
+                                    )
+                                    .child(Input::new(&self.new_project_name_input))
+                                    .child(
+                                        h_flex()
+                                            .justify_between()
+                                            .items_center()
+                                            .gap_2()
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .text_xs()
+                                                    .font_family("Menlo")
+                                                    .text_color(p.muted)
+                                                    .truncate()
+                                                    .child(preview_path),
+                                            )
+                                            .child(
+                                                Button::new("new-project-create-btn")
+                                                    .primary()
+                                                    .small()
+                                                    .disabled(!can_create)
+                                                    .label("Create in ~/Developer")
+                                                    .on_click(cx.listener(
+                                                        |this, _, window, cx| {
+                                                            this.submit_new_project_in_developer(
+                                                                window, cx,
+                                                            );
+                                                        },
+                                                    )),
+                                            ),
+                                    ),
+                            )
+                            // Core home folder warning (shown if user picked ~, ~/Desktop, ~/Movies, etc.)
+                            .when_some(warning_state, |col, (folder, warning)| {
+                                let folder_confirm = folder.clone();
+                                col.child(
+                                    v_flex()
+                                        .p_3()
+                                        .gap_2()
+                                        .rounded(px(8.0))
+                                        .bg(p.warn.opacity(0.12))
+                                        .border_1()
+                                        .border_color(p.warn)
+                                        .child(
+                                            h_flex()
+                                                .items_start()
+                                                .gap_2()
+                                                .child(
+                                                    Icon::new(IconName::TriangleAlert)
+                                                        .size(px(15.0))
+                                                        .flex_shrink_0()
+                                                        .text_color(p.warn),
+                                                )
+                                                .child(
+                                                    v_flex()
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .gap_1()
+                                                        .child(
+                                                            div()
+                                                                .text_xs()
+                                                                .font_weight(
+                                                                    gpui_kit::FontWeight::SEMIBOLD,
+                                                                )
+                                                                .text_color(p.text)
+                                                                .child(format!(
+                                                                    "Core folder selected: {}",
+                                                                    folder.display()
+                                                                )),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .text_xs()
+                                                                .text_color(p.text.opacity(0.9))
+                                                                .child(warning),
+                                                        ),
+                                                ),
+                                        )
+                                        .child(
+                                            h_flex()
+                                                .justify_end()
+                                                .gap_2()
+                                                .child(
+                                                    Button::new("new-project-pick-other")
+                                                        .ghost()
+                                                        .xsmall()
+                                                        .label("Pick another folder…")
+                                                        .on_click(cx.listener(
+                                                            |this, _, window, cx| {
+                                                                this.choose_existing_project_folder_in_modal(
+                                                                    window, cx,
+                                                                );
+                                                            },
+                                                        )),
+                                                )
+                                                .child(
+                                                    Button::new("new-project-use-anyway")
+                                                        .danger()
+                                                        .xsmall()
+                                                        .label("Use anyway")
+                                                        .on_click(cx.listener(
+                                                            move |this, _, window, cx| {
+                                                                this.confirm_add_project_folder(
+                                                                    folder_confirm.clone(),
+                                                                    window,
+                                                                    cx,
+                                                                );
+                                                            },
+                                                        )),
+                                                ),
+                                        ),
+                                )
+                            })
+                            .when_some(error_msg, |col, err| {
+                                col.child(
+                                    div()
+                                        .px_2p5()
+                                        .py_1p5()
+                                        .rounded(px(6.0))
+                                        .bg(p.bad.opacity(0.12))
+                                        .border_1()
+                                        .border_color(p.bad)
+                                        .text_xs()
+                                        .text_color(p.bad)
+                                        .child(err),
+                                )
+                            })
+                            // Secondary option: use an existing folder
+                            .child(
+                                h_flex()
+                                    .pt_3()
+                                    .border_t_1()
+                                    .border_color(p.line)
+                                    .justify_between()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(p.muted)
+                                            .child("Already have a project folder?"),
+                                    )
+                                    .child(
+                                        Button::new("new-project-existing-btn")
+                                            .ghost()
+                                            .small()
+                                            .icon(IconName::FolderOpen)
+                                            .label("Choose existing folder…")
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.choose_existing_project_folder_in_modal(
+                                                    window, cx,
+                                                );
+                                            })),
+                                    ),
+                            ),
                     ),
             )
     }

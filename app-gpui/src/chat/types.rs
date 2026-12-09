@@ -840,22 +840,75 @@ impl IntoElement for GitBranchTrigger {
     }
 }
 
-pub(super) const STARTERS: &[(&str, &str)] = &[
+pub(super) type PromptIdeaPair = ((&'static str, &'static str), (&'static str, &'static str));
+
+/// Rotating placeholder prompt pairs shown inside an idle empty chat input when the active
+/// project folder already contains files.
+pub(super) const POPULATED_PROJECT_IDEAS: &[PromptIdeaPair] = &[
     (
-        "Explain this project",
-        "Explain what this project does and how its main files fit together. Don't change anything.",
+        (
+            "Look for bugs",
+            "Look through this project for bugs. Tell me what you find and how you'd fix each one before changing anything.",
+        ),
+        (
+            "Make an HTML presentation",
+            "Create a clean, interactive single-file HTML presentation summarizing this project's architecture and key features.",
+        ),
     ),
     (
-        "Look for bugs",
-        "Look through this project for bugs. Tell me what you find and how you'd fix each one before changing anything.",
+        (
+            "Explain this project",
+            "Explain what this project does and how its main files fit together. Don't change anything.",
+        ),
+        (
+            "Write a README",
+            "Write a README.md that explains what this project is, how to set it up, and how to run it.",
+        ),
     ),
     (
-        "Write a README",
-        "Write a README.md that explains what this project is, how to set it up and how to run it.",
+        (
+            "Suggest improvements",
+            "Review this project and suggest the highest-impact improvements to reliability, UX, or code quality before changing anything.",
+        ),
+        (
+            "Add unit tests",
+            "Inspect this project for untested critical logic and add focused unit tests.",
+        ),
+    ),
+];
+
+/// Rotating placeholder prompt pairs shown inside an idle empty chat input when the active
+/// project folder is empty (never suggests reading non-existent files like "Explain this project").
+pub(super) const EMPTY_FOLDER_IDEAS: &[PromptIdeaPair] = &[
+    (
+        (
+            "Make an HTML presentation",
+            "Create a clean, interactive single-file HTML presentation in index.html with keyboard slide navigation and modern styling.",
+        ),
+        (
+            "Build a small web app",
+            "Create a self-contained single-page web app in index.html with clean HTML, CSS, and JavaScript.",
+        ),
     ),
     (
-        "Start something new",
-        "If this folder is empty, make a simple web page in index.html with a title, a short introduction and a contact link, in plain HTML and CSS. If it already has files, tell me what's here first and don't change anything.",
+        (
+            "Create a Python script",
+            "Write a well-structured Python script in main.py with clear CLI arguments, helpful comments, and a small self-test.",
+        ),
+        (
+            "Draft a project plan",
+            "Create a concise PLAN.md outlining goals, architecture, and milestones for a new project in this folder.",
+        ),
+    ),
+    (
+        (
+            "Make a mini browser game",
+            "Create a fun, responsive single-file HTML5 canvas mini-game in index.html with keyboard controls and score tracking.",
+        ),
+        (
+            "Build an interactive dashboard",
+            "Create a standalone interactive HTML dashboard in index.html with clean charts and sample data I can customize.",
+        ),
     ),
 ];
 

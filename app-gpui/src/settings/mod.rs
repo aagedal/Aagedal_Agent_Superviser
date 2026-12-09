@@ -63,8 +63,9 @@ use crate::backend::{Backend, MutexExt};
 use crate::setup::format_eta;
 use crate::theme::{gib, palette, whole_gib};
 use crate::windows::{
-    choose_file, choose_folder, choose_project_folder, close_settings_overlay, open_chat,
-    open_chat_subscription, open_logs_folder, open_server_connect, open_setup,
+    AppGlobals, choose_file, choose_folder, close_settings_overlay, open_chat,
+    open_chat_subscription, open_folder_in_file_manager, open_logs_folder, open_server_connect,
+    open_setup,
 };
 use crate::{
     Dismiss, FocusSearch, NextTab, PrevTab, SelectTab1, SelectTab2, SelectTab3, SelectTab4,
@@ -274,6 +275,9 @@ pub struct SettingsWindow {
     pending_load: Option<PendingLoad>,
     confirm_delete_model: Option<String>,
     confirm_delete_project: Option<String>,
+    new_project_name_input: Entity<InputState>,
+    pending_core_folder_warning: Option<(std::path::PathBuf, String)>,
+    _new_project_name_sub: Subscription,
     confirm_clear_convs: bool,
     confirm_regen_key: bool,
     confirm_stop_server: bool,
@@ -399,6 +403,22 @@ impl SettingsWindow {
                 }
             },
         );
+        let new_project_name_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("e.g. my-project"));
+        let new_project_name_sub = cx.subscribe_in(
+            &new_project_name_input,
+            window,
+            |this, _, event: &InputEvent, window, cx| match event {
+                InputEvent::Change => {
+                    cx.notify();
+                }
+                InputEvent::PressEnter { .. } => {
+                    this.create_developer_project_in_settings(window, cx);
+                }
+                _ => {}
+            },
+        );
+
         let initial_global_prompt = backend.app.custom_system_prompt();
         let global_prompt_input = cx.new(|cx| {
             let mut s = TextareaState::new(window, cx)
@@ -539,6 +559,9 @@ impl SettingsWindow {
             pending_load: None,
             confirm_delete_model: None,
             confirm_delete_project: None,
+            new_project_name_input,
+            pending_core_folder_warning: None,
+            _new_project_name_sub: new_project_name_sub,
             confirm_clear_convs: false,
             confirm_regen_key: false,
             confirm_stop_server: false,
@@ -1102,6 +1125,75 @@ impl SettingsWindow {
             }
         })
         .detach();
+    }
+
+    pub(super) fn create_developer_project_in_settings(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let name = self.new_project_name_input.read(cx).value().trim().to_string();
+        if name.is_empty() {
+            self.set_notice("Enter a project name first.", true, cx);
+            return;
+        }
+        match self.backend.app.create_project_in_developer(&name) {
+            Ok(project) => {
+                cx.global::<AppGlobals>().refresh_tray();
+                self.pending_core_folder_warning = None;
+                self.new_project_name_input
+                    .update(cx, |s, cx| s.set_value("", window, cx));
+                self.set_notice(
+                    format!("Created project {} in {}.", project.name, project.main().display()),
+                    false,
+                    cx,
+                );
+            }
+            Err(e) => {
+                self.set_notice(format!("Couldn't create project folder: {e:#}"), true, cx);
+            }
+        }
+    }
+
+    pub(super) fn choose_existing_folder_in_settings(&mut self, cx: &mut Context<Self>) {
+        let entity = cx.entity().downgrade();
+        choose_folder(
+            "Choose an existing project folder",
+            move |folder, cx| {
+                if let Some(warning) = superviser_core::project::core_folder_warning(&folder) {
+                    let _ = entity.update(cx, |this, cx| {
+                        this.pending_core_folder_warning = Some((folder, warning));
+                        cx.notify();
+                    });
+                    return;
+                }
+                let _ = entity.update(cx, |this, cx| {
+                    this.confirm_project_folder_in_settings(folder, cx);
+                });
+            },
+            cx,
+        );
+    }
+
+    pub(super) fn confirm_project_folder_in_settings(
+        &mut self,
+        folder: std::path::PathBuf,
+        cx: &mut Context<Self>,
+    ) {
+        match self.backend.app.project_for_folder(&folder) {
+            Ok(project) => {
+                cx.global::<AppGlobals>().refresh_tray();
+                self.pending_core_folder_warning = None;
+                self.set_notice(
+                    format!("Added project {} ({}).", project.name, project.main().display()),
+                    false,
+                    cx,
+                );
+            }
+            Err(e) => {
+                self.set_notice(format!("Couldn't add folder: {e:#}"), true, cx);
+            }
+        }
     }
 
     pub(super) fn set_launch_at_login_async(&mut self, next: bool, cx: &mut Context<Self>) {

@@ -19,16 +19,153 @@ impl SettingsWindow {
             .child(div().text_sm().text_color(p.muted).child(
                 "A project is a main folder, optional related folders, and the isolation, capability, and safety rules enforced by both the sandbox and the guard.",
             ))
-            .child(
-                h_flex().gap_2().child(
-                    Button::new("new-project")
-                        .primary()
-                        .label("New project…")
-                        .on_click(|_, _, cx| {
-                            choose_project_folder("Choose your project's main folder", false, cx);
-                        }),
-                ),
-            )
+            .child({
+                let typed = self.new_project_name_input.read(cx).value().to_string();
+                let preview_path = if typed.trim().is_empty() {
+                    "~/Developer/my-project".to_string()
+                } else {
+                    match superviser_core::project::sanitize_project_folder_name(&typed) {
+                        Ok(clean) => format!("~/Developer/{clean}"),
+                        Err(_) => "~/Developer/…".to_string(),
+                    }
+                };
+                let can_create =
+                    superviser_core::project::sanitize_project_folder_name(&typed).is_ok();
+                v_flex()
+                    .p_3()
+                    .gap_2()
+                    .rounded(px(10.0))
+                    .bg(p.panel)
+                    .border_1()
+                    .border_color(p.line)
+                    .child(
+                        h_flex()
+                            .justify_between()
+                            .items_center()
+                            .gap_2()
+                            .flex_wrap()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                    .child("Create a new project folder in ~/Developer"),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_family("Menlo")
+                                    .text_color(p.muted)
+                                    .child(preview_path),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .flex_wrap()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(180.0))
+                                    .child(Input::new(&self.new_project_name_input)),
+                            )
+                            .child(
+                                Button::new("new-project-dev")
+                                    .primary()
+                                    .disabled(!can_create)
+                                    .label("Create in ~/Developer")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.create_developer_project_in_settings(window, cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("new-project-existing")
+                                    .ghost()
+                                    .icon(IconName::FolderOpen)
+                                    .label("Use existing folder…")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.choose_existing_folder_in_settings(cx);
+                                    })),
+                            ),
+                    )
+                    .when_some(
+                        self.pending_core_folder_warning.clone(),
+                        |card, (folder, warning)| {
+                            let folder_confirm = folder.clone();
+                            card.child(
+                                v_flex()
+                                    .p_2p5()
+                                    .gap_2()
+                                    .rounded(px(8.0))
+                                    .bg(p.warn.opacity(0.12))
+                                    .border_1()
+                                    .border_color(p.warn)
+                                    .child(
+                                        h_flex()
+                                            .items_start()
+                                            .gap_2()
+                                            .child(
+                                                Icon::new(IconName::TriangleAlert)
+                                                    .size(px(15.0))
+                                                    .flex_shrink_0()
+                                                    .text_color(p.warn),
+                                            )
+                                            .child(
+                                                v_flex()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .gap_0p5()
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .font_weight(
+                                                                gpui_kit::FontWeight::SEMIBOLD,
+                                                            )
+                                                            .child(format!(
+                                                                "Core folder selected: {}",
+                                                                folder.display()
+                                                            )),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .text_color(p.text.opacity(0.9))
+                                                            .child(warning),
+                                                    ),
+                                            ),
+                                    )
+                                    .child(
+                                        h_flex()
+                                            .justify_end()
+                                            .gap_2()
+                                            .child(
+                                                Button::new("settings-core-pick-other")
+                                                    .ghost()
+                                                    .xsmall()
+                                                    .label("Pick another folder…")
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.choose_existing_folder_in_settings(cx);
+                                                    })),
+                                            )
+                                            .child(
+                                                Button::new("settings-core-use-anyway")
+                                                    .danger()
+                                                    .xsmall()
+                                                    .label("Use anyway")
+                                                    .on_click(cx.listener(
+                                                        move |this, _, _, cx| {
+                                                            this.confirm_project_folder_in_settings(
+                                                                folder_confirm.clone(),
+                                                                cx,
+                                                            );
+                                                        },
+                                                    )),
+                                            ),
+                                    ),
+                            )
+                        },
+                    )
+            })
             .when(projects.is_empty(), |box_| {
                 box_.child(
                     div()
@@ -60,6 +197,8 @@ impl SettingsWindow {
                 };
                 let strict_dirs =
                     proj.isolation == Isolation::MacosSandbox && !proj.allow_common_dirs;
+                let folder_open = proj.main().to_path_buf();
+                let core_warn = superviser_core::project::core_folder_warning(&folder_open);
 
                 v_flex()
                     .p_3()
@@ -67,7 +206,7 @@ impl SettingsWindow {
                     .rounded(px(10.0))
                     .bg(p.panel)
                     .border_1()
-                    .border_color(p.line)
+                    .border_color(if core_warn.is_some() { p.warn.opacity(0.65) } else { p.line })
                     .child(
                         h_flex()
                             .gap_3()
@@ -120,12 +259,45 @@ impl SettingsWindow {
                                             })
                                             .when_some(judge_badge, |tags, label| {
                                                 tags.child(Tag::secondary().small().child(label))
+                                            })
+                                            .when_some(core_warn, |tags, warn| {
+                                                tags.child(
+                                                    div()
+                                                        .id(("proj-core-warn", i))
+                                                        .px_1p5()
+                                                        .py(px(1.0))
+                                                        .rounded(px(4.0))
+                                                        .bg(p.warn.opacity(0.16))
+                                                        .text_size(px(10.5))
+                                                        .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                                        .text_color(p.warn)
+                                                        .tooltip(move |w, cx| {
+                                                            gpui_kit::component::tooltip::Tooltip::new(
+                                                                warn.clone(),
+                                                            )
+                                                            .build(w, cx)
+                                                        })
+                                                        .child("Core personal folder"),
+                                                )
                                             }),
                                     ),
                             )
                             .child(
                                 h_flex()
                                     .gap_2()
+                                    .child(
+                                        Button::new(("proj-open-folder", i))
+                                            .ghost()
+                                            .small()
+                                            .icon(IconName::FolderOpen)
+                                            .tooltip(format!(
+                                                "Open {} in Finder",
+                                                folder_open.display()
+                                            ))
+                                            .on_click(move |_, _, _| {
+                                                open_folder_in_file_manager(&folder_open);
+                                            }),
+                                    )
                                     .child(
                                         Button::new(("proj-chat", i))
                                             .primary()

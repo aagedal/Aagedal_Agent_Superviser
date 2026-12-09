@@ -868,7 +868,9 @@ impl ChatWindow {
                 return;
             }
         }
-        if self.show_new_chat_modal {
+        if self.show_new_project_modal {
+            self.close_new_project_modal(window, cx);
+        } else if self.show_new_chat_modal {
             self.close_new_chat_modal(window, cx);
         } else if self.show_projects_popout {
             self.close_projects_popout(window, cx);
@@ -1050,8 +1052,7 @@ impl ChatWindow {
         let idx = self.projects_popout_selected;
         if idx == 0 {
             self.show_projects_popout = false;
-            cx.notify();
-            choose_project_folder("Add a project folder", true, cx);
+            self.open_new_project_modal(window, cx);
         } else if idx == 1 {
             self.filter_project = None;
             self.refresh_sidebar_search(cx);
@@ -1066,10 +1067,11 @@ impl ChatWindow {
     pub(super) fn open_new_chat_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let has_projects = !self.backend.app.settings.lock_or_recover().projects.is_empty();
         if !has_projects {
-            choose_project_folder("Add a project folder", true, cx);
+            self.open_new_project_modal(window, cx);
             return;
         }
         self.show_projects_popout = false;
+        self.show_new_project_modal = false;
         self.show_new_chat_modal = true;
         self.new_chat_selected = 0;
         self.new_chat_search.update(cx, |s, cx| {
@@ -1092,8 +1094,105 @@ impl ChatWindow {
             self.start_new_chat_in_project(proj.id.clone(), window, cx);
         } else {
             self.show_new_chat_modal = false;
+            self.open_new_project_modal(window, cx);
+        }
+    }
+
+    pub(super) fn open_new_project_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.show_projects_popout = false;
+        self.show_new_chat_modal = false;
+        self.show_new_project_modal = true;
+        self.new_project_error = None;
+        self.pending_core_folder_warning = None;
+        self.new_project_name_input.update(cx, |s, cx| {
+            s.set_value("", window, cx);
+            s.focus(window, cx);
+        });
+        cx.notify();
+    }
+
+    pub(super) fn close_new_project_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.show_new_project_modal = false;
+        self.new_project_error = None;
+        self.pending_core_folder_warning = None;
+        self.focus_composer(window, cx);
+        cx.notify();
+    }
+
+    pub(super) fn submit_new_project_in_developer(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let name = self.new_project_name_input.read(cx).value().trim().to_string();
+        if name.is_empty() {
+            self.new_project_error = Some("Enter a project name first.".to_string());
             cx.notify();
-            choose_project_folder("Add a project folder", true, cx);
+            return;
+        }
+        let app = self.backend.app.clone();
+        match app.create_project_in_developer(&name) {
+            Ok(project) => {
+                cx.global::<crate::windows::AppGlobals>().refresh_tray();
+                self.show_new_project_modal = false;
+                self.new_project_error = None;
+                self.pending_core_folder_warning = None;
+                self.start_new_chat_in_project(project.id, window, cx);
+            }
+            Err(e) => {
+                self.new_project_error = Some(format!("{e:#}"));
+                cx.notify();
+            }
+        }
+    }
+
+    pub(super) fn choose_existing_project_folder_in_modal(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let entity = cx.entity().downgrade();
+        let win_handle = window.window_handle();
+        choose_folder(
+            "Choose an existing project folder",
+            move |folder, cx| {
+                if let Some(warning) = superviser_core::project::core_folder_warning(&folder) {
+                    let _ = entity.update(cx, |this, cx| {
+                        this.pending_core_folder_warning = Some((folder, warning));
+                        this.new_project_error = None;
+                        cx.notify();
+                    });
+                    return;
+                }
+                let _ = win_handle.update(cx, |_, window, cx| {
+                    let _ = entity.update(cx, |this, cx| {
+                        this.confirm_add_project_folder(folder, window, cx);
+                    });
+                });
+            },
+            cx,
+        );
+    }
+
+    pub(super) fn confirm_add_project_folder(
+        &mut self,
+        folder: std::path::PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let app = self.backend.app.clone();
+        match app.project_for_folder(&folder) {
+            Ok(project) => {
+                cx.global::<crate::windows::AppGlobals>().refresh_tray();
+                self.show_new_project_modal = false;
+                self.new_project_error = None;
+                self.pending_core_folder_warning = None;
+                self.start_new_chat_in_project(project.id, window, cx);
+            }
+            Err(e) => {
+                self.new_project_error = Some(format!("Couldn't add folder: {e:#}"));
+                cx.notify();
+            }
         }
     }
 

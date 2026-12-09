@@ -504,14 +504,10 @@ impl ChatWindow {
                 div().mt_2().child(
                     Button::new("empty-new-proj")
                         .primary()
-                        .label("Choose project folder…")
-                        .on_click(|_, _, cx| {
-                            choose_project_folder(
-                                "Choose a folder for the agent to work in",
-                                true,
-                                cx,
-                            );
-                        }),
+                        .label("Create or choose project…")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.open_new_project_modal(window, cx);
+                        })),
                 ),
             )
     }

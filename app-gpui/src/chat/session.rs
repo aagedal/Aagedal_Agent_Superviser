@@ -25,6 +25,8 @@ impl ChatWindow {
         self.confirm_delete_skill = None;
         self.memory_notice = None;
         self.confirm_clear_memory = false;
+        self.empty_chat_entered_at = Instant::now();
+        self.empty_hint_phase = 0;
         self.refresh_workspace_trust();
         self.refresh_skills();
         self.refresh_post_edit_check();
@@ -506,6 +508,8 @@ impl ChatWindow {
         let my_send = self.last_dispatch_gen;
         self.transcript_find_idx = 0;
         self.active_session = session_id.clone();
+        self.empty_chat_entered_at = Instant::now();
+        self.empty_hint_phase = 0;
         self.draft_open = false;
         self.draft_use_worktree = false;
         self.active_parent_id = None;

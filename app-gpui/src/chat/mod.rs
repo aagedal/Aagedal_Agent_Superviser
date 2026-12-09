@@ -26,7 +26,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     Anchor, App, AppContext, Bounds, ClipboardEntry, ClipboardItem, Context, Div, Entity,
     ExternalPaths, FocusHandle, Focusable, Hsla, Image, ImageFormat, InteractiveElement,
-    IntoElement, KeyDownEvent, ObjectFit, ParentElement, PathPromptOptions, Pixels, Render,
+    IntoElement, KeyDownEvent, MouseButton, ObjectFit, ParentElement, PathPromptOptions, Pixels, Render,
     ScrollHandle, SharedString, Stateful, StatefulInteractiveElement, Styled, StyledImage,
     Subscription, Window, canvas, div, hsla, img, point, px, rgb,
 };
@@ -55,7 +55,8 @@ use crate::backend::{Backend, MutexExt};
 use crate::settings::{ProjectEditorTab, SettingsTab};
 use crate::theme::palette;
 use crate::windows::{
-    choose_project_folder, open_project_settings, open_settings, open_settings_subscriptions,
+    choose_folder, open_folder_in_file_manager, open_project_settings, open_settings,
+    open_settings_subscriptions,
 };
 use crate::{
     AddProject, ArchiveActiveChat, AttachImage, Dismiss, FocusChatSearch, FocusComposer,
@@ -107,6 +108,11 @@ pub struct ChatWindow {
     new_chat_search: Entity<InputState>,
     _new_chat_sub: Subscription,
     new_chat_selected: usize,
+    show_new_project_modal: bool,
+    new_project_name_input: Entity<InputState>,
+    new_project_error: Option<String>,
+    pending_core_folder_warning: Option<(std::path::PathBuf, String)>,
+    _new_project_name_sub: Subscription,
     show_model_popover: bool,
     show_context_popover: bool,
     show_spec_how_explainer: bool,
@@ -280,6 +286,8 @@ pub struct ChatWindow {
     show_shortcuts_help: bool,
     show_judge_explainer: bool,
     show_isolation_explainer: bool,
+    empty_chat_entered_at: Instant,
+    empty_hint_phase: usize,
     isolation_choices: HashMap<String, Vec<sandbox::Choice>>,
     // Streaming UI coalesce flag (prevents per-token full-window re-renders)
     stream_notify_pending: bool,
@@ -351,6 +359,23 @@ impl ChatWindow {
                 }
                 InputEvent::PressEnter { .. } => {
                     this.confirm_new_chat_selection(window, cx);
+                }
+                _ => {}
+            },
+        );
+
+        let new_project_name_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("e.g. my-project"));
+        let new_project_name_sub = cx.subscribe_in(
+            &new_project_name_input,
+            window,
+            |this, _, event: &InputEvent, window, cx| match event {
+                InputEvent::Change => {
+                    this.new_project_error = None;
+                    cx.notify();
+                }
+                InputEvent::PressEnter { .. } => {
+                    this.submit_new_project_in_developer(window, cx);
                 }
                 _ => {}
             },
@@ -455,7 +480,7 @@ impl ChatWindow {
 
         let composer = cx.new(|cx| {
             TextareaState::new(window, cx)
-                .placeholder("Ask anything… Type @ for files, / for commands & skills")
+                .placeholder("")
                 .rows(2)
                 .auto_grow(2, 6)
                 .submit_on_enter(true)
@@ -510,6 +535,10 @@ impl ChatWindow {
                     } else {
                         this.at_file_dismissed_token = None;
                     }
+                    if this.composer.read(cx).value().is_empty() {
+                        this.empty_chat_entered_at = Instant::now();
+                        this.empty_hint_phase = 0;
+                    }
                     cx.notify();
                 }
                 _ => {}
@@ -532,7 +561,8 @@ impl ChatWindow {
         })
         .detach();
 
-        // 1-second tick for the elapsed "Working… Xs" and live sub-agent timers.
+        // 1-second tick for elapsed "Working… Xs" timers, live sub-agents, and rotating
+        // empty-chat placeholder prompt ideas (every 10 seconds while idle).
         cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor().timer(Duration::from_secs(1)).await;
@@ -540,10 +570,27 @@ impl ChatWindow {
                     .update(cx, |this, cx| {
                         let any_subagent_running =
                             this.subagents.iter().any(|s| s.state.is_active());
-                        if this.busy
+                        let mut should_notify = this.busy
                             || !this.working_since_by_session.is_empty()
-                            || any_subagent_running
-                        {
+                            || any_subagent_running;
+                        let idle_empty_chat = this.blocks.is_empty()
+                            && this.active_session.is_none()
+                            && !this.busy
+                            && this.selected_project.is_some()
+                            && this.composer.read(cx).value().is_empty()
+                            && this.pending_images.is_empty()
+                            && this.active_skill.is_none();
+                        if idle_empty_chat {
+                            let next_phase =
+                                (this.empty_chat_entered_at.elapsed().as_secs() / 10) as usize;
+                            if next_phase != this.empty_hint_phase {
+                                this.empty_hint_phase = next_phase;
+                                should_notify = true;
+                            }
+                        } else if this.empty_hint_phase != 0 {
+                            this.empty_hint_phase = 0;
+                        }
+                        if should_notify {
                             cx.notify();
                         }
                     })
@@ -606,6 +653,11 @@ impl ChatWindow {
             new_chat_search,
             _new_chat_sub: new_chat_sub,
             new_chat_selected: 0,
+            show_new_project_modal: false,
+            new_project_name_input,
+            new_project_error: None,
+            pending_core_folder_warning: None,
+            _new_project_name_sub: new_project_name_sub,
             show_model_popover: false,
             show_context_popover: false,
             show_spec_how_explainer: false,
@@ -758,6 +810,8 @@ impl ChatWindow {
             show_shortcuts_help: false,
             show_judge_explainer: false,
             show_isolation_explainer: false,
+            empty_chat_entered_at: Instant::now(),
+            empty_hint_phase: 0,
             isolation_choices: HashMap::new(),
             stream_notify_pending: false,
             initial_probes_started: false,
@@ -1386,7 +1440,9 @@ impl ChatWindow {
     ) -> impl IntoElement {
         let projects = self.backend.app.settings.lock_or_recover().projects.clone();
         let active_id = pr.id.clone();
+        let active_folder = pr.main().to_path_buf();
         let entity = cx.entity().clone();
+        let entity_add = entity.clone();
         let trigger = HeroProjectTrigger {
             label: pr.name.clone().into(),
             text_color: p.accent,
@@ -1401,7 +1457,10 @@ impl ChatWindow {
             .content(move |_, _, cx| {
                 let pop_state = cx.entity().downgrade();
                 let pop_add = pop_state.clone();
+                let pop_open = pop_state.clone();
                 let entity = entity.clone();
+                let entity_add = entity_add.clone();
+                let active_folder = active_folder.clone();
                 let active_id = active_id.clone();
                 let projects = projects.clone();
                 v_flex()
@@ -1501,26 +1560,41 @@ impl ChatWindow {
                             ),
                     )
                     .child(
-                        div()
+                        h_flex()
                             .pt_1p5()
+                            .gap_1()
                             .border_t_1()
                             .border_color(p.line)
                             .child(
                                 Button::new("hero-pop-add-project")
                                     .ghost()
                                     .small()
-                                    .w_full()
+                                    .flex_1()
                                     .icon(IconName::Plus)
-                                    .label("Add project…")
+                                    .label("New project…")
                                     .on_click(move |_, window, cx| {
                                         if let Some(pop) = pop_add.upgrade() {
                                             pop.update(cx, |s, cx| s.dismiss(window, cx));
                                         }
-                                        choose_project_folder(
-                                            "Choose a folder for the agent to work in",
-                                            true,
-                                            cx,
-                                        );
+                                        entity_add.update(cx, |this, cx| {
+                                            this.open_new_project_modal(window, cx);
+                                        });
+                                    }),
+                            )
+                            .child(
+                                Button::new("hero-pop-open-folder")
+                                    .ghost()
+                                    .small()
+                                    .icon(IconName::FolderOpen)
+                                    .tooltip(format!(
+                                        "Open project folder in Finder ({})",
+                                        active_folder.display()
+                                    ))
+                                    .on_click(move |_, window, cx| {
+                                        if let Some(pop) = pop_open.upgrade() {
+                                            pop.update(cx, |s, cx| s.dismiss(window, cx));
+                                        }
+                                        open_folder_in_file_manager(&active_folder);
                                     }),
                             ),
                     )
@@ -3249,23 +3323,152 @@ impl ChatWindow {
                     )
                 },
             )
-            // Borderless auto-growing textarea
-            .child(
-                div().w_full().min_w_0().px_3p5().pt_3().pb_1().child(
-                    Textarea::new(&self.composer)
-                        .appearance(false)
-                        .bordered(false)
-                        .h(composer_h)
-                        .on_paste(move |item, window, cx| {
-                            let Some(view) = view_for_paste.upgrade() else {
-                                return false;
-                            };
-                            view.update(cx, |this, cx| {
-                                this.attach_clipboard_item(item, window, cx)
-                            })
-                        }),
-                ),
-            )
+            // Borderless auto-growing textarea with subtle clickable rotating placeholder ideas
+            .child({
+                let composer_is_empty = self.composer.read(cx).value().is_empty();
+                let show_rotating_ideas = composer_is_empty
+                    && self.blocks.is_empty()
+                    && self.active_session.is_none()
+                    && !self.busy
+                    && self.selected_project.is_some()
+                    && self.pending_images.is_empty()
+                    && self.active_skill.is_none()
+                    && self.empty_hint_phase > 0;
+                let project_has_files = self.workspace_files_project == self.selected_project
+                    && !self.workspace_files.is_empty();
+                let idea_pair = show_rotating_ideas.then(|| {
+                    let pool = if project_has_files {
+                        POPULATED_PROJECT_IDEAS
+                    } else {
+                        EMPTY_FOLDER_IDEAS
+                    };
+                    pool[(self.empty_hint_phase - 1) % pool.len()]
+                });
+                let placeholder_color = p.muted.opacity(0.68);
+                let link_underline = p.muted.opacity(0.55);
+
+                div()
+                    .relative()
+                    .w_full()
+                    .min_w_0()
+                    .px_3p5()
+                    .pt_3()
+                    .pb_1()
+                    .child(
+                        Textarea::new(&self.composer)
+                            .appearance(false)
+                            .bordered(false)
+                            .h(composer_h)
+                            .on_paste(move |item, window, cx| {
+                                let Some(view) = view_for_paste.upgrade() else {
+                                    return false;
+                                };
+                                view.update(cx, |this, cx| {
+                                    this.attach_clipboard_item(item, window, cx)
+                                })
+                            }),
+                    )
+                    .when(composer_is_empty, |wrap| {
+                        wrap.child(
+                            h_flex()
+                                .id("composer-placeholder-overlay")
+                                .absolute()
+                                .top_3()
+                                .left_3p5()
+                                .right_3p5()
+                                .flex_wrap()
+                                .items_baseline()
+                                .text_sm()
+                                .text_color(placeholder_color)
+                                .cursor_text()
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, window, cx| {
+                                        this.focus_composer(window, cx);
+                                    }),
+                                )
+                                .child("Ask anything… ")
+                                .map(|row| match idea_pair {
+                                    None => row.child(
+                                        "Type @ for files, / for commands & skills",
+                                    ),
+                                    Some(((label_a, prompt_a), (label_b, prompt_b))) => {
+                                        let prompt_a_str = prompt_a.to_string();
+                                        let prompt_b_str = prompt_b.to_string();
+                                        row.child("Like '")
+                                            .child(
+                                                div()
+                                                    .id("composer-hint-idea-a")
+                                                    .cursor_pointer()
+                                                    .border_b_1()
+                                                    .border_color(link_underline)
+                                                    .text_color(p.muted.opacity(0.88))
+                                                    .hover(move |d| {
+                                                        d.text_color(p.accent)
+                                                            .border_color(p.accent)
+                                                    })
+                                                    .on_mouse_down(
+                                                        MouseButton::Left,
+                                                        |_, _, cx| cx.stop_propagation(),
+                                                    )
+                                                    .on_click(cx.listener(
+                                                        move |this, _, window, cx| {
+                                                            cx.stop_propagation();
+                                                            this.composer.update(
+                                                                cx,
+                                                                |state, cx| {
+                                                                    state.set_value(
+                                                                        prompt_a_str.clone(),
+                                                                        window,
+                                                                        cx,
+                                                                    );
+                                                                    state.focus(window, cx);
+                                                                },
+                                                            );
+                                                        },
+                                                    ))
+                                                    .child(label_a),
+                                            )
+                                            .child("' or '")
+                                            .child(
+                                                div()
+                                                    .id("composer-hint-idea-b")
+                                                    .cursor_pointer()
+                                                    .border_b_1()
+                                                    .border_color(link_underline)
+                                                    .text_color(p.muted.opacity(0.88))
+                                                    .hover(move |d| {
+                                                        d.text_color(p.accent)
+                                                            .border_color(p.accent)
+                                                    })
+                                                    .on_mouse_down(
+                                                        MouseButton::Left,
+                                                        |_, _, cx| cx.stop_propagation(),
+                                                    )
+                                                    .on_click(cx.listener(
+                                                        move |this, _, window, cx| {
+                                                            cx.stop_propagation();
+                                                            this.composer.update(
+                                                                cx,
+                                                                |state, cx| {
+                                                                    state.set_value(
+                                                                        prompt_b_str.clone(),
+                                                                        window,
+                                                                        cx,
+                                                                    );
+                                                                    state.focus(window, cx);
+                                                                },
+                                                            );
+                                                        },
+                                                    ))
+                                                    .child(label_b),
+                                            )
+                                            .child("'")
+                                    }
+                                }),
+                        )
+                    })
+            })
             // Unified bottom action row (Left: attach + mode/tool pills · Right: meta + model + send/stop)
             .child(
                 h_flex()
@@ -4179,6 +4382,10 @@ impl Render for ChatWindow {
                 let (badge_bg, badge_fg) = project_badge_colors(&pid, is_dark);
                 let pid_toggle = pid.clone();
                 let pid_new = pid.clone();
+                let proj_folder = all_projects
+                    .iter()
+                    .find(|p| p.id == pid)
+                    .map(|p| p.main().to_path_buf());
                 let new_tip = format!("New chat in {pname}");
                 let count = group_items.len();
 
@@ -4347,6 +4554,19 @@ impl Render for ChatWindow {
                                             )
                                         }),
                                 )
+                                .when_some(proj_folder, |row, folder| {
+                                    let tip = format!("Open {} in Finder", folder.display());
+                                    row.child(
+                                        Button::new(("proj-group-open", gi))
+                                            .ghost()
+                                            .xsmall()
+                                            .icon(IconName::FolderOpen)
+                                            .tooltip(tip)
+                                            .on_click(move |_, _, _| {
+                                                open_folder_in_file_manager(&folder);
+                                            }),
+                                    )
+                                })
                                 .child(
                                     Button::new(("proj-group-new", gi))
                                         .ghost()
@@ -4506,8 +4726,8 @@ impl Render for ChatWindow {
             .on_action(cx.listener(|this, _: &NewChat, window, cx| {
                 this.open_new_chat_modal(window, cx);
             }))
-            .on_action(cx.listener(|_this, _: &AddProject, _, cx| {
-                choose_project_folder("Add a project folder", true, cx);
+            .on_action(cx.listener(|this, _: &AddProject, window, cx| {
+                this.open_new_project_modal(window, cx);
             }))
             .on_action(cx.listener(|this, _: &AttachImage, window, cx| {
                 this.choose_images(window, cx);
@@ -5101,7 +5321,43 @@ impl Render for ChatWindow {
                                         .when_some(
                                             header_project_settings,
                                             |row, (pid, pname, ppath)| {
+                                                let folder_path = std::path::PathBuf::from(&ppath);
+                                                let core_warn =
+                                                    superviser_core::project::core_folder_warning(
+                                                        &folder_path,
+                                                    );
                                                 row.child(
+                                                    Button::new("header-open-project-folder")
+                                                        .ghost()
+                                                        .xsmall()
+                                                        .icon(IconName::FolderOpen)
+                                                        .tooltip(format!(
+                                                            "Open {pname} folder in Finder ({ppath})"
+                                                        ))
+                                                        .on_click(move |_, _, _| {
+                                                            open_folder_in_file_manager(
+                                                                &folder_path,
+                                                            );
+                                                        }),
+                                                )
+                                                .when_some(core_warn, |row, warn| {
+                                                    let pid_warn = pid.clone();
+                                                    row.child(
+                                                        Button::new("header-core-folder-warn")
+                                                            .ghost()
+                                                            .xsmall()
+                                                            .icon(IconName::TriangleAlert)
+                                                            .tooltip(warn)
+                                                            .on_click(move |_, _, cx| {
+                                                                open_project_settings(
+                                                                    pid_warn.clone(),
+                                                                    Some(ProjectEditorTab::Folders),
+                                                                    cx,
+                                                                );
+                                                            }),
+                                                    )
+                                                })
+                                                .child(
                                                     Button::new("header-project-settings")
                                                         .ghost()
                                                         .xsmall()
@@ -5797,31 +6053,6 @@ impl Render for ChatWindow {
                                                                                     cx,
                                                                                 ),
                                                                             )
-                                                                            // Starter prompt chips
-                                                                            .child(
-                                                                                h_flex()
-                                                                                    .flex_wrap()
-                                                                                    .justify_center()
-                                                                                    .gap_2()
-                                                                                    .pt_2()
-                                                                                    .children(STARTERS.iter().enumerate().map(
-                                                                                        |(i, (label, prompt))| {
-                                                                                            let prompt = (*prompt).to_string();
-                                                                                            Button::new(("starter", i))
-                                                                                                .ghost()
-                                                                                                .small()
-                                                                                                .label(*label)
-                                                                                                .on_click(cx.listener(
-                                                                                                    move |this, _, window, cx| {
-                                                                                                        this.composer.update(cx, |state, cx| {
-                                                                                                            state.set_value(prompt.clone(), window, cx);
-                                                                                                            state.focus(window, cx);
-                                                                                                        });
-                                                                                                    },
-                                                                                                ))
-                                                                                        },
-                                                                                    )),
-                                                                            )
                                                                     },
                                                                 ),
                                                         ),
@@ -5966,6 +6197,9 @@ impl Render for ChatWindow {
             })
             .when(self.show_new_chat_modal, |root| {
                 root.child(self.render_new_chat_modal(p, cx))
+            })
+            .when(self.show_new_project_modal, |root| {
+                root.child(self.render_new_project_modal(p, cx))
             })
             .when_some(self.inspected_image.as_ref(), |root, attached| {
                 root.child(self.render_image_lightbox(attached, p, cx))
