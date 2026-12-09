@@ -12,6 +12,7 @@
 mod about;
 mod backend;
 mod chat;
+mod design;
 mod learn;
 mod main_window;
 mod settings;

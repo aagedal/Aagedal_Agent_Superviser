@@ -635,12 +635,10 @@ impl SettingsWindow {
                     .h_full()
                     .max_h(px(640.0))
                     .min_h_0()
-                    .rounded(px(12.0))
+                    .rounded(crate::design::radius::XL)
                     .overflow_hidden()
                     .bg(p.bg)
-                    .border_1()
-                    .border_color(p.line)
-                    .shadow_lg()
+                    .shadow(crate::design::shadow::dialog(is_dark))
                     .on_click(|_, _, cx| {
                         cx.stop_propagation();
                     })

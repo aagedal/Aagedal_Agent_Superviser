@@ -2164,11 +2164,9 @@ impl SettingsWindow {
                 .w_full()
                 .min_w_0()
                 .max_w(px(660.0))
-                .rounded(px(10.0))
+                .rounded(crate::design::radius::LG)
                 .bg(p.panel)
-                .border_1()
-                .border_color(p.bad.opacity(0.65))
-                .shadow_lg()
+                .shadow(crate::design::shadow::notice(p.bad, is_dark))
                 .overflow_hidden()
                 .on_scroll(|_, _, cx| {
                     cx.stop_propagation();
@@ -2288,11 +2286,9 @@ impl SettingsWindow {
                 .gap_2()
                 .items_center()
                 .justify_between()
-                .rounded(px(10.0))
+                .rounded(crate::design::radius::LG)
                 .bg(p.panel)
-                .border_1()
-                .border_color(p.good.opacity(0.65))
-                .shadow_lg()
+                .shadow(crate::design::shadow::notice(p.good, is_dark))
                 .child(
                     h_flex()
                         .flex_1()

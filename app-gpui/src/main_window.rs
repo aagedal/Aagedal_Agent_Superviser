@@ -517,9 +517,9 @@ impl MainWindow {
                 dot_color,
                 text_color: p.text,
                 muted_color: p.muted,
-                bg_color: p.bg,
+                bg_color: if is_dark { p.surface_subtle } else { p.panel },
                 border_color: p.line,
-                hover_bg: p.chip,
+                hover_bg: p.hover,
                 tooltip: if running_count == 0 {
                     "Click to select and load a model".into()
                 } else {
@@ -975,8 +975,10 @@ impl MainWindow {
                         .rounded(px(6.0))
                         .bg(if copied_url {
                             p.good.opacity(0.16)
+                        } else if is_dark {
+                            p.surface_subtle
                         } else {
-                            p.bg
+                            p.panel
                         })
                         .border_1()
                         .border_color(if copied_url {
@@ -1059,10 +1061,10 @@ impl MainWindow {
             .p_0p5()
             .gap_0p5()
             .items_center()
-            .rounded(px(8.0))
-            .bg(p.bg)
+            .rounded(crate::design::radius::MD)
+            .bg(p.chip)
             .border_1()
-            .border_color(p.line)
+            .border_color(p.line.opacity(0.8))
             .child(
                 Button::new("toolbar-mode-chat")
                     .small()
@@ -1176,12 +1178,10 @@ impl Render for MainWindow {
                                         .max_w(px(940.0))
                                         .h_full()
                                         .max_h(px(740.0))
-                                        .rounded(px(12.0))
+                                        .rounded(crate::design::radius::XL)
                                         .overflow_hidden()
                                         .bg(p.bg)
-                                        .border_1()
-                                        .border_color(p.line)
-                                        .shadow_lg()
+                                        .shadow(crate::design::shadow::dialog(is_dark))
                                         .on_click(|_, _, cx| {
                                             cx.stop_propagation();
                                         })

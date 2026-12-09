@@ -3047,20 +3047,18 @@ impl ChatWindow {
             parts.join(" · ")
         };
         let build_color: Hsla = rgb(if is_dark { 0x60a5fa } else { 0x2563eb }).into();
-        let card_border = if self.busy {
-            p.bad.opacity(0.55)
+        let card_shadow = if self.busy {
+            crate::design::shadow::frame_accent(p.bad, centered, is_dark)
         } else if is_builtin && self.plan_mode {
-            if composer_focused {
-                p.warn
-            } else {
-                p.warn.opacity(0.65)
-            }
+            crate::design::shadow::frame_accent(p.warn, centered, is_dark)
         } else if composer_focused {
-            p.accent.opacity(0.75)
+            crate::design::shadow::frame_accent(p.accent, centered, is_dark)
+        } else if centered {
+            crate::design::shadow::frame_lifted(is_dark)
         } else {
-            p.line
+            crate::design::shadow::frame(is_dark)
         };
-        let card_bg = if is_dark { p.panel } else { p.bg };
+        let card_bg = if is_dark { p.surface_subtle } else { p.panel };
         let metrics_pill = (!centered && !self.busy && is_builtin)
             .then(|| {
                 self.last_turn_metrics
@@ -3119,14 +3117,12 @@ impl ChatWindow {
             dock = dock.child(self.render_skill_editor(editor, p, cx));
         }
 
-        // Main softly-rounded composer card (T3 Code + Unsloth Desktop unified input surface).
+        // Main softly-rounded composer card edged with a hairline ring + soft drop.
         let card = v_flex()
             .w_full()
-            .rounded(px(14.0))
+            .rounded(crate::design::radius::COMPOSER)
             .bg(card_bg)
-            .border_1()
-            .border_color(card_border)
-            .when(centered, |c| c.shadow_md())
+            .shadow(card_shadow)
             .overflow_hidden()
             // Active skill pill inside top of card
             .when_some(self.active_skill.as_ref(), |card, skill| {
@@ -4431,10 +4427,10 @@ impl Render for ChatWindow {
                                 .px_2p5()
                                 .py_2()
                                 .gap_1()
-                                .rounded(px(8.0))
+                                .rounded(crate::design::radius::MD)
                                 .border_1()
-                                .border_color(p.accent.opacity(0.6))
-                                .bg(p.chip)
+                                .border_color(p.accent.opacity(0.55))
+                                .bg(p.selected)
                                 .child(
                                     h_flex()
                                         .w_full()
@@ -4509,8 +4505,8 @@ impl Render for ChatWindow {
                                 .gap_1()
                                 .px_1()
                                 .py(px(2.0))
-                                .rounded(px(6.0))
-                                .hover(|d| d.bg(p.chip.opacity(0.6)))
+                                .rounded(crate::design::radius::SM)
+                                .hover(|d| d.bg(p.hover))
                                 .child(
                                     h_flex()
                                         .id(("proj-group-hdr", gi))
@@ -4867,7 +4863,7 @@ impl Render for ChatWindow {
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
                 this.handle_key_down(ev, window, cx);
             }))
-            // Sidebar (T3 Code-style unified multi-project chat cards)
+            // Sidebar (flat directly on the recessed window background, no panel or border)
             .child(
                 v_flex()
                     .w(px(288.0))
@@ -4875,9 +4871,6 @@ impl Render for ChatWindow {
                     .h_full()
                     .p_3()
                     .gap_2()
-                    .bg(p.panel)
-                    .border_r_1()
-                    .border_color(p.line)
                     // Top toolbar: wide Search input + New Chat overlay trigger
                     .child(
                         h_flex()
@@ -4918,15 +4911,15 @@ impl Render for ChatWindow {
                                             .cursor_pointer()
                                             .px_2()
                                             .py(px(4.0))
-                                            .rounded(px(6.0))
-                                            .bg(p.bg)
+                                            .rounded(crate::design::radius::SM)
+                                            .bg(if is_dark { p.surface_subtle } else { p.panel })
                                             .border_1()
                                             .border_color(if self.show_projects_popout {
                                                 p.accent
                                             } else {
                                                 p.accent.opacity(0.55)
                                             })
-                                            .hover(|d| d.bg(p.chip))
+                                            .hover(|d| d.bg(p.hover))
                                             .on_click(cx.listener(|this, _, window, cx| {
                                                 if this.show_projects_popout {
                                                     this.close_projects_popout(window, cx);
@@ -4999,15 +4992,15 @@ impl Render for ChatWindow {
                                     .cursor_pointer()
                                     .px_2()
                                     .py(px(4.0))
-                                    .rounded(px(6.0))
-                                    .bg(p.bg)
+                                    .rounded(crate::design::radius::SM)
+                                    .bg(if is_dark { p.surface_subtle } else { p.panel })
                                     .border_1()
                                     .border_color(if self.show_projects_popout {
                                         p.accent
                                     } else {
                                         p.line
                                     })
-                                    .hover(|d| d.bg(p.chip))
+                                    .hover(|d| d.bg(p.hover))
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         if this.show_projects_popout {
                                             this.close_projects_popout(window, cx);
@@ -5097,10 +5090,10 @@ impl Render for ChatWindow {
                                                         .px_2p5()
                                                         .py_2()
                                                         .gap_1()
-                                                        .rounded(px(8.0))
+                                                        .rounded(crate::design::radius::MD)
                                                         .border_1()
-                                                        .border_color(p.accent.opacity(0.6))
-                                                        .bg(p.chip)
+                                                        .border_color(p.accent.opacity(0.55))
+                                                        .bg(p.selected)
                                                         .child(
                                                             h_flex()
                                                                 .w_full()
@@ -5205,7 +5198,7 @@ impl Render for ChatWindow {
                                 .pt_2()
                                 .gap_1()
                                 .border_t_1()
-                                .border_color(p.line)
+                                .border_color(p.line.opacity(0.7))
                                 .child(
                                     div()
                                         .id("toggle-archived")
@@ -5215,13 +5208,14 @@ impl Render for ChatWindow {
                                         .cursor_pointer()
                                         .px_2()
                                         .py_1()
-                                        .rounded(px(5.0))
+                                        .rounded(crate::design::radius::SM)
                                         .border_1()
                                         .border_color(if archived_toggle_focused {
                                             p.accent
                                         } else {
-                                            p.panel
+                                            hsla(0.0, 0.0, 0.0, 0.0)
                                         })
+                                        .hover(|d| d.bg(p.hover))
                                         .text_xs()
                                         .text_color(p.muted)
                                         .child(format!(
@@ -5275,7 +5269,7 @@ impl Render for ChatWindow {
                             .items_center()
                             .justify_end()
                             .border_t_1()
-                            .border_color(p.line)
+                            .border_color(p.line.opacity(0.7))
                             .child(
                                 Button::new("toggle-shortcuts-help")
                                     .ghost()
@@ -5290,13 +5284,16 @@ impl Render for ChatWindow {
                             ),
                     ),
             )
-            // Main chat column
+            // Main chat column: elevated paper plane flush to top/right/bottom,
+            // casting a single faint left-edge shadow onto the recessed sidebar.
             .child(
                 v_flex()
                     .flex_1()
                     .h_full()
                     .min_w_0()
                     .min_h_0()
+                    .bg(p.panel)
+                    .shadow(crate::design::shadow::plane(is_dark))
                     // Header (shown whenever a project or chat is open — T3 Code breadcrumb style)
                     .when(show_header, |col| {
                         col.child(
@@ -5309,7 +5306,7 @@ impl Render for ChatWindow {
                                 .justify_between()
                                 .bg(p.panel)
                                 .border_b_1()
-                                .border_color(p.line)
+                                .border_color(p.line.opacity(0.65))
                                 .child(
                                     h_flex()
                                         .flex_1()

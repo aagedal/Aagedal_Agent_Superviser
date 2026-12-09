@@ -603,9 +603,9 @@ impl ChatWindow {
             } else if has_pending_approval {
                 p.warn.opacity(0.6)
             } else {
-                p.bg
+                hsla(0.0, 0.0, 0.0, 0.0)
             })
-            .hover(|s| s.bg(p.panel.opacity(0.65)))
+            .hover(|s| s.bg(p.hover))
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.toggle_work_group(group_id, cx);
             }))
@@ -830,9 +830,9 @@ impl ChatWindow {
             } else if has_pending_approval {
                 p.warn.opacity(0.6)
             } else {
-                p.bg
+                hsla(0.0, 0.0, 0.0, 0.0)
             })
-            .hover(|s| s.bg(p.panel.opacity(0.65)))
+            .hover(|s| s.bg(p.hover))
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.toggle_cli_group(cli_group_id, cx);
             }))
@@ -985,8 +985,12 @@ impl ChatWindow {
                     .items_center()
                     .rounded(px(6.0))
                     .border_1()
-                    .border_color(if is_focused { p.accent } else { p.bg })
-                    .hover(|s| s.bg(p.panel.opacity(0.65)))
+                    .border_color(if is_focused {
+                        p.accent
+                    } else {
+                        hsla(0.0, 0.0, 0.0, 0.0)
+                    })
+                    .hover(|s| s.bg(p.hover))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.toggle_block_open(block_id, cx);
                     }))
@@ -1103,9 +1107,13 @@ impl ChatWindow {
                 .items_center()
                 .rounded(px(6.0))
                 .border_1()
-                .border_color(if inspected { p.accent } else { p.bg })
-                .when(inspected, |d| d.bg(p.panel.opacity(0.6)))
-                .hover(|s| s.bg(p.panel.opacity(0.65)))
+                .border_color(if inspected {
+                    p.accent
+                } else {
+                    hsla(0.0, 0.0, 0.0, 0.0)
+                })
+                .when(inspected, |d| d.bg(p.selected))
+                .hover(|s| s.bg(p.hover))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.toggle_inspect_subagent(sub_id_row.clone(), cx);
                 }))
@@ -1331,7 +1339,7 @@ impl ChatWindow {
         } else if is_open {
             p.line
         } else {
-            p.bg
+            hsla(0.0, 0.0, 0.0, 0.0)
         };
 
         let header = h_flex()
@@ -1343,8 +1351,8 @@ impl ChatWindow {
             .rounded(px(6.0))
             .border_1()
             .border_color(row_border)
-            .when(is_open, |d| d.bg(p.panel.opacity(0.45)))
-            .hover(|s| s.bg(p.panel.opacity(0.65)))
+            .when(is_open, |d| d.bg(p.surface_subtle))
+            .hover(|s| s.bg(p.hover))
             .child(
                 h_flex()
                     .id(("tool-head", block_id))
@@ -1745,20 +1753,22 @@ impl ChatWindow {
                     .gap_1()
                     .child(
                         v_flex()
-                            .max_w(px(560.0))
-                            .px_3()
-                            .py_2()
+                            .max_w(px(580.0))
+                            .px_3p5()
+                            .py_2p5()
                             .gap_2()
-                            .rounded(px(10.0))
-                            .bg(p.accent)
-                            .text_color(p.accent_text)
+                            .rounded(crate::design::radius::XL)
+                            .bg(p.user_bubble_bg)
+                            .border_1()
+                            .border_color(p.user_bubble_border)
+                            .text_color(p.user_bubble_text)
                             .text_sm()
                             .when(*steered, |bubble| {
                                 bubble.child(
                                     div()
                                         .text_size(px(10.0))
                                         .font_weight(gpui_kit::FontWeight::MEDIUM)
-                                        .text_color(p.accent_text.opacity(0.8))
+                                        .text_color(p.muted)
                                         .child("↳ Steered mid-turn"),
                                 )
                             })
@@ -1794,12 +1804,12 @@ impl ChatWindow {
                                                 .when_some(attached.preview.clone(), |card, preview| {
                                                     card.child(
                                                         div()
-                                                            .rounded(px(6.0))
+                                                            .rounded(crate::design::radius::SM)
                                                             .border_1()
-                                                            .border_color(p.accent_text.opacity(0.25))
+                                                            .border_color(p.user_bubble_border)
                                                             .hover(|d| {
                                                                 d.border_color(
-                                                                    p.accent_text.opacity(0.75),
+                                                                    p.accent.opacity(0.65),
                                                                 )
                                                             })
                                                             .overflow_hidden()
@@ -1814,7 +1824,7 @@ impl ChatWindow {
                                                 .child(
                                                     div()
                                                         .text_size(px(10.0))
-                                                        .text_color(p.accent_text.opacity(0.85))
+                                                        .text_color(p.muted)
                                                         .truncate()
                                                         .child(attached.attachment.name.clone()),
                                                 )
@@ -2651,19 +2661,17 @@ impl ChatWindow {
             .px_2p5()
             .py_2()
             .gap_1()
-            .rounded(px(8.0))
+            .rounded(crate::design::radius::MD)
             .border_1()
             .border_color(if confirming_del {
                 p.bad.opacity(0.8)
             } else if is_focused {
                 p.accent
-            } else if active {
-                p.line
             } else {
-                p.panel
+                hsla(0.0, 0.0, 0.0, 0.0)
             })
-            .when(active || is_focused, |d| d.bg(p.chip))
-            .hover(|d| d.bg(p.chip.opacity(0.75)))
+            .when(active || is_focused, |d| d.bg(p.selected))
+            .hover(|d| d.bg(p.hover))
             .on_click(cx.listener(move |this, _, window, cx| {
                 this.open_session(pid_open.clone(), sid_open.clone(), engine_open, window, cx);
             }))

@@ -712,7 +712,7 @@ pub(super) fn render_visual_card(
     is_dark: bool,
 ) -> AnyElement {
     let copy_json = raw_json;
-    let card_bg = if is_dark { p.panel } else { p.bg };
+    let card_bg = p.surface_subtle;
     let copy_btn_id = visual_elem_id(id_seed, 1, 0);
 
     let mut root = v_flex()
@@ -870,7 +870,7 @@ fn render_chart_card(
     p: Palette,
     is_dark: bool,
 ) -> Div {
-    let card_bg = if is_dark { p.panel } else { p.bg };
+    let card_bg = p.surface_subtle;
     let mut card = v_flex()
         .flex_1()
         .min_w(px(if two_up { 310.0 } else { 260.0 }))
@@ -1236,7 +1236,7 @@ fn render_table_card(
     p: Palette,
     is_dark: bool,
 ) -> Div {
-    let card_bg = if is_dark { p.panel } else { p.bg };
+    let card_bg = p.surface_subtle;
     let col_count = table.columns.len().max(1);
     // Estimate whether each column is mostly numeric so headers/values right-align cleanly.
     let col_right_aligned: HashMap<usize, bool> = (0..col_count)
