@@ -2253,7 +2253,9 @@ impl ChatWindow {
             self.diff_report = None;
             self.diff_loading = false;
             self.diff_error = None;
-            self.diff_selected_file = None;
+            self.diff_expanded_files.clear();
+            self.diff_copied_path = None;
+            self.diff_show_filter = false;
             self.skill_editor = None;
             self.skill_notice = None;
             self.confirm_delete_skill = None;

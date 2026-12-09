@@ -272,7 +272,12 @@ pub struct ChatWindow {
     diff_loading: bool,
     diff_gen: u64,
     diff_error: Option<String>,
-    diff_selected_file: Option<String>,
+    diff_expanded_files: HashSet<String>,
+    diff_copied_path: Option<String>,
+    diff_show_filter: bool,
+    diff_filter_input: Entity<InputState>,
+    _diff_filter_sub: Subscription,
+    diff_scroll_handle: ScrollHandle,
     diff_drawer_width: f32,
     diff_resizing: Option<(f32, f32)>,
     // In-chat transcript find bar (⌘⌥F)
@@ -447,6 +452,18 @@ impl ChatWindow {
         let transcript_find_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("Find in this chat…")
         });
+        let diff_filter_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("Filter changed files…")
+        });
+        let diff_filter_sub = cx.subscribe_in(
+            &diff_filter_input,
+            window,
+            |_this, _, event: &InputEvent, _window, cx| {
+                if matches!(event, InputEvent::Change) {
+                    cx.notify();
+                }
+            },
+        );
         let transcript_find_sub = cx.subscribe_in(
             &transcript_find_input,
             window,
@@ -801,8 +818,13 @@ impl ChatWindow {
             diff_loading: false,
             diff_gen: 0,
             diff_error: None,
-            diff_selected_file: None,
-            diff_drawer_width: 340.0,
+            diff_expanded_files: HashSet::new(),
+            diff_copied_path: None,
+            diff_show_filter: false,
+            diff_filter_input,
+            _diff_filter_sub: diff_filter_sub,
+            diff_scroll_handle: ScrollHandle::new(),
+            diff_drawer_width: 380.0,
             diff_resizing: None,
             show_transcript_find: false,
             transcript_find_input,

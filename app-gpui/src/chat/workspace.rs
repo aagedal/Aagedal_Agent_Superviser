@@ -678,13 +678,12 @@ impl ChatWindow {
                 this.diff_loading = false;
                 match res {
                     Ok(Ok(report)) => {
-                        if this
-                            .diff_selected_file
-                            .as_deref()
-                            .is_none_or(|sel| !report.files.iter().any(|f| f.path == sel))
-                        {
-                            this.diff_selected_file =
-                                report.files.first().map(|f| f.path.clone());
+                        this.diff_expanded_files
+                            .retain(|path| report.files.iter().any(|f| &f.path == path));
+                        if this.diff_expanded_files.is_empty() && report.files.len() <= 6 {
+                            if let Some(first) = report.files.first() {
+                                this.diff_expanded_files.insert(first.path.clone());
+                            }
                         }
                         this.diff_report = Some(report);
                     }
@@ -716,30 +715,45 @@ impl ChatWindow {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let is_dark = cx.theme().mode == ThemeMode::Dark;
         let scope = self.diff_scope;
         let report = self.diff_report.as_ref();
-        let active_file = report.and_then(|r| {
-            self.diff_selected_file
-                .as_deref()
-                .and_then(|sel| r.files.iter().find(|f| f.path == sel))
-                .or_else(|| r.files.first())
-        });
+        let filter_query = self.diff_filter_input.read(cx).value().trim().to_lowercase();
+        let visible_files: Vec<&git::DiffFile> = report
+            .map(|r| {
+                r.files
+                    .iter()
+                    .filter(|f| {
+                        filter_query.is_empty()
+                            || f.path.to_lowercase().contains(&filter_query)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let total_files = report.map_or(0, |r| r.files.len());
+        let any_expanded = visible_files
+            .iter()
+            .any(|f| self.diff_expanded_files.contains(&f.path));
+        let visible_paths_for_toggle: Vec<String> =
+            visible_files.iter().map(|f| f.path.clone()).collect();
         let (min_w, max_w) =
             Self::diff_drawer_width_bounds(window.viewport_size().width.as_f32());
         let drawer_w = self.diff_drawer_width.clamp(min_w, max_w);
         let is_resizing = self.diff_resizing.is_some();
+        let modified_blue: Hsla = rgb(if is_dark { 0x60a5fa } else { 0x2563eb }).into();
+        let ed_lbl = self.effective_editor_label();
 
         h_flex()
             .w(px(drawer_w))
             .flex_shrink_0()
             .min_h_0()
             .h_full()
-            .bg(p.bg)
+            .bg(p.panel)
             // Draggable left-edge resize handle (double-click resets to default width)
             .child(
                 div()
                     .id("diff-drawer-resize-handle")
-                    .w(px(6.0))
+                    .w(px(5.0))
                     .h_full()
                     .flex_shrink_0()
                     .cursor_col_resize()
@@ -749,9 +763,9 @@ impl ChatWindow {
                     .bg(if is_resizing {
                         p.accent.opacity(0.22)
                     } else {
-                        p.bg.opacity(0.0)
+                        hsla(0.0, 0.0, 0.0, 0.0)
                     })
-                    .hover(move |d| d.bg(p.accent.opacity(0.16)))
+                    .hover(move |d| d.bg(p.accent.opacity(0.14)))
                     .tooltip(|w, cx| {
                         Tooltip::new("Drag to resize diff panel (double-click to reset)")
                             .build(w, cx)
@@ -761,7 +775,7 @@ impl ChatWindow {
                         cx.listener(move |this, ev: &gpui_kit::MouseDownEvent, _, cx| {
                             cx.stop_propagation();
                             if ev.click_count >= 2 {
-                                this.diff_drawer_width = 340.0;
+                                this.diff_drawer_width = 380.0;
                                 this.diff_resizing = None;
                             } else {
                                 this.diff_resizing = Some((ev.position.x.as_f32(), drawer_w));
@@ -773,7 +787,11 @@ impl ChatWindow {
                         div()
                             .w(px(1.0))
                             .h_full()
-                            .bg(if is_resizing { p.accent } else { p.line }),
+                            .bg(if is_resizing {
+                                p.accent
+                            } else {
+                                p.line.opacity(0.75)
+                            }),
                     ),
             )
             .child(
@@ -782,306 +800,661 @@ impl ChatWindow {
                     .min_w_0()
                     .min_h_0()
                     .h_full()
-                    .bg(p.bg)
-            .child(
-                v_flex()
-                    .flex_shrink_0()
-                    .px_3()
-                    .py_2()
-                    .gap_1p5()
                     .bg(p.panel)
-                    .border_b_1()
-                    .border_color(p.line)
+                    // Compact T3-style top bar: scope switcher + diff summary + icon controls
                     .child(
-                        h_flex()
-                            .flex_wrap()
-                            .justify_between()
-                            .items_center()
-                            .gap_x_2()
-                            .gap_y_1()
+                        v_flex()
+                            .flex_shrink_0()
+                            .px_3()
+                            .py_2()
+                            .gap_1p5()
+                            .bg(p.panel)
+                            .border_b_1()
+                            .border_color(p.line.opacity(0.7))
                             .child(
                                 h_flex()
-                                    .gap_2()
-                                    .items_center()
-                                    .child(
-                                        div()
-                                            .text_sm()
-                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                            .child("Diff Review"),
-                                    )
-                                    .when_some(report, |row, r| {
-                                        row.child(
-                                            div()
-                                                .text_xs()
-                                                .text_color(p.good)
-                                                .child(format!("+{}", r.total_added)),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_xs()
-                                                .text_color(p.bad)
-                                                .child(format!("-{}", r.total_removed)),
-                                        )
-                                    }),
-                            )
-                            .child(
-                                h_flex()
-                                    .gap_1()
-                                    .items_center()
-                                    .child(
-                                        Button::new("diff-refresh")
-                                            .xsmall()
-                                            .ghost()
-                                            .label("↻")
-                                            .tooltip("Refresh diff")
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.refresh_diff_drawer(cx);
-                                            })),
-                                    )
-                                    .child(
-                                        Button::new("diff-close")
-                                            .xsmall()
-                                            .ghost()
-                                            .label("×")
-                                            .tooltip("Close diff drawer (Esc / ⌘⇧D)")
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                this.show_diff_drawer = false;
-                                                this.focus_composer(window, cx);
-                                                cx.notify();
-                                            })),
-                                    ),
-                            ),
-                    )
-                    .child(
-                        h_flex().items_center().child(
-                            h_flex()
-                                .p_0p5()
-                                .gap_0p5()
-                                .items_center()
-                                .rounded(px(7.0))
-                                .bg(p.bg)
-                                .border_1()
-                                .border_color(p.line)
-                                .child({
-                                    let btn =
-                                        Button::new("diff-scope-wt").xsmall().label("Working Tree");
-                                    let btn = if scope == DiffScope::WorkingTree {
-                                        btn.primary()
-                                    } else {
-                                        btn.ghost()
-                                    };
-                                    btn.tooltip("Show all uncommitted Git changes in the workspace")
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.diff_scope = DiffScope::WorkingTree;
-                                            this.refresh_diff_drawer(cx);
-                                        }))
-                                })
-                                .child({
-                                    let btn =
-                                        Button::new("diff-scope-chat").xsmall().label("This Chat");
-                                    let btn = if scope == DiffScope::ThisChat {
-                                        btn.primary()
-                                    } else {
-                                        btn.ghost()
-                                    };
-                                    btn.tooltip("Show only changes made during the current chat")
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.diff_scope = DiffScope::ThisChat;
-                                            this.refresh_diff_drawer(cx);
-                                        }))
-                                }),
-                        ),
-                    ),
-            )
-            // File tabs strip
-            .when_some(report.filter(|r| !r.files.is_empty()), |panel, r| {
-                panel.child(
-                    h_flex()
-                        .flex_shrink_0()
-                        .flex_wrap()
-                        .px_3()
-                        .py_1p5()
-                        .gap_1()
-                        .bg(p.bg)
-                        .border_b_1()
-                        .border_color(p.line)
-                        .children(r.files.iter().enumerate().map(|(fi, f)| {
-                            let is_sel = active_file.is_some_and(|af| af.path == f.path);
-                            let path_click = f.path.clone();
-                            let short = f.path.rsplit('/').next().unwrap_or(&f.path).to_string();
-                            h_flex()
-                                .id(("diff-file-pill", fi))
-                                .cursor_pointer()
-                                .px_2()
-                                .py(px(2.0))
-                                .gap_1()
-                                .rounded(px(5.0))
-                                .border_1()
-                                .border_color(if is_sel { p.accent } else { p.line })
-                                .bg(if is_sel { p.accent.opacity(0.14) } else { p.chip })
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.diff_selected_file = Some(path_click.clone());
-                                    cx.notify();
-                                }))
-                                .child(div().text_xs().font_family("Menlo").child(short))
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(p.good)
-                                        .child(format!("+{}", f.added)),
-                                )
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(p.bad)
-                                        .child(format!("-{}", f.removed)),
-                                )
-                        })),
-                )
-            })
-            // Diff patch body
-            .child(
-                div()
-                    .id("diff-drawer-body")
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .p_3()
-                    .when(self.diff_loading, |d| {
-                        d.child(div().text_xs().text_color(p.muted).child("Loading diff…"))
-                    })
-                    .when_some(self.diff_error.clone(), |d, err| {
-                        d.child(div().text_xs().text_color(p.bad).child(err))
-                    })
-                    .when(!self.diff_loading && self.diff_error.is_none(), |d| {
-                        if let Some(file) = active_file {
-                            let ed_lbl = self.effective_editor_label();
-                            let p_open = file.path.clone();
-                            let p_ed = file.path.clone();
-                            let p_finder = file.path.clone();
-                            d.child(
-                                v_flex()
                                     .w_full()
-                                    .gap_0p5()
+                                    .justify_between()
+                                    .items_center()
+                                    .gap_2()
                                     .child(
                                         h_flex()
-                                            .pb_1()
+                                            .min_w_0()
                                             .gap_2()
                                             .items_center()
-                                            .justify_between()
-                                            .child(
-                                                div()
-                                                    .flex_1()
-                                                    .min_w_0()
-                                                    .text_xs()
-                                                    .font_family("Menlo")
-                                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                                    .text_color(p.muted)
-                                                    .truncate()
-                                                    .child(file.path.clone()),
-                                            )
                                             .child(
                                                 h_flex()
                                                     .flex_shrink_0()
-                                                    .gap_1()
+                                                    .p_0p5()
+                                                    .gap_0p5()
+                                                    .items_center()
+                                                    .rounded(crate::design::radius::SM)
+                                                    .bg(p.chip)
                                                     .child({
-                                                        let diff_runs_code = self
-                                                            .selected_project
-                                                            .as_deref()
-                                                            .and_then(|pid| {
-                                                                self.cached_project_file(
-                                                                    pid, &file.path,
-                                                                )
-                                                            })
-                                                            .is_some_and(|f| f.runs_code);
-                                                        self.render_open_file_button(
-                                                            "diff-file-open",
-                                                            p_open.clone(),
-                                                            diff_runs_code,
-                                                            ed_lbl.clone(),
-                                                            p,
-                                                            cx,
-                                                        )
-                                                    })
-                                                    .when_some(ed_lbl, |row, ed| {
-                                                        row.child(
-                                                            Button::new("diff-file-ed")
-                                                                .xsmall()
-                                                                .ghost()
-                                                                .label(ed.clone())
-                                                                .tooltip(format!("Open in default code editor ({ed})"))
-                                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                                    this.open_project_file(p_ed.clone(), "editor", cx);
-                                                                })),
-                                                        )
-                                                    })
-                                                    .child(
-                                                        Button::new("diff-file-finder")
+                                                        let btn = Button::new("diff-scope-wt")
                                                             .xsmall()
-                                                            .ghost()
-                                                            .icon(IconName::FolderOpen)
-                                                            .tooltip("Reveal in Finder")
-                                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                                this.open_project_file(p_finder.clone(), "finder", cx);
-                                                            })),
-                                                    ),
-                                            ),
+                                                            .label("Changes");
+                                                        let btn = if scope == DiffScope::WorkingTree
+                                                        {
+                                                            btn.primary()
+                                                        } else {
+                                                            btn.ghost()
+                                                        };
+                                                        btn.tooltip(
+                                                            "Show all uncommitted Git changes in the workspace",
+                                                        )
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            if this.diff_scope
+                                                                != DiffScope::WorkingTree
+                                                            {
+                                                                this.diff_scope =
+                                                                    DiffScope::WorkingTree;
+                                                                this.diff_expanded_files.clear();
+                                                            }
+                                                            this.refresh_diff_drawer(cx);
+                                                        }))
+                                                    })
+                                                    .child({
+                                                        let btn = Button::new("diff-scope-chat")
+                                                            .xsmall()
+                                                            .label("This Chat");
+                                                        let btn = if scope == DiffScope::ThisChat {
+                                                            btn.primary()
+                                                        } else {
+                                                            btn.ghost()
+                                                        };
+                                                        btn.tooltip(
+                                                            "Show only changes made during the current chat",
+                                                        )
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            if this.diff_scope
+                                                                != DiffScope::ThisChat
+                                                            {
+                                                                this.diff_scope =
+                                                                    DiffScope::ThisChat;
+                                                                this.diff_expanded_files.clear();
+                                                            }
+                                                            this.refresh_diff_drawer(cx);
+                                                        }))
+                                                    }),
+                                            )
+                                            .when_some(report, |row, r| {
+                                                row.child(
+                                                    h_flex()
+                                                        .flex_shrink_0()
+                                                        .gap_1()
+                                                        .items_center()
+                                                        .font_family("Menlo")
+                                                        .text_xs()
+                                                        .child(
+                                                            div()
+                                                                .text_color(p.good)
+                                                                .child(format!(
+                                                                    "+{}",
+                                                                    r.total_added
+                                                                )),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .text_color(p.bad)
+                                                                .child(format!(
+                                                                    "-{}",
+                                                                    r.total_removed
+                                                                )),
+                                                        ),
+                                                )
+                                            }),
                                     )
-                                    .children({
-                                        const MAX_PATCH_LINES: usize = 600;
-                                        let total_lines = file.patch.lines().count();
-                                        let mut rows: Vec<gpui_kit::AnyElement> = file
-                                            .patch
-                                            .lines()
-                                            .take(MAX_PATCH_LINES)
-                                            .map(|line| {
-                                                let (bg, fg) = if line.starts_with('+') && !line.starts_with("+++") {
-                                                    (p.good.opacity(0.14), p.good)
-                                                } else if line.starts_with('-') && !line.starts_with("---") {
-                                                    (p.bad.opacity(0.14), p.bad)
-                                                } else if line.starts_with("@@") {
-                                                    (p.accent.opacity(0.12), p.accent)
-                                                } else {
-                                                    (p.bg, p.text)
-                                                };
-                                                div()
-                                                    .px_1()
-                                                    .bg(bg)
-                                                    .text_xs()
-                                                    .font_family("Menlo")
-                                                    .text_color(fg)
-                                                    .child(line.to_string())
-                                                    .into_any_element()
+                                    .child(
+                                        h_flex()
+                                            .flex_shrink_0()
+                                            .gap_0p5()
+                                            .items_center()
+                                            .when(total_files > 0, |row| {
+                                                let filter_active =
+                                                    self.diff_show_filter || !filter_query.is_empty();
+                                                row.child({
+                                                    let btn = Button::new("diff-toggle-filter")
+                                                        .xsmall()
+                                                        .icon(IconName::Search);
+                                                    let btn = if filter_active {
+                                                        btn.primary()
+                                                    } else {
+                                                        btn.ghost()
+                                                    };
+                                                    btn.tooltip("Filter changed files")
+                                                        .on_click(cx.listener(
+                                                            |this, _, window, cx| {
+                                                                this.diff_show_filter =
+                                                                    !this.diff_show_filter;
+                                                                if this.diff_show_filter {
+                                                                    this.diff_filter_input.update(
+                                                                        cx,
+                                                                        |s, cx| s.focus(window, cx),
+                                                                    );
+                                                                } else {
+                                                                    this.diff_filter_input.update(
+                                                                        cx,
+                                                                        |s, cx| {
+                                                                            s.set_value(
+                                                                                "", window, cx,
+                                                                            )
+                                                                        },
+                                                                    );
+                                                                }
+                                                                cx.notify();
+                                                            },
+                                                        ))
+                                                })
+                                                .child(
+                                                    Button::new("diff-toggle-expand-all")
+                                                        .xsmall()
+                                                        .ghost()
+                                                        .icon(if any_expanded {
+                                                            IconName::ChevronsDownUp
+                                                        } else {
+                                                            IconName::ChevronsUpDown
+                                                        })
+                                                        .tooltip(if any_expanded {
+                                                            "Collapse all files"
+                                                        } else {
+                                                            "Expand all files"
+                                                        })
+                                                        .on_click(cx.listener(
+                                                            move |this, _, _, cx| {
+                                                                if any_expanded {
+                                                                    this.diff_expanded_files
+                                                                        .clear();
+                                                                } else {
+                                                                    for path in
+                                                                        &visible_paths_for_toggle
+                                                                    {
+                                                                        this.diff_expanded_files
+                                                                            .insert(path.clone());
+                                                                    }
+                                                                }
+                                                                cx.notify();
+                                                            },
+                                                        )),
+                                                )
                                             })
-                                            .collect();
-                                        if total_lines > MAX_PATCH_LINES {
-                                            rows.push(
+                                            .child(
+                                                Button::new("diff-refresh")
+                                                    .xsmall()
+                                                    .ghost()
+                                                    .icon(IconName::RefreshCw)
+                                                    .tooltip("Refresh diff")
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.refresh_diff_drawer(cx);
+                                                    })),
+                                            )
+                                            .child(
+                                                Button::new("diff-close")
+                                                    .xsmall()
+                                                    .ghost()
+                                                    .icon(IconName::Close)
+                                                    .tooltip("Close diff drawer (Esc / ⌘⇧D)")
+                                                    .on_click(cx.listener(|this, _, window, cx| {
+                                                        this.show_diff_drawer = false;
+                                                        this.focus_composer(window, cx);
+                                                        cx.notify();
+                                                    })),
+                                            ),
+                                    ),
+                            )
+                            .when(self.diff_show_filter, |hdr| {
+                                let count_label = if filter_query.is_empty() {
+                                    format!(
+                                        "{total_files} file{}",
+                                        if total_files == 1 { "" } else { "s" }
+                                    )
+                                } else {
+                                    format!("{} / {total_files}", visible_files.len())
+                                };
+                                hdr.child(
+                                    h_flex()
+                                        .w_full()
+                                        .gap_1p5()
+                                        .items_center()
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .child(Input::new(&self.diff_filter_input).xsmall()),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .text_size(px(10.5))
+                                                .text_color(p.muted)
+                                                .child(count_label),
+                                        ),
+                                )
+                            }),
+                    )
+                    // Unified scrollable file accordion (scales cleanly to large diffs)
+                    .child(
+                        div()
+                            .relative()
+                            .flex_1()
+                            .min_h_0()
+                            .w_full()
+                            .child(
+                                div()
+                                    .id("diff-drawer-body")
+                                    .track_scroll(&self.diff_scroll_handle)
+                                    .size_full()
+                                    .overflow_y_scroll()
+                                    .when(self.diff_loading, |d| {
+                                        d.child(
+                                            div()
+                                                .p_3()
+                                                .text_xs()
+                                                .text_color(p.muted)
+                                                .child("Loading diff…"),
+                                        )
+                                    })
+                                    .when_some(self.diff_error.clone(), |d, err| {
+                                        d.child(
+                                            div()
+                                                .p_3()
+                                                .text_xs()
+                                                .text_color(p.bad)
+                                                .child(err),
+                                        )
+                                    })
+                                    .when(!self.diff_loading && self.diff_error.is_none(), |d| {
+                                        if visible_files.is_empty() {
+                                            let empty_msg = if total_files > 0 {
+                                                "No changed files match the filter."
+                                            } else {
+                                                match scope {
+                                                    DiffScope::WorkingTree => {
+                                                        "No uncommitted changes in the working tree."
+                                                    }
+                                                    DiffScope::ThisChat => {
+                                                        "No changes recorded since this chat started."
+                                                    }
+                                                }
+                                            };
+                                            d.child(
                                                 div()
-                                                    .px_1()
-                                                    .py_1()
+                                                    .p_3()
                                                     .text_xs()
                                                     .text_color(p.muted)
-                                                    .child(format!(
-                                                        "… {} more lines truncated (open file in editor to view full file)",
-                                                        total_lines - MAX_PATCH_LINES
-                                                    ))
-                                                    .into_any_element(),
-                                            );
+                                                    .child(empty_msg),
+                                            )
+                                        } else {
+                                            d.child(v_flex().w_full().children(
+                                                visible_files.into_iter().enumerate().map(
+                                                    |(fi, file)| {
+                                                        self.render_diff_accordion_file(
+                                                            fi,
+                                                            file,
+                                                            modified_blue,
+                                                            ed_lbl.clone(),
+                                                            p,
+                                                            is_dark,
+                                                            cx,
+                                                        )
+                                                    },
+                                                ),
+                                            ))
                                         }
-                                        rows
                                     }),
                             )
-                        } else {
-                            d.child(div().text_xs().text_color(p.muted).child(
-                                match scope {
-                                    DiffScope::WorkingTree => "No uncommitted changes in the working tree.",
-                                    DiffScope::ThisChat => "No changes recorded since this chat started.",
-                                },
-                            ))
-                        }
-                    }),
-            ),
+                            .vertical_scrollbar(&self.diff_scroll_handle),
+                    ),
             )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_diff_accordion_file(
+        &self,
+        fi: usize,
+        file: &git::DiffFile,
+        modified_blue: Hsla,
+        ed_lbl: Option<String>,
+        p: crate::theme::Palette,
+        is_dark: bool,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let expanded = self.diff_expanded_files.contains(&file.path);
+        let kind = infer_diff_file_kind(&file.patch, file.added, file.removed);
+        let (status_icon, status_color, status_tip) = match kind {
+            DiffFileKind::Added => (IconName::SquarePlus, p.good, "Added file"),
+            DiffFileKind::Deleted => (IconName::SquareMinus, p.bad, "Deleted file"),
+            DiffFileKind::Renamed => (IconName::FilePen, p.warn, "Renamed file"),
+            DiffFileKind::Modified => (IconName::CircleDot, modified_blue, "Modified file"),
+        };
+        let path_toggle = file.path.clone();
+        let path_copy = file.path.clone();
+        let path_tip: SharedString = file.path.clone().into();
+        let copied = self.diff_copied_path.as_deref() == Some(file.path.as_str());
+
+        let header = h_flex()
+            .id(("diff-file-row", fi))
+            .w_full()
+            .cursor_pointer()
+            .px_2p5()
+            .py_1p5()
+            .gap_1p5()
+            .items_center()
+            .bg(if expanded { p.surface_subtle } else { p.panel })
+            .border_b_1()
+            .border_color(p.line.opacity(if expanded { 0.7 } else { 0.45 }))
+            .hover(|d| d.bg(p.hover))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                if !this.diff_expanded_files.remove(&path_toggle) {
+                    this.diff_expanded_files.insert(path_toggle.clone());
+                }
+                cx.notify();
+            }))
+            .child(
+                Icon::new(if expanded {
+                    IconName::ChevronDown
+                } else {
+                    IconName::ChevronRight
+                })
+                .size(px(12.0))
+                .flex_shrink_0()
+                .text_color(p.muted),
+            )
+            .child(
+                div()
+                    .id(("diff-file-status", fi))
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .tooltip(move |w, cx| Tooltip::new(status_tip).build(w, cx))
+                    .child(Icon::new(status_icon).size(px(13.0)).text_color(status_color)),
+            )
+            .child(
+                div()
+                    .id(("diff-file-path", fi))
+                    .flex_1()
+                    .min_w_0()
+                    .font_family("Menlo")
+                    .text_size(px(11.5))
+                    .font_weight(if expanded {
+                        gpui_kit::FontWeight::MEDIUM
+                    } else {
+                        gpui_kit::FontWeight::NORMAL
+                    })
+                    .text_color(p.text)
+                    .truncate()
+                    .tooltip(move |w, cx| Tooltip::new(path_tip.clone()).build(w, cx))
+                    .child(file.path.clone()),
+            )
+            .when(expanded, |row| {
+                row.child(
+                    Button::new(("diff-copy-path", fi))
+                        .xsmall()
+                        .ghost()
+                        .icon(if copied {
+                            IconName::Check
+                        } else {
+                            IconName::Copy
+                        })
+                        .tooltip(if copied {
+                            "Copied path"
+                        } else {
+                            "Copy file path"
+                        })
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            cx.write_to_clipboard(ClipboardItem::new_string(path_copy.clone()));
+                            this.diff_copied_path = Some(path_copy.clone());
+                            cx.notify();
+                            let expected = path_copy.clone();
+                            cx.spawn(async move |this, cx| {
+                                cx.background_executor()
+                                    .timer(Duration::from_secs(2))
+                                    .await;
+                                let _ = this.update(cx, |this, cx| {
+                                    if this.diff_copied_path.as_deref() == Some(expected.as_str()) {
+                                        this.diff_copied_path = None;
+                                        cx.notify();
+                                    }
+                                });
+                            })
+                            .detach();
+                        })),
+                )
+            })
+            .child(
+                h_flex()
+                    .flex_shrink_0()
+                    .gap_1p5()
+                    .items_center()
+                    .font_family("Menlo")
+                    .text_size(px(11.0))
+                    .child(
+                        div()
+                            .text_color(if file.added > 0 {
+                                p.good
+                            } else {
+                                p.muted.opacity(0.6)
+                            })
+                            .child(format!("+{}", file.added)),
+                    )
+                    .child(
+                        div()
+                            .text_color(if file.removed > 0 {
+                                p.bad
+                            } else {
+                                p.muted.opacity(0.6)
+                            })
+                            .child(format!("-{}", file.removed)),
+                    ),
+            );
+
+        let mut section = v_flex().w_full().child(header);
+        if !expanded {
+            return section;
+        }
+
+        let p_open = file.path.clone();
+        let p_ed = file.path.clone();
+        let p_finder = file.path.clone();
+        let diff_runs_code = self
+            .selected_project
+            .as_deref()
+            .and_then(|pid| self.cached_project_file(pid, &file.path))
+            .is_some_and(|f| f.runs_code);
+
+        let actions_bar = h_flex()
+            .w_full()
+            .px_2p5()
+            .py(px(3.0))
+            .gap_1()
+            .items_center()
+            .justify_end()
+            .bg(p.bg.opacity(0.55))
+            .border_b_1()
+            .border_color(p.line.opacity(0.45))
+            .child(self.render_open_file_button(
+                format!("diff-file-open-{fi}"),
+                p_open,
+                diff_runs_code,
+                ed_lbl.clone(),
+                p,
+                cx,
+            ))
+            .when_some(ed_lbl, |row, ed| {
+                row.child(
+                    Button::new(("diff-file-ed", fi))
+                        .xsmall()
+                        .ghost()
+                        .label(ed.clone())
+                        .tooltip(format!("Open in default code editor ({ed})"))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.open_project_file(p_ed.clone(), "editor", cx);
+                        })),
+                )
+            })
+            .child(
+                Button::new(("diff-file-finder", fi))
+                    .xsmall()
+                    .ghost()
+                    .icon(IconName::FolderOpen)
+                    .tooltip("Reveal in Finder")
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.open_project_file(p_finder.clone(), "finder", cx);
+                    })),
+            );
+
+        const MAX_PATCH_LINES_PER_FILE: usize = 400;
+        let parsed_rows = parse_file_patch(&file.patch);
+        let total_rows = parsed_rows.len();
+        let added_bg = p.good.opacity(if is_dark { 0.13 } else { 0.11 });
+        let removed_bg = p.bad.opacity(if is_dark { 0.14 } else { 0.11 });
+        let hunk_bg = p.bg.opacity(if is_dark { 0.65 } else { 0.7 });
+
+        let mut diff_lines: Vec<gpui_kit::AnyElement> = parsed_rows
+            .into_iter()
+            .take(MAX_PATCH_LINES_PER_FILE)
+            .map(|row| match row {
+                ParsedDiffRow::HunkSeparator {
+                    skipped_lines,
+                    is_first,
+                    context,
+                    header,
+                } => {
+                    let label = match skipped_lines {
+                        Some(n) if n > 0 => format!(
+                            "{} {n} unmodified line{}",
+                            if is_first { "⌃" } else { "↕" },
+                            if n == 1 { "" } else { "s" }
+                        ),
+                        _ => header,
+                    };
+                    h_flex()
+                        .w_full()
+                        .px_2p5()
+                        .py(px(3.0))
+                        .gap_2()
+                        .items_center()
+                        .bg(hunk_bg)
+                        .border_t_1()
+                        .border_b_1()
+                        .border_color(p.line.opacity(0.45))
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .font_family("Menlo")
+                                .text_size(px(10.5))
+                                .text_color(p.muted)
+                                .child(label),
+                        )
+                        .when_some(context, |bar, ctx| {
+                            bar.child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .font_family("Menlo")
+                                    .text_size(px(10.5))
+                                    .text_color(p.muted.opacity(0.75))
+                                    .truncate()
+                                    .child(ctx),
+                            )
+                        })
+                        .into_any_element()
+                }
+                ParsedDiffRow::Line {
+                    kind,
+                    line_no,
+                    text,
+                } => {
+                    let (bar_col, row_bg, gutter_col) = match kind {
+                        PatchLineKind::Added => (p.good, added_bg, p.good),
+                        PatchLineKind::Removed => (p.bad, removed_bg, p.bad),
+                        PatchLineKind::Context => {
+                            (hsla(0.0, 0.0, 0.0, 0.0), p.panel, p.muted.opacity(0.72))
+                        }
+                    };
+                    let num_str = line_no
+                        .map(|n| n.to_string())
+                        .unwrap_or_default();
+                    let display = if text.is_empty() {
+                        " ".to_string()
+                    } else {
+                        text
+                    };
+                    h_flex()
+                        .w_full()
+                        .min_w_0()
+                        .items_stretch()
+                        .bg(row_bg)
+                        .child(div().w(px(2.5)).flex_shrink_0().bg(bar_col))
+                        .child(
+                            div()
+                                .w(px(40.0))
+                                .flex_shrink_0()
+                                .pr_2()
+                                .py(px(0.5))
+                                .text_right()
+                                .font_family("Menlo")
+                                .text_size(px(10.5))
+                                .line_height(px(16.5))
+                                .text_color(gutter_col)
+                                .child(num_str),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .pr_2p5()
+                                .py(px(0.5))
+                                .font_family("Menlo")
+                                .text_size(px(11.0))
+                                .line_height(px(16.5))
+                                .text_color(p.text)
+                                .child(display),
+                        )
+                        .into_any_element()
+                }
+                ParsedDiffRow::Meta(note) => div()
+                    .w_full()
+                    .px_3()
+                    .py_1()
+                    .font_family("Menlo")
+                    .text_size(px(10.5))
+                    .text_color(p.muted)
+                    .child(note)
+                    .into_any_element(),
+            })
+            .collect();
+
+        if total_rows > MAX_PATCH_LINES_PER_FILE {
+            diff_lines.push(
+                div()
+                    .w_full()
+                    .px_3()
+                    .py_1p5()
+                    .bg(hunk_bg)
+                    .text_xs()
+                    .text_color(p.muted)
+                    .child(format!(
+                        "… {} more lines truncated (open in editor to view full file)",
+                        total_rows - MAX_PATCH_LINES_PER_FILE
+                    ))
+                    .into_any_element(),
+            );
+        }
+
+        section = section.child(
+            v_flex()
+                .w_full()
+                .bg(p.panel)
+                .border_b_1()
+                .border_color(p.line.opacity(0.75))
+                .child(actions_bar)
+                .children(diff_lines),
+        );
+        section
     }
 
     // --- Opening highlighted project files (default app, default code editor, Finder) ---
@@ -1523,6 +1896,164 @@ impl ChatWindow {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DiffFileKind {
+    Added,
+    Deleted,
+    Renamed,
+    Modified,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PatchLineKind {
+    Context,
+    Added,
+    Removed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ParsedDiffRow {
+    HunkSeparator {
+        skipped_lines: Option<usize>,
+        is_first: bool,
+        context: Option<String>,
+        header: String,
+    },
+    Line {
+        kind: PatchLineKind,
+        line_no: Option<usize>,
+        text: String,
+    },
+    Meta(String),
+}
+
+fn infer_diff_file_kind(patch: &str, added: usize, removed: usize) -> DiffFileKind {
+    for line in patch.lines() {
+        if line.starts_with("@@ ") {
+            break;
+        }
+        if line.starts_with("new file mode") || line == "--- /dev/null" {
+            return DiffFileKind::Added;
+        }
+        if line.starts_with("deleted file mode") || line == "+++ /dev/null" {
+            return DiffFileKind::Deleted;
+        }
+        if line.starts_with("rename from ") {
+            return DiffFileKind::Renamed;
+        }
+    }
+    if added > 0 && removed == 0 && patch.contains("--- /dev/null") {
+        DiffFileKind::Added
+    } else if removed > 0 && added == 0 && patch.contains("+++ /dev/null") {
+        DiffFileKind::Deleted
+    } else {
+        DiffFileKind::Modified
+    }
+}
+
+/// Parses `@@ -old_start[,old_count] +new_start[,new_count] @@[ context]` into
+/// `(old_start, new_start, optional_context)`.
+fn parse_hunk_header(line: &str) -> Option<(usize, usize, Option<String>)> {
+    let rest = line.strip_prefix("@@ ")?;
+    let end = rest.find(" @@")?;
+    let range_spec = &rest[..end];
+    let context = rest[end + 3..].trim();
+    let context = (!context.is_empty()).then(|| context.to_string());
+
+    let mut old_start = None;
+    let mut new_start = None;
+    for part in range_spec.split_whitespace() {
+        if let Some(old) = part.strip_prefix('-') {
+            let start_str = old.split(',').next().unwrap_or(old);
+            old_start = start_str.parse::<usize>().ok();
+        } else if let Some(new) = part.strip_prefix('+') {
+            let start_str = new.split(',').next().unwrap_or(new);
+            new_start = start_str.parse::<usize>().ok();
+        }
+    }
+    Some((old_start?, new_start?, context))
+}
+
+fn parse_file_patch(patch: &str) -> Vec<ParsedDiffRow> {
+    let mut rows = Vec::new();
+    let mut in_hunk = false;
+    let mut old_line: usize = 0;
+    let mut new_line: usize = 0;
+    let mut prev_new_end: Option<usize> = None;
+    let mut hunk_index: usize = 0;
+
+    for line in patch.lines() {
+        if line.starts_with("@@ ") {
+            in_hunk = true;
+            if let Some((old_s, new_s, ctx)) = parse_hunk_header(line) {
+                let is_first = hunk_index == 0;
+                let skipped = if is_first {
+                    (new_s > 1).then_some(new_s - 1)
+                } else {
+                    prev_new_end.and_then(|end| new_s.checked_sub(end).filter(|&n| n > 0))
+                };
+                if skipped.is_some() || ctx.is_some() || !is_first {
+                    rows.push(ParsedDiffRow::HunkSeparator {
+                        skipped_lines: skipped,
+                        is_first,
+                        context: ctx,
+                        header: line.to_string(),
+                    });
+                }
+                old_line = old_s;
+                new_line = new_s;
+                hunk_index += 1;
+            } else {
+                rows.push(ParsedDiffRow::HunkSeparator {
+                    skipped_lines: None,
+                    is_first: hunk_index == 0,
+                    context: None,
+                    header: line.to_string(),
+                });
+                hunk_index += 1;
+            }
+            continue;
+        }
+
+        if !in_hunk {
+            if line.starts_with("Binary files ") || line.starts_with("GIT binary patch") {
+                rows.push(ParsedDiffRow::Meta(line.to_string()));
+            }
+            continue;
+        }
+
+        if let Some(rest) = line.strip_prefix('+') {
+            rows.push(ParsedDiffRow::Line {
+                kind: PatchLineKind::Added,
+                line_no: Some(new_line),
+                text: rest.to_string(),
+            });
+            new_line = new_line.saturating_add(1);
+            prev_new_end = Some(new_line);
+        } else if let Some(rest) = line.strip_prefix('-') {
+            rows.push(ParsedDiffRow::Line {
+                kind: PatchLineKind::Removed,
+                line_no: Some(old_line),
+                text: rest.to_string(),
+            });
+            old_line = old_line.saturating_add(1);
+        } else if let Some(rest) = line.strip_prefix(' ') {
+            rows.push(ParsedDiffRow::Line {
+                kind: PatchLineKind::Context,
+                line_no: Some(new_line),
+                text: rest.to_string(),
+            });
+            old_line = old_line.saturating_add(1);
+            new_line = new_line.saturating_add(1);
+            prev_new_end = Some(new_line);
+        } else if line.starts_with('\\') {
+            rows.push(ParsedDiffRow::Meta(line.to_string()));
+        }
+    }
+
+    rows
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1545,5 +2076,82 @@ mod tests {
         let (min_w_big, max_w_big) = ChatWindow::diff_drawer_width_bounds(2200.0);
         assert_eq!(min_w_big, 240.0);
         assert_eq!(max_w_big, 820.0);
+    }
+
+    #[test]
+    fn infers_added_deleted_renamed_and_modified_diff_kinds() {
+        let added = "diff --git a/a.rs b/a.rs\nnew file mode 100644\n--- /dev/null\n+++ b/a.rs\n@@ -0,0 +1,2 @@\n+hi\n";
+        assert_eq!(infer_diff_file_kind(added, 2, 0), DiffFileKind::Added);
+
+        let deleted = "diff --git a/a.rs b/a.rs\ndeleted file mode 100644\n--- a/a.rs\n+++ /dev/null\n@@ -1,2 +0,0 @@\n-hi\n";
+        assert_eq!(infer_diff_file_kind(deleted, 0, 2), DiffFileKind::Deleted);
+
+        let renamed = "diff --git a/old.rs b/new.rs\nrename from old.rs\nrename to new.rs\n";
+        assert_eq!(infer_diff_file_kind(renamed, 0, 0), DiffFileKind::Renamed);
+
+        let modified = "diff --git a/a.rs b/a.rs\n--- a/a.rs\n+++ b/a.rs\n@@ -1,2 +1,2 @@\n-old\n+new\n";
+        assert_eq!(infer_diff_file_kind(modified, 1, 1), DiffFileKind::Modified);
+    }
+
+    #[test]
+    fn parses_hunk_unmodified_gaps_and_line_numbers() {
+        let patch = "\
+diff --git a/app.rs b/app.rs
+index 111..222 100644
+--- a/app.rs
++++ b/app.rs
+@@ -10,3 +10,3 @@ fn demo()
+ context_10
+-old_11
++new_11
+ context_12
+@@ -30,2 +30,2 @@ fn second()
+-old_30
++new_30
+ context_31
+";
+        let rows = parse_file_patch(patch);
+        assert_eq!(
+            rows[0],
+            ParsedDiffRow::HunkSeparator {
+                skipped_lines: Some(9),
+                is_first: true,
+                context: Some("fn demo()".into()),
+                header: "@@ -10,3 +10,3 @@ fn demo()".into(),
+            }
+        );
+        assert_eq!(
+            rows[1],
+            ParsedDiffRow::Line {
+                kind: PatchLineKind::Context,
+                line_no: Some(10),
+                text: "context_10".into(),
+            }
+        );
+        assert_eq!(
+            rows[2],
+            ParsedDiffRow::Line {
+                kind: PatchLineKind::Removed,
+                line_no: Some(11),
+                text: "old_11".into(),
+            }
+        );
+        assert_eq!(
+            rows[3],
+            ParsedDiffRow::Line {
+                kind: PatchLineKind::Added,
+                line_no: Some(11),
+                text: "new_11".into(),
+            }
+        );
+        assert_eq!(
+            rows[5],
+            ParsedDiffRow::HunkSeparator {
+                skipped_lines: Some(17),
+                is_first: false,
+                context: Some("fn second()".into()),
+                header: "@@ -30,2 +30,2 @@ fn second()".into(),
+            }
+        );
     }
 }
