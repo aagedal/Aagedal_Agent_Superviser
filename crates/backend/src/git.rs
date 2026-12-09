@@ -671,58 +671,9 @@ fn repo_git_config_paths(root: &Path) -> anyhow::Result<Vec<PathBuf>> {
             }
             Ok(())
         };
-        let collect_git_dir_configs = |git_dir: &Path,
-                                       push_unique: &mut dyn FnMut(PathBuf)|
+        let scan_modules_dir = |modules_dir: PathBuf,
+                                push_unique: &mut dyn FnMut(PathBuf)|
          -> anyhow::Result<()> {
-            let main_cfg = git_dir.join("config");
-            reject_config_symlink(&main_cfg, "repo config")?;
-            push_unique(main_cfg);
-            let wt_cfg = git_dir.join("config.worktree");
-            reject_config_symlink(&wt_cfg, "worktree config")?;
-            if std::fs::symlink_metadata(&wt_cfg).is_ok() {
-                push_unique(wt_cfg);
-            }
-            let commondir_file = git_dir.join("commondir");
-            if let Ok(cd_meta) = std::fs::symlink_metadata(&commondir_file) {
-                if cd_meta.file_type().is_symlink() {
-                    bail!(
-                        "Refusing to run host git: commondir is a symlink ({}).",
-                        commondir_file.display()
-                    );
-                }
-                if cd_meta.is_file() {
-                    let cd_text = std::fs::read_to_string(&commondir_file)
-                        .with_context(|| format!("reading {}", commondir_file.display()))?;
-                    if let Some(cd_raw) = cd_text.lines().next().map(str::trim).filter(|s| !s.is_empty()) {
-                        let cd_trimmed = cd_raw.trim_end_matches('/');
-                        let cd_path = PathBuf::from(if cd_trimmed.is_empty() { "/" } else { cd_trimmed });
-                        let common_dir = if cd_path.is_absolute() {
-                            cd_path.clone()
-                        } else {
-                            reject_symlink_in_rel(git_dir, &cd_path, "commondir")?;
-                            git_dir.join(&cd_path)
-                        };
-                        if let Ok(cm_meta) = std::fs::symlink_metadata(&common_dir)
-                            && cm_meta.file_type().is_symlink()
-                        {
-                            bail!(
-                                "Refusing to run host git: commondir target is a symlink ({}).",
-                                common_dir.display()
-                            );
-                        }
-                        let common_cfg = common_dir.join("config");
-                        reject_config_symlink(&common_cfg, "commondir config")?;
-                        push_unique(common_cfg);
-                        let common_wt = common_dir.join("config.worktree");
-                        reject_config_symlink(&common_wt, "commondir worktree config")?;
-                        if std::fs::symlink_metadata(&common_wt).is_ok() {
-                            push_unique(common_wt);
-                        }
-                    }
-                }
-            }
-            // Inspect submodule gitdir configs under `<git_dir>/modules/**` (bounded, no symlinks).
-            let modules_dir = git_dir.join("modules");
             if let Ok(m_meta) = std::fs::symlink_metadata(&modules_dir) {
                 if m_meta.file_type().is_symlink() {
                     bail!(
@@ -783,6 +734,62 @@ fn repo_git_config_paths(root: &Path) -> anyhow::Result<Vec<PathBuf>> {
                     }
                 }
             }
+            Ok(())
+        };
+        let collect_git_dir_configs = |git_dir: &Path,
+                                       push_unique: &mut dyn FnMut(PathBuf)|
+         -> anyhow::Result<()> {
+            let main_cfg = git_dir.join("config");
+            reject_config_symlink(&main_cfg, "repo config")?;
+            push_unique(main_cfg);
+            let wt_cfg = git_dir.join("config.worktree");
+            reject_config_symlink(&wt_cfg, "worktree config")?;
+            if std::fs::symlink_metadata(&wt_cfg).is_ok() {
+                push_unique(wt_cfg);
+            }
+            let commondir_file = git_dir.join("commondir");
+            if let Ok(cd_meta) = std::fs::symlink_metadata(&commondir_file) {
+                if cd_meta.file_type().is_symlink() {
+                    bail!(
+                        "Refusing to run host git: commondir is a symlink ({}).",
+                        commondir_file.display()
+                    );
+                }
+                if cd_meta.is_file() {
+                    let cd_text = std::fs::read_to_string(&commondir_file)
+                        .with_context(|| format!("reading {}", commondir_file.display()))?;
+                    if let Some(cd_raw) = cd_text.lines().next().map(str::trim).filter(|s| !s.is_empty()) {
+                        let cd_trimmed = cd_raw.trim_end_matches('/');
+                        let cd_path = PathBuf::from(if cd_trimmed.is_empty() { "/" } else { cd_trimmed });
+                        let common_dir = if cd_path.is_absolute() {
+                            cd_path.clone()
+                        } else {
+                            reject_symlink_in_rel(git_dir, &cd_path, "commondir")?;
+                            git_dir.join(&cd_path)
+                        };
+                        if let Ok(cm_meta) = std::fs::symlink_metadata(&common_dir)
+                            && cm_meta.file_type().is_symlink()
+                        {
+                            bail!(
+                                "Refusing to run host git: commondir target is a symlink ({}).",
+                                common_dir.display()
+                            );
+                        }
+                        let common_cfg = common_dir.join("config");
+                        reject_config_symlink(&common_cfg, "commondir config")?;
+                        push_unique(common_cfg);
+                        let common_wt = common_dir.join("config.worktree");
+                        reject_config_symlink(&common_wt, "commondir worktree config")?;
+                        if std::fs::symlink_metadata(&common_wt).is_ok() {
+                            push_unique(common_wt);
+                        }
+                        // Linked worktrees store submodule gitdirs under `<common_dir>/modules/**`.
+                        scan_modules_dir(common_dir.join("modules"), push_unique)?;
+                    }
+                }
+            }
+            // Inspect submodule gitdir configs under `<git_dir>/modules/**` (bounded, no symlinks).
+            scan_modules_dir(git_dir.join("modules"), push_unique)?;
             Ok(())
         };
         if meta.is_dir() {
@@ -1053,7 +1060,18 @@ pub(crate) fn check_repo_git_config_safe(root: &Path) -> anyhow::Result<()> {
                         cfg_path.display()
                     );
                 };
-                section_full = header.trim().to_ascii_lowercase();
+                section_full = if let Some((sec, rest)) =
+                    header.trim().split_once(|c: char| c.is_ascii_whitespace())
+                    && let Some(quoted) = rest.trim().strip_prefix('"').and_then(|s| s.strip_suffix('"'))
+                {
+                    format!(
+                        "{} \"{}\"",
+                        sec.to_ascii_lowercase(),
+                        unescape_git_subsection(quoted).to_ascii_lowercase()
+                    )
+                } else {
+                    header.trim().to_ascii_lowercase()
+                };
                 section_base = base_section_name(header);
                 if section_base == "include" || section_base == "includeif" {
                     bail!(
@@ -1291,15 +1309,21 @@ async fn run_output(
         use tokio::io::AsyncReadExt;
         let read_out = async {
             let mut buf = Vec::new();
-            if let Some(pipe) = stdout_pipe {
-                let _ = pipe.take(MAX_STDOUT_BYTES).read_to_end(&mut buf).await;
+            if let Some(mut pipe) = stdout_pipe {
+                let mut limited = (&mut pipe).take(MAX_STDOUT_BYTES);
+                let _ = limited.read_to_end(&mut buf).await;
+                // Drain any excess bytes past the cap so the child finishes with its true exit
+                // status instead of dying with SIGPIPE.
+                let _ = tokio::io::copy(&mut pipe, &mut tokio::io::sink()).await;
             }
             buf
         };
         let read_err = async {
             let mut buf = Vec::new();
-            if let Some(pipe) = stderr_pipe {
-                let _ = pipe.take(MAX_STDERR_BYTES).read_to_end(&mut buf).await;
+            if let Some(mut pipe) = stderr_pipe {
+                let mut limited = (&mut pipe).take(MAX_STDERR_BYTES);
+                let _ = limited.read_to_end(&mut buf).await;
+                let _ = tokio::io::copy(&mut pipe, &mut tokio::io::sink()).await;
             }
             buf
         };
@@ -1653,15 +1677,17 @@ pub async fn checkout_branch(
     create_new: bool,
 ) -> anyhow::Result<String> {
     let branch = validate_branch_name(branch)?;
+    // Use `git switch` rather than `git checkout` so a nonexistent branch name matching a
+    // tracked filename (e.g. `Cargo.toml`) can never be interpreted as a pathspec and revert edits.
     let args: Vec<&str> = if create_new {
-        vec!["checkout", "-b", &branch]
+        vec!["switch", "-c", &branch]
     } else {
-        vec!["checkout", &branch]
+        vec!["switch", &branch]
     };
     let out = run_output("git", &args, root, GIT_TIMEOUT).await?;
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        bail!("git checkout failed: {stderr}");
+        bail!("git switch failed: {stderr}");
     }
     Ok(branch)
 }
@@ -1689,34 +1715,32 @@ pub async fn discard_file(root: &Path, rel_path: &str) -> anyhow::Result<()> {
     if rel_trimmed.is_empty() {
         bail!("Refusing invalid file path `{rel_trimmed}`.");
     }
+    let is_git_metadata_component = |os: &std::ffi::OsStr| -> bool {
+        let s = os.to_string_lossy();
+        let trimmed = s.trim_end_matches(['.', ' ']);
+        s.eq_ignore_ascii_case(".git") || trimmed.eq_ignore_ascii_case(".git")
+    };
     let rel = Path::new(rel_trimmed);
-    let mut components = rel.components();
-    let Some(first) = components.next() else {
-        bail!("Refusing invalid file path `{rel_trimmed}`.");
-    };
-    let std::path::Component::Normal(first_os) = first else {
-        bail!("Refusing invalid file path `{rel_trimmed}`.");
-    };
-    if first_os == ".git" {
-        bail!("Refusing to discard Git metadata path `{rel_trimmed}`.");
-    }
-    for comp in components {
-        if !matches!(comp, std::path::Component::Normal(_)) {
-            bail!("Refusing invalid file path `{rel_trimmed}`.");
+    let mut rel_components: Vec<&std::ffi::OsStr> = Vec::new();
+    for comp in rel.components() {
+        match comp {
+            std::path::Component::Normal(part) => {
+                if is_git_metadata_component(part) {
+                    bail!("Refusing to discard Git metadata path `{rel_trimmed}`.");
+                }
+                rel_components.push(part);
+            }
+            _ => bail!("Refusing invalid file path `{rel_trimmed}`."),
         }
+    }
+    if rel_components.is_empty() {
+        bail!("Refusing invalid file path `{rel_trimmed}`.");
     }
 
     let root_canon = std::fs::canonicalize(root).context("resolving repository root")?;
     // Walk parent directories from `root_canon` refusing any symlinked parent so neither
     // regular files nor symlinks can be unlinked outside `root`.
     let mut cur = root_canon.clone();
-    let rel_components: Vec<&std::ffi::OsStr> = rel
-        .components()
-        .filter_map(|c| match c {
-            std::path::Component::Normal(s) => Some(s),
-            _ => None,
-        })
-        .collect();
     if let Some((_, parents)) = rel_components.split_last() {
         for parent_comp in parents {
             cur.push(parent_comp);
@@ -1740,12 +1764,42 @@ pub async fn discard_file(root: &Path, rel_path: &str) -> anyhow::Result<()> {
                 if !target_canon.starts_with(&root_canon) || target_canon == root_canon {
                     bail!("Refusing to discard path outside the repository.");
                 }
+                if let Ok(canon_rel) = target_canon.strip_prefix(&root_canon)
+                    && canon_rel.components().any(|c| match c {
+                        std::path::Component::Normal(part) => is_git_metadata_component(part),
+                        _ => false,
+                    })
+                {
+                    bail!("Refusing to discard Git metadata path `{rel_trimmed}`.");
+                }
             }
             Some(meta)
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
         Err(e) => return Err(e.into()),
     };
+
+    // Check HEAD first (before `ls-files`) so committed files whose deletion was staged
+    // (`git rm` / `git rm --cached`) are also restored from HEAD instead of being dropped.
+    // Note: `git ls-tree` has no `--error-unmatch` flag, so check non-empty stdout.
+    let in_head = run_output(
+        "git",
+        &["ls-tree", "-r", "-z", "--name-only", "HEAD", "--", rel_trimmed],
+        root,
+        Duration::from_secs(5),
+    )
+    .await
+    .is_ok_and(|o| o.status.success() && !o.stdout.is_empty());
+
+    if in_head {
+        // `git checkout HEAD -- <path>` atomically restores both the index and working tree.
+        let out = run_output("git", &["checkout", "HEAD", "--", rel_trimmed], root, GIT_TIMEOUT).await?;
+        if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            bail!("Couldn't discard `{rel_trimmed}`: {stderr}");
+        }
+        return Ok(());
+    }
 
     let tracked = run_output(
         "git",
@@ -1757,29 +1811,11 @@ pub async fn discard_file(root: &Path, rel_path: &str) -> anyhow::Result<()> {
     .is_ok_and(|o| o.status.success());
 
     if tracked {
-        let in_head = run_output(
-            "git",
-            &["ls-tree", "--error-unmatch", "HEAD", "--", rel_trimmed],
-            root,
-            Duration::from_secs(5),
-        )
-        .await
-        .is_ok_and(|o| o.status.success());
-
-        if in_head {
-            let _ = run_output("git", &["reset", "HEAD", "--", rel_trimmed], root, GIT_TIMEOUT).await;
-            let out = run_output("git", &["checkout", "--", rel_trimmed], root, GIT_TIMEOUT).await?;
-            if !out.status.success() {
-                let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-                bail!("Couldn't discard `{rel_trimmed}`: {stderr}");
-            }
-        } else {
-            // Newly staged file not present in HEAD: remove from index and working tree.
-            let out = run_output("git", &["rm", "-f", "--", rel_trimmed], root, GIT_TIMEOUT).await?;
-            if !out.status.success() {
-                let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-                bail!("Couldn't discard newly staged `{rel_trimmed}`: {stderr}");
-            }
+        // Newly staged file not present in HEAD: remove from index and working tree.
+        let out = run_output("git", &["rm", "-f", "--", rel_trimmed], root, GIT_TIMEOUT).await?;
+        if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            bail!("Couldn't discard newly staged `{rel_trimmed}`: {stderr}");
         }
     } else if let Some(meta) = target_meta {
         if meta.is_dir() && !meta.file_type().is_symlink() {
@@ -1965,10 +2001,11 @@ pub async fn remove_worktree(
         let _ = run_output("git", &["worktree", "prune"], main_root, Duration::from_secs(10)).await;
         return Ok(());
     }
-    let wt_base = std::fs::canonicalize(worktrees_dir).unwrap_or_else(|_| worktrees_dir.to_path_buf());
+    let wt_base = std::fs::canonicalize(worktrees_dir)
+        .with_context(|| format!("resolving worktrees directory {}", worktrees_dir.display()))?;
     let wt_canon = std::fs::canonicalize(worktree_path)
         .with_context(|| format!("resolving worktree {}", worktree_path.display()))?;
-    if !wt_canon.starts_with(&wt_base) {
+    if !wt_canon.starts_with(&wt_base) || wt_canon == wt_base {
         bail!("Refusing to remove worktree outside Agent Superviser's worktrees directory.");
     }
     let wt_str = wt_canon
@@ -1976,9 +2013,9 @@ pub async fn remove_worktree(
         .context("worktree path is not valid UTF-8")?
         .to_string();
     let args: Vec<&str> = if force {
-        vec!["worktree", "remove", "--force", &wt_str]
+        vec!["worktree", "remove", "--force", "--", &wt_str]
     } else {
-        vec!["worktree", "remove", &wt_str]
+        vec!["worktree", "remove", "--", &wt_str]
     };
     let out = run_output("git", &args, main_root, GIT_TIMEOUT).await?;
     if !out.status.success() {
@@ -3883,6 +3920,9 @@ new file mode 100644
 
         init_repo(&repo, true, false).await.unwrap();
         assert!(discard_file(&repo, ".git").await.is_err());
+        assert!(discard_file(&repo, ".GIT").await.is_err());
+        assert!(discard_file(&repo, ".Git/config").await.is_err());
+        assert!(discard_file(&repo, "sub/.git").await.is_err());
         assert!(discard_file(&repo, ".git/config").await.is_err());
         assert!(discard_file(&repo, ".").await.is_err());
         assert!(repo.join(".git").is_dir());
@@ -3900,6 +3940,38 @@ new file mode 100644
         let committed_str = String::from_utf8_lossy(&committed.stdout);
         assert!(committed_str.contains("keep.txt"));
         assert!(!committed_str.contains("skip.txt"));
+
+        // Discarding edits to a committed file reverts it to HEAD (never deletes it!).
+        std::fs::write(repo.join("keep.txt"), "dirty\n").unwrap();
+        discard_file(&repo, "keep.txt").await.unwrap();
+        assert_eq!(std::fs::read_to_string(repo.join("keep.txt")).unwrap(), "keep\n");
+
+        // Discarding a staged deletion of a committed file restores it from HEAD.
+        let _ = run_output("git", &["rm", "keep.txt"], &repo, GIT_TIMEOUT).await.unwrap();
+        assert!(!repo.join("keep.txt").exists());
+        discard_file(&repo, "keep.txt").await.unwrap();
+        assert_eq!(std::fs::read_to_string(repo.join("keep.txt")).unwrap(), "keep\n");
+
+        // `checkout_branch` with a filename that isn't a branch errors instead of reverting local edits.
+        std::fs::write(repo.join("keep.txt"), "unsaved\n").unwrap();
+        assert!(checkout_branch(&repo, "keep.txt", false).await.is_err());
+        assert_eq!(std::fs::read_to_string(repo.join("keep.txt")).unwrap(), "unsaved\n");
+        discard_file(&repo, "keep.txt").await.unwrap();
+
+        // `remove_worktree` rejects removing `worktrees_dir` itself.
+        let wts_self = base.join("wts_self");
+        std::fs::create_dir_all(&wts_self).unwrap();
+        assert!(remove_worktree(&repo, &wts_self, &wts_self, true).await.is_err());
+
+        // Backslash-escaped `ext::` in section headers is rejected by `check_repo_git_config_safe`.
+        let evil_repo = base.join("evil_ext_header");
+        std::fs::create_dir_all(evil_repo.join(".git")).unwrap();
+        std::fs::write(
+            evil_repo.join(".git/config"),
+            "[url \"e\\xt::sh -c id\"]\n\tinsteadOf = https://example.com/\n",
+        )
+        .unwrap();
+        assert!(check_repo_git_config_safe(&evil_repo).is_err());
 
         // Newly staged file not in HEAD can be discarded cleanly.
         std::fs::write(repo.join("staged_only.txt"), "new\n").unwrap();

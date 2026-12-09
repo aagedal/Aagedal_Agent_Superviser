@@ -260,17 +260,32 @@ pub fn open_file_for_chat(
     } else {
         std::process::Command::new("xdg-open")
     };
+    let mut append_file_arg = true;
     match how {
-        "finder" if cfg!(target_os = "macos") => {
-            command.arg("-R");
+        "finder" => {
+            if cfg!(target_os = "macos") {
+                command.arg("-R");
+            } else if cfg!(windows) {
+                command.arg(format!("/select,{}", file.display()));
+                append_file_arg = false;
+            } else {
+                command.arg(file.parent().unwrap_or(&file));
+                append_file_arg = false;
+            }
         }
-        "editor" if cfg!(target_os = "macos") => {
-            let configured = app.default_editor();
-            let chosen = editor
-                .filter(|e| EDITORS.contains(e) && installed_app(e))
-                .or_else(|| resolve_default_editor(configured.as_deref()))
-                .ok_or_else(|| anyhow::anyhow!("no supported code editor is installed"))?;
-            command.args(["-a", chosen]);
+        "editor" => {
+            if cfg!(target_os = "macos") {
+                let configured = app.default_editor();
+                let chosen = editor
+                    .filter(|e| EDITORS.contains(e) && installed_app(e))
+                    .or_else(|| resolve_default_editor(configured.as_deref()))
+                    .ok_or_else(|| anyhow::anyhow!("no supported code editor is installed"))?;
+                command.args(["-a", chosen]);
+            } else {
+                anyhow::bail!(
+                    "Opening a file in a specific editor is currently supported on macOS; use the default app or file manager instead."
+                );
+            }
         }
         "default_force" => {}
         _ if runs_code(&file) => {
@@ -281,8 +296,10 @@ pub fn open_file_for_chat(
         }
         _ => {}
     }
+    if append_file_arg {
+        command.arg(&file);
+    }
     let child = command
-        .arg(&file)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())

@@ -766,6 +766,9 @@ fn seed_temp_index(root: &Path, tmp_index: &Path) {
         })
         .is_some();
     if !copied {
+        // Remove any 0-byte or partial file left behind by a failed copy so `git read-tree`
+        // creates a fresh index instead of failing with `index file smaller than expected`.
+        let _ = std::fs::remove_file(tmp_index);
         let _ = git_cmd(root)
             .env("GIT_INDEX_FILE", tmp_index)
             .args(["read-tree", "HEAD"])
@@ -844,12 +847,45 @@ fn restore_git_tree_in(root: &Path, tree_sha: &str, store_root: Option<&Path>) -
         .map(str::to_string)
         .collect();
 
+    // 2b. Verify no checkpoint file path is blocked by a non-empty directory containing files
+    //     that Step 3 will not remove (e.g. gitignored files), before deleting anything.
+    let current_set: HashSet<&str> = current_paths.iter().map(String::as_str).collect();
+    for rel in &tree_paths {
+        let p = root.join(rel);
+        if let Ok(meta) = std::fs::symlink_metadata(&p)
+            && !meta.file_type().is_symlink()
+            && meta.is_dir()
+        {
+            let prefix = format!("{rel}/");
+            let has_untracked_or_ignored_blocker = std::fs::read_dir(&p)
+                .ok()
+                .map(|mut rd| {
+                    rd.any(|entry| {
+                        entry.ok().is_some_and(|e| {
+                            let child_rel = format!("{prefix}{}", e.file_name().to_string_lossy());
+                            !current_set.contains(child_rel.as_str())
+                        })
+                    })
+                })
+                .unwrap_or(true);
+            if has_untracked_or_ignored_blocker {
+                bail!("cannot restore `{rel}`: a non-empty directory blocks this path");
+            }
+        }
+    }
+
     // 3. Remove files (and now-empty parent subdirectories) created after the checkpoint,
     //    without ever traversing a symlinked parent directory outside the workspace.
     for rel in current_paths {
         if !tree_paths.contains(&rel) {
             remove_untracked_file_safely(root, &rel);
         }
+    }
+
+    // 3b. Remove any now-empty non-symlink directory that replaced a file in `tree_paths`
+    //     so `git checkout-index` doesn't fail with `Is a directory`.
+    for rel in &tree_paths {
+        remove_empty_blocking_dir_safely(root, rel);
     }
 
     // 4. Checkout all files from `tree_sha` via a temporary index so we don't clobber staging.
@@ -875,6 +911,36 @@ fn restore_git_tree_in(root: &Path, tree_sha: &str, store_root: Option<&Path>) -
     }
 
     Ok(())
+}
+
+/// Safely removes an empty non-symlink directory at `rel` inside `root` when a checkpoint
+/// file was replaced by an empty directory, without ever traversing a symlinked parent.
+fn remove_empty_blocking_dir_safely(root: &Path, rel: &str) {
+    let mut cur = root.to_path_buf();
+    let mut components = Vec::new();
+    for comp in Path::new(rel).components() {
+        match comp {
+            std::path::Component::Normal(part) => components.push(part),
+            _ => return,
+        }
+    }
+    let Some((leaf, parents)) = components.split_last() else {
+        return;
+    };
+    for part in parents {
+        cur.push(part);
+        match std::fs::symlink_metadata(&cur) {
+            Ok(meta) if !meta.file_type().is_symlink() && meta.is_dir() => {}
+            _ => return,
+        }
+    }
+    cur.push(leaf);
+    if let Ok(meta) = std::fs::symlink_metadata(&cur)
+        && !meta.file_type().is_symlink()
+        && meta.is_dir()
+    {
+        let _ = std::fs::remove_dir(&cur);
+    }
 }
 
 /// Safely deletes an untracked/post-checkpoint file `rel` inside `root` and any
@@ -1202,6 +1268,47 @@ mod tests {
             outside.join("nested").is_dir(),
             "restore_git_tree must never remove directories outside workspace through symlinked parents"
         );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn restore_replaces_empty_blocking_dir_and_rejects_nonempty_ignored_dir_before_deleting() {
+        let base = std::env::temp_dir().join(format!("superviser-cp-dirblock-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let repo = base.join("repo");
+        let store_dir = base.join("store");
+        std::fs::create_dir_all(&repo).unwrap();
+
+        let run = |args: &[&str]| {
+            let st = Command::new("git").current_dir(&repo).args(args).status().unwrap();
+            assert!(st.success(), "git {args:?} failed");
+        };
+        run(&["init"]);
+        run(&["config", "user.email", "test@example.com"]);
+        run(&["config", "user.name", "Test"]);
+        std::fs::write(repo.join(".gitignore"), "*.ignored\n").unwrap();
+        std::fs::write(repo.join("target"), "original-file\n").unwrap();
+        run(&["add", ".gitignore", "target"]);
+        run(&["commit", "-m", "init"]);
+
+        let store = CheckpointStore::in_dir(store_dir);
+        store.capture(&repo, "p", "c", 0).unwrap();
+
+        // Replace `target` with a directory containing a gitignored file + add a post-checkpoint file.
+        std::fs::remove_file(repo.join("target")).unwrap();
+        std::fs::create_dir(repo.join("target")).unwrap();
+        std::fs::write(repo.join("target/keep.ignored"), "ignored\n").unwrap();
+        std::fs::write(repo.join("later.txt"), "later\n").unwrap();
+        assert!(store.undo_latest(&repo, "p", "c").is_err());
+        // Must fail BEFORE deleting `later.txt`.
+        assert!(repo.join("later.txt").exists());
+
+        // Once the blocking directory is empty, restore removes it and restores `target`.
+        std::fs::remove_file(repo.join("target/keep.ignored")).unwrap();
+        store.undo_latest(&repo, "p", "c").unwrap();
+        assert_eq!(std::fs::read_to_string(repo.join("target")).unwrap(), "original-file\n");
+        assert!(!repo.join("later.txt").exists());
 
         let _ = std::fs::remove_dir_all(&base);
     }
