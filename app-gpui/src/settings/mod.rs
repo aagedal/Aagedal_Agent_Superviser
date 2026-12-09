@@ -2704,18 +2704,20 @@ impl Render for SettingsWindow {
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
                 this.handle_key_down(ev, window, cx);
             }))
-            // Mode-scoped navigation tabs
+            // Mode-scoped navigation tabs:
+            // - Server mode sits flush below the `p.bg` TitleBar as one continuous header strip
+            // - Chat Settings sheet uses an elevated `p.panel` header over the `p.bg` sheet body
             .child(
                 h_flex()
                     .flex_shrink_0()
-                    .px_4()
-                    .pt_2()
+                    .px(if mode == AppMode::Chat { px(20.0) } else { px(16.0) })
+                    .pt(if mode == AppMode::Chat { px(10.0) } else { px(2.0) })
                     .items_center()
                     .justify_between()
                     .gap_3()
-                    .bg(p.panel)
+                    .bg(if mode == AppMode::Chat { p.panel } else { p.bg })
                     .border_b_1()
-                    .border_color(p.line)
+                    .border_color(p.line.opacity(0.75))
                     .child(tab_bar)
                     .child(
                         h_flex()

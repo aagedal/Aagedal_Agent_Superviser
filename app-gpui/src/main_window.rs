@@ -28,6 +28,81 @@ use crate::windows::{main_window_title, open_settings, switch_mode};
 
 pub const UNIFIED_TOOLBAR_HEIGHT: f32 = 44.0;
 
+/// Shared Chat / Server segmented mode switcher rendered at the exact same size
+/// and position in both Chat mode's sidebar top strip and Server mode's `TitleBar`.
+pub fn render_mode_switcher(mode: AppMode, p: crate::theme::Palette) -> impl IntoElement {
+    let segment = |id: &'static str,
+                   icon: IconName,
+                   label: &'static str,
+                   active: bool,
+                   tip: &'static str,
+                   target: AppMode| {
+        h_flex()
+            .id(id)
+            .h(px(24.0))
+            .px(px(8.0))
+            .gap(px(5.0))
+            .items_center()
+            .rounded(crate::design::radius::SM)
+            .cursor_pointer()
+            .bg(if active {
+                p.accent
+            } else {
+                hsla(0.0, 0.0, 0.0, 0.0)
+            })
+            .text_color(if active { p.accent_text } else { p.muted })
+            .when(!active, |el| {
+                el.hover(move |d| d.bg(p.hover).text_color(p.text))
+            })
+            .tooltip(move |w, cx| Tooltip::new(tip).build(w, cx))
+            .on_mouse_down(gpui_kit::MouseButton::Left, |_, window, _| {
+                window.prevent_default();
+            })
+            .on_click(move |_, _, cx| {
+                cx.stop_propagation();
+                switch_mode(target, false, cx);
+            })
+            .child(
+                Icon::new(icon)
+                    .size(px(12.5))
+                    .flex_shrink_0()
+                    .text_color(if active { p.accent_text } else { p.muted }),
+            )
+            .child(
+                div()
+                    .text_size(px(12.0))
+                    .font_weight(gpui_kit::FontWeight::MEDIUM)
+                    .child(label),
+            )
+    };
+
+    h_flex()
+        .flex_shrink_0()
+        .p(px(2.0))
+        .gap(px(2.0))
+        .items_center()
+        .rounded(crate::design::radius::MD)
+        .bg(p.chip)
+        .border_1()
+        .border_color(p.line.opacity(0.75))
+        .child(segment(
+            "toolbar-mode-chat",
+            IconName::Bot,
+            "Chat",
+            mode == AppMode::Chat,
+            "Chat Mode: integrated chat, projects & local models",
+            AppMode::Chat,
+        ))
+        .child(segment(
+            "toolbar-mode-server",
+            IconName::Globe,
+            "Server",
+            mode == AppMode::Server,
+            "Server Mode: guarded local API for external harnesses & Chat UIs",
+            AppMode::Server,
+        ))
+}
+
 struct ServerModelTrigger {
     label: SharedString,
     thinking_suffix: Option<SharedString>,
@@ -131,6 +206,9 @@ impl MainWindow {
         let chat = cx.new(|cx| {
             ChatWindow::new(backend.clone(), initial_project, chat_visible, window, cx)
         });
+        if settings_overlay_open {
+            chat.update(cx, |view, cx| view.set_settings_overlay_open(true, cx));
+        }
         let settings = cx.new(|cx| {
             SettingsWindow::new(
                 backend.clone(),
@@ -210,6 +288,7 @@ impl MainWindow {
                             if let AppEvent::Mode(mode) = event {
                                 if mode == AppMode::Server {
                                     this.settings_overlay_open = false;
+                                    this.sync_chat_settings_overlay(cx);
                                     this.settings.update(cx, |view, cx| {
                                         view.ensure_initialized(cx);
                                     });
@@ -248,6 +327,12 @@ impl MainWindow {
         cx.notify();
     }
 
+    fn sync_chat_settings_overlay(&self, cx: &mut Context<Self>) {
+        let open = self.settings_overlay_open;
+        self.chat
+            .update(cx, |view, cx| view.set_settings_overlay_open(open, cx));
+    }
+
     pub fn open_chat_view(
         &mut self,
         project_id: Option<String>,
@@ -255,6 +340,7 @@ impl MainWindow {
         cx: &mut Context<Self>,
     ) {
         self.settings_overlay_open = false;
+        self.sync_chat_settings_overlay(cx);
         self.chat.update(cx, |view, cx| {
             view.ensure_initialized(cx);
             if let Some(pid) = project_id {
@@ -273,6 +359,7 @@ impl MainWindow {
         cx: &mut Context<Self>,
     ) {
         self.settings_overlay_open = false;
+        self.sync_chat_settings_overlay(cx);
         self.chat.update(cx, |view, cx| {
             view.ensure_initialized(cx);
             view.use_subscription(provider, window, cx);
@@ -284,6 +371,7 @@ impl MainWindow {
         let mode = self.backend.app.mode();
         if mode == AppMode::Chat {
             self.settings_overlay_open = true;
+            self.sync_chat_settings_overlay(cx);
         }
         self.settings.update(cx, |view, cx| {
             view.open_subscriptions_tab(cx);
@@ -301,6 +389,7 @@ impl MainWindow {
         let mode = self.backend.app.mode();
         if mode == AppMode::Chat {
             self.settings_overlay_open = true;
+            self.sync_chat_settings_overlay(cx);
         }
         self.settings.update(cx, |view, cx| {
             let initialized_now = view.ensure_initialized(cx);
@@ -325,6 +414,7 @@ impl MainWindow {
             self.close_settings_overlay(window, cx);
         } else {
             self.settings_overlay_open = true;
+            self.sync_chat_settings_overlay(cx);
             self.settings.update(cx, |view, cx| {
                 if !view.ensure_initialized(cx) {
                     view.refresh_subscription_providers(cx);
@@ -340,6 +430,7 @@ impl MainWindow {
             return;
         }
         self.settings_overlay_open = false;
+        self.sync_chat_settings_overlay(cx);
         self.chat.update(cx, |view, cx| {
             view.ensure_initialized(cx);
             view.focus_composer(window, cx);
@@ -358,6 +449,7 @@ impl MainWindow {
             return;
         }
         self.settings_overlay_open = true;
+        self.sync_chat_settings_overlay(cx);
         self.settings.update(cx, |view, cx| {
             view.open_project_settings(project_id, tab, window, cx);
             view.focus(window, cx);
@@ -374,6 +466,7 @@ impl MainWindow {
     ) {
         window.set_window_title(main_window_title(mode));
         self.settings_overlay_open = false;
+        self.sync_chat_settings_overlay(cx);
         self.show_server_model_popover = false;
         self.copied_url = false;
         self.settings.update(cx, |view, cx| {
@@ -1051,83 +1144,30 @@ impl MainWindow {
             .into_any_element()
     }
 
-    fn render_toolbar(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_server_toolbar(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let is_dark = cx.theme().mode == ThemeMode::Dark;
         let p = palette(is_dark);
-        let mode = self.backend.app.mode();
-
-        let mode_switcher = h_flex()
-            .flex_shrink_0()
-            .p_0p5()
-            .gap_0p5()
-            .items_center()
-            .rounded(crate::design::radius::MD)
-            .bg(p.chip)
-            .border_1()
-            .border_color(p.line.opacity(0.8))
-            .child(
-                Button::new("toolbar-mode-chat")
-                    .small()
-                    .icon(IconName::Bot)
-                    .when(mode == AppMode::Chat, |b| b.primary())
-                    .when(mode != AppMode::Chat, |b| b.ghost())
-                    .label("Chat")
-                    .tooltip("Chat Mode: integrated chat, projects & local models")
-                    .on_click(|_, _, cx| switch_mode(AppMode::Chat, false, cx)),
-            )
-            .child(
-                Button::new("toolbar-mode-server")
-                    .small()
-                    .icon(IconName::Globe)
-                    .when(mode == AppMode::Server, |b| b.primary())
-                    .when(mode != AppMode::Server, |b| b.ghost())
-                    .label("Server")
-                    .tooltip("Server Mode: guarded local API for external harnesses & Chat UIs")
-                    .on_click(|_, _, cx| switch_mode(AppMode::Server, false, cx)),
-            );
-
-        let right_controls: gpui_kit::AnyElement = match mode {
-            AppMode::Chat => {
-                let chat_controls = self
-                    .chat
-                    .update(cx, |chat, cx| chat.render_toolbar_controls(cx));
-                let overlay_open = self.settings_overlay_open;
-                h_flex()
-                    .flex_shrink_0()
-                    .gap_2()
-                    .items_center()
-                    .child(chat_controls)
-                    .child(div().w(px(1.0)).h(px(18.0)).bg(p.line))
-                    .child(
-                        Button::new("toolbar-settings-toggle")
-                            .small()
-                            .icon(IconName::Settings)
-                            .when(overlay_open, |b| b.primary())
-                            .when(!overlay_open, |b| b.ghost())
-                            .tooltip(if overlay_open {
-                                "Close Settings (⌘, / Esc)"
-                            } else {
-                                "Settings (⌘,)"
-                            })
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.toggle_settings_overlay(window, cx);
-                            })),
-                    )
-                    .into_any_element()
-            }
-            AppMode::Server => self.render_server_toolbar_controls(cx),
+        // `TitleBar` adds `rems(0.75)` (12px) inside its `#bar` when fullscreen, so zero out
+        // outer `pl` in fullscreen to keep the mode switcher pixel-locked with Chat mode.
+        let left_pad = if window.is_fullscreen() {
+            px(0.0)
+        } else {
+            crate::design::traffic_light_left_padding(window)
         };
 
         TitleBar::new()
             .h(px(UNIFIED_TOOLBAR_HEIGHT))
+            .pl(left_pad)
             .pr_3()
-            .child(mode_switcher)
-            .child(right_controls)
+            .bg(p.bg)
+            .border_b_0()
+            .child(render_mode_switcher(AppMode::Server, p))
+            .child(self.render_server_toolbar_controls(cx))
     }
 }
 
 impl Render for MainWindow {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let is_dark = cx.theme().mode == ThemeMode::Dark;
         let p = palette(is_dark);
         let mode = self.backend.app.mode();
@@ -1136,7 +1176,9 @@ impl Render for MainWindow {
             .size_full()
             .bg(p.bg)
             .text_color(p.text)
-            .child(self.render_toolbar(cx))
+            .when(mode == AppMode::Server, |root| {
+                root.child(self.render_server_toolbar(window, cx))
+            })
             .child(
                 div()
                     .relative()

@@ -8,7 +8,88 @@
 //! shadow layer instead of an opaque 1px border so the drop shadow blends
 //! cleanly through the edge.
 
-use gpui_kit::{BoxShadow, Hsla, Pixels, hsla, px};
+use gpui_kit::{
+    App, BoxShadow, Div, Hsla, InteractiveElement, MouseButton, Pixels, Stateful, Window,
+    WindowControlArea, div, hsla, px,
+};
+
+struct WindowDragState {
+    should_move: bool,
+}
+
+/// Left inset reserving room for macOS traffic lights when not fullscreen.
+pub fn traffic_light_left_padding(window: &Window) -> Pixels {
+    #[cfg(target_os = "macos")]
+    {
+        if window.is_fullscreen() {
+            px(12.0)
+        } else {
+            px(90.0)
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = window;
+        px(12.0)
+    }
+}
+
+/// Returns a draggable top-chrome strip matching `TitleBar`'s native window-move
+/// and double-click zoom behavior, without forcing a full-width bar across split planes.
+pub fn window_drag_strip(
+    id: &'static str,
+    window: &mut Window,
+    cx: &mut App,
+) -> Stateful<Div> {
+    let state = window.use_keyed_state(id, cx, |_, _| WindowDragState {
+        should_move: false,
+    });
+    div()
+        .id(id)
+        .window_control_area(WindowControlArea::Drag)
+        .on_mouse_down_out(window.listener_for(&state, |state, _, _, _| {
+            state.should_move = false;
+        }))
+        .on_mouse_down(
+            MouseButton::Left,
+            window.listener_for(&state, |state, ev: &gpui_kit::MouseDownEvent, window, cx| {
+                gpui_kit::base::GlobalState::suppress_text_selection(cx);
+                if window.default_prevented() {
+                    state.should_move = false;
+                    return;
+                }
+                if ev.click_count >= 2 {
+                    state.should_move = false;
+                    #[cfg(target_os = "macos")]
+                    window.titlebar_double_click();
+                    #[cfg(not(target_os = "macos"))]
+                    window.zoom_window();
+                } else {
+                    state.should_move = true;
+                }
+            }),
+        )
+        .on_mouse_up(
+            MouseButton::Left,
+            window.listener_for(&state, |state, _, _, _| {
+                state.should_move = false;
+            }),
+        )
+        .on_mouse_move(window.listener_for(
+            &state,
+            |state, ev: &gpui_kit::MouseMoveEvent, window, cx| {
+                if ev.pressed_button != Some(MouseButton::Left) {
+                    state.should_move = false;
+                    return;
+                }
+                if state.should_move {
+                    state.should_move = false;
+                    cx.stop_active_drag(window);
+                    window.start_window_move();
+                }
+            },
+        ))
+}
 
 /// Geometry radii scaled off a single base radius (`R = 8px`).
 #[allow(dead_code)]

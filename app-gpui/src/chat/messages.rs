@@ -2766,14 +2766,14 @@ impl ChatWindow {
                                 .gap_1p5()
                                 .child(
                                     h_flex()
-                                        .size(px(18.0))
+                                        .size(px(16.0))
                                         .flex_shrink_0()
-                                        .rounded(px(4.0))
+                                        .rounded(crate::design::radius::XS)
                                         .items_center()
                                         .justify_center()
                                         .bg(badge_bg)
                                         .text_color(badge_fg)
-                                        .text_size(px(9.0))
+                                        .text_size(px(8.5))
                                         .font_weight(gpui_kit::FontWeight::BOLD)
                                         .child(monogram),
                                 )
@@ -2781,7 +2781,8 @@ impl ChatWindow {
                                     div()
                                         .flex_1()
                                         .min_w_0()
-                                        .text_xs()
+                                        .text_size(px(11.0))
+                                        .font_weight(gpui_kit::FontWeight::MEDIUM)
                                         .text_color(p.muted)
                                         .truncate()
                                         .child(s.project_name.clone()),

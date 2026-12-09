@@ -304,6 +304,9 @@ pub struct Settings {
     /// Whether the user has explicitly chosen Chat or Server mode on first launch (or switched modes).
     #[serde(default)]
     pub mode_chosen: bool,
+    /// Group chat threads by project in the sidebar (`true`) or show a unified chronological list (`false`).
+    #[serde(default = "default_true")]
+    pub sidebar_group_by_project: bool,
     pub guard_port: u16,
     /// Block flagged calls (true) or only log them.
     pub block: bool,
@@ -407,6 +410,7 @@ impl Default for Settings {
         Self {
             mode: AppMode::default(),
             mode_chosen: false,
+            sidebar_group_by_project: true,
             guard_port: DEFAULT_GUARD_PORT,
             block: true,
             judge: false,
@@ -1111,6 +1115,25 @@ impl App {
     /// Whether the user has explicitly picked Chat or Server mode yet.
     pub fn mode_chosen(&self) -> bool {
         self.settings.lock().unwrap().mode_chosen
+    }
+
+    /// Whether the chat sidebar groups threads by project (`true`) or shows a unified list (`false`).
+    pub fn sidebar_group_by_project(&self) -> bool {
+        self.settings.lock().unwrap().sidebar_group_by_project
+    }
+
+    /// Persists the chat sidebar thread grouping preference.
+    pub fn set_sidebar_group_by_project(&self, grouped: bool) -> anyhow::Result<()> {
+        let changed = {
+            let mut settings = self.settings.lock().unwrap();
+            let changed = settings.sidebar_group_by_project != grouped;
+            settings.sidebar_group_by_project = grouped;
+            changed
+        };
+        if changed {
+            self.save_settings()?;
+        }
+        Ok(())
     }
 
     /// Sets and persists the UI mode (marking mode as chosen) and notifies all open windows

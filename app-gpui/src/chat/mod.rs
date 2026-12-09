@@ -122,6 +122,7 @@ pub struct ChatWindow {
     sessions: Vec<SessionMeta>,
     archived: HashSet<(String, String)>,
     collapsed_projects: HashSet<String>,
+    sidebar_group_by_project: bool,
     show_archived: bool,
     sidebar_search: Entity<InputState>,
     _sidebar_search_sub: Subscription,
@@ -291,6 +292,7 @@ pub struct ChatWindow {
     expanded_work_groups: HashSet<usize>,
     expanded_cli_groups: HashSet<usize>,
     show_shortcuts_help: bool,
+    settings_overlay_open: bool,
     show_judge_explainer: bool,
     show_isolation_explainer: bool,
     empty_chat_entered_at: Instant,
@@ -326,6 +328,7 @@ impl ChatWindow {
         let engine = ChatEngine::Builtin;
 
         let projects = backend.app.settings.lock_or_recover().projects.clone();
+        let sidebar_group_by_project = backend.app.sidebar_group_by_project();
         let selected_project = initial_project
             .filter(|id| projects.iter().any(|p| &p.id == id))
             .or_else(|| projects.first().map(|p| p.id.clone()));
@@ -686,6 +689,7 @@ impl ChatWindow {
             sessions: Vec::new(),
             archived: HashSet::new(),
             collapsed_projects: HashSet::new(),
+            sidebar_group_by_project,
             show_archived: false,
             sidebar_search,
             _sidebar_search_sub: sidebar_search_sub,
@@ -834,6 +838,7 @@ impl ChatWindow {
             expanded_work_groups: HashSet::new(),
             expanded_cli_groups: HashSet::new(),
             show_shortcuts_help: false,
+            settings_overlay_open: false,
             show_judge_explainer: false,
             show_isolation_explainer: false,
             empty_chat_entered_at: Instant::now(),
@@ -1199,7 +1204,14 @@ impl ChatWindow {
 
     /// Model, thinking, context, speculative-decoding, and unload controls rendered inside the
     /// unified window toolbar when in Chat Mode.
-    pub fn render_toolbar_controls(&self, cx: &mut Context<Self>) -> gpui_kit::AnyElement {
+    pub fn set_settings_overlay_open(&mut self, open: bool, cx: &mut Context<Self>) {
+        if self.settings_overlay_open != open {
+            self.settings_overlay_open = open;
+            cx.notify();
+        }
+    }
+
+    pub fn render_toolbar_controls(&self, cx: &mut Context<Self>) -> Option<gpui_kit::AnyElement> {
         let is_dark = cx.theme().mode == ThemeMode::Dark;
         let p = palette(is_dark);
         let loaded = self.backend.app.models();
@@ -1228,44 +1240,50 @@ impl ChatWindow {
         let composer_visible =
             self.active_session.is_some() || self.draft_open || self.selected_project.is_some();
 
-        h_flex()
-            .flex_shrink_0()
-            .gap_1p5()
-            .items_center()
-            .when_some(context_bd.as_ref(), |row, bd| {
-                row.child(self.render_context_popover(
-                    bd,
-                    selected_is_running,
-                    selected_spec_badge.clone(),
-                    p,
-                    is_dark,
-                    cx,
-                ))
-            })
-            .when(!composer_visible, |row| {
-                row.child(self.render_model_thinking_popover(&loaded, false, p, cx))
-            })
-            .when(selected_is_running, |row| {
-                let mid = self.selected_model.clone();
-                let unload_tip = mid
-                    .as_deref()
-                    .map(|id| format!("Unload {} to free memory", self.model_name(id)))
-                    .unwrap_or_else(|| "Unload the running model to free memory".into());
-                row.child(
-                    Button::new("toolbar-unload")
-                        .ghost()
-                        .small()
-                        .icon(IconName::Eject)
-                        .tooltip(unload_tip)
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            if this.busy {
-                                this.stop_current(cx);
-                            }
-                            this.backend.spawn_unload_model(mid.clone());
-                        })),
-                )
-            })
-            .into_any_element()
+        if context_bd.is_none() && composer_visible && !selected_is_running {
+            return None;
+        }
+
+        Some(
+            h_flex()
+                .flex_shrink_0()
+                .gap_1p5()
+                .items_center()
+                .when_some(context_bd.as_ref(), |row, bd| {
+                    row.child(self.render_context_popover(
+                        bd,
+                        selected_is_running,
+                        selected_spec_badge.clone(),
+                        p,
+                        is_dark,
+                        cx,
+                    ))
+                })
+                .when(!composer_visible, |row| {
+                    row.child(self.render_model_thinking_popover(&loaded, false, p, cx))
+                })
+                .when(selected_is_running, |row| {
+                    let mid = self.selected_model.clone();
+                    let unload_tip = mid
+                        .as_deref()
+                        .map(|id| format!("Unload {} to free memory", self.model_name(id)))
+                        .unwrap_or_else(|| "Unload the running model to free memory".into());
+                    row.child(
+                        Button::new("toolbar-unload")
+                            .ghost()
+                            .small()
+                            .icon(IconName::Eject)
+                            .tooltip(unload_tip)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if this.busy {
+                                    this.stop_current(cx);
+                                }
+                                this.backend.spawn_unload_model(mid.clone());
+                            })),
+                    )
+                })
+                .into_any_element(),
+        )
     }
     pub(super) fn refresh_isolation_choices(&mut self, cx: &mut Context<Self>) {
         let Some(pid) = self.selected_project.clone() else {
@@ -4384,7 +4402,8 @@ impl Render for ChatWindow {
             || archived_sessions
                 .iter()
                 .any(|(s, _)| self.active_session.as_deref() == Some(s.id.as_str()));
-        let group_by_project = search_empty && self.filter_project.is_none();
+        let group_by_project =
+            self.sidebar_group_by_project && search_empty && self.filter_project.is_none();
         let all_projects = self.backend.app.settings.lock_or_recover().projects.clone();
         let draft_model = if self.engine.is_subscription() {
             self.selected_model_name()
@@ -4885,33 +4904,58 @@ impl Render for ChatWindow {
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
                 this.handle_key_down(ev, window, cx);
             }))
-            // Sidebar (flat directly on the recessed window background, no panel or border)
+            // Full-height recessed sidebar rising directly behind the macOS traffic lights
+            // (flat on `p.bg` with no panel fill or horizontal/vertical rules).
             .child(
                 v_flex()
                     .w(px(288.0))
                     .flex_shrink_0()
                     .h_full()
-                    .p_3()
-                    .gap_2()
-                    // Top toolbar: wide Search input + New Chat overlay trigger
+                    // Top 44px draggable strip hosting the Chat/Server mode switcher at the
+                    // exact same size and position as Server mode's TitleBar.
                     .child(
-                        h_flex()
+                        crate::design::window_drag_strip("chat-sidebar-titlebar", window, cx)
                             .w_full()
+                            .h(px(crate::main_window::UNIFIED_TOOLBAR_HEIGHT))
                             .flex_shrink_0()
-                            .gap_1p5()
+                            .flex()
                             .items_center()
-                            .child(div().flex_1().min_w_0().child(Input::new(&self.sidebar_search).small()))
-                            .child(
-                                Button::new("new-chat")
-                                    .primary()
-                                    .small()
-                                    .icon(IconName::SquarePen)
-                                    .tooltip("New chat — choose a project (⌘N)")
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.open_new_chat_modal(window, cx);
-                                    })),
-                            ),
+                            .pl(crate::design::traffic_light_left_padding(window))
+                            .pr_3()
+                            .child(crate::main_window::render_mode_switcher(
+                                superviser_backend::AppMode::Chat,
+                                p,
+                            )),
                     )
+                    // Sidebar body: search, project filter, thread list, archived, shortcuts
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_h_0()
+                            .w_full()
+                            .px_3()
+                            .pb_3()
+                            .pt_1()
+                            .gap_2()
+                            // Top toolbar: wide Search input + New Chat overlay trigger
+                            .child(
+                                h_flex()
+                                    .w_full()
+                                    .flex_shrink_0()
+                                    .gap_1p5()
+                                    .items_center()
+                                    .child(div().flex_1().min_w_0().child(Input::new(&self.sidebar_search).small()))
+                                    .child(
+                                        Button::new("new-chat")
+                                            .primary()
+                                            .small()
+                                            .icon(IconName::SquarePen)
+                                            .tooltip("New chat — choose a project (⌘N)")
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.open_new_chat_modal(window, cx);
+                                            })),
+                                    ),
+                            )
                     // Second row: searchable project-filter dropdown
                     .child(
                         h_flex()
@@ -5054,6 +5098,105 @@ impl Render for ChatWindow {
                                             ),
                                     )
                                     .into_any_element(),
+                            })
+                            // Unified list vs. grouped-by-project sidebar layout toggle
+                            .child({
+                                let grouped = self.sidebar_group_by_project;
+                                h_flex()
+                                    .flex_shrink_0()
+                                    .p(px(2.0))
+                                    .gap(px(2.0))
+                                    .items_center()
+                                    .rounded(crate::design::radius::SM)
+                                    .bg(p.chip)
+                                    .border_1()
+                                    .border_color(p.line.opacity(0.75))
+                                    .child(
+                                        h_flex()
+                                            .id("sidebar-view-unified")
+                                            .size(px(22.0))
+                                            .items_center()
+                                            .justify_center()
+                                            .rounded(crate::design::radius::XS)
+                                            .cursor_pointer()
+                                            .bg(if !grouped {
+                                                if is_dark { p.surface_subtle } else { p.panel }
+                                            } else {
+                                                hsla(0.0, 0.0, 0.0, 0.0)
+                                            })
+                                            .when(grouped, |el| el.hover(move |d| d.bg(p.hover)))
+                                            .tooltip(|w, cx| {
+                                                Tooltip::new("Unified thread list (all projects)")
+                                                    .build(w, cx)
+                                            })
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                if this.sidebar_group_by_project {
+                                                    this.sidebar_group_by_project = false;
+                                                    if let Err(e) = this
+                                                        .backend
+                                                        .app
+                                                        .set_sidebar_group_by_project(false)
+                                                    {
+                                                        tracing::warn!(
+                                                            "saving sidebar grouping: {e:#}"
+                                                        );
+                                                    }
+                                                    cx.notify();
+                                                }
+                                            }))
+                                            .child(
+                                                Icon::new(IconName::List)
+                                                    .size(px(12.5))
+                                                    .text_color(if !grouped {
+                                                        p.text
+                                                    } else {
+                                                        p.muted
+                                                    }),
+                                            ),
+                                    )
+                                    .child(
+                                        h_flex()
+                                            .id("sidebar-view-grouped")
+                                            .size(px(22.0))
+                                            .items_center()
+                                            .justify_center()
+                                            .rounded(crate::design::radius::XS)
+                                            .cursor_pointer()
+                                            .bg(if grouped {
+                                                if is_dark { p.surface_subtle } else { p.panel }
+                                            } else {
+                                                hsla(0.0, 0.0, 0.0, 0.0)
+                                            })
+                                            .when(!grouped, |el| el.hover(move |d| d.bg(p.hover)))
+                                            .tooltip(|w, cx| {
+                                                Tooltip::new("Group threads by project")
+                                                    .build(w, cx)
+                                            })
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                if !this.sidebar_group_by_project {
+                                                    this.sidebar_group_by_project = true;
+                                                    if let Err(e) = this
+                                                        .backend
+                                                        .app
+                                                        .set_sidebar_group_by_project(true)
+                                                    {
+                                                        tracing::warn!(
+                                                            "saving sidebar grouping: {e:#}"
+                                                        );
+                                                    }
+                                                    cx.notify();
+                                                }
+                                            }))
+                                            .child(
+                                                Icon::new(IconName::FolderTree)
+                                                    .size(px(12.5))
+                                                    .text_color(if grouped {
+                                                        p.text
+                                                    } else {
+                                                        p.muted
+                                                    }),
+                                            ),
+                                    )
                             }),
                     )
                     .child(
@@ -5305,6 +5448,7 @@ impl Render for ChatWindow {
                                     })),
                             ),
                     ),
+                    ),
             )
             // Main chat column: elevated paper plane flush to top/right/bottom,
             // casting a single faint left-edge shadow onto the recessed sidebar.
@@ -5316,26 +5460,33 @@ impl Render for ChatWindow {
                     .min_h_0()
                     .bg(p.panel)
                     .shadow(crate::design::shadow::plane(is_dark))
-                    // Header (shown whenever a project or chat is open — T3 Code breadcrumb style)
-                    .when(show_header, |col| {
-                        col.child(
-                            h_flex()
-                                .flex_shrink_0()
-                                .px_4()
-                                .py_2()
-                                .gap_3()
-                                .items_center()
-                                .justify_between()
-                                .bg(p.panel)
-                                .border_b_1()
-                                .border_color(p.line.opacity(0.65))
-                                .child(
-                                    h_flex()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .gap_2()
-                                        .items_center()
-                                        .when_some(
+                    // Single unified 44px draggable workspace header (replaces stacked TitleBar + subheader)
+                    .child({
+                        let show_git_in_header =
+                            show_header && (!centered_empty || self.git_panel.is_some());
+                        let show_breadcrumb = show_header && !centered_empty;
+                        let overlay_open = self.settings_overlay_open;
+                        crate::design::window_drag_strip("chat-workspace-header", window, cx)
+                            .flex_shrink_0()
+                            .w_full()
+                            .h(px(crate::main_window::UNIFIED_TOOLBAR_HEIGHT))
+                            .px_4()
+                            .gap_3()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .bg(p.panel)
+                            .when(!centered_empty, |hdr| {
+                                hdr.border_b_1().border_color(p.line.opacity(0.6))
+                            })
+                            .child(
+                                h_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .gap_2()
+                                    .items_center()
+                                    .when(show_breadcrumb, |row| {
+                                        row.when_some(
                                             active_proj_badge.clone(),
                                             |row, (mono, pname, _, bg, fg)| {
                                                 row.child(
@@ -5391,9 +5542,15 @@ impl Render for ChatWindow {
                                                     .ghost()
                                                     .xsmall()
                                                     .label("↳ Branch")
-                                                    .tooltip(format!("Jump back to parent chat: {parent_title}"))
+                                                    .tooltip(format!(
+                                                        "Jump back to parent chat: {parent_title}"
+                                                    ))
                                                     .on_click(cx.listener(move |this, _, window, cx| {
-                                                        this.show_chat(Some(parent_id.clone()), window, cx);
+                                                        this.show_chat(
+                                                            Some(parent_id.clone()),
+                                                            window,
+                                                            cx,
+                                                        );
                                                     })),
                                             )
                                         })
@@ -5460,19 +5617,64 @@ impl Render for ChatWindow {
                                                         }),
                                                 )
                                             },
-                                        ),
-                                )
-                                // Inline Git controls on the right side of the unified header bar
-                                .when(!centered_empty || self.git_panel.is_some(), |hdr| {
-                                    if let Some(st) = self.git_status.as_ref().filter(|s| s.is_repo) {
-                                        hdr.child(self.render_git_header_controls(st, p, window, cx))
-                                    } else if proj.is_some() {
-                                        hdr.child(self.render_git_init_button(p, cx))
-                                    } else {
-                                        hdr
-                                    }
-                                }),
-                        )
+                                        )
+                                    }),
+                            )
+                            // Unified right-side controls: Git + Context/Unload + Settings
+                            .child({
+                                let toolbar_controls = self.render_toolbar_controls(cx);
+                                let has_git = show_git_in_header
+                                    && (self.git_status.as_ref().is_some_and(|s| s.is_repo)
+                                        || proj.is_some());
+                                let has_toolbar = toolbar_controls.is_some();
+                                h_flex()
+                                    .flex_shrink_0()
+                                    .gap_1p5()
+                                    .items_center()
+                                    .when(has_git, |row| {
+                                        let row = if let Some(st) =
+                                            self.git_status.as_ref().filter(|s| s.is_repo)
+                                        {
+                                            row.child(self.render_git_header_controls(
+                                                st, p, window, cx,
+                                            ))
+                                        } else {
+                                            row.child(self.render_git_init_button(p, cx))
+                                        };
+                                        row.child(
+                                            div()
+                                                .w(px(1.0))
+                                                .h(px(16.0))
+                                                .mx_0p5()
+                                                .bg(p.line.opacity(0.7)),
+                                        )
+                                    })
+                                    .when_some(toolbar_controls, |row, controls| {
+                                        row.child(controls).child(
+                                            div()
+                                                .w(px(1.0))
+                                                .h(px(16.0))
+                                                .mx_0p5()
+                                                .bg(p.line.opacity(0.7)),
+                                        )
+                                    })
+                                    .when(!has_git && !has_toolbar, |row| row)
+                                    .child(
+                                        Button::new("toolbar-settings-toggle")
+                                            .small()
+                                            .icon(IconName::Settings)
+                                            .when(overlay_open, |b| b.primary())
+                                            .when(!overlay_open, |b| b.ghost())
+                                            .tooltip(if overlay_open {
+                                                "Close Settings (⌘, / Esc)"
+                                            } else {
+                                                "Settings (⌘,)"
+                                            })
+                                            .on_click(|_, _, cx| {
+                                                crate::windows::toggle_settings_overlay(cx);
+                                            }),
+                                    )
+                            })
                     })
                     // External subscription harness sign-in prompt when unauthenticated
                     .when_some(

@@ -3050,7 +3050,7 @@ impl ChatWindow {
                 v_flex()
                     .id("projects-popout-card")
                     .absolute()
-                    .top(px(76.0))
+                    .top(px(116.0))
                     .left(px(12.0))
                     .w(px(264.0))
                     .max_h(px(420.0))
