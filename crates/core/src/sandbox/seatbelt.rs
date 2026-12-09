@@ -203,12 +203,15 @@ fn push_git_write_denies(
         write_denied_literals.push(root.join(rel));
         write_denied_regexes.push(case_insensitive_literal_regex(root, rel));
     }
-    // Also protect nested git repositories / submodules anywhere beneath this writable root.
+    // Also protect nested git repositories / submodules anywhere beneath this writable root,
+    // including the nested `.git` file/directory itself and `.git/info`.
     let base = root.display().to_string();
     let base = base.trim_end_matches('/');
+    let escaped_base = escape_posix_ere(base);
+    write_denied_regexes.push(format!("^{escaped_base}/.*/\\.[Gg][Ii][Tt]$"));
+    write_denied_regexes.push(format!("^{escaped_base}/.*/\\.[Gg][Ii][Tt]/[Ii][Nn][Ff][Oo]$"));
     write_denied_regexes.push(format!(
-        "^{}/.*/\\.[Gg][Ii][Tt]/([Cc][Oo][Nn][Ff][Ii][Gg](\\.[^/]*)?|[Cc][Oo][Mm][Mm][Oo][Nn][Dd][Ii][Rr]|[Hh][Oo][Oo][Kk][Ss]|[Mm][Oo][Dd][Uu][Ll][Ee][Ss]|[Ww][Oo][Rr][Kk][Tt][Rr][Ee][Ee][Ss]|[Ii][Nn][Ff][Oo]/[Aa][Tt][Tt][Rr][Ii][Bb][Uu][Tt][Ee][Ss])(/.*)?$",
-        escape_posix_ere(base),
+        "^{escaped_base}/.*/\\.[Gg][Ii][Tt]/([Cc][Oo][Nn][Ff][Ii][Gg](\\.[^/]*)?|[Cc][Oo][Mm][Mm][Oo][Nn][Dd][Ii][Rr]|[Hh][Oo][Oo][Kk][Ss]|[Mm][Oo][Dd][Uu][Ll][Ee][Ss]|[Ww][Oo][Rr][Kk][Tt][Rr][Ee][Ee][Ss]|[Ii][Nn][Ff][Oo]/[Aa][Tt][Tt][Rr][Ii][Bb][Uu][Tt][Ee][Ss])(/.*)?$",
     ));
 }
 
@@ -628,42 +631,15 @@ pub fn login_path() -> String {
         } else {
             format!("printf '{START}%s{END}' \"$PATH\"")
         };
-        let Ok(mut child) = std::process::Command::new(shell)
-            .args(["-l", "-c", &print_path])
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-        else {
+        let mut cmd = std::process::Command::new(shell);
+        cmd.args(["-l", "-c", &print_path]);
+        let Some(output) = crate::providers::run_with_timeout(cmd, std::time::Duration::from_secs(3)) else {
             return FALLBACK.into();
         };
-        let mut stdout = child.stdout.take();
-        let reader = std::thread::spawn(move || {
-            let mut buf = Vec::new();
-            if let Some(ref mut out) = stdout {
-                let _ = std::io::Read::read_to_end(out, &mut buf);
-            }
-            buf
-        });
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
-        let finished = loop {
-            match child.try_wait() {
-                Ok(Some(status)) => break status.success(),
-                Ok(None) if std::time::Instant::now() < deadline => {
-                    std::thread::sleep(std::time::Duration::from_millis(20));
-                }
-                _ => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    break false;
-                }
-            }
-        };
-        let bytes = reader.join().unwrap_or_default();
-        if !finished {
+        if !output.status.success() {
             return FALLBACK.into();
         }
-        let text = String::from_utf8_lossy(&bytes);
+        let text = String::from_utf8_lossy(&output.stdout);
         text.split_once(START)
             .and_then(|(_, rest)| rest.split_once(END))
             .map(|(p, _)| p.trim().to_string())
@@ -838,41 +814,45 @@ impl Backend for Seatbelt {
                 private_dir(&opencode_config_dir)?;
                 private_dir(&opencode_data)?;
                 private_dir(&opencode_state)?;
+                // Remove any stale `opencode.jsonc` that could shadow our managed `opencode.json`.
+                let _ = std::fs::remove_file(opencode_config_dir.join("opencode.jsonc"));
+                let v2_keys = crate::opencode::global_uses_v2_keys();
                 // Build a sanitized isolated OpenCode config containing our guarded provider and project rules.
                 let mut config = request.opencode.clone();
                 if let Some(model) = &request.model {
-                    let provider = if crate::opencode::global_uses_v2_keys() {
-                        serde_json::json!({
-                            "name": "Agent Superviser",
-                            "npm": "@ai-sdk/openai-compatible",
-                            "settings": { "baseURL": base_url, "apiKey": format!("{{file:{}}}", key_path.display()) },
-                            "models": {
-                                model.alias.clone(): {
-                                    "name": model.name,
-                                    "limit": { "context": model.context.max(32_768), "output": 16_384u64.min(model.context.max(32_768) / 4) }
-                                }
-                            }
-                        })
-                    } else {
-                        serde_json::json!({
-                            "name": "Agent Superviser",
-                            "npm": "@ai-sdk/openai-compatible",
-                            "options": { "baseURL": base_url, "apiKey": format!("{{file:{}}}", key_path.display()) },
-                            "models": {
-                                model.alias.clone(): {
-                                    "name": model.name,
-                                    "limit": { "context": model.context.max(32_768), "output": 16_384u64.min(model.context.max(32_768) / 4) }
-                                }
-                            }
-                        })
+                    let setup = crate::opencode::Setup {
+                        base_url: base_url.clone(),
+                        api_key_file: key_path.clone(),
+                        models: vec![crate::opencode::SetupModel {
+                            alias: model.alias.clone(),
+                            name: model.name.clone(),
+                            context: model.context.max(32_768),
+                        }],
+                        default_model: Some(model.alias.clone()),
                     };
-                    if crate::opencode::global_uses_v2_keys() {
+                    let provider = crate::opencode::provider(&setup, v2_keys);
+                    let model_ref = serde_json::json!(format!("{PROVIDER_ID}/{}", model.alias));
+                    if v2_keys {
                         config["providers"] = serde_json::json!({ PROVIDER_ID: provider });
+                        if let Some(root_obj) = config.as_object_mut() {
+                            let agents = root_obj
+                                .entry("agents")
+                                .or_insert_with(|| serde_json::json!({}));
+                            if let Some(agents_obj) = agents.as_object_mut() {
+                                let title = agents_obj
+                                    .entry("title")
+                                    .or_insert_with(|| serde_json::json!({}));
+                                if let Some(title_obj) = title.as_object_mut() {
+                                    title_obj.insert("model".into(), model_ref.clone());
+                                }
+                            }
+                        }
                     } else {
                         config["provider"] = serde_json::json!({ PROVIDER_ID: provider });
+                        config["small_model"] = model_ref.clone();
                     }
-                    config["model"] = serde_json::json!(format!("{PROVIDER_ID}/{}", model.alias));
-                } else if crate::opencode::global_uses_v2_keys() {
+                    config["model"] = model_ref;
+                } else if v2_keys {
                     config["providers"] = serde_json::json!({ PROVIDER_ID: { "settings": { "baseURL": base_url } } });
                 } else {
                     config["provider"] = serde_json::json!({ PROVIDER_ID: { "options": { "baseURL": base_url } } });
@@ -888,7 +868,7 @@ impl Backend for Seatbelt {
                     request.blocked_programs,
                     request.allow_common_dirs,
                     std::slice::from_ref(&opencode_dir),
-                    &[(opencode_config_dir.as_path(), &["opencode.json"])],
+                    &[(opencode_dir.as_path(), &["config"])],
                     stem,
                 )?;
                 let extra_env = vec![
@@ -1424,6 +1404,15 @@ mod tests {
         assert!(
             profile.contains(r"[Ss][Ee][Tt][Tt][Ii][Nn][Gg][Ss]\\.[Jj][Ss][Oo][Nn]"),
             "expected case-insensitive APFS regex:\n{profile}"
+        );
+        // Nested `.git` files/dirs and `.git/info` must also be write-denied.
+        assert!(
+            profile.contains(r#"^/Users/a/code/app/.*/\\.[Gg][Ii][Tt]$"#),
+            "expected nested .git deny regex:\n{profile}"
+        );
+        assert!(
+            profile.contains(r#"^/Users/a/code/app/.*/\\.[Gg][Ii][Tt]/[Ii][Nn][Ff][Oo]$"#),
+            "expected nested .git/info deny regex:\n{profile}"
         );
     }
 }

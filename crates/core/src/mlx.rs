@@ -203,6 +203,10 @@ fn detect_quant(
         ("mxfp4", 4u32, "MLX-MXFP4"),
         ("nvfp4", 4, "MLX-NVFP4"),
         ("mxfp8", 8, "MLX-MXFP8"),
+        ("32bit", 32, "MLX-FP32"),
+        ("32-bit", 32, "MLX-FP32"),
+        ("16bit", 16, "MLX-FP16"),
+        ("16-bit", 16, "MLX-FP16"),
         ("2bit", 2, "MLX-2bit"),
         ("2-bit", 2, "MLX-2bit"),
         ("3bit", 3, "MLX-3bit"),
@@ -217,8 +221,9 @@ fn detect_quant(
         ("8-bit", 8, "MLX-8bit"),
         ("bf16", 16, "MLX-BF16"),
         ("fp16", 16, "MLX-FP16"),
+        ("fp32", 32, "MLX-FP32"),
     ] {
-        if lower.contains(pat) {
+        if contains_quant_hint(&lower, pat) {
             return (Some(bits), label.to_string());
         }
     }
@@ -234,6 +239,30 @@ fn detect_quant(
         Some("float32") => (Some(32), "MLX-FP32".to_string()),
         _ => (None, "MLX".to_string()),
     }
+}
+
+/// Matches a quantization hint token on word/digit boundaries so `"32bit"` does not match
+/// `"2bit"` and `"16bit"` does not match `"6bit"`.
+fn contains_quant_hint(haystack: &str, needle: &str) -> bool {
+    let bytes = haystack.as_bytes();
+    let starts_digit = needle.as_bytes().first().is_some_and(u8::is_ascii_digit);
+    let mut from = 0;
+    while let Some(pos) = haystack[from..].find(needle) {
+        let start = from + pos;
+        let end = start + needle.len();
+        let before_ok = start == 0
+            || if starts_digit {
+                !bytes[start - 1].is_ascii_digit()
+            } else {
+                !bytes[start - 1].is_ascii_alphanumeric()
+            };
+        let after_ok = end == bytes.len() || !bytes[end].is_ascii_alphanumeric();
+        if before_ok && after_ok {
+            return true;
+        }
+        from = start + 1;
+    }
+    false
 }
 
 /// Estimates the 16-bit KV cache (`per_token` + `fixed` sliding-window bytes) from `config.json`.
@@ -1081,7 +1110,17 @@ where
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("mlx-venv");
+    struct StagingDirGuard(Option<PathBuf>);
+    impl Drop for StagingDirGuard {
+        fn drop(&mut self) {
+            if let Some(dir) = self.0.take() {
+                let _ = std::fs::remove_dir_all(&dir);
+            }
+        }
+    }
+
     let staging = venv.with_file_name(format!("{venv_name}.staging-{}", hex::encode(nonce)));
+    let mut staging_guard = StagingDirGuard(Some(staging.clone()));
 
     let uv_result = match find_uv(paths) {
         Some(uv) => Ok(uv),
@@ -1192,19 +1231,13 @@ where
     }
     .await;
 
-    if let Err(err) = install_res {
-        let _ = std::fs::remove_dir_all(&staging);
-        return Err(err);
-    }
+    install_res?;
     if !venv_has_server_entrypoint(&staging) {
-        let _ = std::fs::remove_dir_all(&staging);
         bail!("mlx-lm installed into staging venv, but no mlx_lm.server executable was found");
     }
     let _ = write_version_marker(&staging);
-    if let Err(err) = swap_dir_atomically(&staging, &venv) {
-        let _ = std::fs::remove_dir_all(&staging);
-        return Err(err);
-    }
+    swap_dir_atomically(&staging, &venv)?;
+    staging_guard.0 = None;
     Ok(())
 }
 
@@ -2269,5 +2302,17 @@ mod tests {
         assert_eq!(mlx_lm_python(&rt), None);
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn detect_quant_respects_digit_boundaries_for_16bit_and_32bit() {
+        let empty = serde_json::Map::new();
+        assert_eq!(detect_quant(&empty, &empty, "mlx-community/Model-32bit"), (Some(32), "MLX-FP32".into()));
+        assert_eq!(detect_quant(&empty, &empty, "mlx-community/Model-32-bit"), (Some(32), "MLX-FP32".into()));
+        assert_eq!(detect_quant(&empty, &empty, "mlx-community/Model-16bit"), (Some(16), "MLX-FP16".into()));
+        assert_eq!(detect_quant(&empty, &empty, "mlx-community/Model-16-bit"), (Some(16), "MLX-FP16".into()));
+        assert_eq!(detect_quant(&empty, &empty, "mlx-community/Model-2bit"), (Some(2), "MLX-2bit".into()));
+        assert_eq!(detect_quant(&empty, &empty, "mlx-community/Model-6bit"), (Some(6), "MLX-6bit".into()));
+        assert_eq!(detect_quant(&empty, &empty, "mlx-community/Model-4bit-DWQ"), (Some(4), "MLX-4bit".into()));
     }
 }

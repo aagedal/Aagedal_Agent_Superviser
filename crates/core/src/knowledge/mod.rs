@@ -730,9 +730,20 @@ impl KnowledgeStore {
         for old in &mut lib.snapshots {
             old.active = false;
         }
-        // Replace any existing record pointing at the exact same file path (re-download).
-        lib.snapshots.retain(|s| s.path != snapshot.path);
         let installed_snap = snapshot.clone();
+        // Replace any existing record pointing at the exact same file (including case-insensitive
+        // APFS aliases or symlinks) so the `!keep_old` cleanup never deletes the active snapshot.
+        let active_canon = std::fs::canonicalize(&installed_snap.path).ok();
+        let same_as_active = |p: &Path| -> bool {
+            if p == installed_snap.path {
+                return true;
+            }
+            match (&active_canon, std::fs::canonicalize(p).ok()) {
+                (Some(a), Some(b)) => a == &b,
+                _ => false,
+            }
+        };
+        lib.snapshots.retain(|s| !same_as_active(&s.path));
         lib.snapshots.push(snapshot);
 
         let mut removed_old_count = 0usize;
@@ -748,7 +759,7 @@ impl KnowledgeStore {
                 }
             });
             for old in to_remove {
-                if old.managed {
+                if old.managed && !same_as_active(&old.path) {
                     reclaimed_bytes = reclaimed_bytes.saturating_add(old.size_bytes);
                     remove_managed_file(&old.path, &self.paths.knowledge());
                 }
@@ -1120,7 +1131,8 @@ fn is_remote_newer(installed: &SnapshotRecord, remote: &RemoteLibrary) -> bool {
     ) {
         (Some(local_ts), Some(remote_ts)) => remote_ts > local_ts,
         (None, Some(_)) => true,
-        _ => installed.released_at.as_deref() != Some(remote_date),
+        (Some(_), None) => false,
+        (None, None) => !remote_date.is_empty() && installed.released_at.as_deref() != Some(remote_date),
     }
 }
 
@@ -1572,5 +1584,46 @@ mod tests {
         assert_eq!(store.pack("my-pack").unwrap().version.as_deref(), Some("v2"));
 
         let _ = std::fs::remove_dir_all(&paths.data);
+    }
+
+    #[test]
+    fn is_remote_newer_ignores_empty_or_unparseable_remote_date() {
+        let installed = SnapshotRecord {
+            id: "snap-1".into(),
+            filename: "a.zim".into(),
+            path: PathBuf::from("/tmp/a.zim"),
+            released_at: Some("2026-06-17T00:00:00Z".into()),
+            downloaded_at_secs: 1,
+            size_bytes: 100,
+            sha256: None,
+            active: true,
+            managed: true,
+        };
+        let remote_empty = RemoteLibrary {
+            id: "id".into(),
+            name: "wiki".into(),
+            title: "Wiki".into(),
+            summary: String::new(),
+            language: "eng".into(),
+            category: "wikipedia".into(),
+            flavour: String::new(),
+            updated: String::new(),
+            issued: None,
+            size_bytes: 100,
+            article_count: None,
+            media_count: None,
+            acquisition_url: Some("https://example.com/a.zim".into()),
+            content_href: None,
+            has_fulltext_index: true,
+        };
+        assert!(!is_remote_newer(&installed, &remote_empty));
+
+        let mut remote_garbage = remote_empty.clone();
+        remote_garbage.updated = "not-a-date".into();
+        assert!(!is_remote_newer(&installed, &remote_garbage));
+
+        let mut remote_newer = remote_empty;
+        remote_newer.updated = "2026-07-01T00:00:00Z".into();
+        assert!(is_remote_newer(&installed, &remote_newer));
     }
 }
