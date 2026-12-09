@@ -14,8 +14,12 @@ impl ChatWindow {
         self.git_status = None;
         self.git_branches.clear();
         self.draft_use_worktree = false;
+        self.diff_gen += 1;
         self.show_diff_drawer = false;
         self.diff_report = None;
+        self.diff_loading = false;
+        self.diff_error = None;
+        self.diff_selected_file = None;
         self.skill_editor = None;
         self.skill_notice = None;
         self.confirm_delete_skill = None;
@@ -487,6 +491,12 @@ impl ChatWindow {
             self.refresh_workspace_files(cx);
             if self.show_diff_drawer {
                 self.refresh_diff_drawer(cx);
+            } else {
+                self.diff_gen += 1;
+                self.diff_report = None;
+                self.diff_loading = false;
+                self.diff_error = None;
+                self.diff_selected_file = None;
             }
         }
         self.blocks.clear();
@@ -2325,9 +2335,23 @@ impl ChatWindow {
         self.loading_chat_events.clear();
         self.compacting = false;
         self.builtin_msg_count = 0;
+        self.seal_live_blocks();
         for block in &mut self.blocks {
-            if let ChatBlock::User { msg_index, .. } = block {
-                *msg_index = None;
+            match block {
+                ChatBlock::User { key, msg_index, .. } => {
+                    *key = None;
+                    *msg_index = None;
+                }
+                ChatBlock::Assistant { msg_index, .. } => {
+                    *msg_index = None;
+                }
+                ChatBlock::ToolCall(tc) => {
+                    tc.approval = None;
+                    if matches!(tc.status.as_str(), "waiting for you" | "running…") {
+                        tc.status.clear();
+                    }
+                }
+                _ => {}
             }
         }
         self.transcript_find_idx = 0;

@@ -271,7 +271,14 @@ impl ChatWindow {
                     }
                     return;
                 }
-                self.apply_acp_update(&update);
+                if matches!(
+                    update["sessionUpdate"].as_str(),
+                    Some("tool_call" | "tool_call_update")
+                ) {
+                    self.upsert_tool_call_live(&update, cx);
+                } else {
+                    self.apply_acp_update(&update);
+                }
                 self.scroll_if_following();
                 self.schedule_stream_notify(cx);
             }
@@ -296,7 +303,7 @@ impl ChatWindow {
                     cx.notify();
                     return;
                 }
-                self.upsert_tool_call(&tool_call);
+                self.upsert_tool_call_live(&tool_call, cx);
                 self.reapply_pending_approvals(&session);
                 self.scroll_if_following();
                 cx.notify();
@@ -1013,7 +1020,6 @@ impl ChatWindow {
                     && let Some(ChatBlock::User { msg_index: slot, .. }) = self
                         .blocks
                         .iter_mut()
-                        .rev()
                         .find(|b| {
                             matches!(
                                 b,
@@ -1210,6 +1216,78 @@ impl ChatWindow {
         });
     }
 
+    pub(super) fn upsert_tool_call_live(&mut self, update: &Value, cx: &mut Context<Self>) {
+        self.upsert_tool_call(update);
+        let Some(call_id) = update["toolCallId"].as_str() else {
+            return;
+        };
+        let Some(host_root) = self.project_root() else {
+            return;
+        };
+        let preview_req = self.blocks.iter().rev().find_map(|b| {
+            let ChatBlock::ToolCall(tc) = b else { return None };
+            if tc.call_id != call_id || tc.kind != "edit" {
+                return None;
+            }
+            let raw_status = tc.raw["status"].as_str().unwrap_or("");
+            if matches!(raw_status, "completed" | "failed") {
+                return None;
+            }
+            let has_embedded_diff = tc.raw["content"]
+                .as_array()
+                .is_some_and(|items| items.iter().any(|it| it["type"].as_str() == Some("diff")));
+            if has_embedded_diff {
+                return None;
+            }
+            let tool_name = tc.raw["name"]
+                .as_str()
+                .or_else(|| tc.raw["title"].as_str())
+                .unwrap_or("edit")
+                .to_string();
+            Some((call_id.to_string(), tool_name, tc.raw["rawInput"].clone()))
+        });
+        let Some((call_id, tool_name, raw_input)) = preview_req else {
+            return;
+        };
+        let mine = self.chat_gen;
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.backend.tokio.spawn(async move {
+            let lines = tokio::task::spawn_blocking(move || {
+                compute_tool_diff_preview(Some(&host_root), &tool_name, &raw_input, true)
+            })
+            .await
+            .unwrap_or_default();
+            let _ = tx.send(lines);
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(lines) = rx.await else { return };
+            if lines.is_empty() {
+                return;
+            }
+            let _ = this.update(cx, |this, cx| {
+                if this.chat_gen != mine {
+                    return;
+                }
+                if let Some(ChatBlock::ToolCall(tc)) = this
+                    .blocks
+                    .iter_mut()
+                    .rev()
+                    .find(|b| matches!(b, ChatBlock::ToolCall(tc) if tc.call_id == call_id))
+                {
+                    let has_embedded_diff = tc.raw["content"]
+                        .as_array()
+                        .is_some_and(|items| items.iter().any(|it| it["type"].as_str() == Some("diff")));
+                    let raw_status = tc.raw["status"].as_str().unwrap_or("");
+                    if !has_embedded_diff && !matches!(raw_status, "completed" | "failed") {
+                        tc.diff = lines;
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
     pub(super) fn upsert_tool_call(&mut self, update: &Value) {
         let Some(call_id) = update["toolCallId"].as_str() else {
             return;
@@ -1247,7 +1325,6 @@ impl ChatWindow {
             self.blocks.len() - 1
         };
 
-        let host_root = self.project_root();
         if let ChatBlock::ToolCall(tc) = &mut self.blocks[block_idx] {
             let ToolCallBlock {
                 kind,
@@ -1331,7 +1408,9 @@ impl ChatWindow {
                     .as_str()
                     .or_else(|| raw["title"].as_str())
                     .unwrap_or("edit");
-                *diff = compute_tool_diff_preview(host_root.as_deref(), tool_name, raw_in);
+                // Fast in-memory diff preview (never blocks the UI thread with disk I/O);
+                // live pre-approval calls enrich this asynchronously via `upsert_tool_call_live`.
+                *diff = compute_tool_diff_preview(None, tool_name, raw_in, false);
             }
             *output = (!texts.is_empty()).then(|| texts.join("\n"));
         }

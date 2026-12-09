@@ -842,12 +842,29 @@ impl PrWatcher {
         watch_id: &str,
         target_override: Option<PrFixTarget>,
     ) -> anyhow::Result<String> {
-        let watch = app
+        if app.pr_watcher.is_stopped() {
+            bail!("PR watcher is shutting down");
+        }
+        {
+            let mut inflight = app
+                .pr_watcher
+                .in_flight
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if !inflight.insert(watch_id.to_string()) {
+                bail!("This PR watch is already running a poll or fix — try again in a moment.");
+            }
+        }
+        let _guard = InFlightGuard {
+            watcher: app.pr_watcher.clone(),
+            watch_id: watch_id.to_string(),
+        };
+        let initial_watch = app
             .pr_watcher
             .get(watch_id)
             .context("PR watch no longer exists")?;
-        let root = resolve_watch_root(app, &watch)?;
-        let pr_ref = watch.pr_number.to_string();
+        let root = resolve_watch_root(app, &initial_watch)?;
+        let pr_ref = initial_watch.pr_number.to_string();
         let snap = git::pr_snapshot(&root, Some(&pr_ref)).await?;
         let logs = if !snap.failing_checks().is_empty() {
             git::pr_ci_logs(&root, Some(&pr_ref), None, AUTO_FIX_LOG_CHARS)
@@ -856,6 +873,13 @@ impl PrWatcher {
         } else {
             None
         };
+        if app.pr_watcher.is_stopped() {
+            bail!("PR watcher is shutting down");
+        }
+        let watch = app
+            .pr_watcher
+            .get(watch_id)
+            .context("PR watch was removed while preparing fix")?;
         let mut reasons = Vec::new();
         if !snap.failing_checks().is_empty() {
             let names: Vec<&str> = snap.failing_checks().iter().map(|c| c.name.as_str()).collect();
@@ -1154,10 +1178,9 @@ async fn poll_watch_once(app: &Arc<App>, watch_id: &str) -> anyhow::Result<PrWat
             failing_checks,
             ..
         } => {
-            // Mark fingerprint immediately to prevent duplicate triggers across concurrent ticks.
-            app.pr_watcher.mutate(watch_id, |rec| {
-                rec.last_acted_fingerprint = Some(fingerprint.clone());
-            });
+            // `InFlightGuard` already serializes ticks for `watch_id`; persist
+            // `last_acted_fingerprint` only once an action succeeds or reaches a terminal
+            // notification so transient dispatch failures or shutdowns retry on the next poll.
             let summary = reasons.join(" · ");
 
             if watch.policy.on_ci_failure == PrFailureAction::AutoFix {
@@ -1168,6 +1191,7 @@ async fn poll_watch_once(app: &Arc<App>, watch_id: &str) -> anyhow::Result<PrWat
                     );
                     app.pr_watcher.mutate(watch_id, |rec| {
                         rec.status = PrWatchStatus::Watching;
+                        rec.last_acted_fingerprint = Some(fingerprint.clone());
                         rec.last_event_summary = Some(msg.clone());
                     });
                     app.bus.emit(AppEvent::PrWatch(PrWatchEvent::Notification {
@@ -1215,6 +1239,7 @@ async fn poll_watch_once(app: &Arc<App>, watch_id: &str) -> anyhow::Result<PrWat
                                 rec.status = PrWatchStatus::Fixing;
                                 rec.fix_attempts = attempt;
                                 rec.last_error = None;
+                                rec.last_acted_fingerprint = Some(fingerprint.clone());
                                 rec.last_event_summary = Some(format!(
                                     "Auto-fix {attempt}/{} started in {target_label}: {summary}",
                                     rec.policy.max_fix_attempts
@@ -1262,6 +1287,7 @@ async fn poll_watch_once(app: &Arc<App>, watch_id: &str) -> anyhow::Result<PrWat
             } else {
                 app.pr_watcher.mutate(watch_id, |rec| {
                     rec.status = PrWatchStatus::Watching;
+                    rec.last_acted_fingerprint = Some(fingerprint.clone());
                     rec.last_event_summary = Some(summary.clone());
                 });
                 app.bus.emit(AppEvent::PrWatch(PrWatchEvent::Notification {
@@ -1278,9 +1304,6 @@ async fn poll_watch_once(app: &Arc<App>, watch_id: &str) -> anyhow::Result<PrWat
             }
         }
         WatchTransition::ReadyToAct { fingerprint } => {
-            app.pr_watcher.mutate(watch_id, |rec| {
-                rec.last_acted_fingerprint = Some(fingerprint.clone());
-            });
             match watch.policy.on_ci_pass {
                 PrSuccessAction::AutoMerge => {
                     if app.pr_watcher.is_stopped() {
@@ -1307,6 +1330,7 @@ async fn poll_watch_once(app: &Arc<App>, watch_id: &str) -> anyhow::Result<PrWat
                             app.pr_watcher.mutate(watch_id, |rec| {
                                 rec.status = PrWatchStatus::Merged;
                                 rec.last_error = None;
+                                rec.last_acted_fingerprint = Some(fingerprint.clone());
                                 rec.last_event_summary = Some(format!(
                                     "Auto-merged PR #{} ({})",
                                     rec.pr_number,
@@ -1331,6 +1355,7 @@ async fn poll_watch_once(app: &Arc<App>, watch_id: &str) -> anyhow::Result<PrWat
                         Err(e) => {
                             let err_str = format!("{e:#}");
                             app.pr_watcher.mutate(watch_id, |rec| {
+                                rec.last_acted_fingerprint = Some(fingerprint.clone());
                                 rec.last_error = Some(format!("Auto-merge failed: {err_str}"));
                                 rec.last_event_summary =
                                     Some("CI passed, but auto-merge failed".into());
@@ -1374,6 +1399,7 @@ async fn poll_watch_once(app: &Arc<App>, watch_id: &str) -> anyhow::Result<PrWat
                         Ok(target_sid) => {
                             app.pr_watcher.mutate(watch_id, |rec| {
                                 rec.status = PrWatchStatus::Watching;
+                                rec.last_acted_fingerprint = Some(fingerprint.clone());
                                 rec.last_event_summary =
                                     Some("CI passed — notified agent".into());
                             });
@@ -1415,6 +1441,7 @@ async fn poll_watch_once(app: &Arc<App>, watch_id: &str) -> anyhow::Result<PrWat
                 PrSuccessAction::NotifyOnly => {
                     app.pr_watcher.mutate(watch_id, |rec| {
                         rec.status = PrWatchStatus::Watching;
+                        rec.last_acted_fingerprint = Some(fingerprint.clone());
                         rec.last_event_summary = Some("CI passed — ready to merge".into());
                     });
                     app.bus.emit(AppEvent::PrWatch(PrWatchEvent::Notification {
@@ -1605,21 +1632,40 @@ async fn dispatch_prompt_to_thread(
             Ok(chat_id)
         }
         PrWatchHarness::Acp { backend } => {
+            let (prompt_model, stored_model) = if backend == AcpBackend::OpenCode {
+                // Local OpenCode expects the loaded model's guard alias (`superviser/{alias}`),
+                // while chat metadata stores the installed model ID.
+                let (loaded_model, _) = watch
+                    .model_id
+                    .as_deref()
+                    .and_then(|id| app.loaded(id))
+                    .or_else(|| {
+                        app.chat_model(&watch.project_id, &watch.session_id)
+                            .and_then(|id| app.loaded(&id))
+                    })
+                    .or_else(|| app.loaded_models().into_iter().next())
+                    .context("No local model is currently loaded to run the PR watch turn.")?;
+                app.touch(&loaded_model.id);
+                app.sync_upstreams().await;
+                (loaded_model.alias.clone(), loaded_model.id)
+            } else {
+                let model = watch
+                    .model_id
+                    .clone()
+                    .or_else(|| app.chat_model(&watch.project_id, &watch.session_id))
+                    .unwrap_or_default();
+                (model.clone(), model)
+            };
             let engine = app.engines.get_for(app, &project, backend).await?;
-            let model = watch
-                .model_id
-                .clone()
-                .or_else(|| app.chat_model(&watch.project_id, &watch.session_id))
-                .unwrap_or_default();
             let session_id = match target {
                 PrFixTarget::CurrentThread if !watch.session_id.is_empty() => {
                     watch.session_id.clone()
                 }
                 _ => engine.new_session().await?,
             };
-            engine.prompt(app.bus.clone(), &session_id, prompt, &[], None, &model)?;
-            if !model.is_empty() {
-                let _ = app.set_chat_model(&watch.project_id, &session_id, Some(model));
+            engine.prompt(app.bus.clone(), &session_id, prompt, &[], None, &prompt_model)?;
+            if !stored_model.is_empty() {
+                let _ = app.set_chat_model(&watch.project_id, &session_id, Some(stored_model));
             }
             Ok(session_id)
         }

@@ -322,8 +322,9 @@ impl KnowledgeManager {
         self.pack_updates.lock().unwrap().clone()
     }
 
-    /// Loads (or returns a cached) BM25 index for an installed guide pack `key`.
-    fn load_pack_index(&self, key: &str) -> anyhow::Result<Arc<GuidePackIndex>> {
+    /// Loads (or returns a cached) BM25 index for an installed guide pack `key`,
+    /// running disk scanning and BM25 indexing on a blocking pool thread on cache miss.
+    async fn load_pack_index_async(&self, key: &str) -> anyhow::Result<Arc<GuidePackIndex>> {
         if let Some(cached) = self.pack_indexes.lock().unwrap().get(key).cloned() {
             return Ok(cached);
         }
@@ -335,7 +336,11 @@ impl KnowledgeManager {
             .pack(key)
             .cloned()
             .with_context(|| format!("guide pack not found: {key}"))?;
-        let index = Arc::new(GuidePackIndex::load_dir(&pack.key, &pack.title, &pack.path)?);
+        let index = tokio::task::spawn_blocking(move || {
+            GuidePackIndex::load_dir(&pack.key, &pack.title, &pack.path).map(Arc::new)
+        })
+        .await
+        .context("loading guide pack index panicked")??;
         let still_present = self.store.lock().unwrap().pack(key).is_some();
         if still_present {
             let mut indexes = self.pack_indexes.lock().unwrap();
@@ -551,7 +556,7 @@ impl KnowledgeManager {
         section: Option<&str>,
     ) -> anyhow::Result<KnowledgeOpenTarget> {
         if let BookTarget::Pack(pack_key) = self.resolve_book_target(book)? {
-            let index = self.load_pack_index(&pack_key)?;
+            let index = self.load_pack_index_async(&pack_key).await?;
             let file = index
                 .resolve_file_path(path)
                 .with_context(|| format!("guide `{path}` not found in pack `{pack_key}`"))?;
@@ -603,7 +608,7 @@ impl KnowledgeManager {
                 if !enabled {
                     bail!("Guide pack `{pack_key}` is currently disabled.");
                 }
-                let index = self.load_pack_index(&pack_key)?;
+                let index = self.load_pack_index_async(&pack_key).await?;
                 let pack_hits = index.search(query, limit);
                 let total_results = pack_hits.len() as u64;
                 let hits = pack_hits.into_iter().map(|h| h.hit).collect();
@@ -625,7 +630,7 @@ impl KnowledgeManager {
 
         let mut pack_scored = Vec::new();
         for pack in &active_packs {
-            if let Ok(index) = self.load_pack_index(&pack.key) {
+            if let Ok(index) = self.load_pack_index_async(&pack.key).await {
                 pack_scored.extend(index.search(query, limit));
             }
         }
@@ -710,8 +715,14 @@ impl KnowledgeManager {
             if !enabled {
                 bail!("Guide pack `{pack_key}` is currently disabled.");
             }
-            let index = self.load_pack_index(&pack_key)?;
-            return index.read_guide(path, section, max_chars);
+            let index = self.load_pack_index_async(&pack_key).await?;
+            let path = path.to_string();
+            let section = section.map(str::to_string);
+            return tokio::task::spawn_blocking(move || {
+                index.read_guide(&path, section.as_deref(), max_chars)
+            })
+            .await
+            .context("reading guide article panicked")?;
         }
         let client = self.ensure_client().await?;
         client.read_article(book, path, section, max_chars).await
@@ -845,10 +856,15 @@ impl KnowledgeManager {
     }
 
     pub async fn delete_snapshot(&self, key: &str, snapshot_id: &str) -> anyhow::Result<u64> {
-        let reclaimed = {
-            let mut store = self.store.lock().unwrap();
-            store.delete_snapshot(key, snapshot_id)?
-        };
+        let store = Arc::clone(&self.store);
+        let key_owned = key.to_string();
+        let snap_owned = snapshot_id.to_string();
+        let reclaimed = tokio::task::spawn_blocking(move || {
+            let mut guard = store.lock().unwrap_or_else(|e| e.into_inner());
+            guard.delete_snapshot(&key_owned, &snap_owned)
+        })
+        .await
+        .context("delete_snapshot task panicked")??;
         self.prune_library_update(key);
         self.stop_server().await;
         self.bus.emit(AppEvent::Knowledge);
@@ -856,19 +872,27 @@ impl KnowledgeManager {
     }
 
     pub async fn delete_old_versions(&self, key: &str) -> anyhow::Result<u64> {
-        let reclaimed = {
-            let mut store = self.store.lock().unwrap();
-            store.delete_old_versions(key)?
-        };
+        let store = Arc::clone(&self.store);
+        let key_owned = key.to_string();
+        let reclaimed = tokio::task::spawn_blocking(move || {
+            let mut guard = store.lock().unwrap_or_else(|e| e.into_inner());
+            guard.delete_old_versions(&key_owned)
+        })
+        .await
+        .context("delete_old_versions task panicked")??;
         self.bus.emit(AppEvent::Knowledge);
         Ok(reclaimed)
     }
 
     pub async fn delete_library(&self, key: &str) -> anyhow::Result<u64> {
-        let reclaimed = {
-            let mut store = self.store.lock().unwrap();
-            store.delete_library(key)?
-        };
+        let store = Arc::clone(&self.store);
+        let key_owned = key.to_string();
+        let reclaimed = tokio::task::spawn_blocking(move || {
+            let mut guard = store.lock().unwrap_or_else(|e| e.into_inner());
+            guard.delete_library(&key_owned)
+        })
+        .await
+        .context("delete_library task panicked")??;
         self.prune_library_update(key);
         self.stop_server().await;
         self.bus.emit(AppEvent::Knowledge);

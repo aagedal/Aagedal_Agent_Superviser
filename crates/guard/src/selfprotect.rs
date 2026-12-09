@@ -94,6 +94,29 @@ fn is_dangerous_git_config_key(key: &str) -> bool {
         || (k.starts_with("remote.") && (k.ends_with(".uploadpack") || k.ends_with(".receivepack")))
 }
 
+fn is_dangerous_git_config_section(section: &str) -> bool {
+    let s = section.trim().trim_matches(['"', '\'']).to_ascii_lowercase();
+    let base = s.split('.').next().unwrap_or(&s);
+    matches!(
+        base,
+        "core"
+            | "alias"
+            | "credential"
+            | "diff"
+            | "difftool"
+            | "mergetool"
+            | "merge"
+            | "filter"
+            | "hook"
+            | "gpg"
+            | "remote"
+            | "protocol"
+            | "include"
+            | "includeif"
+            | "sequence"
+    )
+}
+
 fn is_git_config_exec_mutation(command: &superviser_scan::shell::Command) -> (bool, bool) {
     if !command.name().is_some_and(|n| n.eq_ignore_ascii_case("git")) {
         return (false, false);
@@ -124,6 +147,8 @@ fn is_git_config_exec_mutation(command: &superviser_scan::shell::Command) -> (bo
     }
     let mut read_only = false;
     let mut explicit_write = false;
+    let mut is_section_rename = false;
+    let mut is_edit = false;
     let mut skip_next = false;
     let mut after_dd = false;
     let mut saw_subcmd = false;
@@ -144,8 +169,20 @@ fn is_git_config_exec_mutation(command: &superviser_scan::shell::Command) -> (bo
                     saw_subcmd = true;
                     continue;
                 }
-                "set" | "unset" | "rename-section" | "remove-section" | "edit" => {
+                "set" | "unset" | "remove-section" => {
                     explicit_write = true;
+                    saw_subcmd = true;
+                    continue;
+                }
+                "rename-section" => {
+                    explicit_write = true;
+                    is_section_rename = true;
+                    saw_subcmd = true;
+                    continue;
+                }
+                "edit" => {
+                    explicit_write = true;
+                    is_edit = true;
                     saw_subcmd = true;
                     continue;
                 }
@@ -158,8 +195,14 @@ fn is_git_config_exec_mutation(command: &superviser_scan::shell::Command) -> (bo
                 "-l" | "--list" | "--get" | "--get-all" | "--get-regexp" | "--get-urlmatch" | "--get-color" | "--get-colorbool"
             ) {
                 read_only = true;
-            } else if matches!(arg, "--add" | "--replace-all" | "--unset" | "--unset-all" | "--rename-section" | "--remove-section") {
+            } else if matches!(arg, "--add" | "--replace-all" | "--unset" | "--unset-all" | "--remove-section") {
                 explicit_write = true;
+            } else if arg == "--rename-section" {
+                explicit_write = true;
+                is_section_rename = true;
+            } else if matches!(arg, "-e" | "--edit") {
+                explicit_write = true;
+                is_edit = true;
             } else if matches!(arg, "-f" | "--file" | "--blob" | "-t" | "--type" | "--default" | "--value" | "--comment") {
                 skip_next = true;
             }
@@ -167,9 +210,10 @@ fn is_git_config_exec_mutation(command: &superviser_scan::shell::Command) -> (bo
         }
         positionals.push(arg);
     }
-    let mutates = !read_only
-        && (explicit_write || positionals.len() >= 2)
-        && positionals.iter().any(|k| is_dangerous_git_config_key(k));
+    let dangerous_target = is_edit
+        || (is_section_rename && positionals.iter().any(|k| is_dangerous_git_config_section(k)))
+        || positionals.iter().any(|k| is_dangerous_git_config_key(k));
+    let mutates = !read_only && (explicit_write || positionals.len() >= 2) && dangerous_target;
     (true, mutates)
 }
 
@@ -561,19 +605,27 @@ mod tests {
         assert!(p.reason(&json!({"command": "sed -E -i 's/a/b/' ~/.claude/settings.json"}).to_string()).is_some());
         assert!(p.reason(&json!({"command": "unset OPENAI_BASE''_URL"}).to_string()).is_some());
 
-        // Indirect execution wrappers (`eval`, `env -S`, `bash -c --`, `xargs`) with inner quote-splitting.
+        // Indirect execution wrappers (`eval`, `env -S`, `bash -c --`, `bash -oc`, `xargs`) with inner quote-splitting,
+        // plus `git config --rename-section` / `rename-section` / `edit`.
         for cmd in [
             "bash -c -- \"pk'i'll agent-superviser\"",
+            "bash -oc errexit \"pk'i'll agent-superviser\"",
             "eval \"pk'i'll agent-superviser\"",
             "env -S \"rm -f ~/.claude/'settings.json'\"",
             "eval \"echo x > .git/'config'\"",
             "eval \"unset OPENAI_BASE''_URL\"",
             "eval \"cat ~/Library/Application\\\\ Support/me.aagedal.'AgentSuperviser'/keys/local-api-key\"",
+            "git config --rename-section safe core",
+            "git config rename-section safe alias",
+            "git config edit",
+            "git config -e",
         ] {
             assert!(
                 p.reason(&json!({"command": cmd}).to_string()).is_some(),
-                "expected indirect quote-split attack to be blocked: {cmd}"
+                "expected indirect quote-split or git config attack to be blocked: {cmd}"
             );
         }
+        // Renaming benign sections remains allowed.
+        assert_eq!(p.reason(&json!({"command": "git config --rename-section user foo"}).to_string()), None);
     }
 }

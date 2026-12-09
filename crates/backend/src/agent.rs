@@ -383,8 +383,11 @@ pub async fn apply_worktree_patch_with_options(
         .filter(|s| !s.trim().is_empty())
         .context("this sub-agent has no saved worktree patch")?;
     let patch_path = validate_worktree_patch_path(Path::new(patch_raw))?;
+    let target_root = app
+        .effective_chat_root(project_id, Some(parent_session))
+        .unwrap_or_else(|| project.main().to_path_buf());
     let summary = crate::git::apply_patch_file_hardened_with_options(
-        project.main(),
+        &target_root,
         &patch_path,
         allow_three_way,
     )
@@ -2842,7 +2845,11 @@ async fn run_subagent(
         if project.isolation != Isolation::MacosSandbox {
             return "Sub-agent error: `worktree` mode is disabled for Linux VM projects.".into();
         }
-        if let Err(e) = crate::git::check_repo_safe_for_unhardened_worktree(project.main()) {
+        let worktree_source_root = folders
+            .first()
+            .map(|f| f.path.as_path())
+            .unwrap_or_else(|| project.main());
+        if let Err(e) = crate::git::check_repo_safe_for_unhardened_worktree(worktree_source_root) {
             return format!("Sub-agent error: {e:#}");
         }
     }

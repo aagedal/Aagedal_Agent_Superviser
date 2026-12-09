@@ -3545,6 +3545,7 @@ impl App {
                     );
                 }
                 let mut spec_failed = false;
+                let mut spec_downgraded = false;
                 let mut config = ServerConfig {
                     binary,
                     model_path: entry.clone(),
@@ -3669,6 +3670,15 @@ impl App {
                                     );
                                     let (speculative, new_draft_reserve) = if spec_failed {
                                         (Speculative::None, 0)
+                                    } else if spec_downgraded {
+                                        match &config.speculative {
+                                            Speculative::Draft { model_path: Some(_), .. }
+                                                if draft_reserve > spare_gpu =>
+                                            {
+                                                (Speculative::Ngram, 0)
+                                            }
+                                            other => (other.clone(), draft_reserve),
+                                        }
                                     } else {
                                         runtime::detect_speculative(&entry, spare_gpu, spec_n_max)
                                     };
@@ -3751,6 +3761,7 @@ impl App {
                                 }
                                 GgufRetryAction::DowngradeSpeculative => {
                                     let next_spec = config.speculative.downgrade().unwrap();
+                                    spec_downgraded = true;
                                     if matches!(next_spec, Speculative::None) {
                                         spec_failed = true;
                                     }
@@ -3975,6 +3986,11 @@ impl App {
             app: self,
             senders: unload_senders,
         };
+        // Detach removed servers from GuardServer upstreams and refresh UI immediately so no
+        // new requests route to a draining port and client-disconnect cancellation cannot leave
+        // GuardServer pointing at a dead server.
+        self.sync_upstreams().await;
+        self.emit_status();
         for (model_id, mut running) in stopping {
             self.save_conversation(&model_id, &running).await;
             self.remove_pid_if_matching(&Self::model_file_key(&model_id), running.server.pid());
@@ -4255,13 +4271,20 @@ impl App {
                             target_model.model.name
                         ));
                     }
-                    for unload_id in room.unload {
-                        tracing::info!(
-                            "guard: unloading `{unload_id}` to make room for on-demand load of `{}`",
-                            target_model.alias
-                        );
-                        self.unload_model(Some(&unload_id)).await;
-                    }
+                    // Run unload in a detached task so dropping the HTTP request on client
+                    // disconnect cannot abort PID/process cleanup or `sync_judge`.
+                    let app_for_unload = Arc::clone(self);
+                    let unload_ids = room.unload;
+                    let target_alias = target_model.alias.clone();
+                    let _ = tokio::spawn(async move {
+                        for unload_id in unload_ids {
+                            tracing::info!(
+                                "guard: unloading `{unload_id}` to make room for on-demand load of `{target_alias}`"
+                            );
+                            app_for_unload.unload_model(Some(&unload_id)).await;
+                        }
+                    })
+                    .await;
                 }
 
                 tracing::info!("guard: loading `{}` on demand for incoming request", target_model.alias);

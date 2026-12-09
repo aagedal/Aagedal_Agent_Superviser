@@ -1019,7 +1019,11 @@ async fn forward_inner(state: &Arc<AppState>, request: Request) -> Response {
                 }
                 _ if status.is_success() => {
                     // Check if an upstream mislabelled an SSE stream without text/event-stream.
-                    let trimmed = json_slice.iter().skip_while(|b| b.is_ascii_whitespace()).copied().collect::<Vec<u8>>();
+                    let start = json_slice
+                        .iter()
+                        .position(|b| !b.is_ascii_whitespace())
+                        .unwrap_or(json_slice.len());
+                    let trimmed = &json_slice[start..];
                     if trimmed.starts_with(b"data:") || trimmed.starts_with(b"event:") {
                         let mut rewriter = SseRewriter::new(guard);
                         let mut out = rewriter.feed(&data).await;

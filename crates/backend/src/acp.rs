@@ -2576,7 +2576,7 @@ fn shell_token_escapes_project_depth(
     if trimmed.starts_with('/') {
         return !path_stays_within_roots(trimmed, base_dir, allowed_roots);
     }
-    if has_parent_dir_segment(trimmed) {
+    if !trimmed.starts_with('-') && has_parent_dir_segment(trimmed) {
         return !path_stays_within_roots(trimmed, base_dir, allowed_roots);
     }
     // Quoted/embedded commands or scripts (e.g. `sh -c "cat /etc/passwd"`,
@@ -2611,6 +2611,9 @@ fn shell_token_escapes_project_depth(
             }
         }
     }
+    if trimmed.starts_with("--") && !trimmed.contains('=') && has_parent_dir_segment(trimmed) {
+        return true;
+    }
     // Short flags with attached path arguments (e.g. `rg -f/etc/passwd`, `rg -if/etc/passwd`,
     // `file -f../secret`, `cat -f~/secret`). Use char iteration so non-ASCII short flags never panic.
     if trimmed.starts_with('-') && !trimmed.starts_with("--") && !trimmed.contains('=') {
@@ -2619,15 +2622,24 @@ fn shell_token_escapes_project_depth(
         let _ = chars.next(); // short option char
         let attached = chars.as_str();
         if !attached.is_empty() {
-            if attached.starts_with('/')
+            let starts_like_path = attached.starts_with('/')
                 || attached.starts_with('~')
-                || attached.contains('~')
-                || has_parent_dir_segment(attached)
-                || has_file_uri_prefix(attached)
-            {
+                || attached == ".."
+                || attached.starts_with("../")
+                || attached.starts_with("..\\")
+                || has_file_uri_prefix(attached);
+            if starts_like_path {
                 return !path_stays_within_roots(attached, base_dir, allowed_roots);
             }
-            if attached.contains('/') && !attached.contains("://") {
+            if (attached.contains('/') || attached.contains('~') || attached.contains(".."))
+                && !attached.contains("://")
+            {
+                // Fail closed when clustered flags fuse `~` or `..` (e.g. `-if../../secret.txt`,
+                // `-if../secret.txt`), since `resolve_path_for_containment` would treat the
+                // leading flag char as a normal directory component popped by `..`.
+                if attached.contains('~') || attached.contains("..") {
+                    return true;
+                }
                 // Check whether `-X<relpath>` resolves to an existing in-project file/dir;
                 // otherwise fail closed so clustered flags like `-if/etc/passwd` cannot bypass.
                 let candidate = base_dir.join(attached);
@@ -2818,10 +2830,22 @@ fn shell_command_escapes_project_depth(
     if cmd.contains('`') {
         return true;
     }
+    let mut cur_dir = base_dir.to_path_buf();
+    let mut dir_stack: Vec<PathBuf> = Vec::new();
     for segment in extract_shell_segments(cmd) {
         let Ok(effective) = unwrap_shell_segment_command(&segment) else {
             return true;
         };
+        // Track directory changes across segments so `cd sub && cat escape_link` checks
+        // subsequent relative tokens against `sub` instead of the stale root `base_dir`.
+        if let Some(first) = effective.first()
+            && first == "popd"
+        {
+            match dir_stack.pop() {
+                Some(prev) => cur_dir = prev,
+                None => return true,
+            }
+        }
         // Bare `cd`/`pushd` switches cwd to `$HOME`, and `cd -` switches to `$OLDPWD`.
         if let Some(first) = effective.first()
             && matches!(first.as_str(), "cd" | "pushd")
@@ -2834,13 +2858,21 @@ fn shell_command_escapes_project_depth(
                 None => return true,
                 Some(t) if t == "-" => return true,
                 Some(t) => {
-                    if !path_stays_within_roots(t, base_dir, allowed_roots) {
+                    if !path_stays_within_roots(t, &cur_dir, allowed_roots) {
                         return true;
                     }
+                    let Some(next_dir) = resolve_path_for_containment(t, &cur_dir) else {
+                        return true;
+                    };
+                    if first == "pushd" {
+                        dir_stack.push(cur_dir);
+                    }
+                    cur_dir = next_dir;
                 }
             }
+            continue;
         }
-        // Unwrap nested shell invocations (`sh -c '...'`, `bash -lc '...'`, `sh -c - '...'`)
+        // Unwrap nested shell invocations (`sh -c '...'`, `bash -lc '...'`, `bash -oc errexit '...'`)
         // even when the inner script contains no `/`, `~`, or `..` (e.g. `sh -c 'cd && cat .netrc'`
         // or `sh -c 'cat escape_link'`).
         if let Some(first) = effective.first() {
@@ -2852,10 +2884,10 @@ fn shell_command_escapes_project_depth(
             if matches!(base.as_str(), "sh" | "bash" | "zsh" | "dash" | "ksh" | "ash") {
                 let mut saw_c = false;
                 let mut saw_dd = false;
-                let mut skip_next = false;
+                let mut skip_count = 0usize;
                 for arg in effective.iter().skip(1) {
-                    if skip_next {
-                        skip_next = false;
+                    if skip_count > 0 {
+                        skip_count -= 1;
                         continue;
                     }
                     if !saw_dd && matches!(arg.as_str(), "--" | "-") {
@@ -2864,17 +2896,15 @@ fn shell_command_escapes_project_depth(
                     }
                     if !saw_dd && (arg.starts_with('-') || arg.starts_with('+')) && arg.len() > 1 {
                         if matches!(arg.as_str(), "-o" | "+o" | "-O" | "+O") {
-                            skip_next = true;
+                            skip_count += 1;
                             continue;
                         }
-                        if !arg.starts_with("--") && arg.starts_with('-') {
+                        if !arg.starts_with("--") {
                             let cluster = &arg[1..];
-                            if cluster.contains('c') {
+                            if arg.starts_with('-') && cluster.contains('c') {
                                 saw_c = true;
                             }
-                            if cluster.ends_with(['o', 'O']) {
-                                skip_next = true;
-                            }
+                            skip_count += cluster.chars().filter(|c| matches!(c, 'o' | 'O')).count();
                         }
                         continue;
                     }
@@ -2884,7 +2914,7 @@ fn shell_command_escapes_project_depth(
                         }
                         if shell_command_escapes_project_depth(
                             arg,
-                            base_dir,
+                            &cur_dir,
                             allowed_roots,
                             depth + 1,
                         ) {
@@ -2896,14 +2926,14 @@ fn shell_command_escapes_project_depth(
             }
         }
         for tok in &segment {
-            if shell_token_escapes_project_depth(tok, base_dir, allowed_roots, depth) {
+            if shell_token_escapes_project_depth(tok, &cur_dir, allowed_roots, depth) {
                 return true;
             }
             // Check every `=` suffix so multi-`=` tokens like `--opt=k=/etc/passwd` or
             // `-F file=@/etc/passwd` cannot bypass containment.
             let mut rest = tok.as_str();
             while let Some((_, rhs)) = rest.split_once('=') {
-                if shell_token_escapes_project_depth(rhs, base_dir, allowed_roots, depth) {
+                if shell_token_escapes_project_depth(rhs, &cur_dir, allowed_roots, depth) {
                     return true;
                 }
                 rest = rhs;
@@ -2984,6 +3014,8 @@ fn is_prefixed_superviser_knowledge_tool(tool_name: &str) -> bool {
         "mcp__superviser_knowledge__",
         "superviser-knowledge__",
         "superviser_knowledge__",
+        "superviser-knowledge_",
+        "superviser_knowledge_",
         "superviser-knowledge:",
         "superviser_knowledge:",
         "superviser-knowledge/",
@@ -3010,6 +3042,8 @@ fn strip_superviser_pr_prefix(tool_name: &str) -> Option<&str> {
         "mcp__superviser_pr__",
         "superviser-pr__",
         "superviser_pr__",
+        "superviser-pr_",
+        "superviser_pr_",
         "superviser-pr:",
         "superviser_pr:",
         "superviser-pr/",
@@ -4260,6 +4294,33 @@ mod tests {
         }));
         let unwrapped_dash_args: Value = serde_json::from_str(&unwrapped_dash.args_json).unwrap();
         assert_eq!(unwrapped_dash_args["command"], "rm -rf /");
+
+        // Clustered short flags with `../` (`grep -if../../secret.txt .`), `cd sub && cat symlink`,
+        // `bash -oc errexit`, and OpenCode single-underscore MCP prefixes.
+        assert!(external_tool_call_escapes_project(
+            &project,
+            "bash",
+            r#"{"command":"grep -if../../secret.txt ."}"#
+        ));
+        assert!(external_tool_call_escapes_project(
+            &project,
+            "bash",
+            r#"{"command":"bash -oc errexit 'cd && cat .netrc'"}"#
+        ));
+        #[cfg(unix)]
+        {
+            let sub = canonical.join("sub");
+            std::fs::create_dir_all(&sub).unwrap();
+            let _ = std::os::unix::fs::symlink("/etc/passwd", sub.join("escape_link"));
+            assert!(external_tool_call_escapes_project(
+                &project,
+                "bash",
+                r#"{"command":"cd sub && cat escape_link"}"#
+            ));
+        }
+        assert!(is_prefixed_superviser_knowledge_tool("superviser-knowledge_knowledge_read"));
+        assert!(is_prefixed_superviser_pr_read_tool("superviser-pr_pr_status"));
+        assert!(is_prefixed_superviser_pr_write_tool("superviser-pr_pr_merge"));
 
         let _ = std::fs::remove_dir_all(&root);
     }

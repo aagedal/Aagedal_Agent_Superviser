@@ -132,7 +132,7 @@ pub struct Guard {
     model_label: Option<String>,
     pub flagged: Vec<Blocked>,
     /// This response's calls so far: the scanner judges the last in their light.
-    calls: Vec<(String, String)>,
+    pub(crate) calls: Vec<(String, String)>,
 }
 
 const SUMMARY_KEYS: &[&str] = &["command", "cmd", "url", "query", "file_path", "filePath", "path", "pattern", "code"];

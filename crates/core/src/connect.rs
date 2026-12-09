@@ -643,12 +643,36 @@ impl TomlLineState {
     }
 }
 
-fn toml_assignment_key(trimmed: &str) -> Option<&str> {
+fn toml_assignment_key(trimmed: &str) -> Option<String> {
     if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with('[') {
         return None;
     }
     let (lhs, _) = trimmed.split_once('=')?;
-    Some(lhs.trim())
+    let key = lhs.trim();
+    if let Some(inner) = key.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')) {
+        return Some(inner.to_string());
+    }
+    if let Some(inner) = key.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+        let mut out = String::with_capacity(inner.len());
+        let mut chars = inner.chars();
+        while let Some(c) = chars.next() {
+            if c == '\\' {
+                match chars.next() {
+                    Some('"') => out.push('"'),
+                    Some('\\') => out.push('\\'),
+                    Some(other) => {
+                        out.push('\\');
+                        out.push(other);
+                    }
+                    None => out.push('\\'),
+                }
+            } else {
+                out.push(c);
+            }
+        }
+        return Some(out);
+    }
+    Some(key.to_string())
 }
 
 /// Pure TOML merger for Codex CLI's `config.toml`. Preserves comments, other top-level keys,
@@ -698,7 +722,7 @@ pub fn apply_codex_config(original: &str, params: &AutoSetupParams) -> String {
     for idx in 0..first_table {
         let line = lines[idx];
         let key = if line_top_level[idx] { toml_assignment_key(line.trim()) } else { None };
-        match key {
+        match key.as_deref() {
             Some("model_provider") => {
                 if !saw_provider {
                     top.push(provider_line.clone());
@@ -1121,6 +1145,14 @@ command = \"npx\"
         assert!(!updated.contains("[model_providers.superviser.http_headers]"));
         assert!(!updated.contains("old-token"));
         assert_eq!(updated.matches("[model_providers.superviser]").count(), 1);
+
+        // Quoted top-level keys (`"model"` / `'model_provider'`) must be replaced in place rather than duplicated.
+        let quoted = "\"model\" = \"gpt-5\"\n'model_provider' = \"openai\"\n";
+        let updated_quoted = apply_codex_config(quoted, &sample_params());
+        assert!(!updated_quoted.contains("\"model\" ="));
+        assert!(!updated_quoted.contains("'model_provider' ="));
+        assert_eq!(updated_quoted.matches("model = \"qwen3-27b\"").count(), 1);
+        assert_eq!(updated_quoted.matches("model_provider = \"superviser\"").count(), 1);
     }
 
     #[test]

@@ -181,14 +181,15 @@ pub(crate) fn indirect_exec_subtext(command: &shell::Command) -> Vec<String> {
             }
         }
         "sh" | "bash" | "zsh" | "dash" | "ksh" | "ash" => {
-            // Handle `bash -c -- 'cmd'`, `bash -c -o errexit 'cmd'`, or `sh -c -e 'cmd'` where
-            // flags after `-c` prevented nested parsing.
+            // Handle `bash -c -- 'cmd'`, `bash -c -o errexit 'cmd'`, `bash -oc errexit 'cmd'`,
+            // `bash -Oc extglob 'cmd'`, or `sh -c -e 'cmd'` where flags before/after `-c`
+            // prevented nested parsing.
             let mut saw_c = false;
             let mut saw_dd = false;
-            let mut skip_next = false;
+            let mut skip_count = 0usize;
             for arg in argv.iter().skip(1) {
-                if skip_next {
-                    skip_next = false;
+                if skip_count > 0 {
+                    skip_count -= 1;
                     continue;
                 }
                 if !saw_dd && matches!(*arg, "--" | "-") {
@@ -197,17 +198,15 @@ pub(crate) fn indirect_exec_subtext(command: &shell::Command) -> Vec<String> {
                 }
                 if !saw_dd && (arg.starts_with('-') || arg.starts_with('+')) && arg.len() > 1 {
                     if matches!(*arg, "-o" | "+o" | "-O" | "+O") {
-                        skip_next = true;
+                        skip_count += 1;
                         continue;
                     }
-                    if !arg.starts_with("--") && arg.starts_with('-') {
+                    if !arg.starts_with("--") {
                         let cluster = &arg[1..];
-                        if cluster.contains('c') {
+                        if arg.starts_with('-') && cluster.contains('c') {
                             saw_c = true;
                         }
-                        if cluster.ends_with(['o', 'O']) {
-                            skip_next = true;
-                        }
+                        skip_count += cluster.chars().filter(|c| matches!(c, 'o' | 'O')).count();
                     }
                     continue;
                 }
@@ -358,7 +357,78 @@ pub(crate) fn indirect_exec_subtext(command: &shell::Command) -> Vec<String> {
                 out.push(joined);
             }
         }
-        "flock" | "script" => {
+        "flock" => {
+            let mut take_cmd = false;
+            let mut skip_next = false;
+            let mut saw_dd = false;
+            let mut saw_lockfile = false;
+            let mut cmd_start: Option<usize> = None;
+            for (idx, arg) in argv.iter().enumerate().skip(1) {
+                if take_cmd {
+                    out.push((*arg).to_string());
+                    take_cmd = false;
+                    continue;
+                }
+                if skip_next {
+                    skip_next = false;
+                    continue;
+                }
+                if !saw_dd && *arg == "--" {
+                    saw_dd = true;
+                    continue;
+                }
+                if !saw_dd && !saw_lockfile && arg.starts_with('-') && arg.len() > 1 {
+                    if matches!(*arg, "-c" | "--command") {
+                        take_cmd = true;
+                        continue;
+                    }
+                    if let Some(val) = arg.strip_prefix("--command=") {
+                        out.push(val.to_string());
+                        continue;
+                    }
+                    if matches!(*arg, "-w" | "--wait" | "--timeout" | "-E" | "--conflict-exit-code") {
+                        skip_next = true;
+                        continue;
+                    }
+                    if !arg.starts_with("--") {
+                        let cluster = &arg[1..];
+                        for (cidx, ch) in cluster.char_indices() {
+                            let tail = &cluster[cidx + ch.len_utf8()..];
+                            if ch == 'c' {
+                                if tail.is_empty() {
+                                    take_cmd = true;
+                                } else {
+                                    out.push(tail.to_string());
+                                }
+                                break;
+                            }
+                            if matches!(ch, 'w' | 'E') {
+                                if tail.is_empty() {
+                                    skip_next = true;
+                                }
+                                break;
+                            }
+                        }
+                    }
+                    continue;
+                }
+                if !saw_lockfile {
+                    saw_lockfile = true;
+                    continue;
+                }
+                cmd_start = Some(idx);
+                break;
+            }
+            if let Some(start) = cmd_start {
+                let joined = argv[start..]
+                    .iter()
+                    .map(|w| shell_quote_word(w))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                out.push(joined);
+            }
+        }
+        "script" => {
             let mut take_cmd = false;
             for arg in argv.iter().skip(1) {
                 if take_cmd {
@@ -369,6 +439,10 @@ pub(crate) fn indirect_exec_subtext(command: &shell::Command) -> Vec<String> {
                 if matches!(*arg, "-c" | "--command") {
                     take_cmd = true;
                 } else if let Some(val) = arg.strip_prefix("--command=") {
+                    out.push(val.to_string());
+                } else if let Some(val) = arg.strip_prefix("-c")
+                    && !val.is_empty()
+                {
                     out.push(val.to_string());
                 }
             }
@@ -506,6 +580,18 @@ impl ProjectRules {
                     prog_lower.as_str(),
                     "python" | "python3" | "node" | "nodejs" | "ruby" | "perl" | "php"
                 ) {
+                    let inline_short: &[char] = match prog_lower.as_str() {
+                        "python" | "python3" => &['c'],
+                        "node" | "nodejs" => &['e', 'p'],
+                        "ruby" => &['e'],
+                        "perl" => &['e', 'E'],
+                        "php" => &['r'],
+                        _ => &[],
+                    };
+                    let value_short: &[char] = match prog_lower.as_str() {
+                        "python" | "python3" => &['W', 'X', 'm', 'Q'],
+                        _ => &[],
+                    };
                     let argv: Vec<&str> = cmd.argv().into_iter().map(|(w, _)| w).collect();
                     let mut take_inline = false;
                     for arg in argv.iter().skip(1) {
@@ -516,8 +602,37 @@ impl ProjectRules {
                             take_inline = false;
                             continue;
                         }
-                        if matches!(*arg, "-c" | "-e" | "-E" | "-r" | "--eval") {
+                        if *arg == "--" {
+                            break;
+                        }
+                        if matches!(*arg, "--eval" | "--print") {
                             take_inline = true;
+                            continue;
+                        }
+                        if let Some(code) = arg.strip_prefix("--eval=").or_else(|| arg.strip_prefix("--print=")) {
+                            if let Some(blocked) = self.blocked_programs.iter().find(|p| contains_word_ci(code, p)) {
+                                return Some(format!("`{blocked}` is blocked for project {}", self.name));
+                            }
+                            continue;
+                        }
+                        if arg.starts_with('-') && !arg.starts_with("--") && arg.len() > 1 {
+                            let cluster = &arg[1..];
+                            for (cidx, ch) in cluster.char_indices() {
+                                let tail = &cluster[cidx + ch.len_utf8()..];
+                                if inline_short.contains(&ch) {
+                                    if tail.is_empty() {
+                                        take_inline = true;
+                                    } else if let Some(blocked) =
+                                        self.blocked_programs.iter().find(|p| contains_word_ci(tail, p))
+                                    {
+                                        return Some(format!("`{blocked}` is blocked for project {}", self.name));
+                                    }
+                                    break;
+                                }
+                                if value_short.contains(&ch) {
+                                    break;
+                                }
+                            }
                         }
                     }
                 }
@@ -637,10 +752,19 @@ mod tests {
         // Responses API `shell_call` plural `"commands"` array holds independent command strings.
         assert!(rules().check("shell_call", r#"{"commands": ["ssh host uptime"]}"#).is_some());
         assert!(rules().check("shell_call", r#"{"commands": ["ls -la", "ssh host uptime"]}"#).is_some());
-        // Process substitution, wrappers, and inline interpreter execution of blocked programs.
+        // Process substitution, wrappers, clustered shell options, flock, and inline interpreter execution.
         assert!(check("sh <(echo 'ssh host')").is_some());
         assert!(check("setsid ssh host").is_some());
+        assert!(check("bash -oc errexit 'ssh host'").is_some());
+        assert!(check("bash -Oc extglob 'ssh host'").is_some());
+        assert!(check("bash -oo errexit pipefail -c 'ssh host'").is_some());
+        assert!(check("flock /tmp/lock ssh host").is_some());
+        assert!(check("flock -n -w 5 /tmp/lock ssh host").is_some());
+        assert!(check("flock -c'ssh host' /tmp/lock").is_some());
         assert!(check("python3 -c \"import subprocess; subprocess.run(['ssh', 'host'])\"").is_some());
+        assert!(check("python3 -c'import subprocess; subprocess.run([\"ssh\", \"host\"])'").is_some());
+        assert!(check("python3 -uc 'import subprocess; subprocess.run([\"ssh\", \"host\"])'").is_some());
+        assert!(check("node --eval='require(\"child_process\").execFileSync(\"ssh\", [\"host\"])'").is_some());
     }
 
     #[test]

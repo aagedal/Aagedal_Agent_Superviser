@@ -378,8 +378,18 @@ pub async fn update_llama_cpp(paths: &Paths) -> anyhow::Result<Option<String>> {
             );
         }
 
+        struct StagingDirGuard(Option<PathBuf>);
+        impl Drop for StagingDirGuard {
+            fn drop(&mut self) {
+                if let Some(dir) = self.0.take() {
+                    let _ = std::fs::remove_dir_all(&dir);
+                }
+            }
+        }
+
         // Stage directly inside `managed_root` so final activation is always a same-filesystem atomic rename.
         let staging_dir = staged_root.join(format!(".staging-{nonce_hex}"));
+        let mut staging_guard = StagingDirGuard(Some(staging_dir.clone()));
         let extract_dir_for_copy = extract_dir.clone();
         let staging_dir_for_copy = staging_dir.clone();
         let tag_for_copy = latest.tag.clone();
@@ -439,16 +449,13 @@ pub async fn update_llama_cpp(paths: &Paths) -> anyhow::Result<Option<String>> {
         let out = match verify_res {
             Ok(Ok(out)) => out,
             Ok(Err(e)) => {
-                let _ = tokio::fs::remove_dir_all(&staging_dir).await;
                 return Err(e).context("failed executing downloaded llama-server --version");
             }
             Err(_) => {
-                let _ = tokio::fs::remove_dir_all(&staging_dir).await;
                 bail!("timed out verifying downloaded llama-server --version");
             }
         };
         if !out.status.success() {
-            let _ = tokio::fs::remove_dir_all(&staging_dir).await;
             bail!(
                 "downloaded llama-server --version failed ({}): {}",
                 out.status,
@@ -458,6 +465,7 @@ pub async fn update_llama_cpp(paths: &Paths) -> anyhow::Result<Option<String>> {
 
         let managed_root = staged_root.clone();
         let tag_for_swap = latest.tag.clone();
+        let staging_dir_for_swap = staging_dir.clone();
         tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
             let dest_dir = managed_root.join(&tag_for_swap);
             let backup_dir = managed_root.join(format!(".backup-{nonce_hex}"));
@@ -465,11 +473,10 @@ pub async fn update_llama_cpp(paths: &Paths) -> anyhow::Result<Option<String>> {
             if had_existing {
                 std::fs::rename(&dest_dir, &backup_dir)?;
             }
-            if let Err(err) = std::fs::rename(&staging_dir, &dest_dir) {
+            if let Err(err) = std::fs::rename(&staging_dir_for_swap, &dest_dir) {
                 if had_existing {
                     let _ = std::fs::rename(&backup_dir, &dest_dir);
                 }
-                let _ = std::fs::remove_dir_all(&staging_dir);
                 return Err(err.into());
             }
             if had_existing {
@@ -482,6 +489,7 @@ pub async fn update_llama_cpp(paths: &Paths) -> anyhow::Result<Option<String>> {
         })
         .await
         .context("activating llama.cpp task panicked")??;
+        staging_guard.0 = None;
 
         tracing::info!("activated auto-updated llama.cpp {}", latest.tag);
         Ok(latest.tag.clone())

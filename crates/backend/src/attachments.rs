@@ -46,12 +46,18 @@ impl ImageAttachment {
                 MAX_IMAGE_BYTES / (1024 * 1024)
             );
         }
-        let canonical = normalize_mime(mime_type)
-            .or_else(|| detect_mime_from_bytes(bytes))
-            .with_context(|| format!("{name} has unsupported image format ({mime_type})"))?;
+        let detected = detect_mime_from_bytes(bytes)
+            .with_context(|| format!("{name} does not contain a supported image format"))?;
+        if !mime_type.trim().is_empty() {
+            let declared = normalize_mime(mime_type)
+                .with_context(|| format!("{name} has unsupported image format ({mime_type})"))?;
+            if declared != detected {
+                bail!("{name} declared {mime_type} but image bytes are {detected}");
+            }
+        }
         Ok(Self {
             name,
-            mime_type: canonical.to_string(),
+            mime_type: detected.to_string(),
             data_base64: BASE64.encode(bytes),
             size_bytes: bytes.len(),
             source_path: None,
@@ -93,7 +99,6 @@ impl ImageAttachment {
             );
         }
         let mime = detect_mime_from_bytes(&bytes)
-            .or_else(|| mime_from_extension(path))
             .with_context(|| format!("{name} is not a supported image (PNG, JPEG, WebP, GIF, BMP, TIFF)"))?;
         let mut att = Self::from_bytes(name, mime, &bytes)?;
         let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
@@ -128,9 +133,13 @@ impl ImageAttachment {
         if decoded.is_empty() || decoded.len() > MAX_IMAGE_BYTES {
             return None;
         }
+        let detected = detect_mime_from_bytes(&decoded)?;
+        if detected != mime {
+            return None;
+        }
         Some(Self {
             name,
-            mime_type: mime.to_string(),
+            mime_type: detected.to_string(),
             data_base64: trimmed.to_string(),
             size_bytes: decoded.len(),
             source_path: None,
@@ -139,9 +148,8 @@ impl ImageAttachment {
 
     /// Validates an attachment received from a UI frontend (e.g. Tauri IPC).
     pub fn validate(&self) -> anyhow::Result<()> {
-        if normalize_mime(&self.mime_type).is_none() {
-            bail!("unsupported image MIME type: {}", self.mime_type);
-        }
+        let declared = normalize_mime(&self.mime_type)
+            .with_context(|| format!("unsupported image MIME type: {}", self.mime_type))?;
         let trimmed = self.data_base64.trim();
         if trimmed.is_empty() {
             bail!("{} has no image data", self.name);
@@ -159,8 +167,14 @@ impl ImageAttachment {
         if decoded.len() > MAX_IMAGE_BYTES {
             bail!("{} exceeds the {} MB limit", self.name, MAX_IMAGE_BYTES / (1024 * 1024));
         }
-        if detect_mime_from_bytes(&decoded).is_none() {
-            bail!("{} does not contain a supported image format", self.name);
+        let detected = detect_mime_from_bytes(&decoded)
+            .with_context(|| format!("{} does not contain a supported image format", self.name))?;
+        if declared != detected || self.mime_type != detected {
+            bail!(
+                "{} MIME type `{}` does not match detected image format `{detected}`",
+                self.name,
+                self.mime_type
+            );
         }
         Ok(())
     }
@@ -587,5 +601,31 @@ mod tests {
         };
         assert!(non_image.validate().is_err());
         assert!(ImageAttachment::from_data_url("empty.png".into(), "data:image/png;base64,").is_none());
+        // Mismatched MIME/magic bytes and non-image payloads must be rejected across all constructors & validate.
+        assert!(ImageAttachment::from_bytes("fake.png".into(), "image/png", b"<html>hi</html>").is_err());
+        assert!(ImageAttachment::from_bytes("gif.png".into(), "image/png", b"GIF89a\x01\x00\x01\x00").is_err());
+        assert!(
+            ImageAttachment::from_data_url(
+                "fake.png".into(),
+                &format!("data:image/png;base64,{}", BASE64.encode(b"not an image"))
+            )
+            .is_none()
+        );
+        let mismatched = ImageAttachment {
+            name: "gif-as-png.png".into(),
+            mime_type: "image/png".into(),
+            data_base64: BASE64.encode(b"GIF89a\x01\x00\x01\x00"),
+            size_bytes: 10,
+            source_path: None,
+        };
+        assert!(mismatched.validate().is_err());
+        let non_canonical = ImageAttachment {
+            name: "photo.jpg".into(),
+            mime_type: "image/jpg".into(),
+            data_base64: BASE64.encode([0xFF, 0xD8, 0xFF, 0xE0]),
+            size_bytes: 4,
+            source_path: None,
+        };
+        assert!(non_canonical.validate().is_err());
     }
 }

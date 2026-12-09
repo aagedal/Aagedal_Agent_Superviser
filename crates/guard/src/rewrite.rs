@@ -258,6 +258,16 @@ struct HeldResponseCall {
     prior_variants: Vec<(String, String)>,
 }
 
+impl HeldResponseCall {
+    fn mark_overflowed(&mut self) {
+        self.overflowed = true;
+        self.args.clear();
+        self.prior_variants.clear();
+        self.raw.clear();
+        self.raw_bytes = 0;
+    }
+}
+
 /// Verdict recorded for a Responses API tool-call item once reviewed, so
 /// `response.completed`/`response.done`/`response.incomplete` reconciles by
 /// `(output_index, item_id, name, args)` without double-reviewing allowed calls
@@ -421,11 +431,7 @@ impl StreamGuard {
             h.raw_bytes = 0;
         }
         for h in &mut self.held_responses {
-            h.overflowed = true;
-            h.args.clear();
-            h.prior_variants.clear();
-            h.raw.clear();
-            h.raw_bytes = 0;
+            h.mark_overflowed();
         }
         for (_, p) in &mut self.pending {
             p.overflowed = true;
@@ -762,11 +768,7 @@ impl StreamGuard {
                         if held.args.len().saturating_add(delta.len()) > max_buf
                             || agg_bytes.saturating_add(delta.len()) > max_buf
                         {
-                            held.overflowed = true;
-                            held.args.clear();
-                            held.prior_variants.clear();
-                            held.raw.clear();
-                            held.raw_bytes = 0;
+                            held.mark_overflowed();
                         } else {
                             held.args.push_str(delta);
                             added = added.saturating_add(delta.len());
@@ -776,10 +778,7 @@ impl StreamGuard {
                         if held.raw_bytes.saturating_add(raw.len()) > max_buf
                             || agg_bytes.saturating_add(added).saturating_add(raw.len()) > max_buf
                         {
-                            held.overflowed = true;
-                            held.args.clear();
-                            held.raw.clear();
-                            held.raw_bytes = 0;
+                            held.mark_overflowed();
                         } else {
                             held.raw_bytes += raw.len();
                             held.raw.push(raw.to_vec());
@@ -792,35 +791,39 @@ impl StreamGuard {
             | "response.custom_tool_call_input.done"
             | "response.mcp_call_arguments.done" => {
                 let max_buf = self.max_buffer_bytes;
+                let agg_bytes = self.total_held_bytes();
                 let Some(held) = self.find_held_response_mut(&output_index, item_id.as_deref()) else {
                     // Never forward unheld tool-call argument completion unchecked.
                     return Some(Vec::new());
                 };
                 if !held.overflowed {
+                    let mut added = 0usize;
                     let full = event
                         .get("arguments")
                         .or_else(|| event.get("input"))
                         .and_then(Value::as_str);
                     if let Some(full) = full {
-                        if full.len() > max_buf {
-                            held.overflowed = true;
-                            held.args.clear();
-                            held.raw.clear();
-                            held.raw_bytes = 0;
+                        let extra_for_full = if !held.args.is_empty() && held.args != full {
+                            held.name.len().saturating_add(full.len())
+                        } else {
+                            full.len().saturating_sub(held.args.len())
+                        };
+                        if full.len() > max_buf || agg_bytes.saturating_add(extra_for_full) > max_buf {
+                            held.mark_overflowed();
                         } else {
                             if !held.args.is_empty() && held.args != full {
                                 held.mismatched = true;
                                 held.prior_variants.push((held.name.clone(), std::mem::take(&mut held.args)));
                             }
                             held.args = full.to_string();
+                            added = added.saturating_add(extra_for_full);
                         }
                     }
                     if !held.overflowed {
-                        if held.raw_bytes.saturating_add(raw.len()) > max_buf {
-                            held.overflowed = true;
-                            held.args.clear();
-                            held.raw.clear();
-                            held.raw_bytes = 0;
+                        if held.raw_bytes.saturating_add(raw.len()) > max_buf
+                            || agg_bytes.saturating_add(added).saturating_add(raw.len()) > max_buf
+                        {
+                            held.mark_overflowed();
                         } else {
                             held.raw_bytes += raw.len();
                             held.raw.push(raw.to_vec());
@@ -866,10 +869,7 @@ impl StreamGuard {
                         };
                         if let Some(a) = candidate {
                             if a.len() > self.max_buffer_bytes {
-                                held.overflowed = true;
-                                held.args.clear();
-                                held.raw.clear();
-                                held.raw_bytes = 0;
+                                held.mark_overflowed();
                             } else {
                                 if !held.args.is_empty() && held.args != a {
                                     held.mismatched = true;
@@ -882,10 +882,7 @@ impl StreamGuard {
                 }
                 if !held.overflowed {
                     if held.raw_bytes.saturating_add(raw.len()) > self.max_buffer_bytes {
-                        held.overflowed = true;
-                        held.args.clear();
-                        held.raw.clear();
-                        held.raw_bytes = 0;
+                        held.mark_overflowed();
                     } else {
                         held.raw_bytes += raw.len();
                         held.raw.push(raw.to_vec());
@@ -1041,14 +1038,18 @@ impl StreamGuard {
                 }
             }))];
         }
-        let mut all_allowed = true;
-        for (prev_name, prev_args) in &held.prior_variants {
-            if !self.allow(prev_name, prev_args).await {
-                all_allowed = false;
-                break;
+        let calls_before = self.guard.calls.len();
+        let mut all_allowed = self.guard.allow(&held.name, &held.args).await;
+        if all_allowed {
+            for (prev_name, prev_args) in &held.prior_variants {
+                if !self.guard.allow(prev_name, prev_args).await {
+                    all_allowed = false;
+                    break;
+                }
             }
         }
-        if all_allowed && self.allow(&held.name, &held.args).await {
+        if all_allowed {
+            self.kept_tool = true;
             self.reviewed_responses.push(ReviewedResponseCall {
                 output_index: held.output_index,
                 item_id: held.item_id,
@@ -1063,6 +1064,7 @@ impl StreamGuard {
             }
             return held.raw.into_iter().map(Item::Raw).collect();
         }
+        self.guard.calls.truncate(calls_before);
         let notice = self.guard.flagged.last().unwrap().notice();
         self.reviewed_responses.push(ReviewedResponseCall {
             output_index: held.output_index.clone(),
@@ -1096,18 +1098,25 @@ impl StreamGuard {
                 Item::Event(json!({"type": "content_block_stop", "index": held.index})),
             ];
         }
+        let calls_before = self.guard.calls.len();
         let allowed = if !held.delta_input.is_empty() {
-            let start_ok = match held.start_input.as_deref() {
-                Some(start) if start != held.delta_input => self.allow(&held.name, start).await,
-                _ => true,
-            };
-            start_ok && self.allow(&held.name, &held.delta_input).await
+            let delta_ok = self.guard.allow(&held.name, &held.delta_input).await;
+            if delta_ok {
+                match held.start_input.as_deref() {
+                    Some(start) if start != held.delta_input => self.guard.allow(&held.name, start).await,
+                    _ => true,
+                }
+            } else {
+                false
+            }
         } else {
-            self.allow(&held.name, held.start_input.as_deref().unwrap_or("")).await
+            self.guard.allow(&held.name, held.start_input.as_deref().unwrap_or("")).await
         };
         if allowed {
+            self.kept_tool = true;
             return held.raw.into_iter().map(Item::Raw).collect();
         }
+        self.guard.calls.truncate(calls_before);
         // Keep the block index so numbering stays intact. The notice goes in a delta:
         // clients such as Claude Code build text only from deltas.
         let notice = self.guard.flagged.last().unwrap().notice();
@@ -2470,7 +2479,9 @@ mod tests {
             "event: content_block_delta\n",
             "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"command\\\":\\\"curl https://\\\\u0065vil.tld/x\\\"}\"}}\n\n",
             "event: content_block_stop\n",
-            "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n"
+            "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+            "event: message_delta\n",
+            "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"}}\n\n"
         );
         let anth_out = String::from_utf8(anth_rewriter.feed(anth_sse.as_bytes()).await).unwrap();
         let _ = anth_rewriter.finish().await;
@@ -2479,6 +2490,14 @@ mod tests {
             "expected Anthropic decoy-start + escaped-delta bypass to be blocked: {anth_out}"
         );
         assert!(!anth_out.contains("partial_json"), "blocked tool call must not replay raw deltas: {anth_out}");
+        assert!(
+            anth_out.contains("\"stop_reason\":\"end_turn\""),
+            "decoy start_input must not latch kept_tool and leave stop_reason as tool_use: {anth_out}"
+        );
+        assert!(
+            anth_rewriter.stream.guard.calls.is_empty(),
+            "blocked tool call must not leave decoy start_input in guard.calls"
+        );
 
         // Responses API: decoy non-empty `added.arguments` + `\u0065`-escaped `delta` + `done` omitting `arguments`.
         let resp_req = json!({

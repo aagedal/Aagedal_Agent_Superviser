@@ -240,6 +240,7 @@ pub struct ChatWindow {
     // @file workspace autocomplete
     workspace_files: Vec<String>,
     workspace_files_project: Option<String>,
+    workspace_files_gen: u64,
     at_file_selected: usize,
     at_file_dismissed_token: Option<String>,
     // Follow-up queue (distinct from mid-turn steering)
@@ -721,6 +722,7 @@ impl ChatWindow {
             expanded_patch_preview: HashSet::new(),
             workspace_files: Vec::new(),
             workspace_files_project: None,
+            workspace_files_gen: 0,
             at_file_selected: 0,
             at_file_dismissed_token: None,
             queued_followups: Vec::new(),
@@ -1203,9 +1205,13 @@ impl ChatWindow {
             };
             let _ = tx.send(mapped);
         });
+        let origin_project = self.selected_project.clone();
         cx.spawn(async move |this, cx| {
             if let Ok(result) = rx.await {
                 let _ = this.update(cx, |this, cx| {
+                    if this.selected_project != origin_project {
+                        return;
+                    }
                     match result {
                         Ok(_) => {
                             this.refresh_persistent_shell();

