@@ -1783,7 +1783,7 @@ impl ChatWindow {
         };
         let git_busy = self.git_busy.is_some();
 
-        let branch_pill = show_git.then_some(()).and_then(|_| git_st).map(|st| {
+        let branch_pill = show_git.then_some(()).and(git_st).map(|st| {
             let dirty = st.dirty_count();
             let has_stats = st.total_added > 0 || st.total_removed > 0;
             let added = st.total_added;

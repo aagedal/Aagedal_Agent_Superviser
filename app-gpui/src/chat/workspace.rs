@@ -680,10 +680,11 @@ impl ChatWindow {
                     Ok(Ok(report)) => {
                         this.diff_expanded_files
                             .retain(|path| report.files.iter().any(|f| &f.path == path));
-                        if this.diff_expanded_files.is_empty() && report.files.len() <= 6 {
-                            if let Some(first) = report.files.first() {
-                                this.diff_expanded_files.insert(first.path.clone());
-                            }
+                        if this.diff_expanded_files.is_empty()
+                            && report.files.len() <= 6
+                            && let Some(first) = report.files.first()
+                        {
+                            this.diff_expanded_files.insert(first.path.clone());
                         }
                         this.diff_report = Some(report);
                     }
