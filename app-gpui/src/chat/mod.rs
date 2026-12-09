@@ -79,6 +79,7 @@ mod visuals;
 mod workspace;
 
 use helpers::*;
+pub(crate) use helpers::{project_badge_colors, project_monogram};
 use types::*;
 
 type MentionedFilesCache = HashMap<(String, usize, usize, u64), Vec<(String, files::FileInfo)>>;
@@ -4950,7 +4951,7 @@ impl Render for ChatWindow {
                             .pl(crate::design::traffic_light_left_padding(window))
                             .pr_3()
                             .child(crate::main_window::render_mode_switcher(
-                                superviser_backend::AppMode::Chat,
+                                crate::main_window::NavView::Chat,
                                 p,
                             )),
                     )

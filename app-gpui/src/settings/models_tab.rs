@@ -1,4 +1,5 @@
-//! Settings → Models tab (Suggested, HF search, On this Mac, MLX, conversations, idle-unload).
+//! Settings → Models tab ("My Models" default view + "+ Add models" flow with top HF search,
+//! curated local picks, and per-harness cloud model visibility toggles).
 
 use super::*;
 
@@ -40,497 +41,515 @@ impl SettingsWindow {
             .saturating_sub(all_offers.len());
         let installed = self.backend.app.installed();
         let loaded = self.backend.app.models();
-
         let is_chat_mode = self.backend.app.mode() == AppMode::Chat;
-        let active_filter = if is_chat_mode {
-            self.model_filter
-        } else {
-            self.model_filter.min(1)
-        };
         let enabled_providers = self.backend.app.enabled_subscription_providers();
-        let local_label = if installed.is_empty() {
-            "On this Mac".to_string()
-        } else {
-            format!("On this Mac ({})", installed.len())
-        };
-        let subs_label = if enabled_providers.is_empty() {
-            "Subscriptions".to_string()
-        } else {
-            format!("Subscriptions ({})", enabled_providers.len())
-        };
 
-        v_flex()
-            .gap_4()
-            .child(
-                h_flex().child({
-                    let mut bar = TabBar::new("model-filter")
-                        .segmented()
-                        .selected_index(active_filter)
-                        .on_click(cx.listener(|this, ix, _, cx| {
-                            this.model_filter = *ix;
-                            if *ix == 1 {
-                                this.refresh_local_storage_info(cx);
-                            } else if *ix == 2 {
-                                this.refresh_subscription_providers(cx);
-                            }
-                            cx.notify();
-                        }))
-                        .child(Tab::new().label("Suggested"))
-                        .child(Tab::new().label(local_label));
-                    if is_chat_mode {
-                        bar = bar.child(Tab::new().label(subs_label));
-                    }
-                    bar
-                }),
-            )
-            .when(active_filter == 0, |col| {
-                let kind = if hw.unified_memory {
-                    "This Mac"
-                } else {
-                    "This computer"
-                };
-                col.child(
-                    v_flex()
-                        .gap_1()
-                        .child(
-                            div()
-                                .text_lg()
-                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                .child("Pick a model"),
-                        )
-                        .child(div().text_sm().text_color(p.muted).child(format!(
-                            "{kind} has {} of memory. Up to {} can go to a model. Only models that fit are shown.",
-                            whole_gib(hw.total_memory),
-                            gib(model_hw.model_budget)
-                        ))),
-                )
+        if self.models_adding {
+            let active_source = if is_chat_mode {
+                self.add_models_source.min(1)
+            } else {
+                0
+            };
+            let kind = if hw.unified_memory {
+                "This Mac"
+            } else {
+                "This computer"
+            };
+            return v_flex()
+                .gap_4()
+                // Add Models top header with Back button & source switcher
                 .child(
-                    v_flex()
-                        .gap_2()
-                        .children(picks.iter().enumerate().map(|(i, pick)| {
-                            let role = match pick.role {
-                                Role::MostCapable => "Most capable",
-                                Role::Fast => "Capable and fast",
-                                Role::Light => "Lighter",
-                                Role::Basic => "For basic tasks",
-                                Role::Mlx => "Apple Silicon MLX",
-                            };
-                            let left = hw.total_memory.saturating_sub(pick.offer.fit.required);
-                            let summary = format!(
-                                "{} · Leaves {} for your other apps",
-                                if pick.offer.fast {
-                                    "Quick replies"
-                                } else {
-                                    "Slower replies"
-                                },
-                                whole_gib(left)
-                            );
-                            let suggested = i == 0;
-
+                    h_flex()
+                        .justify_between()
+                        .items_center()
+                        .gap_3()
+                        .flex_wrap()
+                        .child(
                             h_flex()
-                                .p_3()
-                                .gap_3()
                                 .items_center()
-                                .rounded(px(10.0))
-                                .bg(p.panel)
-                                .border_1()
-                                .border_color(if suggested { p.accent } else { p.line })
+                                .gap_2()
+                                .child(
+                                    Button::new("models-back-to-my")
+                                        .ghost()
+                                        .small()
+                                        .icon(IconName::ArrowLeft)
+                                        .label("My Models")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.models_adding = false;
+                                            this.scroll_handle
+                                                .set_offset(gpui_kit::point(px(0.0), px(0.0)));
+                                            cx.notify();
+                                        })),
+                                )
+                                .child(div().w(px(1.0)).h(px(16.0)).bg(p.line))
+                                .child(
+                                    div()
+                                        .text_lg()
+                                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                        .child("Add models"),
+                                ),
+                        )
+                        .when(is_chat_mode, |row| {
+                            row.child(
+                                TabBar::new("add-models-source")
+                                    .segmented()
+                                    .selected_index(active_source)
+                                    .on_click(cx.listener(|this, ix, _, cx| {
+                                        this.add_models_source = *ix;
+                                        if *ix == 1 {
+                                            this.refresh_subscription_providers(cx);
+                                        }
+                                        cx.notify();
+                                    }))
+                                    .child(Tab::new().label("Local (GGUF & MLX)"))
+                                    .child(Tab::new().label("Cloud & Harnesses")),
+                            )
+                        }),
+                )
+                // Local source: Hugging Face search RIGHT AT THE TOP, then Suggested picks, then full catalog
+                .when(active_source == 0, |col| {
+                    col
+                        // 1. Hugging Face Search (front and center at top)
+                        .child(self.render_hf_search_card(&installed, &loaded, p, cx))
+                        // 2. Suggested for this Mac
+                        .child(
+                            v_flex()
+                                .gap_2()
                                 .child(
                                     v_flex()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .gap_1()
+                                        .gap_0p5()
                                         .child(
+                                            div()
+                                                .text_sm()
+                                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                .child(format!("Suggested for {}", kind.to_ascii_lowercase())),
+                                        )
+                                        .child(div().text_xs().text_color(p.muted).child(format!(
+                                            "{kind} has {} of memory · Up to {} for a model · Only models that fit are shown.",
+                                            whole_gib(hw.total_memory),
+                                            gib(model_hw.model_budget)
+                                        ))),
+                                )
+                                .child(self.render_suggested_picks_list(
+                                    "add-pick",
+                                    &picks,
+                                    &installed,
+                                    &loaded,
+                                    p,
+                                    cx,
+                                )),
+                        )
+                        // 3. Collapsible full fitting catalog
+                        .child(
+                            v_flex()
+                                .gap_2()
+                                .pt_1()
+                                .child(
+                                    Button::new("toggle-all-models")
+                                        .link()
+                                        .small()
+                                        .label(if self.show_all_models {
+                                            format!(
+                                                "▾ Hide all {} catalog models",
+                                                all_offers.len()
+                                            )
+                                        } else {
+                                            format!(
+                                                "▸ Browse all {} fitting catalog models ({hidden} too large)",
+                                                all_offers.len()
+                                            )
+                                        })
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.show_all_models = !this.show_all_models;
+                                            cx.notify();
+                                        })),
+                                )
+                                .when(self.show_all_models, |more| {
+                                    more.when(mlx::is_supported_platform(), |col| {
+                                        let fmt = self.suggested_format;
+                                        col.child(
                                             h_flex()
-                                                .gap_2()
+                                                .justify_between()
                                                 .items_center()
-                                                .flex_wrap()
-                                                .child(
-                                                    div()
-                                                        .text_sm()
-                                                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                                        .child(role),
-                                                )
+                                                .gap_2()
                                                 .child(
                                                     div()
                                                         .text_xs()
                                                         .text_color(p.muted)
-                                                        .child(pick.offer.model.name.clone()),
-                                                ),
-                                        )
-                                        .child(div().text_xs().text_color(p.muted).child(summary))
-                                        .when(suggested, |body| {
-                                            body.child(
-                                                h_flex().mt_1().child(
-                                                    Tag::primary()
-                                                        .small()
-                                                        .child("Good place to start"),
-                                                ),
-                                            )
-                                        }),
-                                )
-                                .child(self.info_popover(
-                                    ("pick-info", i),
-                                    &pick.offer.model,
-                                    Some(&pick.offer.fit),
-                                    cx,
-                                ))
-                                .child(self.render_model_action(
-                                    "pick-act",
-                                    i,
-                                    &pick.offer.model,
-                                    &installed,
-                                    &loaded,
-                                    cx,
-                                ))
-                        })),
-                )
-                // Expandable full catalog + Hugging Face search
-                .child(
-                    v_flex()
-                        .gap_2()
-                        .pt_2()
-                        .child(
-                            Button::new("toggle-all-models")
-                                .link()
-                                .small()
-                                .label(if self.show_all_models {
-                                    format!(
-                                        "▾ Hide all {} catalog models, formats & Hugging Face search",
-                                        all_offers.len()
-                                    )
-                                } else {
-                                    format!(
-                                        "▸ More models, formats & Hugging Face search ({} fit, {hidden} too large)",
-                                        all_offers.len()
-                                    )
-                                })
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.show_all_models = !this.show_all_models;
-                                    cx.notify();
-                                })),
-                        )
-                        .when(self.show_all_models, |more| {
-                            more.when(mlx::is_supported_platform(), |col| {
-                                let fmt = self.suggested_format;
-                                col.child(
-                                    h_flex()
-                                        .justify_between()
-                                        .items_center()
-                                        .gap_2()
-                                        .child(
-                                            div()
-                                                .text_xs()
-                                                .text_color(p.muted)
-                                                .child("Filter catalog format:"),
-                                        )
-                                        .child(
-                                            h_flex()
-                                                .gap_1()
-                                                .items_center()
-                                                .children(
-                                                    [
-                                                        ("All", SearchFormat::All, "sug-fmt-all"),
-                                                        ("GGUF", SearchFormat::Gguf, "sug-fmt-gguf"),
-                                                        ("MLX", SearchFormat::Mlx, "sug-fmt-mlx"),
-                                                    ]
-                                                    .into_iter()
-                                                    .map(|(lbl, target, id)| {
-                                                        let btn = Button::new(id).xsmall().label(lbl);
-                                                        let btn = if fmt == target {
-                                                            btn.primary()
-                                                        } else {
-                                                            btn.ghost()
-                                                        };
-                                                        btn.on_click(cx.listener(
-                                                            move |this, _, _, cx| {
-                                                                this.suggested_format = target;
-                                                                cx.notify();
-                                                            },
-                                                        ))
-                                                    }),
-                                                ),
-                                        ),
-                                )
-                            })
-                            .child(
-                                v_flex()
-                                    .gap_2()
-                                    .children(offers.iter().enumerate().map(|(i, offer)| {
-                                        h_flex()
-                                            .p_3()
-                                            .gap_3()
-                                            .items_center()
-                                            .rounded(px(8.0))
-                                            .bg(p.panel)
-                                            .border_1()
-                                            .border_color(p.line)
-                                            .child(
-                                                v_flex()
-                                                    .flex_1()
-                                                    .min_w_0()
-                                                    .gap_0p5()
-                                                    .child(
-                                                        h_flex()
-                                                            .gap_2()
-                                                            .items_center()
-                                                            .flex_wrap()
-                                                            .child(
-                                                                div()
-                                                                    .text_sm()
-                                                                    .font_weight(
-                                                                        gpui_kit::FontWeight::SEMIBOLD,
-                                                                    )
-                                                                    .child(offer.model.name.clone()),
-                                                            )
-                                                            .child(crate::learn::format_badge(
-                                                                ("offer-fmt", i),
-                                                                offer.model.format,
-                                                                p,
-                                                            )),
-                                                    )
-                                                    .child(
-                                                        div()
-                                                            .text_xs()
-                                                            .text_color(p.muted)
-                                                            .child(offer.model.description.clone()),
-                                                    ),
-                                            )
-                                            .child(self.info_popover(
-                                                ("offer-info", i),
-                                                &offer.model,
-                                                Some(&offer.fit),
-                                                cx,
-                                            ))
-                                            .child(self.render_model_action(
-                                                "offer-act",
-                                                i,
-                                                &offer.model,
-                                                &installed,
-                                                &loaded,
-                                                cx,
-                                            ))
-                                    })),
-                            )
-                            .child(
-                                v_flex()
-                                    .mt_3()
-                                    .gap_2()
-                                    .child(
-                                        h_flex()
-                                            .justify_between()
-                                            .items_center()
-                                            .gap_2()
-                                            .child(
-                                                div()
-                                                    .text_sm()
-                                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                                    .child(if mlx::is_supported_platform() {
-                                                        "Search Hugging Face (GGUF & MLX models)"
-                                                    } else {
-                                                        "Search Hugging Face (GGUF models)"
-                                                    }),
-                                            )
-                                            .when(mlx::is_supported_platform(), |row| {
-                                                let fmt = self.search_format;
-                                                row.child(
+                                                        .child("Filter catalog format:"),
+                                                )
+                                                .child(
                                                     h_flex()
                                                         .gap_1()
-                                                        .children([
-                                                            ("All", SearchFormat::All, "hf-fmt-all"),
-                                                            ("GGUF", SearchFormat::Gguf, "hf-fmt-gguf"),
-                                                            ("MLX", SearchFormat::Mlx, "hf-fmt-mlx"),
-                                                        ].into_iter().map(|(lbl, target, id)| {
-                                                            let btn = Button::new(id).xsmall().label(lbl);
-                                                            let btn = if fmt == target { btn.primary() } else { btn.ghost() };
-                                                            btn.on_click(cx.listener(move |this, _, _, cx| {
-                                                                this.search_format = target;
-                                                                if !this.search_input.read(cx).value().trim().is_empty() {
-                                                                    this.run_hf_search(cx);
+                                                        .items_center()
+                                                        .children(
+                                                            [
+                                                                ("All", SearchFormat::All, "sug-fmt-all"),
+                                                                ("GGUF", SearchFormat::Gguf, "sug-fmt-gguf"),
+                                                                ("MLX", SearchFormat::Mlx, "sug-fmt-mlx"),
+                                                            ]
+                                                            .into_iter()
+                                                            .map(|(lbl, target, id)| {
+                                                                let btn = Button::new(id).xsmall().label(lbl);
+                                                                let btn = if fmt == target {
+                                                                    btn.primary()
                                                                 } else {
-                                                                    cx.notify();
-                                                                }
-                                                            }))
-                                                        })),
-                                                )
-                                            }),
-                                    )
-                                    .child(
-                                        h_flex()
-                                            .gap_2()
-                                            .child(div().flex_1().child(Input::new(&self.search_input)))
-                                            .child(
-                                                Button::new("hf-search")
-                                                    .primary()
-                                                    .label(if self.searching {
-                                                        "Searching…"
-                                                    } else {
-                                                        "Search"
-                                                    })
-                                                    .disabled(self.searching)
-                                                    .on_click(cx.listener(|this, _, _, cx| {
-                                                        this.run_hf_search(cx);
-                                                    })),
-                                            ),
-                                    )
-                                    .when_some(self.search_error.clone(), |box_, err| {
-                                        box_.child(
-                                            div()
-                                                .p_2()
-                                                .rounded(px(6.0))
-                                                .bg(p.bad.opacity(0.14))
-                                                .text_color(p.bad)
-                                                .text_xs()
-                                                .child(err),
+                                                                    btn.ghost()
+                                                                };
+                                                                btn.on_click(cx.listener(
+                                                                    move |this, _, _, cx| {
+                                                                        this.suggested_format = target;
+                                                                        cx.notify();
+                                                                    },
+                                                                ))
+                                                            }),
+                                                        ),
+                                                ),
                                         )
                                     })
-                                    .children(self.search_results.iter().enumerate().map(|(i, hit)| {
-                                        let repo = hit.id.clone();
-                                        let checking = self.checking_hf.contains(&repo);
-                                        // Recompute fit dynamically so toggling Judge or KV cache policy
-                                        // immediately updates HF search results without stale "Too large" states.
-                                        let checked = self.checked_hf.get(&repo).map(|res| match res {
-                                            Ok((model, _)) => {
-                                                Ok((model.clone(), self.backend.app.fit(model)))
-                                            }
-                                            Err(err) => Err(err.clone()),
-                                        });
+                                    .child(
                                         v_flex()
-                                            .id(("hf-hit", i))
-                                            .p_2()
                                             .gap_2()
-                                            .rounded(px(8.0))
-                                            .bg(p.panel)
-                                            .border_1()
-                                            .border_color(p.line)
-                                            .child(
+                                            .children(offers.iter().enumerate().map(|(i, offer)| {
                                                 h_flex()
-                                                    .justify_between()
+                                                    .p_3()
+                                                    .gap_3()
                                                     .items_center()
-                                                    .gap_2()
+                                                    .rounded(px(8.0))
+                                                    .bg(p.panel)
+                                                    .border_1()
+                                                    .border_color(p.line)
                                                     .child(
                                                         v_flex()
                                                             .flex_1()
                                                             .min_w_0()
-                                                            .child(div().text_sm().truncate().child(hit.id.clone()))
+                                                            .gap_0p5()
                                                             .child(
                                                                 h_flex()
-                                                                    .gap_1()
+                                                                    .gap_2()
                                                                     .items_center()
+                                                                    .flex_wrap()
+                                                                    .child(
+                                                                        div()
+                                                                            .text_sm()
+                                                                            .font_weight(
+                                                                                gpui_kit::FontWeight::SEMIBOLD,
+                                                                            )
+                                                                            .child(offer.model.name.clone()),
+                                                                    )
                                                                     .child(crate::learn::format_badge(
-                                                                        ("hf-hit-fmt", i),
-                                                                        hit.format,
+                                                                        ("offer-fmt", i),
+                                                                        offer.model.format,
                                                                         p,
-                                                                    ))
-                                                                    .child(Tag::secondary().small().child(format!(
-                                                                        "{} downloads",
-                                                                        hit.downloads
-                                                                    )))
-                                                                    .child(Tag::secondary().small().child(format!(
-                                                                        "{} likes",
-                                                                        hit.likes
-                                                                    ))),
+                                                                    )),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .text_xs()
+                                                                    .text_color(p.muted)
+                                                                    .child(offer.model.description.clone()),
                                                             ),
                                                     )
-                                                    .child(match &checked {
-                                                        Some(Ok((model, Some(_)))) => {
-                                                            self.render_model_action(
-                                                                "hf-dl",
-                                                                i,
-                                                                model,
-                                                                &installed,
-                                                                &loaded,
-                                                                cx,
-                                                            )
-                                                        }
-                                                        Some(Ok((_, None))) => Tag::secondary()
-                                                            .small()
-                                                            .child("Too large")
-                                                            .into_any_element(),
-                                                        _ => {
-                                                            let repo_btn = repo.clone();
-                                                            Button::new(("hf-check", i))
-                                                                .small()
-                                                                .disabled(checking)
-                                                                .label(if checking {
-                                                                    "Checking…"
-                                                                } else {
-                                                                    "Check fit"
-                                                                })
-                                                                .on_click(cx.listener(
-                                                                    move |this, _, _, cx| {
-                                                                        this.check_hf_repo(
-                                                                            repo_btn.clone(),
-                                                                            cx,
-                                                                        );
-                                                                    },
-                                                                ))
-                                                                .into_any_element()
-                                                        }
-                                                    }),
-                                            )
-                                            .when_some(checked, |row, res| match res {
-                                                Ok((model, Some(fit))) => row.child(
-                                                    div().text_xs().text_color(p.muted).child(
-                                                        format!(
-                                                            "{} · {} download · {}k context (~{} in memory)",
-                                                            model.quant.label,
-                                                            gib(model.quant.size),
-                                                            fit.context / 1024,
-                                                            gib(fit.required)
-                                                        ),
-                                                    ),
-                                                ),
-                                                Ok((model, None)) => row.child(
-                                                    div().text_xs().text_color(p.warn).child(
-                                                        format!(
-                                                            "{} ({}) is too large for this machine's memory budget.",
-                                                            model.quant.label,
-                                                            gib(model.quant.size)
-                                                        ),
-                                                    ),
-                                                ),
-                                                Err(err) => row.child(
-                                                    div()
-                                                        .text_xs()
-                                                        .text_color(p.bad)
-                                                        .child(err),
-                                                ),
-                                            })
-                                    })),
-                            )
-                        }),
-                )
-            })
-            .when(active_filter == 1, |col| {
-                let discovery = self.backend.app.discovery.lock_or_recover();
-                let found_gguf = discovery.models.iter().filter(|m| !m.model.format.is_mlx()).count();
-                let found_mlx = discovery.models.iter().filter(|m| m.model.format.is_mlx()).count();
-                drop(discovery);
-                let mlx_status = self.mlx_status.clone();
-                let (use_other, save_convs, notify_idle_unload) = {
-                    let s = self.backend.app.settings.lock_or_recover();
-                    (s.use_other_apps, s.save_conversations, s.notify_idle_unload)
-                };
-                let idle_unload = self.backend.app.idle_unload_minutes();
-                let kv_policy = self.backend.app.kv_cache_policy();
-                let conv_summary = &self.conv_summary;
+                                                    .child(self.info_popover(
+                                                        ("offer-info", i),
+                                                        &offer.model,
+                                                        Some(&offer.fit),
+                                                        cx,
+                                                    ))
+                                                    .child(self.render_model_action(
+                                                        "offer-act",
+                                                        i,
+                                                        &offer.model,
+                                                        &installed,
+                                                        &loaded,
+                                                        cx,
+                                                    ))
+                                            })),
+                                    )
+                                }),
+                        )
+                })
+                // Cloud & Harnesses source
+                .when(active_source == 1, |col| {
+                    col.child(self.render_subscriptions_section(&enabled_providers, p, cx))
+                });
+        }
 
+        // Default view: "My Models" (models & harnesses you have added)
+        let is_initial_setup =
+            installed.is_empty() && (!is_chat_mode || enabled_providers.is_empty());
+        let discovery = self.backend.app.discovery.lock_or_recover();
+        let found_gguf = discovery
+            .models
+            .iter()
+            .filter(|m| !m.model.format.is_mlx())
+            .count();
+        let found_mlx = discovery
+            .models
+            .iter()
+            .filter(|m| m.model.format.is_mlx())
+            .count();
+        drop(discovery);
+        let mlx_status = self.mlx_status.clone();
+        let (use_other, save_convs, notify_idle_unload) = {
+            let s = self.backend.app.settings.lock_or_recover();
+            (s.use_other_apps, s.save_conversations, s.notify_idle_unload)
+        };
+        let idle_unload = self.backend.app.idle_unload_minutes();
+        let kv_policy = self.backend.app.kv_cache_policy();
+        let conv_summary = &self.conv_summary;
+        let kind = if hw.unified_memory {
+            "This Mac"
+        } else {
+            "This computer"
+        };
+
+        let header_subtitle = if is_initial_setup {
+            format!(
+                "{kind} has {} of memory · Up to {} for a local model.",
+                whole_gib(hw.total_memory),
+                gib(model_hw.model_budget)
+            )
+        } else {
+            let mut parts = Vec::new();
+            if !installed.is_empty() {
+                parts.push(format!(
+                    "{} local model{}",
+                    installed.len(),
+                    if installed.len() == 1 { "" } else { "s" }
+                ));
+            }
+            if is_chat_mode && !enabled_providers.is_empty() {
+                parts.push(format!(
+                    "{} cloud harness{}",
+                    enabled_providers.len(),
+                    if enabled_providers.len() == 1 { "" } else { "es" }
+                ));
+            }
+            parts.join(" · ")
+        };
+
+        v_flex()
+            .gap_4()
+            // Top bar: "My Models" + "+ Add models"
+            .child(
+                h_flex()
+                    .justify_between()
+                    .items_center()
+                    .gap_3()
+                    .child(
+                        v_flex()
+                            .gap_0p5()
+                            .child(
+                                div()
+                                    .text_lg()
+                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                    .child("My Models"),
+                            )
+                            .child(div().text_xs().text_color(p.muted).child(header_subtitle)),
+                    )
+                    .child(
+                        Button::new("models-open-add")
+                            .primary()
+                            .small()
+                            .icon(IconName::Plus)
+                            .label("Add models")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.models_adding = true;
+                                this.add_models_source = 0;
+                                this.scroll_handle
+                                    .set_offset(gpui_kit::point(px(0.0), px(0.0)));
+                                cx.notify();
+                            })),
+                    ),
+            )
+            // Initial setup state (no local models and no connected harnesses): show Suggested starter picks
+            .when(is_initial_setup, |col| {
                 col.child(
-                    div()
-                        .text_lg()
-                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                        .child("On this Mac"),
+                    v_flex()
+                        .gap_2()
+                        .child(
+                            h_flex()
+                                .justify_between()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                        .text_color(p.muted)
+                                        .child("SUGGESTED TO GET STARTED"),
+                                )
+                                .child(
+                                    Button::new("empty-search-hf")
+                                        .ghost()
+                                        .xsmall()
+                                        .icon(IconName::Search)
+                                        .label("Search Hugging Face")
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.models_adding = true;
+                                            this.add_models_source = 0;
+                                            this.search_input
+                                                .update(cx, |s, cx| s.focus(window, cx));
+                                            cx.notify();
+                                        })),
+                                ),
+                        )
+                        .child(self.render_suggested_picks_list(
+                            "init-pick",
+                            &picks,
+                            &installed,
+                            &loaded,
+                            p,
+                            cx,
+                        )),
                 )
-                .when(installed.is_empty(), |box_| {
-                    box_.child(
-                        div()
-                            .text_sm()
-                            .text_color(p.muted)
-                            .child("No local GGUF or MLX models found yet. Pick one from Suggested or search Hugging Face to download."),
+                .when(is_chat_mode, |col| {
+                    col.child(
+                        h_flex()
+                            .p_3()
+                            .gap_3()
+                            .items_center()
+                            .justify_between()
+                            .rounded(px(10.0))
+                            .bg(p.panel)
+                            .border_1()
+                            .border_color(p.line)
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .gap_0p5()
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                            .child("Or connect a cloud harness"),
+                                    )
+                                    .child(
+                                        div().text_xs().text_color(p.muted).child(
+                                            "Use Claude, Codex, Antigravity, or OpenCode Go inside supervised Chat and pick which models appear.",
+                                        ),
+                                    ),
+                            )
+                            .child(
+                                Button::new("empty-connect-cloud")
+                                    .small()
+                                    .label("Connect harnesses…")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.models_adding = true;
+                                        this.add_models_source = 1;
+                                        this.refresh_subscription_providers(cx);
+                                        cx.notify();
+                                    })),
+                            ),
                     )
                 })
-                .children(installed.iter().enumerate().map(|(i, m)| {
+            })
+            // Connected Cloud Harnesses (Chat mode, when at least one is enabled)
+            .when(is_chat_mode && !enabled_providers.is_empty(), |col| {
+                let any_checking = !self.providers_checking.is_empty();
+                col.child(
+                    v_flex()
+                        .gap_2()
+                        .child(
+                            h_flex()
+                                .justify_between()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                        .text_color(p.muted)
+                                        .child("CONNECTED HARNESSES"),
+                                )
+                                .child(
+                                    h_flex()
+                                        .gap_1()
+                                        .items_center()
+                                        .child(
+                                            Button::new("my-subs-refresh")
+                                                .ghost()
+                                                .xsmall()
+                                                .disabled(any_checking)
+                                                .label(if any_checking {
+                                                    "Checking…"
+                                                } else {
+                                                    "Refresh"
+                                                })
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.refresh_subscription_providers(cx);
+                                                })),
+                                        )
+                                        .child(
+                                            Button::new("my-subs-add-more")
+                                                .ghost()
+                                                .xsmall()
+                                                .label("Manage harnesses…")
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.models_adding = true;
+                                                    this.add_models_source = 1;
+                                                    this.refresh_subscription_providers(cx);
+                                                    cx.notify();
+                                                })),
+                                        ),
+                                ),
+                        )
+                        .children(enabled_providers.iter().enumerate().map(|(ix, &provider)| {
+                            self.render_provider_card(provider, ix, true, "my-sub", p, cx)
+                        })),
+                )
+            })
+            // Local models on this Mac (when not in initial empty state)
+            .when(!is_initial_setup, |col| {
+                col.child(
+                    v_flex()
+                        .gap_2()
+                        .child(
+                            h_flex()
+                                .justify_between()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                        .text_color(p.muted)
+                                        .child(if installed.is_empty() {
+                                            "LOCAL MODELS".to_string()
+                                        } else {
+                                            format!("LOCAL MODELS ({})", installed.len())
+                                        }),
+                                )
+                                .when(installed.is_empty(), |row| {
+                                    row.child(
+                                        Button::new("my-browse-local")
+                                            .ghost()
+                                            .xsmall()
+                                            .label("Download local model…")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.models_adding = true;
+                                                this.add_models_source = 0;
+                                                cx.notify();
+                                            })),
+                                    )
+                                }),
+                        )
+                        .when(installed.is_empty(), |box_| {
+                            box_.child(
+                                div()
+                                    .p_3()
+                                    .rounded(px(10.0))
+                                    .bg(p.panel)
+                                    .border_1()
+                                    .border_color(p.line)
+                                    .text_xs()
+                                    .text_color(p.muted)
+                                    .child("No local GGUF or MLX models on this Mac yet. Click Add models to search Hugging Face or pick a suggested local model."),
+                            )
+                        })
+                        .children(installed.iter().enumerate().map(|(i, m)| {
                     let mid = m.id.clone();
                     let mname = m.model.name.clone();
                     let loaded_entry = loaded.iter().find(|l| l.id == m.id);
@@ -948,9 +967,11 @@ impl SettingsWindow {
                                     ),
                             )
                         })
-                }))
-                // Collapsible Engine & storage settings (keeps the installed models list front and center)
-                .child({
+                })),
+                )
+            })
+            // Collapsible Engine & storage settings (always accessible at the bottom of My Models)
+            .child({
                     let mut summary_parts = Vec::new();
                     if let Some(info) = self.llama_info.as_ref() {
                         summary_parts.push(match info.version.as_deref() {
@@ -1439,10 +1460,304 @@ impl SettingsWindow {
                                 .child(self.render_hf_token_card(cx))
                         })
                 })
+    }
+
+    fn render_hf_search_card(
+        &self,
+        installed: &[installed::InstalledModel],
+        loaded: &[superviser_backend::LoadedModel],
+        p: crate::theme::Palette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        v_flex()
+            .p_3p5()
+            .gap_2p5()
+            .rounded(px(10.0))
+            .bg(p.panel)
+            .border_1()
+            .border_color(p.line)
+            .child(
+                h_flex()
+                    .justify_between()
+                    .items_center()
+                    .gap_2()
+                    .flex_wrap()
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_1p5()
+                            .child(
+                                Icon::new(IconName::Search)
+                                    .size(px(14.0))
+                                    .text_color(p.muted),
+                            )
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                    .child(if mlx::is_supported_platform() {
+                                        "Search Hugging Face (GGUF & MLX)"
+                                    } else {
+                                        "Search Hugging Face (GGUF)"
+                                    }),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_1()
+                            .items_center()
+                            .when(mlx::is_supported_platform(), |row| {
+                                let fmt = self.search_format;
+                                row.children(
+                                    [
+                                        ("All", SearchFormat::All, "hf-fmt-all"),
+                                        ("GGUF", SearchFormat::Gguf, "hf-fmt-gguf"),
+                                        ("MLX", SearchFormat::Mlx, "hf-fmt-mlx"),
+                                    ]
+                                    .into_iter()
+                                    .map(|(lbl, target, id)| {
+                                        let btn = Button::new(id).xsmall().label(lbl);
+                                        let btn = if fmt == target {
+                                            btn.primary()
+                                        } else {
+                                            btn.ghost()
+                                        };
+                                        btn.on_click(cx.listener(move |this, _, _, cx| {
+                                            this.search_format = target;
+                                            if !this.search_input.read(cx).value().trim().is_empty()
+                                            {
+                                                this.run_hf_search(cx);
+                                            } else {
+                                                cx.notify();
+                                            }
+                                        }))
+                                    }),
+                                )
+                            })
+                            .child(
+                                Button::new("toggle-hf-token-inline")
+                                    .ghost()
+                                    .xsmall()
+                                    .label(if self.connect_info.hf_token_set {
+                                        "HF token ✓"
+                                    } else {
+                                        "HF token"
+                                    })
+                                    .tooltip("Optional Hugging Face token for gated models")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.show_hf_token = !this.show_hf_token;
+                                        cx.notify();
+                                    })),
+                            ),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child(div().flex_1().child(Input::new(&self.search_input)))
+                    .child(
+                        Button::new("hf-search")
+                            .primary()
+                            .label(if self.searching {
+                                "Searching…"
+                            } else {
+                                "Search"
+                            })
+                            .disabled(self.searching)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.run_hf_search(cx);
+                            })),
+                    ),
+            )
+            .when(self.show_hf_token, |card| {
+                card.child(self.render_hf_token_card(cx))
             })
-            .when(active_filter == 2, |col| {
-                col.child(self.render_subscriptions_section(&enabled_providers, p, cx))
+            .when_some(self.search_error.clone(), |box_, err| {
+                box_.child(
+                    div()
+                        .p_2()
+                        .rounded(px(6.0))
+                        .bg(p.bad.opacity(0.14))
+                        .text_color(p.bad)
+                        .text_xs()
+                        .child(err),
+                )
             })
+            .children(self.search_results.iter().enumerate().map(|(i, hit)| {
+                let repo = hit.id.clone();
+                let checking = self.checking_hf.contains(&repo);
+                let checked = self.checked_hf.get(&repo).map(|res| match res {
+                    Ok((model, _)) => Ok((model.clone(), self.backend.app.fit(model))),
+                    Err(err) => Err(err.clone()),
+                });
+                v_flex()
+                    .id(("hf-hit", i))
+                    .p_2p5()
+                    .gap_2()
+                    .rounded(px(8.0))
+                    .bg(p.surface_subtle)
+                    .border_1()
+                    .border_color(p.line)
+                    .child(
+                        h_flex()
+                            .justify_between()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(div().text_sm().truncate().child(hit.id.clone()))
+                                    .child(
+                                        h_flex()
+                                            .gap_1()
+                                            .items_center()
+                                            .child(crate::learn::format_badge(
+                                                ("hf-hit-fmt", i),
+                                                hit.format,
+                                                p,
+                                            ))
+                                            .child(Tag::secondary().small().child(format!(
+                                                "{} downloads",
+                                                hit.downloads
+                                            )))
+                                            .child(
+                                                Tag::secondary()
+                                                    .small()
+                                                    .child(format!("{} likes", hit.likes)),
+                                            ),
+                                    ),
+                            )
+                            .child(match &checked {
+                                Some(Ok((model, Some(_)))) => self.render_model_action(
+                                    "hf-dl", i, model, installed, loaded, cx,
+                                ),
+                                Some(Ok((_, None))) => Tag::secondary()
+                                    .small()
+                                    .child("Too large")
+                                    .into_any_element(),
+                                _ => {
+                                    let repo_btn = repo.clone();
+                                    Button::new(("hf-check", i))
+                                        .small()
+                                        .disabled(checking)
+                                        .label(if checking { "Checking…" } else { "Check fit" })
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.check_hf_repo(repo_btn.clone(), cx);
+                                        }))
+                                        .into_any_element()
+                                }
+                            }),
+                    )
+                    .when_some(checked, |row, res| match res {
+                        Ok((model, Some(fit))) => row.child(
+                            div().text_xs().text_color(p.muted).child(format!(
+                                "{} · {} download · {}k context (~{} in memory)",
+                                model.quant.label,
+                                gib(model.quant.size),
+                                fit.context / 1024,
+                                gib(fit.required)
+                            )),
+                        ),
+                        Ok((model, None)) => row.child(
+                            div().text_xs().text_color(p.warn).child(format!(
+                                "{} ({}) is too large for this machine's memory budget.",
+                                model.quant.label,
+                                gib(model.quant.size)
+                            )),
+                        ),
+                        Err(err) => row.child(div().text_xs().text_color(p.bad).child(err)),
+                    })
+            }))
+    }
+
+    fn render_suggested_picks_list(
+        &self,
+        id_prefix: &'static str,
+        picks: &[superviser_core::catalog::Pick],
+        installed: &[installed::InstalledModel],
+        loaded: &[superviser_backend::LoadedModel],
+        p: crate::theme::Palette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let hw = &self.backend.app.hardware;
+        v_flex()
+            .gap_2()
+            .children(picks.iter().enumerate().map(|(i, pick)| {
+                let role = match pick.role {
+                    Role::MostCapable => "Most capable",
+                    Role::Fast => "Capable and fast",
+                    Role::Light => "Lighter",
+                    Role::Basic => "For basic tasks",
+                    Role::Mlx => "Apple Silicon MLX",
+                };
+                let left = hw.total_memory.saturating_sub(pick.offer.fit.required);
+                let summary = format!(
+                    "{} · Leaves {} for your other apps",
+                    if pick.offer.fast {
+                        "Quick replies"
+                    } else {
+                        "Slower replies"
+                    },
+                    whole_gib(left)
+                );
+                let suggested = i == 0;
+
+                h_flex()
+                    .p_3()
+                    .gap_3()
+                    .items_center()
+                    .rounded(px(10.0))
+                    .bg(p.panel)
+                    .border_1()
+                    .border_color(if suggested { p.accent } else { p.line })
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_1()
+                            .child(
+                                h_flex()
+                                    .gap_2()
+                                    .items_center()
+                                    .flex_wrap()
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                            .child(role),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(p.muted)
+                                            .child(pick.offer.model.name.clone()),
+                                    ),
+                            )
+                            .child(div().text_xs().text_color(p.muted).child(summary))
+                            .when(suggested, |body| {
+                                body.child(
+                                    h_flex().mt_1().child(
+                                        Tag::primary().small().child("Good place to start"),
+                                    ),
+                                )
+                            }),
+                    )
+                    .child(self.info_popover(
+                        (id_prefix, i * 2),
+                        &pick.offer.model,
+                        Some(&pick.offer.fit),
+                        cx,
+                    ))
+                    .child(self.render_model_action(
+                        id_prefix,
+                        i * 2 + 1,
+                        &pick.offer.model,
+                        installed,
+                        loaded,
+                        cx,
+                    ))
+            }))
     }
 
     fn render_subscriptions_section(
@@ -1465,13 +1780,14 @@ impl SettingsWindow {
                             .gap_2()
                             .child(
                                 div()
-                                    .text_lg()
+                                    .text_sm()
                                     .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                    .child("Subscription & cloud harnesses"),
+                                    .child("Third-party & subscription harnesses"),
                             )
                             .child(
                                 Button::new("subs-refresh-all")
                                     .small()
+                                    .ghost()
                                     .disabled(any_checking)
                                     .label(if any_checking {
                                         "Checking…"
@@ -1485,7 +1801,7 @@ impl SettingsWindow {
                     )
                     .child(
                         div().text_xs().text_color(p.muted).child(
-                            "Add an external harness to use your existing cloud/API subscriptions inside Agent Superviser Chat. Every tool call is supervised through your project rules, static scanner, and safety judge.",
+                            "Connect an external harness to use your cloud subscriptions in supervised Chat, then uncheck any models you don't want in your main model picker.",
                         ),
                     ),
             )
@@ -1529,246 +1845,462 @@ impl SettingsWindow {
                 v_flex()
                     .gap_2()
                     .children(SubscriptionProvider::ALL.iter().enumerate().map(|(ix, &provider)| {
-                        let probe = self
-                            .provider_probes
-                            .get(&provider)
-                            .cloned()
-                            .unwrap_or_else(|| ProviderProbe::unknown(provider));
-                        let checking = self.providers_checking.contains(&provider);
                         let enabled = enabled_providers.contains(&provider);
-                        let can_launch = probe.can_launch();
-                        let cli_installed = probe.cli_path.is_some();
-                        let signed_in = probe.auth == ProviderAuthState::SignedIn;
-                        let signed_out = probe.auth == ProviderAuthState::SignedOut;
-                        let adapter_missing = probe.auth == ProviderAuthState::AdapterMissing;
+                        self.render_provider_card(provider, ix, enabled, "add-sub", p, cx)
+                    })),
+            )
+    }
 
-                        let status_tag = if checking {
-                            Tag::secondary().small().child("Checking…")
-                        } else {
-                            match probe.auth {
-                                ProviderAuthState::SignedIn => Tag::success().small().child("Signed in"),
-                                ProviderAuthState::SignedOut => {
-                                    Tag::warning().small().child("Sign in required")
-                                }
-                                ProviderAuthState::AdapterMissing => {
-                                    Tag::warning().small().child("ACP adapter missing")
-                                }
-                                ProviderAuthState::NotInstalled => {
-                                    Tag::secondary().small().child("Not installed")
-                                }
-                                ProviderAuthState::Unknown => {
-                                    if can_launch {
-                                        Tag::secondary().small().child("Installed")
-                                    } else {
-                                        Tag::secondary().small().child("Not checked")
-                                    }
-                                }
-                            }
-                        };
+    fn render_provider_card(
+        &self,
+        provider: SubscriptionProvider,
+        ix: usize,
+        enabled: bool,
+        id_prefix: &'static str,
+        p: crate::theme::Palette,
+        cx: &mut Context<Self>,
+    ) -> gpui_kit::AnyElement {
+        let probe = self
+            .provider_probes
+            .get(&provider)
+            .cloned()
+            .unwrap_or_else(|| ProviderProbe::unknown(provider));
+        let checking = self.providers_checking.contains(&provider);
+        let can_launch = probe.can_launch();
+        let cli_installed = probe.cli_path.is_some();
+        let signed_in = probe.auth == ProviderAuthState::SignedIn;
+        let signed_out = probe.auth == ProviderAuthState::SignedOut;
+        let adapter_missing = probe.auth == ProviderAuthState::AdapterMissing;
 
-                        let body_text = if !probe.installed() {
-                            provider.install_hint().to_string()
-                        } else if adapter_missing {
-                            provider.adapter_missing_hint().to_string()
-                        } else if signed_out {
-                            format!(
-                                "Sign in via `{}` in Terminal, then click Check again.",
-                                provider.login_command_display()
-                            )
-                        } else {
-                            provider.description().to_string()
-                        };
+        let status_tag = if checking {
+            Tag::secondary().small().child("Checking…")
+        } else {
+            match probe.auth {
+                ProviderAuthState::SignedIn => Tag::success().small().child("Signed in"),
+                ProviderAuthState::SignedOut => Tag::warning().small().child("Sign in required"),
+                ProviderAuthState::AdapterMissing => {
+                    Tag::warning().small().child("ACP adapter missing")
+                }
+                ProviderAuthState::NotInstalled => Tag::secondary().small().child("Not installed"),
+                ProviderAuthState::Unknown => {
+                    if can_launch {
+                        Tag::secondary().small().child("Installed")
+                    } else {
+                        Tag::secondary().small().child("Not checked")
+                    }
+                }
+            }
+        };
 
-                        let meta_line = probe.acp_command.as_ref().map(|cmd| {
-                            let mut parts = vec![format!("ACP: {}", cmd.display)];
-                            if let Some(detail) = probe.detail.as_deref().filter(|d| !d.is_empty()) {
-                                parts.push(detail.to_string());
-                            }
-                            parts.join(" · ")
-                        });
+        let body_text = if !probe.installed() {
+            provider.install_hint().to_string()
+        } else if adapter_missing {
+            provider.adapter_missing_hint().to_string()
+        } else if signed_out {
+            format!(
+                "Sign in via `{}` in Terminal, then click Check again.",
+                provider.login_command_display()
+            )
+        } else {
+            provider.description().to_string()
+        };
 
+        let meta_line = probe.acp_command.as_ref().map(|cmd| {
+            let mut parts = vec![format!("ACP: {}", cmd.display)];
+            if let Some(detail) = probe.detail.as_deref().filter(|d| !d.is_empty()) {
+                parts.push(detail.to_string());
+            }
+            parts.join(" · ")
+        });
+
+        let discovered_models = self
+            .provider_models
+            .get(&provider)
+            .cloned()
+            .unwrap_or_default();
+        let hidden_ids = self.backend.app.hidden_subscription_models(provider);
+        let total_models = discovered_models.len();
+        let visible_models = discovered_models
+            .iter()
+            .filter(|m| !hidden_ids.iter().any(|h| h == &m.id))
+            .count();
+        let has_hidden = total_models > 0 && visible_models < total_models;
+        let models_expanded = self.expanded_provider_models.contains(&provider);
+
+        v_flex()
+            .p_3()
+            .gap_2()
+            .rounded(px(10.0))
+            .bg(p.panel)
+            .border_1()
+            .border_color(if enabled {
+                p.accent.opacity(0.6)
+            } else {
+                p.line
+            })
+            .child(
+                h_flex()
+                    .gap_3()
+                    .items_center()
+                    .justify_between()
+                    .child(
                         v_flex()
-                            .p_3()
-                            .gap_2()
-                            .rounded(px(10.0))
-                            .bg(p.panel)
-                            .border_1()
-                            .border_color(if enabled {
-                                p.accent.opacity(0.6)
-                            } else {
-                                p.line
-                            })
+                            .flex_1()
+                            .min_w_0()
+                            .gap_1()
                             .child(
                                 h_flex()
-                                    .gap_3()
+                                    .flex_wrap()
+                                    .gap_1p5()
                                     .items_center()
-                                    .justify_between()
                                     .child(
-                                        v_flex()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .gap_1()
-                                            .child(
-                                                h_flex()
-                                                    .flex_wrap()
-                                                    .gap_1p5()
-                                                    .items_center()
-                                                    .child(
-                                                        div()
-                                                            .text_sm()
-                                                            .font_weight(
-                                                                gpui_kit::FontWeight::SEMIBOLD,
-                                                            )
-                                                            .child(provider.label()),
-                                                    )
-                                                    .child(
-                                                        div()
-                                                            .text_xs()
-                                                            .text_color(p.muted)
-                                                            .child(provider.account_label()),
-                                                    )
-                                                    .child(status_tag)
-                                                    .when(enabled, |row| {
-                                                        row.child(
-                                                            Tag::primary()
-                                                                .small()
-                                                                .child("In Chat"),
-                                                        )
-                                                    }),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_xs()
-                                                    .text_color(p.muted)
-                                                    .child(body_text),
-                                            )
-                                            .when_some(meta_line, |col, line| {
-                                                col.child(
-                                                    div()
-                                                        .text_size(px(11.0))
-                                                        .text_color(p.muted.opacity(0.85))
-                                                        .child(line),
-                                                )
+                                        div()
+                                            .text_sm()
+                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                            .child(provider.label()),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(p.muted)
+                                            .child(provider.account_label()),
+                                    )
+                                    .child(status_tag)
+                                    .when(enabled, |row| {
+                                        row.child(Tag::primary().small().child("In Chat"))
+                                    }),
+                            )
+                            .child(div().text_xs().text_color(p.muted).child(body_text))
+                            .when_some(meta_line, |col, line| {
+                                col.child(
+                                    div()
+                                        .text_size(px(11.0))
+                                        .text_color(p.muted.opacity(0.85))
+                                        .child(line),
+                                )
+                            }),
+                    )
+                    .child(
+                        h_flex()
+                            .flex_shrink_0()
+                            .gap_1p5()
+                            .items_center()
+                            .when(signed_out || (can_launch && !signed_in), |row| {
+                                row.child(
+                                    Button::new((id_prefix, ix * 10 + 1))
+                                        .ghost()
+                                        .small()
+                                        .disabled(checking)
+                                        .label(if checking {
+                                            "Checking…"
+                                        } else {
+                                            "Check again"
+                                        })
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.refresh_subscription_provider(provider, cx);
+                                        })),
+                                )
+                            })
+                            .when(cli_installed, |row| {
+                                let login_cmd = provider.login_command_display();
+                                row.child(
+                                    Button::new((id_prefix, ix * 10 + 2))
+                                        .small()
+                                        .when(signed_out, |b| b.primary())
+                                        .label(if signed_in {
+                                            "Switch account…"
+                                        } else {
+                                            "Log in…"
+                                        })
+                                        .tooltip(format!(
+                                            "Open Terminal and run `{login_cmd}`"
+                                        ))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.launch_provider_login(provider, cx);
+                                        })),
+                                )
+                            })
+                            .child(if enabled {
+                                h_flex()
+                                    .gap_1p5()
+                                    .items_center()
+                                    .child(
+                                        Button::new((id_prefix, ix * 10 + 3))
+                                            .small()
+                                            .when(!signed_out && can_launch, |b| b.primary())
+                                            .disabled(!can_launch)
+                                            .label("Use in Chat")
+                                            .on_click(move |_, _, cx| {
+                                                open_chat_subscription(provider, cx);
                                             }),
                                     )
                                     .child(
-                                        h_flex()
-                                            .flex_shrink_0()
-                                            .gap_1p5()
-                                            .items_center()
-                                            .when(signed_out || (can_launch && !signed_in), |row| {
-                                                row.child(
-                                                    Button::new(("sub-recheck", ix))
-                                                        .ghost()
-                                                        .small()
-                                                        .disabled(checking)
-                                                        .label(if checking {
-                                                            "Checking…"
-                                                        } else {
-                                                            "Check again"
-                                                        })
-                                                        .on_click(cx.listener(
-                                                            move |this, _, _, cx| {
-                                                                this.refresh_subscription_provider(
-                                                                    provider, cx,
-                                                                );
-                                                            },
-                                                        )),
-                                                )
-                                            })
-                                            .when(cli_installed, |row| {
-                                                let login_cmd = provider.login_command_display();
-                                                row.child(
-                                                    Button::new(("sub-login", ix))
-                                                        .small()
-                                                        .when(signed_out, |b| b.primary())
-                                                        .label(if signed_in {
-                                                            "Switch account…"
-                                                        } else {
-                                                            "Log in…"
-                                                        })
-                                                        .tooltip(format!(
-                                                            "Open Terminal and run `{login_cmd}`"
-                                                        ))
-                                                        .on_click(cx.listener(
-                                                            move |this, _, _, cx| {
-                                                                this.launch_provider_login(
-                                                                    provider, cx,
-                                                                );
-                                                            },
-                                                        )),
-                                                )
-                                            })
-                                            .child(if enabled {
-                                                h_flex()
-                                                    .gap_1p5()
-                                                    .items_center()
-                                                    .child(
-                                                        Button::new(("sub-use-chat", ix))
-                                                            .small()
-                                                            .when(!signed_out && can_launch, |b| {
-                                                                b.primary()
-                                                            })
-                                                            .disabled(!can_launch)
-                                                            .label("Use in Chat")
-                                                            .on_click(move |_, _, cx| {
-                                                                open_chat_subscription(provider, cx);
-                                                            }),
-                                                    )
-                                                    .child(
-                                                        Button::new(("sub-remove", ix))
-                                                            .ghost()
-                                                            .small()
-                                                            .label("Remove")
-                                                            .tooltip(
-                                                                "Remove this subscription harness from the Chat picker",
-                                                            )
-                                                            .on_click(cx.listener(
-                                                                move |this, _, _, cx| {
-                                                                    this.toggle_subscription_provider(
-                                                                        provider, false, cx,
-                                                                    );
-                                                                },
-                                                            )),
-                                                    )
-                                                    .into_any_element()
-                                            } else {
-                                                Button::new(("sub-add", ix))
-                                                    .small()
-                                                    .when(!signed_out && can_launch, |b| b.primary())
-                                                    .disabled(!can_launch)
-                                                    .label("Add to Chat")
-                                                    .tooltip(if can_launch {
-                                                        "Add this subscription harness to the Chat model picker"
-                                                    } else {
-                                                        "Install the CLI and ACP adapter first"
-                                                    })
-                                                    .on_click(cx.listener(
-                                                        move |this, _, _, cx| {
-                                                            this.toggle_subscription_provider(
-                                                                provider, true, cx,
-                                                            );
-                                                        },
-                                                    ))
-                                                    .into_any_element()
-                                            }),
-                                    ),
-                            )
-                            .when(probe.local_server_configured, |card| {
-                                card.child(
-                                    div()
-                                        .pt_1p5()
-                                        .border_t_1()
-                                        .border_color(p.line)
-                                        .text_size(px(11.0))
-                                        .text_color(p.muted)
+                                        Button::new((id_prefix, ix * 10 + 4))
+                                            .ghost()
+                                            .small()
+                                            .label("Remove")
+                                            .tooltip(
+                                                "Remove this subscription harness from the Chat picker",
+                                            )
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.toggle_subscription_provider(
+                                                    provider, false, cx,
+                                                );
+                                            })),
+                                    )
+                                    .into_any_element()
+                            } else {
+                                Button::new((id_prefix, ix * 10 + 5))
+                                    .small()
+                                    .when(!signed_out && can_launch, |b| b.primary())
+                                    .disabled(!can_launch)
+                                    .label("Add to Chat")
+                                    .tooltip(if can_launch {
+                                        "Add this subscription harness to the Chat model picker"
+                                    } else {
+                                        "Install the CLI and ACP adapter first"
+                                    })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.toggle_subscription_provider(provider, true, cx);
+                                    }))
+                                    .into_any_element()
+                            }),
+                    ),
+            )
+            // Per-model visibility filter for enabled harnesses
+            .when(enabled, |card| {
+                let summary_label = if total_models == 0 {
+                    if checking {
+                        "Loading available models…".to_string()
+                    } else {
+                        "Models in Chat".to_string()
+                    }
+                } else if has_hidden {
+                    format!("Models in Chat · {visible_models} of {total_models} shown")
+                } else {
+                    format!("Models in Chat · all {total_models} shown")
+                };
+
+                card.child(
+                    v_flex()
+                        .pt_2()
+                        .gap_1p5()
+                        .border_t_1()
+                        .border_color(p.line)
+                        .child(
+                            h_flex()
+                                .justify_between()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    h_flex()
+                                        .id((id_prefix, ix * 10 + 6))
+                                        .cursor_pointer()
+                                        .gap_1p5()
+                                        .items_center()
+                                        .rounded(px(4.0))
+                                        .px_1()
+                                        .py_0p5()
+                                        .hover(|s| s.bg(p.hover))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            if !this.expanded_provider_models.remove(&provider) {
+                                                this.expanded_provider_models.insert(provider);
+                                                if this
+                                                    .provider_models
+                                                    .get(&provider)
+                                                    .is_none_or(Vec::is_empty)
+                                                {
+                                                    this.refresh_subscription_provider(
+                                                        provider, cx,
+                                                    );
+                                                }
+                                            }
+                                            cx.notify();
+                                        }))
                                         .child(
-                                            "Note: This tool's global config also points at your local Superviser server (Server → Connect). Subscription sessions in Chat override local server settings to use your cloud account.",
+                                            Icon::new(if models_expanded {
+                                                IconName::ChevronDown
+                                            } else {
+                                                IconName::ChevronRight
+                                            })
+                                            .size(px(12.0))
+                                            .text_color(p.muted),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                                .text_color(p.text)
+                                                .child(summary_label),
                                         ),
                                 )
-                            })
-                    })),
-            )
+                                .child(
+                                    h_flex()
+                                        .gap_1()
+                                        .items_center()
+                                        .when(has_hidden, |row| {
+                                            row.child(
+                                                Button::new((id_prefix, ix * 10 + 7))
+                                                    .ghost()
+                                                    .xsmall()
+                                                    .label("Show all")
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        if let Err(e) = this
+                                                            .backend
+                                                            .app
+                                                            .show_all_subscription_models(provider)
+                                                        {
+                                                            this.set_notice(
+                                                                format!("{e:#}"),
+                                                                true,
+                                                                cx,
+                                                            );
+                                                        } else {
+                                                            cx.notify();
+                                                        }
+                                                    })),
+                                            )
+                                        })
+                                        .when(models_expanded, |row| {
+                                            row.child(
+                                                Button::new((id_prefix, ix * 10 + 8))
+                                                    .ghost()
+                                                    .xsmall()
+                                                    .disabled(checking)
+                                                    .label(if checking {
+                                                        "Checking…"
+                                                    } else {
+                                                        "Refresh list"
+                                                    })
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.refresh_subscription_provider(
+                                                            provider, cx,
+                                                        );
+                                                    })),
+                                            )
+                                        }),
+                                ),
+                        )
+                        .when(models_expanded, |sec| {
+                            if discovered_models.is_empty() {
+                                sec.child(
+                                    div()
+                                        .px_2()
+                                        .py_1p5()
+                                        .rounded(px(6.0))
+                                        .bg(p.surface_subtle)
+                                        .text_xs()
+                                        .text_color(p.muted)
+                                        .child(if checking {
+                                            format!(
+                                                "Checking {} for available models…",
+                                                provider.label()
+                                            )
+                                        } else if signed_out {
+                                            format!(
+                                                "Sign in to {} first to list and filter its models.",
+                                                provider.label()
+                                            )
+                                        } else {
+                                            format!(
+                                                "No model list reported by {} yet — click Refresh list or start a {} chat once to populate it.",
+                                                provider.label(),
+                                                provider.label()
+                                            )
+                                        }),
+                                )
+                            } else {
+                                sec.child(
+                                    v_flex()
+                                        .p_2()
+                                        .gap_1()
+                                        .rounded(px(8.0))
+                                        .bg(p.surface_subtle)
+                                        .border_1()
+                                        .border_color(p.line)
+                                        .child(
+                                            div()
+                                                .text_size(px(11.0))
+                                                .text_color(p.muted)
+                                                .child("Uncheck models you don't want shown in the main Chat model picker:"),
+                                        )
+                                        .children(discovered_models.iter().enumerate().map(
+                                            |(mi, model)| {
+                                                let mid = model.id.clone();
+                                                let is_shown =
+                                                    !hidden_ids.iter().any(|h| h == &model.id);
+                                                let label = if model.name.is_empty() {
+                                                    model.id.clone()
+                                                } else {
+                                                    model.name.clone()
+                                                };
+                                                let show_id = !model.name.is_empty()
+                                                    && model.name != model.id;
+                                                h_flex()
+                                                    .gap_2()
+                                                    .items_center()
+                                                    .justify_between()
+                                                    .py_0p5()
+                                                    .child(
+                                                        Checkbox::new((
+                                                            id_prefix,
+                                                            1000 + ix * 100 + mi,
+                                                        ))
+                                                        .checked(is_shown)
+                                                        .label(label)
+                                                        .on_click(cx.listener(
+                                                            move |this, checked: &bool, _, cx| {
+                                                                if let Err(e) = this
+                                                                    .backend
+                                                                    .app
+                                                                    .set_subscription_model_visible(
+                                                                        provider,
+                                                                        &mid,
+                                                                        *checked,
+                                                                    )
+                                                                {
+                                                                    this.set_notice(
+                                                                        format!("{e:#}"),
+                                                                        true,
+                                                                        cx,
+                                                                    );
+                                                                } else {
+                                                                    cx.notify();
+                                                                }
+                                                            },
+                                                        )),
+                                                    )
+                                                    .when(show_id, |row| {
+                                                        row.child(
+                                                            div()
+                                                                .text_size(px(10.5))
+                                                                .font_family("Menlo")
+                                                                .text_color(p.muted)
+                                                                .truncate()
+                                                                .child(model.id.clone()),
+                                                        )
+                                                    })
+                                            },
+                                        )),
+                                )
+                            }
+                        }),
+                )
+            })
+            .when(probe.local_server_configured, |card| {
+                card.child(
+                    div()
+                        .pt_1p5()
+                        .border_t_1()
+                        .border_color(p.line)
+                        .text_size(px(11.0))
+                        .text_color(p.muted)
+                        .child(
+                            "Note: This tool's global config also points at your local Superviser server (Server → Connect). Subscription sessions in Chat override local server settings to use your cloud account.",
+                        ),
+                )
+            })
+            .into_any_element()
     }
 
     fn render_hf_token_card(&self, cx: &mut Context<Self>) -> impl IntoElement {

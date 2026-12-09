@@ -113,6 +113,32 @@ impl ChatWindow {
                 {
                     self.switch_engine(ChatEngine::Builtin, window, cx);
                 } else {
+                    if let Some(active_sub) = self.engine.subscription()
+                        && let Some(selected) = self.provider_selected_model.get(&active_sub)
+                        && self
+                            .backend
+                            .app
+                            .is_subscription_model_hidden(active_sub, selected)
+                        && let Some(first_visible) = self
+                            .provider_models
+                            .get(&active_sub)
+                            .and_then(|list| {
+                                list.iter().find(|m| {
+                                    !self
+                                        .backend
+                                        .app
+                                        .is_subscription_model_hidden(active_sub, &m.id)
+                                })
+                            })
+                            .map(|m| m.id.clone())
+                    {
+                        self.provider_selected_model
+                            .insert(active_sub, first_visible.clone());
+                        let _ = self
+                            .backend
+                            .app
+                            .set_subscription_model(active_sub, Some(first_visible));
+                    }
                     self.refresh_sessions(cx);
                     cx.notify();
                 }

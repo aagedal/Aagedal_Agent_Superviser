@@ -14,6 +14,7 @@ mod backend;
 mod chat;
 mod design;
 mod learn;
+mod learn_view;
 mod main_window;
 mod settings;
 mod setup;

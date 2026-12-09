@@ -22,36 +22,46 @@ use superviser_guard::Verdict;
 
 use crate::backend::{Backend, MutexExt};
 use crate::chat::ChatWindow;
+use crate::learn_view::LearnView;
 use crate::settings::{SettingsTab, SettingsWindow};
 use crate::theme::palette;
-use crate::windows::{main_window_title, open_settings, switch_mode};
+use crate::windows::{main_window_title, open_learn, open_settings, switch_mode};
 
 pub const UNIFIED_TOOLBAR_HEIGHT: f32 = 44.0;
 
-/// Shared Chat / Server segmented mode switcher rendered at the exact same size
-/// and position in both Chat mode's sidebar top strip and Server mode's `TitleBar`.
-pub fn render_mode_switcher(mode: AppMode, p: crate::theme::Palette) -> impl IntoElement {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NavView {
+    Chat,
+    Server,
+    Learn,
+}
+
+/// Shared Chat / Server / Learn segmented controller rendered at the exact same size
+/// and position across Chat, Server, and Learn views.
+/// Learn displays only its book icon when unselected to save space, revealing "Learn" when active.
+pub fn render_mode_switcher(active: NavView, p: crate::theme::Palette) -> impl IntoElement {
     let segment = |id: &'static str,
                    icon: IconName,
-                   label: &'static str,
-                   active: bool,
+                   label: Option<&'static str>,
+                   is_active: bool,
                    tip: &'static str,
-                   target: AppMode| {
+                   target: NavView| {
         h_flex()
             .id(id)
             .h(px(24.0))
-            .px(px(8.0))
+            .px(if label.is_some() { px(8.0) } else { px(6.5) })
             .gap(px(5.0))
             .items_center()
+            .justify_center()
             .rounded(crate::design::radius::SM)
             .cursor_pointer()
-            .bg(if active {
+            .bg(if is_active {
                 p.accent
             } else {
                 hsla(0.0, 0.0, 0.0, 0.0)
             })
-            .text_color(if active { p.accent_text } else { p.muted })
-            .when(!active, |el| {
+            .text_color(if is_active { p.accent_text } else { p.muted })
+            .when(!is_active, |el| {
                 el.hover(move |d| d.bg(p.hover).text_color(p.text))
             })
             .tooltip(move |w, cx| Tooltip::new(tip).build(w, cx))
@@ -60,20 +70,26 @@ pub fn render_mode_switcher(mode: AppMode, p: crate::theme::Palette) -> impl Int
             })
             .on_click(move |_, _, cx| {
                 cx.stop_propagation();
-                switch_mode(target, false, cx);
+                match target {
+                    NavView::Chat => switch_mode(AppMode::Chat, false, cx),
+                    NavView::Server => switch_mode(AppMode::Server, false, cx),
+                    NavView::Learn => open_learn(cx),
+                }
             })
             .child(
                 Icon::new(icon)
                     .size(px(12.5))
                     .flex_shrink_0()
-                    .text_color(if active { p.accent_text } else { p.muted }),
+                    .text_color(if is_active { p.accent_text } else { p.muted }),
             )
-            .child(
-                div()
-                    .text_size(px(12.0))
-                    .font_weight(gpui_kit::FontWeight::MEDIUM)
-                    .child(label),
-            )
+            .when_some(label, |el, lbl| {
+                el.child(
+                    div()
+                        .text_size(px(12.0))
+                        .font_weight(gpui_kit::FontWeight::MEDIUM)
+                        .child(lbl),
+                )
+            })
     };
 
     h_flex()
@@ -88,18 +104,26 @@ pub fn render_mode_switcher(mode: AppMode, p: crate::theme::Palette) -> impl Int
         .child(segment(
             "toolbar-mode-chat",
             IconName::Bot,
-            "Chat",
-            mode == AppMode::Chat,
+            Some("Chat"),
+            active == NavView::Chat,
             "Chat Mode: integrated chat, projects & local models",
-            AppMode::Chat,
+            NavView::Chat,
         ))
         .child(segment(
             "toolbar-mode-server",
             IconName::Globe,
-            "Server",
-            mode == AppMode::Server,
+            Some("Server"),
+            active == NavView::Server,
             "Server Mode: guarded local API for external harnesses & Chat UIs",
-            AppMode::Server,
+            NavView::Server,
+        ))
+        .child(segment(
+            "toolbar-mode-learn",
+            IconName::BookOpen,
+            (active == NavView::Learn).then_some("Learn"),
+            active == NavView::Learn,
+            "Learn: interactive concept map & shell command explainer",
+            NavView::Learn,
         ))
 }
 
@@ -184,6 +208,8 @@ pub struct MainWindow {
     backend: Arc<Backend>,
     chat: Entity<ChatWindow>,
     settings: Entity<SettingsWindow>,
+    learn: Entity<LearnView>,
+    show_learn: bool,
     settings_overlay_open: bool,
     show_server_model_popover: bool,
     copied_url: bool,
@@ -218,6 +244,7 @@ impl MainWindow {
                 cx,
             )
         });
+        let learn = cx.new(|cx| LearnView::new(window, cx));
 
         if mode == AppMode::Chat && !settings_overlay_open {
             chat.update(cx, |view, cx| view.focus_composer(window, cx));
@@ -315,6 +342,8 @@ impl MainWindow {
             backend,
             chat,
             settings,
+            learn,
+            show_learn: false,
             settings_overlay_open,
             show_server_model_popover: false,
             copied_url: false,
@@ -333,12 +362,22 @@ impl MainWindow {
             .update(cx, |view, cx| view.set_settings_overlay_open(open, cx));
     }
 
+    pub fn open_learn_view(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.show_learn = true;
+        self.settings_overlay_open = false;
+        self.show_server_model_popover = false;
+        self.sync_chat_settings_overlay(cx);
+        self.learn.update(cx, |view, cx| view.focus(window, cx));
+        cx.notify();
+    }
+
     pub fn open_chat_view(
         &mut self,
         project_id: Option<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.show_learn = false;
         self.settings_overlay_open = false;
         self.sync_chat_settings_overlay(cx);
         self.chat.update(cx, |view, cx| {
@@ -358,6 +397,7 @@ impl MainWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.show_learn = false;
         self.settings_overlay_open = false;
         self.sync_chat_settings_overlay(cx);
         self.chat.update(cx, |view, cx| {
@@ -368,6 +408,7 @@ impl MainWindow {
     }
 
     pub fn open_settings_subscriptions(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.show_learn = false;
         let mode = self.backend.app.mode();
         if mode == AppMode::Chat {
             self.settings_overlay_open = true;
@@ -386,6 +427,7 @@ impl MainWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.show_learn = false;
         let mode = self.backend.app.mode();
         if mode == AppMode::Chat {
             self.settings_overlay_open = true;
@@ -405,6 +447,7 @@ impl MainWindow {
     }
 
     pub fn toggle_settings_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.show_learn = false;
         if self.backend.app.mode() != AppMode::Chat {
             self.settings.update(cx, |view, cx| view.focus(window, cx));
             cx.notify();
@@ -465,6 +508,7 @@ impl MainWindow {
         cx: &mut Context<Self>,
     ) {
         window.set_window_title(main_window_title(mode));
+        self.show_learn = false;
         self.settings_overlay_open = false;
         self.sync_chat_settings_overlay(cx);
         self.show_server_model_popover = false;
@@ -1161,7 +1205,7 @@ impl MainWindow {
             .pr_3()
             .bg(p.bg)
             .border_b_0()
-            .child(render_mode_switcher(AppMode::Server, p))
+            .child(render_mode_switcher(NavView::Server, p))
             .child(self.render_server_toolbar_controls(cx))
     }
 }
@@ -1171,12 +1215,19 @@ impl Render for MainWindow {
         let is_dark = cx.theme().mode == ThemeMode::Dark;
         let p = palette(is_dark);
         let mode = self.backend.app.mode();
+        let active_nav = if self.show_learn {
+            NavView::Learn
+        } else if mode == AppMode::Server {
+            NavView::Server
+        } else {
+            NavView::Chat
+        };
 
         v_flex()
             .size_full()
             .bg(p.bg)
             .text_color(p.text)
-            .when(mode == AppMode::Server, |root| {
+            .when(active_nav == NavView::Server, |root| {
                 root.child(self.render_server_toolbar(window, cx))
             })
             .child(
@@ -1185,17 +1236,23 @@ impl Render for MainWindow {
                     .flex_1()
                     .min_h_0()
                     .w_full()
-                    .child(match mode {
-                        AppMode::Chat => div()
+                    .child(match active_nav {
+                        NavView::Chat => div()
                             .size_full()
                             .child(self.chat.clone())
                             .into_any_element(),
-                        AppMode::Server => div()
+                        NavView::Server => div()
                             .size_full()
                             .child(self.settings.clone())
                             .into_any_element(),
+                        NavView::Learn => div()
+                            .size_full()
+                            .child(self.learn.clone())
+                            .into_any_element(),
                     })
-                    .when(mode == AppMode::Chat && self.settings_overlay_open, |body| {
+                    .when(
+                        active_nav == NavView::Chat && self.settings_overlay_open,
+                        |body| {
                         body.child(
                             h_flex()
                                 .id("settings-overlay-backdrop")
