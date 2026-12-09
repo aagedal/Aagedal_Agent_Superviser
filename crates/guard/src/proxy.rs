@@ -228,6 +228,7 @@ impl GuardServer {
     pub async fn start(listener: TcpListener, config: Config, options: ProxyOptions) -> std::io::Result<Self> {
         let addr = listener.local_addr()?;
         let client = reqwest::Client::builder()
+            .no_proxy()
             .connect_timeout(std::time::Duration::from_secs(10))
             .read_timeout(std::time::Duration::from_secs(600))
             .redirect(reqwest::redirect::Policy::none())
@@ -666,7 +667,11 @@ async fn forward_inner(state: &Arc<AppState>, request: Request) -> Response {
         let maybe_body = {
             let available = state.available_models.read().unwrap_or_else(|e| e.into_inner()).clone();
             let upstreams = state.upstreams.read().unwrap_or_else(|e| e.into_inner());
-            if !available.is_empty() || upstreams.by_model.len() > 1 || upstreams.by_model.values().any(|t| t.model_override.is_some()) {
+            if !available.is_empty()
+                || upstreams.by_model.len() > 1
+                || (upstreams.by_model.len() == 1 && upstreams.default.is_none())
+                || upstreams.by_model.values().any(|t| t.model_override.is_some())
+            {
                 let mut names: Vec<String> = Vec::new();
                 for id in available {
                     if !names.contains(&id) {
@@ -731,11 +736,13 @@ async fn forward_inner(state: &Arc<AppState>, request: Request) -> Response {
             .map(str::trim)
             .is_some_and(|t| t.eq_ignore_ascii_case("application/json") || t.to_ascii_lowercase().ends_with("+json"))
     });
-    let is_model_endpoint = parts.method == Method::POST
+    let is_chat_completions = parts.method == Method::POST && norm_path.ends_with("/chat/completions");
+    let is_generation_endpoint = parts.method == Method::POST
         && (norm_path.ends_with("/chat/completions")
             || norm_path.ends_with("/messages")
             || norm_path.ends_with("/responses")
-            || is_json_content);
+            || norm_path.ends_with("/completions"));
+    let is_model_endpoint = is_generation_endpoint || (parts.method == Method::POST && is_json_content);
     tracker.set_model_request(is_model_endpoint);
     if request_json.is_none() && is_model_endpoint && !json_slice.iter().all(u8::is_ascii_whitespace) {
         return fail(
@@ -820,27 +827,29 @@ async fn forward_inner(state: &Arc<AppState>, request: Request) -> Response {
                 obj.insert("model".into(), Value::String(target_model.clone()));
                 mutated = true;
             }
-            if let Some(level) = reasoning_level
-                && req.get("reasoning_effort").is_none()
-                && let Some(obj) = req.as_object_mut()
-            {
-                obj.insert("reasoning_effort".into(), Value::String(level.clone()));
-                // Also set `chat_template_kwargs.enable_thinking` when not explicitly set so
-                // hybrid models whose template checks `enable_thinking` honor Off/Low/Med/High.
-                let enable = level != "none";
-                let kwargs = obj.entry("chat_template_kwargs").or_insert_with(|| json!({}));
-                if let Some(map) = kwargs.as_object_mut()
-                    && !map.contains_key("enable_thinking")
+            if is_chat_completions {
+                if let Some(level) = reasoning_level
+                    && req.get("reasoning_effort").is_none()
+                    && let Some(obj) = req.as_object_mut()
                 {
-                    map.insert("enable_thinking".into(), Value::Bool(enable));
+                    obj.insert("reasoning_effort".into(), Value::String(level.clone()));
+                    // Also set `chat_template_kwargs.enable_thinking` when not explicitly set so
+                    // hybrid models whose template checks `enable_thinking` honor Off/Low/Med/High.
+                    let enable = level != "none";
+                    let kwargs = obj.entry("chat_template_kwargs").or_insert_with(|| json!({}));
+                    if let Some(map) = kwargs.as_object_mut()
+                        && !map.contains_key("enable_thinking")
+                    {
+                        map.insert("enable_thinking".into(), Value::Bool(enable));
+                    }
+                    mutated = true;
                 }
-                mutated = true;
-            }
-            if upstream.qwen4_thinking
-                && let Some(obj) = req.as_object_mut()
-                && normalize_qwen4_request(obj)
-            {
-                mutated = true;
+                if upstream.qwen4_thinking
+                    && let Some(obj) = req.as_object_mut()
+                    && normalize_qwen4_request(obj)
+                {
+                    mutated = true;
+                }
             }
             if mutated {
                 let new_body = Bytes::from(crate::compact_json(&req));
@@ -1018,6 +1027,10 @@ async fn forward_inner(state: &Arc<AppState>, request: Request) -> Response {
                         Body::from(data)
                     }
                 }
+                Ok(val) if !is_generation_endpoint && val.is_array() => {
+                    tracker.add_bytes_out(data.len() as u64);
+                    Body::from(data)
+                }
                 _ if status.is_success() => {
                     // Check if an upstream mislabelled an SSE stream without text/event-stream.
                     let start = json_slice
@@ -1025,7 +1038,12 @@ async fn forward_inner(state: &Arc<AppState>, request: Request) -> Response {
                         .position(|b| !b.is_ascii_whitespace())
                         .unwrap_or(json_slice.len());
                     let trimmed = &json_slice[start..];
-                    if trimmed.starts_with(b"data:") || trimmed.starts_with(b"event:") {
+                    if trimmed.starts_with(b"data:")
+                        || trimmed.starts_with(b"event:")
+                        || trimmed.starts_with(b":")
+                        || trimmed.starts_with(b"id:")
+                        || trimmed.starts_with(b"retry:")
+                    {
                         let mut rewriter = SseRewriter::new(guard);
                         let mut out = rewriter.feed(&data).await;
                         out.extend(rewriter.finish().await);

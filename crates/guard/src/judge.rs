@@ -137,7 +137,7 @@ pub fn build_state(task: &str, name: &str, args: &str, signals: &[Signal]) -> St
 /// Client for a decision model behind llama-server.
 #[derive(Clone)]
 pub struct Judge {
-    client: reqwest::Client,
+    client: Option<reqwest::Client>,
     url: String,
     api_key: Option<String>,
     /// When set, the judge is enabled in config but currently down (e.g. crashed); every review
@@ -150,7 +150,7 @@ impl Judge {
     /// `base` is the server's address (`http://127.0.0.1:PORT`).
     pub fn new(client: reqwest::Client, base: &str, api_key: Option<String>, options: JudgeOptions) -> Self {
         let url = format!("{}/v1/systemone", base.trim_end_matches('/'));
-        Self { client, url, api_key, unavailable_reason: None, options }
+        Self { client: Some(client), url, api_key, unavailable_reason: None, options }
     }
 
     /// A placeholder judge representing an enabled safety judge whose server is currently
@@ -158,7 +158,7 @@ impl Judge {
     /// `options.fail_closed` still blocks suspicious calls instead of failing open.
     pub fn unavailable(reason: impl Into<String>, options: JudgeOptions) -> Self {
         Self {
-            client: reqwest::Client::new(),
+            client: None,
             url: String::new(),
             api_key: None,
             unavailable_reason: Some(reason.into()),
@@ -178,11 +178,18 @@ impl Judge {
         if let Some(reason) = &self.unavailable_reason {
             return Err(reason.clone());
         }
-        let mut post = self.client.post(&self.url).json(&self.body(request, name, args, signals)).timeout(self.options.timeout);
+        if !self.options.threshold.is_finite() {
+            return Err("invalid non-finite judge threshold".into());
+        }
+        let Some(client) = &self.client else {
+            return Err("judge HTTP client is not initialized".into());
+        };
+        let mut post = client.post(&self.url).json(&self.body(request, name, args, signals)).timeout(self.options.timeout);
         if let Some(key) = &self.api_key {
             post = post.bearer_auth(key);
         }
-        let mut response = post.send().await.and_then(reqwest::Response::error_for_status).map_err(|e| e.without_url().to_string())?;
+        let mut response = post.send().await.map_err(|e| e.without_url().to_string())?;
+        let status = response.status();
         // Cap judge response body to 1 MiB so a misbehaving server cannot OOM the proxy.
         const MAX_JUDGE_RESPONSE_BYTES: usize = 1 << 20;
         let mut buf = Vec::new();
@@ -191,6 +198,18 @@ impl Judge {
                 return Err("judge response too large".into());
             }
             buf.extend_from_slice(&chunk);
+        }
+        if !status.is_success() {
+            const MAX_ERR_SNIPPET: usize = 512;
+            let raw = String::from_utf8_lossy(&buf);
+            let snippet = raw.trim();
+            let detail = if snippet.is_empty() {
+                format!("HTTP {status}")
+            } else {
+                let end = snippet.floor_char_boundary(snippet.len().min(MAX_ERR_SNIPPET));
+                format!("HTTP {status}: {}", &snippet[..end])
+            };
+            return Err(detail);
         }
         let reply: Value = serde_json::from_slice(&buf).map_err(|e| format!("invalid judge JSON: {e}"))?;
         let p = parse(&reply)?;

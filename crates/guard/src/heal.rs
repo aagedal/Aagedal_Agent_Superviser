@@ -552,12 +552,12 @@ impl TextHealer {
                     if trimmed.starts_with('{') {
                         json_root_incomplete(trimmed)
                     } else if trimmed.starts_with(FUNCTION) {
-                        !slice.contains(WRAPPER_END)
+                        looks_like_function_call_prefix(trimmed) && !slice.contains(WRAPPER_END)
                     } else {
                         false
                     }
                 } else if slice.starts_with(FUNCTION) {
-                    !slice.contains(FUNCTION_END)
+                    looks_like_function_call_prefix(slice) && !slice.contains(FUNCTION_END)
                 } else if let Some(after) = slice.strip_prefix(INKLING_CALL) {
                     let trimmed = after.trim_start();
                     trimmed.starts_with('{') && json_root_incomplete(trimmed)
@@ -611,14 +611,35 @@ pub(crate) fn heal_text(text: &str, tools: &Tools) -> (String, Vec<Healed>) {
     (out, calls)
 }
 
-/// Returns `true` when `s` starts with `{` or `[` and the root JSON object/array is still
-/// unclosed (ignoring braces/brackets inside quoted strings). Used to defer full `serde_json`
-/// parsing while streaming a long tool call without stalling on closed non-call JSON prose.
-fn json_root_incomplete(s: &str) -> bool {
+/// Returns `true` when `s` starts with a plausible `<function=NAME>` call prefix that can
+/// still validly continue into `<parameter=...>` or `</function>`, preventing prose like
+/// `<function=bash> is the Qwen syntax...` from stalling streaming until `MAX_HEAL_HELD_BYTES`.
+fn looks_like_function_call_prefix(s: &str) -> bool {
+    let Some(after_open) = s.strip_prefix(FUNCTION) else {
+        return false;
+    };
+    let Some(gt) = after_open.find('>') else {
+        return !after_open.contains('<') && !after_open.chars().any(char::is_whitespace);
+    };
+    let name = &after_open[..gt];
+    if name.is_empty() || name.contains('<') || name.chars().any(char::is_whitespace) {
+        return false;
+    }
+    let body = after_open[gt + 1..].trim_start();
+    body.is_empty()
+        || body.starts_with(PARAMETER)
+        || body.starts_with(FUNCTION_END)
+        || PARAMETER.starts_with(body)
+        || FUNCTION_END.starts_with(body)
+}
+
+/// Byte offset immediately after the closing `}` or `]` of the root JSON object/array, or `None`
+/// if the root container has not closed yet.
+fn json_root_end(s: &str) -> Option<usize> {
     let mut depth = 0usize;
     let mut in_string = false;
     let mut escaped = false;
-    for b in s.bytes() {
+    for (i, b) in s.bytes().enumerate() {
         if in_string {
             if escaped {
                 escaped = false;
@@ -634,17 +655,24 @@ fn json_root_incomplete(s: &str) -> bool {
             b'{' | b'[' => depth += 1,
             b'}' | b']' => {
                 if depth == 0 {
-                    return false;
+                    return Some(i);
                 }
                 depth -= 1;
                 if depth == 0 {
-                    return false;
+                    return Some(i + 1);
                 }
             }
             _ => {}
         }
     }
-    depth > 0
+    None
+}
+
+/// Returns `true` when `s` starts with `{` or `[` and the root JSON object/array is still
+/// unclosed (ignoring braces/brackets inside quoted strings). Used to defer full `serde_json`
+/// parsing while streaming a long tool call without stalling on closed non-call JSON prose.
+fn json_root_incomplete(s: &str) -> bool {
+    (s.starts_with('{') || s.starts_with('[')) && json_root_end(s).is_none()
 }
 
 /// Length of the longest end of `text` that could still grow into an opening tag.
@@ -695,7 +723,18 @@ fn wrapped_call(c: &mut Cursor, tools: &Tools, at_end: bool) -> Result<Healed, S
             Ok(call) => call,
             Err(JsonCallError::Syntax) => {
                 // Retry with lenient JSON repair (trailing commas / minor unclosed brace) if the
-                // closing `</tool_call>` tag is already present in this block.
+                // closing `</tool_call>` tag is already present, or still plausibly arriving right
+                // after the root object. Never stall streaming when prose follows a closed `{...}`.
+                let rest = c.rest();
+                if !rest.contains(WRAPPER_END) {
+                    if let Some(end) = json_root_end(rest) {
+                        let trailing = rest[end..].trim_start();
+                        if !trailing.is_empty() && !WRAPPER_END.starts_with(trailing) {
+                            return Err(Stop::No);
+                        }
+                    }
+                    return Err(Stop::More);
+                }
                 let body = c.until(WRAPPER_END)?;
                 let value = parse_json_lenient(body.trim(), true).ok_or(Stop::No)?;
                 return parse_json_call_value(&value, tools);
@@ -1245,5 +1284,19 @@ mod tests {
         );
         assert!(calls2.is_empty());
         assert!(rest2.contains("{\"example\": 1}"));
+
+        // Invalid JSON prose after `<tool_call>` and non-call prose after `<function=NAME>`
+        // (even past `DEFER_PARSE_THRESHOLD`) must flush immediately without stalling streaming.
+        let mut h_bad_json = TextHealer::default();
+        let bad_json_prose = format!("<tool_call>{{invalid json}} {}", "x".repeat(200));
+        let (out_bad, calls_bad) = h_bad_json.feed(&bad_json_prose, &tools);
+        assert!(calls_bad.is_empty());
+        assert_eq!(out_bad, bad_json_prose);
+
+        let mut h_fn_prose = TextHealer::default();
+        let fn_prose = format!("<function=bash> is the Qwen XML syntax: {}", "y".repeat(200));
+        let (out_fn, calls_fn) = h_fn_prose.feed(&fn_prose, &tools);
+        assert!(calls_fn.is_empty());
+        assert_eq!(out_fn, fn_prose);
     }
 }
