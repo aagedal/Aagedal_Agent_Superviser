@@ -124,6 +124,7 @@ if [ "$BUNDLE_LLAMA" -eq 1 ]; then
     "$ROOT/scripts/fetch-llama-cpp.sh"
   fi
   cp -R "$ROOT/app-gpui/binaries/llama.cpp" "$RESOURCES/llama.cpp"
+  chmod 755 "$RESOURCES/llama.cpp"
   chmod +x "$RESOURCES/llama.cpp/llama-server"
 fi
 
@@ -134,6 +135,7 @@ if [ "$BUNDLE_KIWIX" -eq 1 ]; then
     "$ROOT/scripts/fetch-kiwix-tools.sh"
   fi
   cp -R "$ROOT/app-gpui/binaries/kiwix" "$RESOURCES/kiwix"
+  chmod 755 "$RESOURCES/kiwix"
   chmod +x "$RESOURCES/kiwix/kiwix-serve"
 fi
 

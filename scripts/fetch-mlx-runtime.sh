@@ -72,6 +72,12 @@ fi
 BINARIES_DIR="$ROOT/app-gpui/binaries"
 DEST="$BINARIES_DIR/mlx"
 STAMP="$BINARIES_DIR/.mlx.stamp"
+LOCKFILE="$ROOT/app-gpui/mlx-requirements.lock"
+if [ -f "$LOCKFILE" ]; then
+  LOCK_SHA256="$(shasum -a 256 "$LOCKFILE" | awk '{print tolower($1)}')"
+else
+  LOCK_SHA256="none"
+fi
 mkdir -p "$BINARIES_DIR"
 
 if [ "$REFRESH" -eq 0 ] \
@@ -82,10 +88,22 @@ if [ "$REFRESH" -eq 0 ] \
   && grep -qxF "target=$TARGET" "$STAMP" \
   && grep -qxF "python=$PYTHON_VERSION" "$STAMP" \
   && grep -qxF "uv=$UV_VERSION" "$STAMP" \
-  && grep -qxF "spec=$MLX_LM_SPEC" "$STAMP"; then
+  && grep -qxF "spec=$MLX_LM_SPEC" "$STAMP" \
+  && grep -qxF "lock_sha256=$LOCK_SHA256" "$STAMP"; then
   CACHED_VER="$(tr -d '\r\n' < "$DEST/VERSION")"
   echo "Using cached MLX runtime in $DEST (mlx-lm $CACHED_VER)"
   exit 0
+fi
+
+if [ -n "${UV_SHA256:-}" ]; then
+  EXPECTED_UV_SHA="$(printf '%s' "$UV_SHA256" | tr '[:upper:]' '[:lower:]' | tr -d '\r\n')"
+else
+  echo "Refusing to download uv ${UV_VERSION} without an explicit UV_SHA256 pin." >&2
+  exit 1
+fi
+if [ "${#EXPECTED_UV_SHA}" -ne 64 ] || ! printf '%s' "$EXPECTED_UV_SHA" | grep -Eq '^[0-9a-f]{64}$'; then
+  echo "Invalid or missing SHA-256 checksum for uv ${UV_VERSION}: '$EXPECTED_UV_SHA'" >&2
+  exit 1
 fi
 
 TMP_DIR="$(mktemp -d "$BINARIES_DIR/.mlx-stage.XXXXXX")"
@@ -97,18 +115,7 @@ mkdir -p "$STAGE"
 # Fetch pinned standalone arm64 uv and verify its SHA-256 digest before extraction.
 echo "Downloading pinned standalone uv ${UV_VERSION} ($UV_URL_ARM64)..."
 UV_ARCHIVE="$TMP_DIR/$UV_ARCHIVE_NAME"
-UV_SHA_FILE="$TMP_DIR/${UV_ARCHIVE_NAME}.sha256"
 curl --fail --location --silent --show-error --output "$UV_ARCHIVE" "$UV_URL_ARM64"
-if [ -n "${UV_SHA256:-}" ]; then
-  EXPECTED_UV_SHA="$(printf '%s' "$UV_SHA256" | tr '[:upper:]' '[:lower:]' | tr -d '\r\n')"
-else
-  echo "Refusing to download uv ${UV_VERSION} without an explicit UV_SHA256 pin." >&2
-  exit 1
-fi
-if [ "${#EXPECTED_UV_SHA}" -ne 64 ]; then
-  echo "Invalid or missing SHA-256 checksum for uv ${UV_VERSION}: '$EXPECTED_UV_SHA'" >&2
-  exit 1
-fi
 ACTUAL_UV_SHA="$(shasum -a 256 "$UV_ARCHIVE" | awk '{print tolower($1)}')"
 if [ "$ACTUAL_UV_SHA" != "$EXPECTED_UV_SHA" ]; then
   echo "SHA-256 mismatch for uv ${UV_VERSION}: expected $EXPECTED_UV_SHA, got $ACTUAL_UV_SHA" >&2
@@ -138,7 +145,7 @@ fi
 mv "$PY_DIR" "$STAGE/python"
 
 # Ensure bin/python3 and bin/python are relative symlinks inside python/bin (never absolute build paths).
-PY_VER_BIN="$(basename "$(readlink "$STAGE/python/bin/python3" 2>/dev/null || echo "python$PYTHON_VERSION")")"
+PY_VER_BIN="$(basename "$(readlink "$STAGE/python/bin/python3" 2>/dev/null || echo "python${PYTHON_VERSION%.*}")")"
 if [ -f "$STAGE/python/bin/$PY_VER_BIN" ]; then
   ln -sf "$PY_VER_BIN" "$STAGE/python/bin/python3"
   ln -sf "python3" "$STAGE/python/bin/python"
@@ -195,6 +202,7 @@ target=$TARGET
 python=$PYTHON_VERSION
 uv=$UV_VERSION
 spec=$MLX_LM_SPEC
+lock_sha256=$LOCK_SHA256
 mlx_lm=$MLX_VERSION
 EOF
 

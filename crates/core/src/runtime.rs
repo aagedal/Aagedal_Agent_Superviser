@@ -247,13 +247,14 @@ pub fn find_companion_draft(entry_path: &Path) -> Option<CompanionDraft> {
             found.push(CompanionDraft { kind, path, size });
         }
     }
-    // Prefer DSpark > MTP > DFlash > Eagle3, then smaller draft file for lowest latency.
+    // Prefer DSpark > MTP > DFlash2 > DFlash > Eagle3, then smaller draft file for lowest latency.
     found.sort_by_key(|d| {
         let rank = match d.kind {
             DraftKind::Dspark => 0u8,
             DraftKind::Mtp => 1,
-            DraftKind::Dflash => 2,
-            DraftKind::Eagle3 => 3,
+            DraftKind::Dflash2 => 2,
+            DraftKind::Dflash => 3,
+            DraftKind::Eagle3 => 4,
         };
         (rank, d.size)
     });

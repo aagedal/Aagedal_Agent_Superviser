@@ -403,6 +403,13 @@ impl GgufInfo {
         if lower.contains("dspark") || arch.contains("dspark") {
             return Some(DraftKind::Dspark);
         }
+        if lower.contains("dflash2")
+            || lower.contains("dflash-2")
+            || lower.contains("dflash_2")
+            || arch.contains("dflash2")
+        {
+            return Some(DraftKind::Dflash2);
+        }
         if lower.contains("dflash") || arch.contains("dflash") {
             return Some(DraftKind::Dflash);
         }
@@ -430,6 +437,8 @@ pub enum DraftKind {
     Mtp,
     /// DSpark semi-autoregressive block drafter.
     Dspark,
+    /// DFlash2 block-diffusion drafter (`llama.cpp` `draft-dflash2`).
+    Dflash2,
     /// DFlash block-diffusion drafter.
     Dflash,
     /// Eagle-3 speculative drafter.
@@ -442,6 +451,7 @@ impl DraftKind {
         match self {
             Self::Mtp => "draft-mtp",
             Self::Dspark => "draft-dspark",
+            Self::Dflash2 => "draft-dflash2",
             Self::Dflash => "draft-dflash",
             Self::Eagle3 => "draft-eagle3",
         }
@@ -452,6 +462,7 @@ impl DraftKind {
         match self {
             Self::Mtp => "MTP",
             Self::Dspark => "DSpark",
+            Self::Dflash2 => "DFlash2",
             Self::Dflash => "DFlash",
             Self::Eagle3 => "Eagle-3",
         }
@@ -635,6 +646,7 @@ pub(crate) mod tests {
 
         let dspark = parse(&header("inkling2", &[("block_count", 4)], &[])).unwrap();
         assert_eq!(dspark.draft_kind("Inkling-2-Mini-dspark-Q8_0.gguf"), Some(DraftKind::Dspark));
+        assert_eq!(dspark.draft_kind("model-dflash2-Q8_0.gguf"), Some(DraftKind::Dflash2));
         assert_eq!(dspark.draft_kind("model-dflash-Q8_0.gguf"), Some(DraftKind::Dflash));
         assert_eq!(dspark.draft_kind("model-eagle3-Q8_0.gguf"), Some(DraftKind::Eagle3));
     }

@@ -154,6 +154,7 @@ with tempfile.TemporaryDirectory(prefix="superviser-llama-") as tmp:
             with open(os.path.join(staged, "VERSION"), "w", encoding="utf-8") as f:
                 f.write(version + "\n")
 
+        os.chmod(staged, 0o755)
         if os.path.exists(marker):
             os.remove(marker)
         if os.path.exists(dest):
