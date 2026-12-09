@@ -702,9 +702,18 @@ impl ChatWindow {
         .detach();
     }
 
+    pub(super) fn diff_drawer_width_bounds(viewport_w: f32) -> (f32, f32) {
+        // Reserve room for the left sidebar (288px) and a usable chat composer (~372px+)
+        // so opening Diff Review on the default 1080px window never crushes the chat input.
+        let max_w = (viewport_w - 660.0).clamp(260.0, 820.0);
+        let min_w = 240.0_f32.min(max_w);
+        (min_w, max_w)
+    }
+
     pub(super) fn render_diff_drawer(
         &self,
         p: crate::theme::Palette,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let scope = self.diff_scope;
@@ -715,15 +724,65 @@ impl ChatWindow {
                 .and_then(|sel| r.files.iter().find(|f| f.path == sel))
                 .or_else(|| r.files.first())
         });
+        let (min_w, max_w) =
+            Self::diff_drawer_width_bounds(window.viewport_size().width.as_f32());
+        let drawer_w = self.diff_drawer_width.clamp(min_w, max_w);
+        let is_resizing = self.diff_resizing.is_some();
 
-        v_flex()
-            .w(px(460.0))
+        h_flex()
+            .w(px(drawer_w))
             .flex_shrink_0()
             .min_h_0()
             .h_full()
             .bg(p.bg)
-            .border_l_1()
-            .border_color(p.line)
+            // Draggable left-edge resize handle (double-click resets to default width)
+            .child(
+                div()
+                    .id("diff-drawer-resize-handle")
+                    .w(px(6.0))
+                    .h_full()
+                    .flex_shrink_0()
+                    .cursor_col_resize()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .bg(if is_resizing {
+                        p.accent.opacity(0.22)
+                    } else {
+                        p.bg.opacity(0.0)
+                    })
+                    .hover(move |d| d.bg(p.accent.opacity(0.16)))
+                    .tooltip(|w, cx| {
+                        Tooltip::new("Drag to resize diff panel (double-click to reset)")
+                            .build(w, cx)
+                    })
+                    .on_mouse_down(
+                        gpui_kit::MouseButton::Left,
+                        cx.listener(move |this, ev: &gpui_kit::MouseDownEvent, _, cx| {
+                            cx.stop_propagation();
+                            if ev.click_count >= 2 {
+                                this.diff_drawer_width = 340.0;
+                                this.diff_resizing = None;
+                            } else {
+                                this.diff_resizing = Some((ev.position.x.as_f32(), drawer_w));
+                            }
+                            cx.notify();
+                        }),
+                    )
+                    .child(
+                        div()
+                            .w(px(1.0))
+                            .h_full()
+                            .bg(if is_resizing { p.accent } else { p.line }),
+                    ),
+            )
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .min_h_0()
+                    .h_full()
+                    .bg(p.bg)
             .child(
                 v_flex()
                     .flex_shrink_0()
@@ -735,9 +794,11 @@ impl ChatWindow {
                     .border_color(p.line)
                     .child(
                         h_flex()
+                            .flex_wrap()
                             .justify_between()
                             .items_center()
-                            .gap_2()
+                            .gap_x_2()
+                            .gap_y_1()
                             .child(
                                 h_flex()
                                     .gap_2()
@@ -807,32 +868,44 @@ impl ChatWindow {
                             ),
                     )
                     .child(
-                        h_flex()
-                            .gap_1()
-                            .child({
-                                let btn = Button::new("diff-scope-wt").xsmall().label("Working Tree");
-                                let btn = if scope == DiffScope::WorkingTree {
-                                    btn.primary()
-                                } else {
-                                    btn.ghost()
-                                };
-                                btn.on_click(cx.listener(|this, _, _, cx| {
-                                    this.diff_scope = DiffScope::WorkingTree;
-                                    this.refresh_diff_drawer(cx);
-                                }))
-                            })
-                            .child({
-                                let btn = Button::new("diff-scope-chat").xsmall().label("This Chat");
-                                let btn = if scope == DiffScope::ThisChat {
-                                    btn.primary()
-                                } else {
-                                    btn.ghost()
-                                };
-                                btn.on_click(cx.listener(|this, _, _, cx| {
-                                    this.diff_scope = DiffScope::ThisChat;
-                                    this.refresh_diff_drawer(cx);
-                                }))
-                            }),
+                        h_flex().items_center().child(
+                            h_flex()
+                                .p_0p5()
+                                .gap_0p5()
+                                .items_center()
+                                .rounded(px(7.0))
+                                .bg(p.bg)
+                                .border_1()
+                                .border_color(p.line)
+                                .child({
+                                    let btn =
+                                        Button::new("diff-scope-wt").xsmall().label("Working Tree");
+                                    let btn = if scope == DiffScope::WorkingTree {
+                                        btn.primary()
+                                    } else {
+                                        btn.ghost()
+                                    };
+                                    btn.tooltip("Show all uncommitted Git changes in the workspace")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.diff_scope = DiffScope::WorkingTree;
+                                            this.refresh_diff_drawer(cx);
+                                        }))
+                                })
+                                .child({
+                                    let btn =
+                                        Button::new("diff-scope-chat").xsmall().label("This Chat");
+                                    let btn = if scope == DiffScope::ThisChat {
+                                        btn.primary()
+                                    } else {
+                                        btn.ghost()
+                                    };
+                                    btn.tooltip("Show only changes made during the current chat")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.diff_scope = DiffScope::ThisChat;
+                                            this.refresh_diff_drawer(cx);
+                                        }))
+                                }),
+                        ),
                     ),
             )
             // File tabs strip
@@ -1022,6 +1095,7 @@ impl ChatWindow {
                             ))
                         }
                     }),
+            ),
             )
     }
 
@@ -1460,7 +1534,31 @@ impl ChatWindow {
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.toggle_transcript_find(window, cx);
                     })),
-            )
+        )
     }
+}
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn diff_drawer_width_bounds_preserves_composer_room() {
+        // Default 1080px window: reserves ~288px sidebar + ~372px+ chat column
+        let (min_w, max_w) = ChatWindow::diff_drawer_width_bounds(1080.0);
+        assert_eq!(min_w, 240.0);
+        assert_eq!(max_w, 420.0);
+        assert!((min_w..=max_w).contains(&340.0));
+
+        // Narrow minimum window (720px): clamps safely with min <= max
+        let (min_n, max_n) = ChatWindow::diff_drawer_width_bounds(720.0);
+        assert_eq!(min_n, 240.0);
+        assert_eq!(max_n, 260.0);
+        assert!(min_n <= max_n);
+
+        // Ultrawide window: caps at 820px
+        let (min_w_big, max_w_big) = ChatWindow::diff_drawer_width_bounds(2200.0);
+        assert_eq!(min_w_big, 240.0);
+        assert_eq!(max_w_big, 820.0);
+    }
 }

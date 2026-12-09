@@ -273,6 +273,8 @@ pub struct ChatWindow {
     diff_gen: u64,
     diff_error: Option<String>,
     diff_selected_file: Option<String>,
+    diff_drawer_width: f32,
+    diff_resizing: Option<(f32, f32)>,
     // In-chat transcript find bar (⌘⌥F)
     show_transcript_find: bool,
     transcript_find_input: Entity<InputState>,
@@ -800,6 +802,8 @@ impl ChatWindow {
             diff_gen: 0,
             diff_error: None,
             diff_selected_file: None,
+            diff_drawer_width: 340.0,
+            diff_resizing: None,
             show_transcript_find: false,
             transcript_find_input,
             _transcript_find_sub: transcript_find_sub,
@@ -4707,6 +4711,41 @@ impl Render for ChatWindow {
             .size_full()
             .bg(p.bg)
             .text_color(p.text)
+            .when(self.diff_resizing.is_some(), |d| d.cursor_col_resize())
+            .on_mouse_move(cx.listener(|this, ev: &gpui_kit::MouseMoveEvent, window, cx| {
+                let Some((start_x, start_w)) = this.diff_resizing else {
+                    return;
+                };
+                if ev.pressed_button != Some(MouseButton::Left) {
+                    this.diff_resizing = None;
+                    cx.notify();
+                    return;
+                }
+                let (min_w, max_w) =
+                    Self::diff_drawer_width_bounds(window.viewport_size().width.as_f32());
+                let delta = start_x - ev.position.x.as_f32();
+                let next = (start_w + delta).clamp(min_w, max_w);
+                if (next - this.diff_drawer_width).abs() >= 0.5 {
+                    this.diff_drawer_width = next;
+                    cx.notify();
+                }
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    if this.diff_resizing.take().is_some() {
+                        cx.notify();
+                    }
+                }),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    if this.diff_resizing.take().is_some() {
+                        cx.notify();
+                    }
+                }),
+            )
             .track_focus(&self.focus_handle)
             .key_context("ChatWindow")
             .can_drop(|value, _, _| {
@@ -6106,7 +6145,7 @@ impl Render for ChatWindow {
                                 row.child(self.render_subagent_inspector(&rec, full_sub, p, cx))
                             })
                             .when(self.show_diff_drawer && !full_sub, |row| {
-                                row.child(self.render_diff_drawer(p, cx))
+                                row.child(self.render_diff_drawer(p, window, cx))
                             })
                     })
                     // Working status line (+ Jump to bottom when scrolled up)
