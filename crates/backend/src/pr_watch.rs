@@ -17,6 +17,8 @@ use anyhow::{Context, bail};
 use entropy::{ApprovalPolicy, OutputCallback, ToolProvider};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use superviser_core::hardware::SystemMemorySnapshot;
+use superviser_core::installed::InstalledModel;
 use superviser_core::project::Approvals;
 use tokio::sync::{Notify, watch};
 
@@ -43,6 +45,8 @@ pub const ALL_PR_TOOL_NAMES: &[&str] = &[
 ];
 
 const POLL_INTERVAL: Duration = Duration::from_secs(25);
+/// Grace window after launching a fix turn before checking whether the fix thread is still busy.
+const FIXING_STALE_GRACE_SECS: u64 = 15;
 const DEFAULT_MAX_FIX_ATTEMPTS: u32 = 3;
 const MAX_FIX_ATTEMPTS_LIMIT: u32 = 10;
 const AUTO_FIX_LOG_CHARS: usize = 8_000;
@@ -289,6 +293,9 @@ pub struct PrWatchRecord {
     pub last_acted_fingerprint: Option<String>,
     #[serde(default)]
     pub last_fix_thread_id: Option<String>,
+    /// Unix timestamp when `status` last entered `Fixing`, used to detect finished/failed fix turns.
+    #[serde(default)]
+    pub fixing_started_at: u64,
     #[serde(default)]
     pub created_at: u64,
     #[serde(default)]
@@ -455,8 +462,10 @@ pub fn evaluate_transition(watch: &PrWatchRecord, snap: &PrSnapshot) -> WatchTra
 
     if snap.is_ready_to_merge(watch.policy.require_approval_for_merge) {
         let fingerprint = format!(
-            "{}|ready|app:{}",
-            snap.head_sha, watch.policy.require_approval_for_merge
+            "{}|ready|app:{}|ms:{}",
+            snap.head_sha,
+            watch.policy.require_approval_for_merge,
+            snap.merge_state_status.to_ascii_uppercase()
         );
         if watch.last_acted_fingerprint.as_deref() == Some(fingerprint.as_str()) {
             return WatchTransition::NoAction;
@@ -473,6 +482,9 @@ pub struct PrWatcher {
     bus: EventBus,
     watches: Mutex<HashMap<String, PrWatchRecord>>,
     in_flight: Mutex<HashSet<String>>,
+    /// Tracks the last `(fingerprint, error)` already notified per watch so repeated 25s poll
+    /// retries never flood the user with duplicate notifications.
+    last_error_notified: Mutex<HashMap<String, (String, String)>>,
     wake: Arc<Notify>,
     stopped: std::sync::atomic::AtomicBool,
 }
@@ -494,9 +506,32 @@ impl PrWatcher {
             bus,
             watches: Mutex::new(map),
             in_flight: Mutex::new(HashSet::new()),
+            last_error_notified: Mutex::new(HashMap::new()),
             wake: Arc::new(Notify::new()),
             stopped: std::sync::atomic::AtomicBool::new(false),
         }
+    }
+
+    /// Returns `true` if `(fingerprint, error)` has not already been notified for `watch_id`,
+    /// recording it atomically so subsequent poll retries don't spam notifications.
+    fn should_notify_error(&self, watch_id: &str, fingerprint: &str, error: &str) -> bool {
+        let mut map = self
+            .last_error_notified
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let key = (fingerprint.to_string(), error.to_string());
+        if map.get(watch_id) == Some(&key) {
+            return false;
+        }
+        map.insert(watch_id.to_string(), key);
+        true
+    }
+
+    fn clear_error_notified(&self, watch_id: &str) {
+        self.last_error_notified
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(watch_id);
     }
 
     /// Signals the poller and any in-flight poll tasks to stop dispatching new actions (called on shutdown).
@@ -668,6 +703,7 @@ impl PrWatcher {
                     fix_attempts: 0,
                     last_acted_fingerprint: None,
                     last_fix_thread_id: None,
+                    fixing_started_at: 0,
                     created_at: now,
                     updated_at: now,
                 };
@@ -706,6 +742,7 @@ impl PrWatcher {
         self.bus
             .emit(AppEvent::PrWatch(PrWatchEvent::Updated(Box::new(out.clone()))));
         if rearm {
+            self.clear_error_notified(watch_id);
             self.wake.notify_one();
         }
         Some(out)
@@ -726,6 +763,7 @@ impl PrWatcher {
         let out = rec.clone();
         self.persist_locked(&map);
         drop(map);
+        self.clear_error_notified(watch_id);
         self.bus
             .emit(AppEvent::PrWatch(PrWatchEvent::Updated(Box::new(out.clone()))));
         self.wake.notify_one();
@@ -738,6 +776,7 @@ impl PrWatcher {
         let removed = map.remove(watch_id)?;
         self.persist_locked(&map);
         drop(map);
+        self.clear_error_notified(watch_id);
         self.bus.emit(AppEvent::PrWatch(PrWatchEvent::Removed {
             watch_id: removed.id.clone(),
             project_id: removed.project_id.clone(),
@@ -895,20 +934,30 @@ impl PrWatcher {
             reasons.push("Manual PR check & fix requested by user".into());
         }
 
-        let target = target_override.unwrap_or(watch.policy.fix_target);
-        let attempt = watch.fix_attempts + 1;
-        let prompt = build_fix_prompt(&watch, &snap, &reasons, logs.as_deref(), attempt);
-        let target_sid = dispatch_prompt_to_thread(app, &watch, target, &prompt).await?;
-
         let manual_fp = match evaluate_transition(&watch, &snap) {
             WatchTransition::NeedsAttention { fingerprint, .. } => Some(fingerprint),
             _ => None,
         };
+        let target = target_override.unwrap_or(watch.policy.fix_target);
+        let attempt = watch.fix_attempts + 1;
+        let prompt = build_fix_prompt(&watch, &snap, &reasons, logs.as_deref(), attempt);
+        let target_sid = dispatch_prompt_to_thread(
+            app,
+            &watch,
+            target,
+            &prompt,
+            manual_fp.as_deref().unwrap_or("manual"),
+        )
+        .await?;
+
+        let now = now_unix_secs();
+        app.pr_watcher.clear_error_notified(watch_id);
         app.pr_watcher.mutate(watch_id, |rec| {
             rec.last_snapshot = Some(snap.clone());
             rec.last_head_sha = Some(snap.head_sha.clone());
-            rec.last_checked_at = now_unix_secs();
+            rec.last_checked_at = now;
             rec.status = PrWatchStatus::Fixing;
+            rec.fixing_started_at = now;
             rec.fix_attempts = attempt;
             rec.last_error = None;
             if let Some(fp) = manual_fp.clone() {
@@ -944,6 +993,21 @@ impl PrWatcher {
 
     /// Manually merges a watched PR via host `gh pr merge`.
     pub async fn trigger_manual_merge(app: &Arc<App>, watch_id: &str) -> anyhow::Result<String> {
+        {
+            let mut inflight = app
+                .pr_watcher
+                .in_flight
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if !inflight.insert(watch_id.to_string()) {
+                bail!("A PR watch action is already running for this pull request.");
+            }
+        }
+        let _guard = InFlightGuard {
+            watcher: app.pr_watcher.clone(),
+            watch_id: watch_id.to_string(),
+        };
+
         let watch = app
             .pr_watcher
             .get(watch_id)
@@ -958,6 +1022,7 @@ impl PrWatcher {
         )
         .await?;
 
+        app.pr_watcher.clear_error_notified(watch_id);
         app.pr_watcher.mutate(watch_id, |rec| {
             rec.status = PrWatchStatus::Merged;
             rec.last_error = None;
@@ -1093,13 +1158,26 @@ async fn poll_watch_once(app: &Arc<App>, watch_id: &str) -> anyhow::Result<PrWat
         return Ok(watch);
     }
 
+    let now = now_unix_secs();
+
     // Detect a new commit pushed to the PR branch: re-arm checks & move `Fixing` back to `Watching`.
     let head_changed = watch.last_head_sha.as_deref() != Some(snap.head_sha.as_str());
+    let mut fixing_abandoned = false;
     if head_changed {
+        app.pr_watcher.clear_error_notified(watch_id);
         watch.last_acted_fingerprint = None;
         if watch.status == PrWatchStatus::Fixing {
             watch.status = PrWatchStatus::Watching;
         }
+    } else if watch.status == PrWatchStatus::Fixing
+        && now.saturating_sub(watch.fixing_started_at) >= FIXING_STALE_GRACE_SECS
+        && !is_watch_fix_turn_busy(app, &watch)
+    {
+        // The fix turn finished, errored, or was cancelled without pushing a new commit.
+        // Return to `Watching` while keeping `last_acted_fingerprint` intact so the exact same
+        // failure doesn't re-trigger, but new conflicts or review requests are no longer hidden.
+        watch.status = PrWatchStatus::Watching;
+        fixing_abandoned = true;
     }
 
     let mut transition = evaluate_transition(&watch, &snap);
@@ -1110,7 +1188,6 @@ async fn poll_watch_once(app: &Arc<App>, watch_id: &str) -> anyhow::Result<PrWat
     {
         transition = WatchTransition::NoAction;
     }
-    let now = now_unix_secs();
 
     // Update basic snapshot fields first; abort if the watch was removed concurrently.
     let Some(live_after_snap) = app.pr_watcher.mutate(watch_id, |rec| {
@@ -1128,6 +1205,12 @@ async fn poll_watch_once(app: &Arc<App>, watch_id: &str) -> anyhow::Result<PrWat
                 rec.status = PrWatchStatus::Watching;
                 rec.last_event_summary = Some(format!("New commit {} pushed — watching CI", snap.short_sha()));
             }
+        } else if fixing_abandoned && rec.status == PrWatchStatus::Fixing {
+            rec.status = PrWatchStatus::Watching;
+            rec.last_event_summary = Some(format!(
+                "Fix turn ended without pushing a new commit on {}",
+                snap.short_sha()
+            ));
         }
         if rec.status == PrWatchStatus::Error {
             rec.status = PrWatchStatus::Watching;
@@ -1230,13 +1313,23 @@ async fn poll_watch_once(app: &Arc<App>, watch_id: &str) -> anyhow::Result<PrWat
                     watch = live_watch;
                     let attempt = watch.fix_attempts + 1;
                     let prompt = build_fix_prompt(&watch, &snap, &reasons, logs.as_deref(), attempt);
-                    match dispatch_prompt_to_thread(app, &watch, watch.policy.fix_target, &prompt)
-                        .await
+                    let dispatched_target = watch.policy.fix_target;
+                    match dispatch_prompt_to_thread(
+                        app,
+                        &watch,
+                        dispatched_target,
+                        &prompt,
+                        &fingerprint,
+                    )
+                    .await
                     {
                         Ok(target_sid) => {
-                            let target_label = watch.policy.fix_target.label().to_lowercase();
+                            let target_label = dispatched_target.label().to_lowercase();
+                            let started_at = now_unix_secs();
+                            app.pr_watcher.clear_error_notified(watch_id);
                             app.pr_watcher.mutate(watch_id, |rec| {
                                 rec.status = PrWatchStatus::Fixing;
+                                rec.fixing_started_at = started_at;
                                 rec.fix_attempts = attempt;
                                 rec.last_error = None;
                                 rec.last_acted_fingerprint = Some(fingerprint.clone());
@@ -1244,7 +1337,7 @@ async fn poll_watch_once(app: &Arc<App>, watch_id: &str) -> anyhow::Result<PrWat
                                     "Auto-fix {attempt}/{} started in {target_label}: {summary}",
                                     rec.policy.max_fix_attempts
                                 ));
-                                if rec.policy.fix_target == PrFixTarget::NewThread {
+                                if dispatched_target == PrFixTarget::NewThread {
                                     rec.last_fix_thread_id = Some(target_sid.clone());
                                 }
                             });
@@ -1264,23 +1357,31 @@ async fn poll_watch_once(app: &Arc<App>, watch_id: &str) -> anyhow::Result<PrWat
                             }));
                         }
                         Err(e) => {
+                            let already_notified =
+                                e.downcast_ref::<AutoLoadNotifiedError>().is_some();
                             let err_str = format!("{e:#}");
                             app.pr_watcher.mutate(watch_id, |rec| {
                                 rec.status = PrWatchStatus::Watching;
                                 rec.last_error = Some(format!("Auto-fix dispatch failed: {err_str}"));
                                 rec.last_event_summary = Some(summary.clone());
                             });
-                            app.bus.emit(AppEvent::PrWatch(PrWatchEvent::Notification {
-                                watch_id: watch.id.clone(),
-                                project_id: watch.project_id.clone(),
-                                session_id: watch.session_id.clone(),
-                                target_session_id: None,
-                                pr_number: watch.pr_number,
-                                pr_url: snap.url.clone(),
-                                title: format!("PR #{} auto-fix failed to start", watch.pr_number),
-                                body: format!("{summary} ({err_str})"),
-                                is_error: true,
-                            }));
+                            if !already_notified
+                                && app
+                                    .pr_watcher
+                                    .should_notify_error(watch_id, &fingerprint, &err_str)
+                            {
+                                app.bus.emit(AppEvent::PrWatch(PrWatchEvent::Notification {
+                                    watch_id: watch.id.clone(),
+                                    project_id: watch.project_id.clone(),
+                                    session_id: watch.session_id.clone(),
+                                    target_session_id: None,
+                                    pr_number: watch.pr_number,
+                                    pr_url: snap.url.clone(),
+                                    title: format!("PR #{} auto-fix failed to start", watch.pr_number),
+                                    body: format!("{summary} ({err_str})"),
+                                    is_error: true,
+                                }));
+                            }
                         }
                     }
                 }
@@ -1393,10 +1494,12 @@ async fn poll_watch_once(app: &Arc<App>, watch_id: &str) -> anyhow::Result<PrWat
                         &watch,
                         PrFixTarget::CurrentThread,
                         &prompt,
+                        &fingerprint,
                     )
                     .await
                     {
                         Ok(target_sid) => {
+                            app.pr_watcher.clear_error_notified(watch_id);
                             app.pr_watcher.mutate(watch_id, |rec| {
                                 rec.status = PrWatchStatus::Watching;
                                 rec.last_acted_fingerprint = Some(fingerprint.clone());
@@ -1416,25 +1519,33 @@ async fn poll_watch_once(app: &Arc<App>, watch_id: &str) -> anyhow::Result<PrWat
                             }));
                         }
                         Err(e) => {
+                            let already_notified =
+                                e.downcast_ref::<AutoLoadNotifiedError>().is_some();
                             let err_str = format!("{e:#}");
                             app.pr_watcher.mutate(watch_id, |rec| {
                                 rec.last_error =
                                     Some(format!("Could not wake agent on CI pass: {err_str}"));
                                 rec.last_event_summary = Some("CI passed — ready to merge".into());
                             });
-                            app.bus.emit(AppEvent::PrWatch(PrWatchEvent::Notification {
-                                watch_id: watch.id.clone(),
-                                project_id: watch.project_id.clone(),
-                                session_id: watch.session_id.clone(),
-                                target_session_id: None,
-                                pr_number: watch.pr_number,
-                                pr_url: snap.url.clone(),
-                                title: format!("CI passed on PR #{}", watch.pr_number),
-                                body: format!(
-                                    "All checks passed, ready to merge ({err_str})."
-                                ),
-                                is_error: false,
-                            }));
+                            if !already_notified
+                                && app
+                                    .pr_watcher
+                                    .should_notify_error(watch_id, &fingerprint, &err_str)
+                            {
+                                app.bus.emit(AppEvent::PrWatch(PrWatchEvent::Notification {
+                                    watch_id: watch.id.clone(),
+                                    project_id: watch.project_id.clone(),
+                                    session_id: watch.session_id.clone(),
+                                    target_session_id: None,
+                                    pr_number: watch.pr_number,
+                                    pr_url: snap.url.clone(),
+                                    title: format!("CI passed on PR #{}", watch.pr_number),
+                                    body: format!(
+                                        "All checks passed, ready to merge ({err_str})."
+                                    ),
+                                    is_error: false,
+                                }));
+                            }
                         }
                     }
                 }
@@ -1580,11 +1691,223 @@ fn build_ready_prompt(watch: &PrWatchRecord, snap: &PrSnapshot) -> String {
     )
 }
 
+/// Error marker indicating that a system notification explaining an auto-load block or failure
+/// was already dispatched (preventing a duplicate OS notification from `PrWatchEvent::Notification`).
+#[derive(Debug)]
+struct AutoLoadNotifiedError(String);
+
+impl std::fmt::Display for AutoLoadNotifiedError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for AutoLoadNotifiedError {}
+
+/// True if the fix thread associated with `watch` (`last_fix_thread_id` or `session_id`) is still
+/// actively running a turn.
+fn is_watch_fix_turn_busy(app: &App, watch: &PrWatchRecord) -> bool {
+    let mut sessions = Vec::new();
+    if let Some(fix_sid) = watch.last_fix_thread_id.as_deref()
+        && !fix_sid.is_empty()
+    {
+        sessions.push(fix_sid);
+    }
+    if !watch.session_id.is_empty() && !sessions.contains(&watch.session_id.as_str()) {
+        sessions.push(watch.session_id.as_str());
+    }
+    match watch.harness {
+        PrWatchHarness::Builtin => sessions.iter().any(|sid| app.chats.busy(sid)),
+        PrWatchHarness::Acp { backend } => sessions
+            .iter()
+            .any(|sid| app.engines.is_session_busy(&watch.project_id, backend, sid)),
+    }
+}
+
+/// Picks a preferred installed local model to auto-load for `watch` when no model is currently loaded.
+fn select_autoload_candidate(app: &App, watch: &PrWatchRecord) -> Option<InstalledModel> {
+    if let Some(id) = watch.model_id.as_deref()
+        && let Some(m) = app.find_installed(id)
+    {
+        return Some(m);
+    }
+    if let Some(id) = app.chat_model(&watch.project_id, &watch.session_id)
+        && let Some(m) = app.find_installed(&id)
+    {
+        return Some(m);
+    }
+    let last_model = app
+        .settings
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .last_model
+        .clone();
+    if let Some(id) = last_model.as_deref()
+        && let Some(m) = app.find_installed(id)
+    {
+        return Some(m);
+    }
+    app.installed()
+        .into_iter()
+        .find(|m| app.fit(&m.model).is_some())
+}
+
+/// Resolves a loaded local model for `watch`, or attempts a memory-pressure-aware background
+/// auto-load (declining if swap is used, system memory pressure is elevated, free headroom is
+/// insufficient, or another model would have to be unloaded). Always sends an OS system
+/// notification when an auto-load succeeds or cannot run.
+async fn resolve_or_autoload_local_model(
+    app: &Arc<App>,
+    watch: &PrWatchRecord,
+    fingerprint: &str,
+) -> anyhow::Result<InstalledModel> {
+    if let Some((loaded, _)) = watch
+        .model_id
+        .as_deref()
+        .and_then(|id| app.loaded(id))
+        .or_else(|| {
+            app.chat_model(&watch.project_id, &watch.session_id)
+                .and_then(|id| app.loaded(&id))
+        })
+        .or_else(|| app.loaded_models().into_iter().next())
+    {
+        return Ok(loaded);
+    }
+
+    let notify_blocked = |title: &str, reason: String| -> anyhow::Error {
+        if app
+            .pr_watcher
+            .should_notify_error(&watch.id, fingerprint, &reason)
+        {
+            crate::notify::send_system_notification(
+                title,
+                Some(&format!("PR #{}", watch.pr_number)),
+                &reason,
+                true,
+            );
+        }
+        anyhow::Error::new(AutoLoadNotifiedError(reason))
+    };
+
+    let Some(candidate) = select_autoload_candidate(app, watch) else {
+        return Err(notify_blocked(
+            "Couldn't auto-load model",
+            format!(
+                "No compatible local model is installed to handle PR #{}.",
+                watch.pr_number
+            ),
+        ));
+    };
+
+    let room = match app.room_for(&candidate.id) {
+        Ok(room) => room,
+        Err(e) => {
+            return Err(notify_blocked(
+                &format!("Couldn't auto-load {}", candidate.model.name),
+                format!(
+                    "Skipped auto-loading {} for PR #{}: {e:#}",
+                    candidate.model.name, watch.pr_number
+                ),
+            ));
+        }
+    };
+    if !room.fits || !room.unload.is_empty() {
+        let reason = if !room.unload.is_empty() {
+            format!(
+                "Skipped auto-loading {} for PR #{}: another model is using GPU memory.",
+                candidate.model.name, watch.pr_number
+            )
+        } else {
+            format!(
+                "Skipped auto-loading {} for PR #{}: it doesn't fit in this machine's model budget.",
+                candidate.model.name, watch.pr_number
+            )
+        };
+        return Err(notify_blocked(
+            &format!("Couldn't auto-load {}", candidate.model.name),
+            reason,
+        ));
+    }
+
+    let Some(fit) = app.fit(&candidate.model) else {
+        return Err(notify_blocked(
+            &format!("Couldn't auto-load {}", candidate.model.name),
+            format!(
+                "Skipped auto-loading {} for PR #{}: it doesn't fit in memory.",
+                candidate.model.name, watch.pr_number
+            ),
+        ));
+    };
+
+    let snapshot = tokio::task::spawn_blocking(SystemMemorySnapshot::detect)
+        .await
+        .ok()
+        .flatten();
+    let Some(snapshot) = snapshot else {
+        return Err(notify_blocked(
+            &format!("Couldn't auto-load {}", candidate.model.name),
+            format!(
+                "Skipped auto-loading {} for PR #{}: could not read current system memory usage.",
+                candidate.model.name, watch.pr_number
+            ),
+        ));
+    };
+
+    if let Err(block) = snapshot.can_background_load(fit.required) {
+        return Err(notify_blocked(
+            &format!("Couldn't auto-load {}", candidate.model.name),
+            format!(
+                "Skipped auto-loading {} for PR #{}: {}.",
+                candidate.model.name,
+                watch.pr_number,
+                block.reason()
+            ),
+        ));
+    }
+
+    tracing::info!(
+        "PR #{} watch: auto-loading {} ({:.1} GB needed, {:.1} GB background-available, swap 0 B)",
+        watch.pr_number,
+        candidate.id,
+        fit.required as f64 / (1u64 << 30) as f64,
+        snapshot.background_available() as f64 / (1u64 << 30) as f64,
+    );
+
+    if let Err(e) = app.load_model(&candidate.id).await {
+        return Err(notify_blocked(
+            &format!("Couldn't auto-load {}", candidate.model.name),
+            format!(
+                "Failed to auto-load {} for PR #{}: {e:#}",
+                candidate.model.name, watch.pr_number
+            ),
+        ));
+    }
+
+    let loaded = app
+        .loaded(&candidate.id)
+        .map(|(m, _)| m)
+        .unwrap_or_else(|| candidate.clone());
+    app.pr_watcher.clear_error_notified(&watch.id);
+    crate::notify::send_system_notification(
+        &format!("Auto-loaded {}", loaded.model.name),
+        Some(&format!("PR #{}", watch.pr_number)),
+        &format!(
+            "Loaded {} ({:.1} GB) to handle PR #{}.",
+            loaded.model.name,
+            fit.required as f64 / (1u64 << 30) as f64,
+            watch.pr_number
+        ),
+        false,
+    );
+    Ok(loaded)
+}
+
 async fn dispatch_prompt_to_thread(
     app: &Arc<App>,
     watch: &PrWatchRecord,
     target: PrFixTarget,
     prompt: &str,
+    fingerprint: &str,
 ) -> anyhow::Result<String> {
     let project = app
         .project(&watch.project_id)
@@ -1592,16 +1915,8 @@ async fn dispatch_prompt_to_thread(
 
     match watch.harness {
         PrWatchHarness::Builtin => {
-            let model_id = watch
-                .model_id
-                .clone()
-                .filter(|m| app.loaded(m).is_some())
-                .or_else(|| {
-                    app.chat_model(&watch.project_id, &watch.session_id)
-                        .filter(|m| app.loaded(m).is_some())
-                })
-                .or_else(|| app.loaded_models().into_iter().next().map(|(m, _)| m.id))
-                .context("No local model is currently loaded to run the PR watch turn.")?;
+            let loaded = resolve_or_autoload_local_model(app, watch, fingerprint).await?;
+            let model_id = loaded.id;
 
             let mut opts = TurnOptions::default();
             let target_chat = match target {
@@ -1635,16 +1950,8 @@ async fn dispatch_prompt_to_thread(
             let (prompt_model, stored_model) = if backend == AcpBackend::OpenCode {
                 // Local OpenCode expects the loaded model's guard alias (`superviser/{alias}`),
                 // while chat metadata stores the installed model ID.
-                let (loaded_model, _) = watch
-                    .model_id
-                    .as_deref()
-                    .and_then(|id| app.loaded(id))
-                    .or_else(|| {
-                        app.chat_model(&watch.project_id, &watch.session_id)
-                            .and_then(|id| app.loaded(&id))
-                    })
-                    .or_else(|| app.loaded_models().into_iter().next())
-                    .context("No local model is currently loaded to run the PR watch turn.")?;
+                let loaded_model =
+                    resolve_or_autoload_local_model(app, watch, fingerprint).await?;
                 app.touch(&loaded_model.id);
                 app.sync_upstreams().await;
                 (loaded_model.alias.clone(), loaded_model.id)
@@ -2662,6 +2969,7 @@ mod tests {
             last_head_sha: Some("sha1".into()),
             last_acted_fingerprint: None,
             last_fix_thread_id: None,
+            fixing_started_at: 0,
             created_at: 0,
             updated_at: 0,
         }
@@ -2787,6 +3095,59 @@ mod tests {
         assert!(!watcher.is_stopped());
         watcher.stop();
         assert!(watcher.is_stopped());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn error_notification_dedup_and_merge_state_gating() {
+        let dir = std::env::temp_dir().join(format!("superviser-pr-dedup-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let watcher = PrWatcher::new(&dir, EventBus::new());
+
+        // Same (fingerprint, error) only notifies once; a new error or fingerprint notifies again.
+        assert!(watcher.should_notify_error("w1", "fp1", "swap in use"));
+        assert!(!watcher.should_notify_error("w1", "fp1", "swap in use"));
+        assert!(watcher.should_notify_error("w1", "fp1", "insufficient memory"));
+        assert!(watcher.should_notify_error("w1", "fp2", "insufficient memory"));
+        watcher.clear_error_notified("w1");
+        assert!(watcher.should_notify_error("w1", "fp2", "insufficient memory"));
+
+        // ReadyToAct stays suppressed while GitHub reports BLOCKED / UNKNOWN, then fires on CLEAN.
+        let w = sample_watch(PrWatchPolicy::default());
+        let mut snap = sample_snapshot(CiSummary::Passing, "sha1");
+        snap.merge_state_status = "BLOCKED".into();
+        assert_eq!(evaluate_transition(&w, &snap), WatchTransition::NoAction);
+        snap.merge_state_status = "UNKNOWN".into();
+        assert_eq!(evaluate_transition(&w, &snap), WatchTransition::NoAction);
+        snap.merge_state_status = "CLEAN".into();
+        match evaluate_transition(&w, &snap) {
+            WatchTransition::ReadyToAct { fingerprint } => {
+                assert!(fingerprint.contains("|ms:CLEAN"), "got {fingerprint}");
+            }
+            other => panic!("expected ReadyToAct, got {other:?}"),
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn manual_merge_refuses_concurrent_in_flight_watch() {
+        let dir = std::env::temp_dir().join(format!("superviser-pr-merge-lock-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let app = Arc::new(App::new_with_paths(superviser_core::paths::Paths::at(&dir), false).unwrap());
+        let watch_id = PrWatchRecord::watch_id("proj1", 17);
+        app.pr_watcher
+            .in_flight
+            .lock()
+            .unwrap()
+            .insert(watch_id.clone());
+
+        let err = PrWatcher::trigger_manual_merge(&app, &watch_id)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("already running"), "got {err}");
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

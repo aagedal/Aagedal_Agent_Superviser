@@ -173,8 +173,15 @@ struct ActiveCallGuard {
 impl Drop for ActiveCallGuard {
     fn drop(&mut self) {
         if let (Some(app), Some(id)) = (self.app.upgrade(), self.model_id.as_deref()) {
-            // Release `active_calls` BEFORE locking `last_activity` so lock acquisition never
-            // inverts against `check_health_and_idle` (`last_activity` -> `active_calls`).
+            // Update `last_activity` BEFORE decrementing `active_calls` (in separate scopes matching
+            // `check_health_and_idle`'s `last_activity` -> `active_calls` lock order) so a long
+            // request can never briefly observe `active_calls == 0` alongside a stale timestamp.
+            {
+                app.last_activity
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(id.to_string(), Instant::now());
+            }
             {
                 let mut active = app.active_calls.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(count) = active.get_mut(id) {
@@ -184,7 +191,6 @@ impl Drop for ActiveCallGuard {
                     }
                 }
             }
-            app.last_activity.lock().unwrap_or_else(|e| e.into_inner()).insert(id.to_string(), Instant::now());
         }
     }
 }
@@ -602,30 +608,26 @@ enum GgufRetryAction {
 
 fn classify_gguf_startup_failure(log: &str) -> GgufStartupHint {
     let lower = log.to_ascii_lowercase();
-    if lower.contains("cache-type")
-        || lower.contains("ggml_flash_attn")
-        || lower.contains("flash_attn")
-        || (lower.contains("flash attention")
-            && (lower.contains("unsupported")
-                || lower.contains("error")
-                || lower.contains("fail")
-                || lower.contains("q8_0")
-                || lower.contains("q4_0")
-                || lower.contains("quant")
-                || lower.contains("cache")))
-        || (lower.contains("kv cache")
-            && (lower.contains("unsupported")
-                || lower.contains("invalid")
-                || lower.contains("fail")
-                || lower.contains("q8_0")
-                || lower.contains("q4_0")
-                || lower.contains("type")))
-        || ((lower.contains("q8_0") || lower.contains("q4_0"))
-            && (lower.contains("unsupported")
-                || lower.contains("invalid")
-                || lower.contains("cache")
-                || lower.contains("attn")))
-    {
+    // Match KV-cache / flash-attention errors line-by-line so benign startup metadata lines
+    // (such as `type q8_0: 120 tensors` and `llama_kv_cache: ...`) never combine across lines to
+    // mask an actual mmproj, --ple, --lazy-mode, or speculative-decoding failure.
+    let has_kv_error_line = lower.lines().any(|line| {
+        let is_err = line.contains("error")
+            || line.contains("fail")
+            || line.contains("unsupported")
+            || line.contains("invalid")
+            || line.contains("unknown")
+            || line.contains("assert");
+        line.contains("cache-type")
+            || (line.contains("ggml_flash_attn") && is_err)
+            || ((line.contains("flash_attn") || line.contains("flash attention")) && is_err)
+            || (line.contains("kv cache")
+                && (is_err || line.contains("q8_0") || line.contains("q4_0")))
+            || ((line.contains("q8_0") || line.contains("q4_0"))
+                && is_err
+                && (line.contains("cache") || line.contains("attn") || line.contains("kv")))
+    });
+    if has_kv_error_line {
         return GgufStartupHint::KvCache;
     }
     if lower.contains("mmproj")
@@ -656,6 +658,8 @@ fn classify_gguf_startup_failure(log: &str) -> GgufStartupHint {
         return GgufStartupHint::LazyEngram;
     }
     if lower.contains("speculative")
+        || lower.contains("spec-type")
+        || lower.contains("spec-draft")
         || lower.contains("draft model")
         || lower.contains("model-draft")
         || lower.contains("--draft")
@@ -664,7 +668,8 @@ fn classify_gguf_startup_failure(log: &str) -> GgufStartupHint {
             && (lower.contains("vocab")
                 || lower.contains("mismatch")
                 || lower.contains("incompatible")
-                || lower.contains("failed")))
+                || lower.contains("failed")
+                || lower.contains("error")))
     {
         return GgufStartupHint::Speculative;
     }
@@ -713,6 +718,107 @@ fn is_qwen4_model(model: &CatalogModel) -> bool {
     model.arch.to_ascii_lowercase().starts_with("qwen4")
         || model.repo.to_ascii_lowercase().contains("qwen4")
         || model.name.to_ascii_lowercase().contains("qwen4")
+}
+
+/// Returns the command line of a live (non-zombie) Unix process `pid`, or `None` once exited.
+#[cfg(unix)]
+fn parse_live_ps_output(stdout: &[u8]) -> Option<String> {
+    let text = String::from_utf8_lossy(stdout);
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut parts = trimmed.splitn(2, char::is_whitespace);
+    let stat = parts.next().unwrap_or("");
+    if stat.starts_with('Z') {
+        return None;
+    }
+    let cmd = parts.next().unwrap_or("").trim();
+    (!cmd.is_empty()).then(|| cmd.to_string())
+}
+
+fn read_live_pid_command_sync(pid: u32) -> Option<String> {
+    #[cfg(unix)]
+    {
+        let out = std::process::Command::new("/bin/ps")
+            .args(["-ww", "-o", "stat=,command=", "-p", &pid.to_string()])
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        parse_live_ps_output(&out.stdout)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = pid;
+        None
+    }
+}
+
+#[cfg(unix)]
+async fn read_live_pid_command(pid: u32) -> Option<String> {
+    let out = tokio::process::Command::new("/bin/ps")
+        .args(["-ww", "-o", "stat=,command=", "-p", &pid.to_string()])
+        .output()
+        .await
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    parse_live_ps_output(&out.stdout)
+}
+
+/// Gracefully terminates a loading model server process group (`SIGTERM` → wait up to 2s →
+/// `SIGKILL` escalation if still alive with the same command line so PID reuse is never harmed).
+async fn terminate_loading_pid(pid: u32, known_cmd: Option<String>) {
+    #[cfg(unix)]
+    {
+        let initial_cmd = match known_cmd {
+            Some(cmd) => Some(cmd),
+            None => read_live_pid_command(pid).await,
+        };
+        let Some(expected_cmd) = initial_cmd else {
+            return;
+        };
+        let pg = format!("-{pid}");
+        let pid_str = pid.to_string();
+        let _ = tokio::process::Command::new("/bin/kill")
+            .args(["-TERM", &pg])
+            .status()
+            .await;
+        let _ = tokio::process::Command::new("/bin/kill")
+            .arg(&pid_str)
+            .status()
+            .await;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            if read_live_pid_command(pid).await.as_deref() != Some(expected_cmd.as_str()) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        if read_live_pid_command(pid).await.as_deref() == Some(expected_cmd.as_str()) {
+            tracing::warn!("force-killing unresponsive loading model server (pid {pid})");
+            let _ = tokio::process::Command::new("/bin/kill")
+                .args(["-KILL", &pg])
+                .status()
+                .await;
+            let _ = tokio::process::Command::new("/bin/kill")
+                .args(["-KILL", &pid_str])
+                .status()
+                .await;
+            let kill_deadline = Instant::now() + Duration::from_millis(500);
+            while Instant::now() < kill_deadline {
+                if read_live_pid_command(pid).await.as_deref() != Some(expected_cmd.as_str()) {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = (pid, known_cmd);
 }
 
 /// Where the judge stands, for Settings.
@@ -775,9 +881,10 @@ pub struct App {
     next_load_id: AtomicU64,
     /// PIDs of model servers currently starting (`wait_ready`), so quit can stop them too.
     loading_pids: Mutex<HashMap<u64, u32>>,
-    /// Models currently draining (`save_conversation` + `server.stop()`), holding their GPU/RAM
-    /// reservation and a completion watch channel so reloads wait until the process exits.
-    unloading_models: Mutex<HashMap<String, UnloadingReservation>>,
+    /// Models currently draining (`save_conversation` + `server.stop()`, or cancelling a `Loading`
+    /// server), holding their GPU/RAM reservation and a completion watch channel so reloads wait
+    /// until the process exits.
+    unloading_models: Arc<Mutex<HashMap<String, UnloadingReservation>>>,
     /// Serializes `start_server` / `stop_server` transitions so concurrent callers never double-bind
     /// the guard port or race stop against Chat Mode auto-start.
     server_lifecycle: tokio::sync::Mutex<()>,
@@ -905,7 +1012,7 @@ impl App {
             on_demand_loads: Mutex::new(HashMap::new()),
             next_load_id: AtomicU64::new(1),
             loading_pids: Mutex::new(HashMap::new()),
-            unloading_models: Mutex::new(HashMap::new()),
+            unloading_models: Arc::new(Mutex::new(HashMap::new())),
             server_lifecycle: tokio::sync::Mutex::new(()),
             judge_lock: tokio::sync::Mutex::new(()),
             judge_server: tokio::sync::Mutex::new(None),
@@ -978,8 +1085,10 @@ impl App {
     /// Checks for and installs newer `llama.cpp` and Apple Silicon MLX (`mlx-lm`) runtimes.
     /// When `force` is `false`, skips runtimes already checked within the last 7 days.
     pub async fn check_runtime_updates(&self, force: bool) -> RuntimeUpdateOutcome {
-        let mlx_in_use = self.has_running_mlx_server();
-        let outcome = updates::check_and_update_runtimes(&self.paths, force, mlx_in_use).await;
+        let outcome = updates::check_and_update_runtimes_with(&self.paths, force, || {
+            self.has_running_mlx_server()
+        })
+        .await;
         if outcome.updated_any() {
             self.bus.emit(AppEvent::Discovery);
         }
@@ -3155,6 +3264,13 @@ impl App {
                     let next_bg = Arc::clone(&next_update_at);
                     let running_bg = Arc::clone(&update_running);
                     tokio::spawn(async move {
+                        struct RunningFlagGuard(Arc<AtomicBool>);
+                        impl Drop for RunningFlagGuard {
+                            fn drop(&mut self) {
+                                self.0.store(false, Ordering::Release);
+                            }
+                        }
+                        let _running_guard = RunningFlagGuard(running_bg);
                         let now = updates::now_unix_secs();
                         let state = RuntimeUpdateState::load(&app_bg.paths);
                         let backoff = if state.any_due(now) {
@@ -3173,7 +3289,6 @@ impl App {
                             Duration::from_secs(60 * 60)
                         };
                         *next_bg.lock().unwrap() = Instant::now() + backoff;
-                        running_bg.store(false, Ordering::Release);
                     });
                 }
             }
@@ -3519,21 +3634,27 @@ impl App {
                 if !self.armed {
                     return;
                 }
-                let removed = {
+                let removed_mem = {
                     let mut models = self.app.models.lock().unwrap_or_else(|e| e.into_inner());
-                    let before = models.len();
-                    models.retain(|m| {
-                        !(m.id == self.id
+                    let pos = models.iter().position(|m| {
+                        m.id == self.id
                             && m.load_id == self.load_id
-                            && matches!(m.state, LoadState::Loading { .. }))
+                            && matches!(m.state, LoadState::Loading { .. })
                     });
-                    models.len() != before
+                    pos.map(|idx| {
+                        let m = models.remove(idx);
+                        (m.memory, m.ram)
+                    })
                 };
                 if let Some(pid) = self.app.loading_pids.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.load_id) {
+                    let initial_cmd = read_live_pid_command_sync(pid);
                     #[cfg(unix)]
                     {
                         let _ = std::process::Command::new("/bin/kill")
                             .args(["-TERM", &format!("-{pid}")])
+                            .output();
+                        let _ = std::process::Command::new("/bin/kill")
+                            .arg(pid.to_string())
                             .output();
                     }
                     let superseded = self
@@ -3548,8 +3669,43 @@ impl App {
                             self.app.paths.run().join(format!("{}.pid", self.file_key)),
                         );
                     }
+                    if let (Some((gpu_mem, ram_mem)), Ok(handle)) =
+                        (removed_mem, tokio::runtime::Handle::try_current())
+                    {
+                        let unloading = Arc::clone(&self.app.unloading_models);
+                        let model_id = self.id.clone();
+                        let (tx, rx) = tokio::sync::watch::channel(false);
+                        let inserted = {
+                            let mut map = unloading.lock().unwrap_or_else(|e| e.into_inner());
+                            if map.contains_key(&model_id) {
+                                false
+                            } else {
+                                map.insert(model_id.clone(), (gpu_mem, ram_mem, rx));
+                                true
+                            }
+                        };
+                        handle.spawn(async move {
+                            terminate_loading_pid(pid, initial_cmd).await;
+                            if inserted {
+                                unloading.lock().unwrap_or_else(|e| e.into_inner()).remove(&model_id);
+                                let _ = tx.send(true);
+                            }
+                        });
+                    } else {
+                        #[cfg(unix)]
+                        if initial_cmd.is_some()
+                            && read_live_pid_command_sync(pid) == initial_cmd
+                        {
+                            let _ = std::process::Command::new("/bin/kill")
+                                .args(["-KILL", &format!("-{pid}")])
+                                .output();
+                            let _ = std::process::Command::new("/bin/kill")
+                                .args(["-KILL", &pid.to_string()])
+                                .output();
+                        }
+                    }
                 }
-                if removed {
+                if removed_mem.is_some() {
                     self.app.emit_status();
                 }
             }
@@ -3896,6 +4052,20 @@ impl App {
                                     let ram_used = ram_used.saturating_add(unloading_ram);
                                     let hw = self.model_hardware();
                                     fit = safer;
+                                    if mmproj_reserve > 0
+                                        && gpu_used
+                                            .saturating_add(fit.required)
+                                            .saturating_add(mmproj_reserve)
+                                            > hw.model_budget
+                                    {
+                                        tracing::warn!(
+                                            "{}: dropping companion vision projector on {} KV fallback to stay within memory budget",
+                                            model.alias,
+                                            fit.kv.short_label()
+                                        );
+                                        config.mmproj_path = None;
+                                        mmproj_reserve = 0;
+                                    }
                                     let spare_gpu = hw.model_budget.saturating_sub(
                                         gpu_used.saturating_add(fit.required).saturating_add(mmproj_reserve),
                                     );
@@ -3964,6 +4134,34 @@ impl App {
                                     clear_pid_if_owned();
                                     tracing::warn!("{}: {e:#}; retrying without companion --ple Engram table", model.alias);
                                     config.ple_path = None;
+                                    if model.model.lazy_bytes == 0 {
+                                        config.lazy_engram = LazyEngram::None;
+                                        if engram_ram_reserve > 0 {
+                                            engram_ram_reserve = 0;
+                                            let (_, unloading_ram) = self.unloading_used(id);
+                                            let mut models = self.models.lock().unwrap_or_else(|e| e.into_inner());
+                                            let (_, ram_used) = Self::used(&models, id);
+                                            let ram_used = ram_used.saturating_add(unloading_ram);
+                                            let hw = self.model_hardware();
+                                            let base_mem = fit
+                                                .required
+                                                .saturating_add(mmproj_reserve)
+                                                .saturating_add(draft_reserve);
+                                            prompt_cache = model.model.prompt_cache(
+                                                &fit,
+                                                hw.ram_budget.saturating_sub(
+                                                    ram_used
+                                                        .saturating_add(mmproj_reserve)
+                                                        .saturating_add(draft_reserve),
+                                                ),
+                                            );
+                                            config.prompt_cache = prompt_cache;
+                                            if let Some(m) = models.iter_mut().find(|m| m.id == id && m.load_id == load_id) {
+                                                m.memory = base_mem;
+                                                m.ram = base_mem.saturating_add(prompt_cache);
+                                            }
+                                        }
+                                    }
                                     config.port = runtime::free_port()?;
                                 }
                                 GgufRetryAction::DowngradeLazyEngram => {
@@ -4108,7 +4306,9 @@ impl App {
                 cancel_guard.armed = false;
                 self.emit_status();
                 self.settings.lock().unwrap().last_model = Some(id.to_string());
-                self.save_settings()?;
+                if let Err(e) = self.save_settings() {
+                    tracing::warn!("saving last_model setting: {e:#}");
+                }
                 self.sync_judge().await;
                 if self.settings.lock().unwrap().configure_opencode
                     && let Err(e) = self.setup_opencode()
@@ -4137,7 +4337,7 @@ impl App {
         // Hold `self.running` across removing from `self.models` (matching `load_model`'s
         // `running -> models` lock order) so a concurrent `load_model` finishing `restore()`
         // can never insert an orphaned server after `unload_model` drains `running`.
-        let (stopping, cancel_load_ids, unload_senders) = {
+        let (stopping, cancelling_loads, unload_senders) = {
             let mut running = self.running.lock().await;
             let ids: Vec<String> = running
                 .keys()
@@ -4149,7 +4349,7 @@ impl App {
                 .filter_map(|k| running.remove(&k).map(|r| (k, r)))
                 .collect();
             let mut unload_senders: HashMap<String, tokio::sync::watch::Sender<bool>> = HashMap::new();
-            let cancel_load_ids: Vec<u64> = {
+            let cancelling_loads: Vec<(String, u64)> = {
                 let mut models = self.models.lock().unwrap();
                 let mut unloading = self.unloading_models.lock().unwrap();
                 for (model_id, _) in &stopping {
@@ -4162,38 +4362,23 @@ impl App {
                     unloading.insert(model_id.clone(), (gpu_mem, ram_mem, rx));
                     unload_senders.insert(model_id.clone(), tx);
                 }
-                let load_ids = models
-                    .iter()
-                    .filter(|m| id.is_none_or(|id| id == m.id))
-                    .map(|m| m.load_id)
-                    .collect();
-                models.retain(|m| id.is_some_and(|id| id != m.id));
-                load_ids
-            };
-            (stopping, cancel_load_ids, unload_senders)
-        };
-        for load_id in cancel_load_ids {
-            let pid = self
-                .loading_pids
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(&load_id);
-            if let Some(pid) = pid {
-                #[cfg(unix)]
-                {
-                    let _ = tokio::process::Command::new("/bin/kill")
-                        .args(["-TERM", &format!("-{pid}")])
-                        .status()
-                        .await;
-                    let _ = tokio::process::Command::new("/bin/kill")
-                        .arg(pid.to_string())
-                        .status()
-                        .await;
+                let mut cancelling = Vec::new();
+                for m in models.iter().filter(|m| id.is_none_or(|id| id == m.id)) {
+                    let is_stopping = stopping.iter().any(|(k, _)| k == &m.id);
+                    if !is_stopping && matches!(m.state, LoadState::Loading { .. }) {
+                        if !unloading.contains_key(&m.id) {
+                            let (tx, rx) = tokio::sync::watch::channel(false);
+                            unloading.insert(m.id.clone(), (m.memory, m.ram, rx));
+                            unload_senders.insert(m.id.clone(), tx);
+                        }
+                        cancelling.push((m.id.clone(), m.load_id));
+                    }
                 }
-            }
-        }
-        self.last_activity.lock().unwrap_or_else(|e| e.into_inner()).retain(|k, _| id.is_some_and(|id| id != k));
-        self.active_calls.lock().unwrap_or_else(|e| e.into_inner()).retain(|k, _| id.is_some_and(|id| id != k));
+                models.retain(|m| id.is_some_and(|id| id != m.id));
+                cancelling
+            };
+            (stopping, cancelling_loads, unload_senders)
+        };
         struct UnloadCleanupGuard<'a> {
             app: &'a App,
             senders: HashMap<String, tokio::sync::watch::Sender<bool>>,
@@ -4222,11 +4407,25 @@ impl App {
             app: self,
             senders: unload_senders,
         };
+        self.last_activity.lock().unwrap_or_else(|e| e.into_inner()).retain(|k, _| id.is_some_and(|id| id != k));
+        self.active_calls.lock().unwrap_or_else(|e| e.into_inner()).retain(|k, _| id.is_some_and(|id| id != k));
         // Detach removed servers from GuardServer upstreams and refresh UI immediately so no
         // new requests route to a draining port and client-disconnect cancellation cannot leave
         // GuardServer pointing at a dead server.
         self.sync_upstreams().await;
         self.emit_status();
+        for (model_id, load_id) in cancelling_loads {
+            let pid = self
+                .loading_pids
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&load_id);
+            if let Some(pid) = pid {
+                self.remove_pid_if_matching(&Self::model_file_key(&model_id), Some(pid));
+                terminate_loading_pid(pid, None).await;
+            }
+            unload_guard.finish(&model_id);
+        }
         let stopped_count = stopping.len();
         for (model_id, mut running) in stopping {
             self.save_conversation(&model_id, &running).await;
@@ -5619,6 +5818,18 @@ mod tests {
             classify_gguf_startup_failure("draft model vocab mismatch"),
             GgufStartupHint::Speculative
         );
+        assert_eq!(
+            classify_gguf_startup_failure(
+                "llama_model_loader: - type q8_0: 120 tensors\nllama_kv_cache: size = 512 MiB\nmtmd_init_from_file: failed to load mmproj-BF16.gguf"
+            ),
+            GgufStartupHint::Mmproj
+        );
+        assert_eq!(
+            classify_gguf_startup_failure(
+                "llama_model_loader: - type q4_0: 80 tensors\nllama_kv_cache: size = 512 MiB\nerror: invalid argument: --spec-draft-model"
+            ),
+            GgufStartupHint::Speculative
+        );
 
         // KV cache error (and even unknown failure) tries F16 FIRST without stripping Engram/spec/ple/mmproj.
         assert_eq!(
@@ -5853,6 +6064,60 @@ mod tests {
         assert!(app.guard_url().is_some());
 
         app.stop_server().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unloading_a_loading_model_reserves_memory_and_escalates_to_sigkill() {
+        let dir = std::env::temp_dir().join(format!("superviser-cancel-load-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let app = Arc::new(App::new_with_paths(Paths::at(&dir), false).unwrap());
+
+        // Spawn a child in its own process group that ignores SIGTERM, simulating a wedged load.
+        let mut cmd = tokio::process::Command::new("/bin/sh");
+        cmd.args(["-c", "trap '' TERM; sleep 30"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .process_group(0);
+        let mut child = cmd.spawn().unwrap();
+        let pid = child.id().unwrap();
+        // Give `/bin/sh` a brief moment to install its TERM trap.
+        tokio::time::sleep(Duration::from_millis(80)).await;
+
+        let load_id = 42u64;
+        app.loading_pids.lock().unwrap().insert(load_id, pid);
+        app.models.lock().unwrap().push(LoadedModel {
+            id: "loading-model".into(),
+            load_id,
+            alias: "loading-model".into(),
+            name: "Loading Model".into(),
+            format: superviser_core::catalog::ModelFormat::Gguf,
+            speculative: None,
+            memory: 8_000_000_000,
+            ram: 9_000_000_000,
+            state: LoadState::Loading { progress: Some(0.5), stage: Some("Loading weights…".into()) },
+        });
+
+        let app_for_unload = Arc::clone(&app);
+        let unload_task = tokio::spawn(async move {
+            app_for_unload.unload_model(Some("loading-model")).await;
+        });
+
+        // While unload waits on the SIGTERM-ignoring process, `unloading_models` must still reserve its memory.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(app.unloading_used("other-model"), (8_000_000_000, 9_000_000_000));
+
+        unload_task.await.unwrap();
+        // After unload finishes, reservation is released and the child was SIGKILLed.
+        assert_eq!(app.unloading_used("other-model"), (0, 0));
+        let status = tokio::time::timeout(Duration::from_secs(2), child.wait())
+            .await
+            .expect("child should exit after SIGKILL")
+            .unwrap();
+        assert!(!status.success());
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

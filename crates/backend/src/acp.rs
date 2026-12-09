@@ -256,6 +256,20 @@ impl Engines {
             .any(|((b, _), e)| b.is_subscription() && e.alive.load(Ordering::SeqCst))
     }
 
+    /// True if an active ACP engine for `(backend, project_id)` currently has an in-flight prompt
+    /// on `session_id`.
+    pub fn is_session_busy(&self, project_id: &str, backend: AcpBackend, session_id: &str) -> bool {
+        let engine = {
+            let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            state
+                .running
+                .get(&(backend, project_id.to_string()))
+                .filter(|e| e.alive.load(Ordering::SeqCst))
+                .cloned()
+        };
+        engine.is_some_and(|e| e.is_busy(session_id))
+    }
+
     /// Cached `(models, current_model_id)` discovered from any running engine for `backend`.
     pub fn cached_models(
         &self,
