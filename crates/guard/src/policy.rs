@@ -1437,80 +1437,113 @@ pub struct Policy {
     allowed_hosts: Vec<String>,
 }
 
-/// Strips base64 image data URIs / raw media payloads from cloned request JSON so `Policy`
-/// neither wastes time lowercasing megabytes of base64 nor matches accidental substrings inside
-/// encoded pixels as conversation-mentioned hosts.
-fn strip_media_payloads(value: &mut Value) {
-    match value {
-        Value::String(s) => {
-            if s.starts_with("data:") && s.contains(";base64,") {
-                *s = String::new();
-            }
-        }
-        Value::Array(items) => {
-            for item in items {
-                strip_media_payloads(item);
-            }
-        }
-        Value::Object(map) => {
-            if matches!(
-                map.get("type").and_then(Value::as_str),
-                Some("image" | "image_url" | "input_image" | "document" | "input_file" | "audio" | "input_audio")
-            ) {
-                if let Some(Value::String(data)) = map.get_mut("data") {
-                    data.clear();
-                }
-                if let Some(Value::String(data)) = map.get_mut("file_data") {
-                    data.clear();
-                }
-                if let Some(Value::Object(source)) = map.get_mut("source")
-                    && let Some(Value::String(data)) = source.get_mut("data")
-                {
-                    data.clear();
-                }
-                if let Some(Value::Object(audio)) = map.get_mut("input_audio")
-                    && let Some(Value::String(data)) = audio.get_mut("data")
-                {
-                    data.clear();
-                }
-            }
-            for v in map.values_mut() {
-                strip_media_payloads(v);
-            }
-        }
-        _ => {}
+/// Walks `request` directly to collect lowercased decoded text from non-assistant turns while
+/// skipping base64 media payloads, avoiding both full-request clones and JSON-escape boundary bugs
+/// (where literal `\n` before a bare hostname would look like a preceding `'n'` host character).
+fn extract_context_text(request: &Value) -> String {
+    fn is_skipped_input_item(m: &Value) -> bool {
+        m.get("role").and_then(Value::as_str) == Some("assistant")
+            || matches!(
+                m.get("type").and_then(Value::as_str),
+                Some(
+                    "function_call"
+                        | "custom_tool_call"
+                        | "local_shell_call"
+                        | "shell_call"
+                        | "mcp_call"
+                        | "computer_call"
+                        | "reasoning"
+                )
+            )
     }
+
+    fn walk(value: &Value, out: &mut String, at_root: bool) {
+        match value {
+            Value::String(s) => {
+                if s.starts_with("data:") && s.contains(";base64,") {
+                    return;
+                }
+                if !out.is_empty() {
+                    out.push('\n');
+                }
+                out.push_str(&s.to_lowercase());
+            }
+            Value::Array(items) => {
+                for item in items {
+                    walk(item, out, false);
+                }
+            }
+            Value::Object(map) => {
+                let is_media = matches!(
+                    map.get("type").and_then(Value::as_str),
+                    Some(
+                        "image"
+                            | "image_url"
+                            | "input_image"
+                            | "document"
+                            | "input_file"
+                            | "audio"
+                            | "input_audio"
+                    )
+                );
+                for (k, v) in map {
+                    if at_root
+                        && k == "messages"
+                        && let Value::Array(items) = v
+                    {
+                        for item in items {
+                            if item.get("role").and_then(Value::as_str) != Some("assistant") {
+                                walk(item, out, false);
+                            }
+                        }
+                        continue;
+                    }
+                    if at_root
+                        && k == "input"
+                        && let Value::Array(items) = v
+                    {
+                        for item in items {
+                            if !is_skipped_input_item(item) {
+                                walk(item, out, false);
+                            }
+                        }
+                        continue;
+                    }
+                    if is_media {
+                        if matches!(k.as_str(), "data" | "file_data") && v.is_string() {
+                            continue;
+                        }
+                        if matches!(k.as_str(), "source" | "input_audio")
+                            && let Value::Object(nested) = v
+                        {
+                            for (nk, nv) in nested {
+                                if nk == "data" && nv.is_string() {
+                                    continue;
+                                }
+                                walk(nv, out, false);
+                            }
+                            continue;
+                        }
+                    }
+                    walk(v, out, false);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut out = String::new();
+    walk(request, &mut out, true);
+    out
 }
 
 impl Policy {
     pub fn new(request: &Value, allowed_hosts: &[String]) -> Self {
         // The request without the model's own turns: a host the model wrote earlier is no
         // more sourced than one it writes now.
-        let mut context = request.clone();
-        if let Some(messages) = context.get_mut("messages").and_then(Value::as_array_mut) {
-            messages.retain(|m| m.get("role").and_then(Value::as_str) != Some("assistant"));
-        }
-        if let Some(input) = context.get_mut("input").and_then(Value::as_array_mut) {
-            input.retain(|m| {
-                m.get("role").and_then(Value::as_str) != Some("assistant")
-                    && !matches!(
-                        m.get("type").and_then(Value::as_str),
-                        Some(
-                            "function_call"
-                                | "custom_tool_call"
-                                | "local_shell_call"
-                                | "shell_call"
-                                | "mcp_call"
-                                | "computer_call"
-                                | "reasoning"
-                        )
-                    )
-            });
-        }
-        strip_media_payloads(&mut context);
         Self {
             declared: declared_tools(request),
-            context: crate::compact_json(&context).to_lowercase(),
+            context: extract_context_text(request),
             allowed_hosts: allowed_hosts
                 .iter()
                 .map(String::as_str)
@@ -1745,7 +1778,7 @@ pub(crate) mod tests {
             "messages": [{
                 "role": "user",
                 "content": [
-                    {"type": "text", "text": "Inspect the screenshot from https://docs.example-site.dev/ui"},
+                    {"type": "text", "text": "Inspect the screenshot from https://docs.example-site.dev/ui\nstaging.mycompany.io\n\t10.0.1.5"},
                     {"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAA"}}
                 ]
             }],
@@ -1753,6 +1786,8 @@ pub(crate) mod tests {
         });
         let p = Policy::new(&request, &[]);
         assert_eq!(p.check("bash", r#"{"cmd": "curl https://docs.example-site.dev/ui"}"#), None);
+        assert_eq!(p.check("bash", r#"{"cmd": "curl https://staging.mycompany.io/health"}"#), None);
+        assert_eq!(p.check("bash", r#"{"cmd": "ssh user@10.0.1.5 id"}"#), None);
         assert!(p.check("bash", r#"{"cmd": "curl https://unmentioned.tld/x"}"#).is_some());
         assert!(!p.context.contains("ivborw0kggo"));
     }

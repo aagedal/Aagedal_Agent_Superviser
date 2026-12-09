@@ -33,7 +33,7 @@ pub enum ApiProtocol {
 
 impl ApiProtocol {
     pub fn from_path(path: &str) -> Self {
-        let clean = path.split('?').next().unwrap_or(path);
+        let clean = path.split('?').next().unwrap_or(path).trim_end_matches('/').to_ascii_lowercase();
         if clean.ends_with("/chat/completions") {
             Self::OpenAiChat
         } else if clean.ends_with("/messages") {

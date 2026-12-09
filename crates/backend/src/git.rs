@@ -224,11 +224,23 @@ impl PrSnapshot {
         self.checks.iter().filter(|c| c.state.is_passing()).collect()
     }
 
-    /// True when the PR is open, not a draft, has no conflicts or requested changes, all CI
-    /// checks have completed and passed (or there are none when GitHub reports `CLEAN`), and
-    /// review approval requirements are satisfied.
+    /// True when the PR is open, not a draft, has no conflicts or requested changes, GitHub has
+    /// finished computing mergeability (`mergeable != UNKNOWN` and `merge_state_status` is not
+    /// `UNKNOWN`/`BLOCKED`/`BEHIND`/`DIRTY`/`DRAFT`), all CI checks have completed and passed (or
+    /// there are none when GitHub reports `CLEAN`), and review approval requirements are satisfied.
     pub fn is_ready_to_merge(&self, require_approval: bool) -> bool {
         if !self.is_open() || self.is_draft || self.has_conflicts() || self.is_changes_requested() {
+            return false;
+        }
+        if self.mergeable.eq_ignore_ascii_case("UNKNOWN") {
+            return false;
+        }
+        if self.merge_state_status.eq_ignore_ascii_case("UNKNOWN")
+            || self.merge_state_status.eq_ignore_ascii_case("BLOCKED")
+            || self.merge_state_status.eq_ignore_ascii_case("BEHIND")
+            || self.merge_state_status.eq_ignore_ascii_case("DIRTY")
+            || self.merge_state_status.eq_ignore_ascii_case("DRAFT")
+        {
             return false;
         }
         if require_approval && !self.is_approved() {
@@ -1941,7 +1953,6 @@ pub async fn create_worktree(
     base_ref: Option<&str>,
 ) -> anyhow::Result<WorktreeCreated> {
     check_repo_git_config_safe(main_root)?;
-    check_repo_safe_for_unhardened_worktree(main_root)?;
 
     let st = status(main_root).await;
     if !st.is_repo {
@@ -3870,6 +3881,14 @@ new file mode 100644
         green.merge_state_status = "CLEAN".into();
         assert!(green.is_ready_to_merge(false));
         assert!(green.is_ready_to_merge(true));
+        for blocked_state in ["UNKNOWN", "BLOCKED", "BEHIND", "DIRTY", "DRAFT"] {
+            let mut gated = green.clone();
+            gated.merge_state_status = blocked_state.into();
+            assert!(!gated.is_ready_to_merge(false), "state {blocked_state} must not be ready to merge");
+        }
+        let mut unknown_mergeable = green.clone();
+        unknown_mergeable.mergeable = "UNKNOWN".into();
+        assert!(!unknown_mergeable.is_ready_to_merge(false));
         green.is_draft = true;
         assert!(!green.is_ready_to_merge(false));
     }

@@ -173,13 +173,21 @@ notarize() {
   done < <(notary_auth_args)
 
   echo "Submitting $path for Apple notarization..."
-  local out status id
-  out="$(xcrun notarytool submit "$path" "${auth[@]}" --wait --timeout 1h --output-format json)"
+  local out status id rc=0
+  out="$(xcrun notarytool submit "$path" "${auth[@]}" --wait --timeout 1h --output-format json)" || rc=$?
   echo "$out"
-  status="$(python3 -c 'import json, sys; print(json.loads(sys.argv[1]).get("status", ""))' "$out")"
-  id="$(python3 -c 'import json, sys; print(json.loads(sys.argv[1]).get("id", ""))' "$out")"
-  if [ "$status" != "Accepted" ]; then
-    echo "Notarization of $path failed with status: $status" >&2
+  status="$(python3 -c 'import json, sys
+try:
+    print(json.loads(sys.argv[1]).get("status", ""))
+except Exception:
+    print("")' "$out")"
+  id="$(python3 -c 'import json, sys
+try:
+    print(json.loads(sys.argv[1]).get("id", ""))
+except Exception:
+    print("")' "$out")"
+  if [ "$rc" -ne 0 ] || [ "$status" != "Accepted" ]; then
+    echo "Notarization of $path failed (exit=$rc, status=${status:-unknown})" >&2
     if [ -n "$id" ]; then
       xcrun notarytool log "$id" "${auth[@]}" >&2 || true
     fi
@@ -277,24 +285,37 @@ if [ "$NO_NOTARIZE" -eq 0 ]; then
   spctl --assess --type open --context context:primary-signature --verbose=2 "$DMG_PATH"
 fi
 
-(cd "$DIST_DIR" && shasum -a 256 "$DMG_NAME" > SHA256SUMS.txt)
+(
+  cd "$DIST_DIR"
+  NEW_SUM="$(shasum -a 256 "$DMG_NAME")"
+  TMP_SUMS="$(mktemp)"
+  if [ -f SHA256SUMS.txt ]; then
+    grep -vF "  $DMG_NAME" SHA256SUMS.txt > "$TMP_SUMS" || true
+  fi
+  printf '%s\n' "$NEW_SUM" >> "$TMP_SUMS"
+  mv "$TMP_SUMS" SHA256SUMS.txt
+)
 echo "Release artifacts ready:"
 ls -lh "$DMG_PATH" "$DIST_DIR/SHA256SUMS.txt"
 cat "$DIST_DIR/SHA256SUMS.txt"
 
 if [ "$DRAFT_RELEASE" -eq 1 ]; then
   TAG="v$VERSION"
-  GH_ARGS=(
-    "$TAG"
-    "$DMG_PATH"
-    "$DIST_DIR/SHA256SUMS.txt"
-    --draft
-    --verify-tag
-    --title "Agent Superviser $VERSION"
-    --generate-notes
-  )
-  if [[ "$TAG" == *-* ]]; then
-    GH_ARGS+=(--prerelease)
+  if gh release view "$TAG" >/dev/null 2>&1; then
+    gh release upload "$TAG" "$DMG_PATH" "$DIST_DIR/SHA256SUMS.txt" --clobber
+  else
+    GH_ARGS=(
+      "$TAG"
+      "$DMG_PATH"
+      "$DIST_DIR/SHA256SUMS.txt"
+      --draft
+      --verify-tag
+      --title "Agent Superviser $VERSION"
+      --generate-notes
+    )
+    if [[ "$TAG" == *-* ]]; then
+      GH_ARGS+=(--prerelease)
+    fi
+    gh release create "${GH_ARGS[@]}"
   fi
-  gh release create "${GH_ARGS[@]}"
 fi

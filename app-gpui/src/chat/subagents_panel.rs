@@ -548,7 +548,7 @@ impl ChatWindow {
                                         .xsmall()
                                         .primary()
                                         .label("← Back to Parent")
-                                        .tooltip("Return to split view or parent chat (⌘⌥↑)")
+                                        .tooltip("Return to split view or parent chat (⌘⇧↑)")
                                         .on_click(cx.listener(|this, _, window, cx| {
                                             this.step_back_subagent(window, cx);
                                         })),
@@ -568,7 +568,7 @@ impl ChatWindow {
                             div()
                                 .text_xs()
                                 .text_color(p.muted)
-                                .child("⌘⌥[ / ⌘⌥] siblings · ⌘⌥↑ back"),
+                                .child("⌘⌥[ / ⌘⌥] siblings · ⌘⇧↑ back"),
                         ),
                 )
             })
@@ -646,7 +646,7 @@ impl ChatWindow {
                                             .tooltip(if full_view {
                                                 "Return to side-by-side split inspector"
                                             } else {
-                                                "Expand to full transcript view (⌘⌥↓)"
+                                                "Expand to full transcript view (⌘⇧↓)"
                                             })
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 this.subagent_full_view = !this.subagent_full_view;

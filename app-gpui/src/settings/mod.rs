@@ -1421,6 +1421,11 @@ impl SettingsWindow {
                 .read(cx)
                 .focus_handle(cx)
                 .is_focused(window)
+            || self
+                .new_project_name_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
         {
             return true;
         }
@@ -2790,21 +2795,87 @@ impl Render for SettingsWindow {
                             .track_scroll(&self.scroll_handle)
                             .size_full()
                             .overflow_y_scrollbar()
-                            .child(v_flex().w_full().p_5().child(match active_tab {
-                                SettingsTab::Status => self.render_status_tab(cx).into_any_element(),
-                                SettingsTab::Models => self.render_models_tab(cx).into_any_element(),
-                                SettingsTab::Projects => {
-                                    self.render_projects_tab(cx).into_any_element()
-                                }
-                                SettingsTab::Knowledge => {
-                                    self.render_knowledge_tab(cx).into_any_element()
-                                }
-                                SettingsTab::Safety => self.render_safety_tab(cx).into_any_element(),
-                                SettingsTab::Connect => {
-                                    self.render_connect_tab(cx).into_any_element()
-                                }
-                                SettingsTab::Learn => self.render_learn_tab(cx).into_any_element(),
-                            })),
+                            .child(
+                                v_flex()
+                                    .w_full()
+                                    .p_5()
+                                    .gap_4()
+                                    .when_some(self.pending_load.as_ref(), |col, pending| {
+                                        let mid = pending.model_id.clone();
+                                        let unload_ids = pending.unload_ids.clone();
+                                        let names = pending.unload_names.join(" and ");
+                                        let verb = if pending.unload_ids.len() == 1 {
+                                            "uses"
+                                        } else {
+                                            "use"
+                                        };
+                                        col.child(
+                                            h_flex()
+                                                .p_3()
+                                                .gap_3()
+                                                .items_center()
+                                                .rounded(px(8.0))
+                                                .bg(p.warn.opacity(0.14))
+                                                .border_1()
+                                                .border_color(p.warn)
+                                                .child(
+                                                    div()
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .text_xs()
+                                                        .child(format!(
+                                                            "Loading {} needs the memory {names} {verb}. Unload {names} to make room?",
+                                                            pending.model_name
+                                                        )),
+                                                )
+                                                .child(
+                                                    Button::new("confirm-room-load")
+                                                        .primary()
+                                                        .small()
+                                                        .label("Unload & load")
+                                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                                            this.dispatch_load(
+                                                                mid.clone(),
+                                                                unload_ids.clone(),
+                                                                cx,
+                                                            );
+                                                        })),
+                                                )
+                                                .child(
+                                                    Button::new("cancel-room-load")
+                                                        .small()
+                                                        .label("Cancel")
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            this.pending_load = None;
+                                                            cx.notify();
+                                                        })),
+                                                ),
+                                        )
+                                    })
+                                    .child(match active_tab {
+                                        SettingsTab::Status => {
+                                            self.render_status_tab(cx).into_any_element()
+                                        }
+                                        SettingsTab::Models => {
+                                            self.render_models_tab(cx).into_any_element()
+                                        }
+                                        SettingsTab::Projects => {
+                                            self.render_projects_tab(cx).into_any_element()
+                                        }
+                                        SettingsTab::Knowledge => {
+                                            self.render_knowledge_tab(cx).into_any_element()
+                                        }
+                                        SettingsTab::Safety => {
+                                            self.render_safety_tab(cx).into_any_element()
+                                        }
+                                        SettingsTab::Connect => {
+                                            self.render_connect_tab(cx).into_any_element()
+                                        }
+                                        SettingsTab::Learn => {
+                                            self.render_learn_tab(cx).into_any_element()
+                                        }
+                                    }),
+                            ),
                     ),
             )
             .when_some(self.editing_project.as_ref(), |root, editor| {

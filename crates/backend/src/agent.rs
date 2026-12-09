@@ -428,25 +428,41 @@ pub struct PendingToolApproval {
 
 type ApprovalMap = Arc<Mutex<HashMap<(String, String), PendingToolApproval>>>;
 
+type WorkspaceKey = (String, PathBuf);
+type LspManagerMap = HashMap<WorkspaceKey, (String, Arc<LspManager>)>;
+type McpConnectLockMap = HashMap<WorkspaceKey, Arc<tokio::sync::Mutex<()>>>;
+
 #[derive(Default)]
 struct McpManagersState {
-    managers: HashMap<String, (String, Arc<McpManager>)>,
+    managers: HashMap<WorkspaceKey, (String, Arc<McpManager>)>,
     project_gen: HashMap<String, u64>,
+    root_gen: HashMap<WorkspaceKey, u64>,
     global_gen: u64,
 }
 
 impl McpManagersState {
-    fn generation(&self, project_id: &str) -> (u64, u64) {
+    fn generation(&self, project_id: &str, root: &Path) -> (u64, u64, u64) {
         (
             self.global_gen,
             self.project_gen.get(project_id).copied().unwrap_or(0),
+            self.root_gen
+                .get(&(project_id.to_string(), root.to_path_buf()))
+                .copied()
+                .unwrap_or(0),
         )
     }
 
     fn bump_project(&mut self, project_id: &str) {
         let entry = self.project_gen.entry(project_id.to_string()).or_insert(0);
         *entry = entry.wrapping_add(1);
-        self.managers.remove(project_id);
+        self.managers.retain(|(pid, _), _| pid != project_id);
+    }
+
+    fn bump_root(&mut self, project_id: &str, root: &Path) {
+        let key = (project_id.to_string(), root.to_path_buf());
+        let entry = self.root_gen.entry(key.clone()).or_insert(0);
+        *entry = entry.wrapping_add(1);
+        self.managers.remove(&key);
     }
 
     fn bump_all(&mut self) {
@@ -455,7 +471,7 @@ impl McpManagersState {
     }
 }
 
-/// Active harness turns, per-chat isolated approval sessions, and warm per-project stdio LSP / MCP managers.
+/// Active harness turns, per-chat isolated approval sessions, and warm per-(project, root) stdio LSP / MCP managers.
 #[derive(Default)]
 pub struct Chats {
     /// Isolated per-chat `SessionManager` instances so "Allow for this session" never leaks across
@@ -466,13 +482,15 @@ pub struct Chats {
     pending_approvals: ApprovalMap,
     /// Active turn chat ids mapped to their owning project id.
     active_turns: Mutex<HashMap<String, String>>,
-    /// Warm per-project stdio LSP managers keyed by project id, alongside their config fingerprint.
-    lsp_managers: Mutex<HashMap<String, (String, Arc<LspManager>)>>,
-    /// Warm per-project MCP managers with invalidation generations so concurrent `stop_project` /
-    /// `stop_all` / `invalidate_mcp_project` calls never let an in-flight `connect_all` leak.
+    /// Warm per-(project, workspace root) stdio LSP managers alongside their config fingerprint,
+    /// so chats in linked Git worktrees don't tear down and respawn the main folder's LSP servers.
+    lsp_managers: Mutex<LspManagerMap>,
+    /// Warm per-(project, workspace root) MCP managers with invalidation generations so concurrent
+    /// `stop_project` / `stop_all` / `invalidate_mcp_project` calls never let an in-flight `connect_all` leak.
     mcp_managers: Mutex<McpManagersState>,
-    /// Per-project async locks serializing `McpManager::connect_all` so concurrent turns never double-spawn MCP children.
-    mcp_connect_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// Per-(project, workspace root) async locks serializing `McpManager::connect_all` so concurrent
+    /// turns on the same workspace never double-spawn MCP children.
+    mcp_connect_locks: Mutex<McpConnectLockMap>,
     /// Opt-in per-chat `PersistentShellRunner` instances preserving `cwd`/exported env across turns,
     /// keyed by chat id alongside a fingerprint of `(main_dir, sandbox_profile_sha256)`.
     persistent_shells: Mutex<HashMap<String, (String, Arc<PersistentShellRunner>)>>,
@@ -601,14 +619,17 @@ impl Chats {
             .map(|(_, runner)| runner.current_cwd())
     }
 
-    /// Drops any cached host MCP/LSP managers for `project_id` (e.g. when project isolation,
-    /// network, or `mcp_off` settings change).
+    /// Drops any cached host MCP/LSP managers for `project_id` across its main folder and all
+    /// linked worktrees (e.g. when project isolation, network, or `mcp_off` settings change).
     pub(crate) fn invalidate_project_managers(&self, project_id: &str) {
-        self.lsp_managers.lock().unwrap().remove(project_id);
+        self.lsp_managers
+            .lock()
+            .unwrap()
+            .retain(|(pid, _), _| pid != project_id);
         self.mcp_managers.lock().unwrap().bump_project(project_id);
     }
 
-    /// Returns (or lazily initializes) a warm [`LspManager`] for `project_id` when either
+    /// Returns (or lazily initializes) a warm [`LspManager`] for `(project_id, root)` when either
     /// `auto_detect` (`post_edit_check = "lsp"`) or an explicit `[lsp.*]` entry is active.
     pub(crate) fn lsp_manager_for(
         &self,
@@ -617,26 +638,27 @@ impl Chats {
         configured: &BTreeMap<String, LspServerConfig>,
         auto_detect: bool,
     ) -> Option<Arc<LspManager>> {
+        let key = (project_id.to_string(), root.to_path_buf());
         let has_enabled_custom = configured.values().any(|s| !s.disabled);
         if !auto_detect && !has_enabled_custom {
-            self.lsp_managers.lock().unwrap().remove(project_id);
+            self.lsp_managers.lock().unwrap().remove(&key);
             return None;
         }
         let cfg_sig = serde_json::to_string(configured).unwrap_or_default();
         let fingerprint = format!("{}|{}|{cfg_sig}", root.display(), auto_detect);
         let mut guard = self.lsp_managers.lock().unwrap();
-        if let Some((fp, existing)) = guard.get(project_id)
+        if let Some((fp, existing)) = guard.get(&key)
             && fp == &fingerprint
         {
             return Some(existing.clone());
         }
         let mgr = Arc::new(LspManager::new(root, configured.clone(), auto_detect));
-        guard.insert(project_id.to_string(), (fingerprint, mgr.clone()));
+        guard.insert(key, (fingerprint, mgr.clone()));
         Some(mgr)
     }
 
-    /// Returns (or connects and caches) a warm [`McpManager`] for `project_id` when at least one
-    /// eligible MCP server is configured.
+    /// Returns (or connects and caches) a warm [`McpManager`] for `(project_id, root)` when at
+    /// least one eligible MCP server is configured.
     pub(crate) async fn mcp_manager_for(
         &self,
         project_id: &str,
@@ -644,25 +666,29 @@ impl Chats {
         servers: &BTreeMap<String, McpServerConfig>,
         force_reconnect: bool,
     ) -> Option<Arc<McpManager>> {
+        let key = (project_id.to_string(), root.to_path_buf());
         if servers.is_empty() {
-            self.mcp_managers.lock().unwrap_or_else(|e| e.into_inner()).bump_project(project_id);
+            self.mcp_managers
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .bump_root(project_id, root);
             return None;
         }
         let raw_sig = serde_json::to_vec(servers).unwrap_or_default();
         let fingerprint = format!("{}|{}", root.display(), config_sha256_hex(&raw_sig));
         if !force_reconnect {
             let state = self.mcp_managers.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some((fp, existing)) = state.managers.get(project_id)
+            if let Some((fp, existing)) = state.managers.get(&key)
                 && fp == &fingerprint
             {
                 return Some(existing.clone());
             }
         }
-        // Serialize connection per project so concurrent turns coalesce onto one warm `McpManager`.
+        // Serialize connection per (project, root) so concurrent turns coalesce onto one warm `McpManager`.
         let connect_lock = {
             let mut locks = self.mcp_connect_locks.lock().unwrap_or_else(|e| e.into_inner());
             locks
-                .entry(project_id.to_string())
+                .entry(key.clone())
                 .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
                 .clone()
         };
@@ -670,21 +696,19 @@ impl Chats {
         let start_gen = {
             let state = self.mcp_managers.lock().unwrap_or_else(|e| e.into_inner());
             if !force_reconnect
-                && let Some((fp, existing)) = state.managers.get(project_id)
+                && let Some((fp, existing)) = state.managers.get(&key)
                 && fp == &fingerprint
             {
                 return Some(existing.clone());
             }
-            state.generation(project_id)
+            state.generation(project_id, root)
         };
         let mgr = Arc::new(McpManager::connect_all(servers, root).await);
         let mut state = self.mcp_managers.lock().unwrap_or_else(|e| e.into_inner());
-        if state.generation(project_id) != start_gen {
+        if state.generation(project_id, root) != start_gen {
             return None;
         }
-        state
-            .managers
-            .insert(project_id.to_string(), (fingerprint, mgr.clone()));
+        state.managers.insert(key, (fingerprint, mgr.clone()));
         Some(mgr)
     }
 
@@ -724,8 +748,15 @@ impl Chats {
                 .unwrap()
                 .retain(|c, _| !chats_for_project.contains(c));
         }
-        self.lsp_managers.lock().unwrap().remove(project);
+        self.lsp_managers
+            .lock()
+            .unwrap()
+            .retain(|(pid, _), _| pid != project);
         self.mcp_managers.lock().unwrap().bump_project(project);
+        self.mcp_connect_locks
+            .lock()
+            .unwrap()
+            .retain(|(pid, _), _| pid != project);
         let removed: Vec<Arc<SessionManager>> = {
             let mut map = self.sessions.lock().unwrap();
             chats_for_project
@@ -745,6 +776,7 @@ impl Chats {
         self.chat_projects.lock().unwrap().clear();
         self.lsp_managers.lock().unwrap().clear();
         self.mcp_managers.lock().unwrap().bump_all();
+        self.mcp_connect_locks.lock().unwrap().clear();
         self.persistent_shells.lock().unwrap().clear();
         let all: Vec<Arc<SessionManager>> = self.sessions.lock().unwrap().drain().map(|(_, s)| s).collect();
         for session in all {
@@ -1845,7 +1877,11 @@ async fn run_project_turn(
         app.chats
             .lsp_manager_for(&project.id, &main, &entropy_cfg.lsp, lsp_mode)
     } else {
-        app.chats.lsp_managers.lock().unwrap().remove(&project.id);
+        app.chats
+            .lsp_managers
+            .lock()
+            .unwrap()
+            .retain(|(pid, _), _| pid != &project.id);
         None
     };
     if let Some(lsp_mgr) = lsp.clone() {
@@ -3819,5 +3855,31 @@ background = false
         append_custom_system_prompts(&mut prompt, "Be concise.", "Use Rust 2024.");
         assert!(prompt.starts_with("Base prompt\n\n## User Custom Instructions\nBe concise."));
         assert!(prompt.ends_with("\n\n## Project Custom Instructions\nUse Rust 2024."));
+    }
+
+    #[test]
+    fn warm_lsp_managers_are_cached_per_worktree_root_and_invalidated_by_project() {
+        let chats = Chats::default();
+        let main_root = PathBuf::from("/tmp/superviser-lsp-main");
+        let wt_root = PathBuf::from("/tmp/superviser-lsp-wt");
+        let empty = BTreeMap::new();
+
+        let mgr_main_1 = chats.lsp_manager_for("proj-1", &main_root, &empty, true).unwrap();
+        let mgr_wt_1 = chats.lsp_manager_for("proj-1", &wt_root, &empty, true).unwrap();
+        assert!(!Arc::ptr_eq(&mgr_main_1, &mgr_wt_1));
+
+        // Alternating between main folder and linked worktree reuses both warm managers without thrashing.
+        let mgr_main_2 = chats.lsp_manager_for("proj-1", &main_root, &empty, true).unwrap();
+        let mgr_wt_2 = chats.lsp_manager_for("proj-1", &wt_root, &empty, true).unwrap();
+        assert!(Arc::ptr_eq(&mgr_main_1, &mgr_main_2));
+        assert!(Arc::ptr_eq(&mgr_wt_1, &mgr_wt_2));
+
+        // Other projects stay isolated; invalidating `proj-1` drops both main and worktree entries.
+        let mgr_other = chats.lsp_manager_for("proj-2", &main_root, &empty, true).unwrap();
+        chats.invalidate_project_managers("proj-1");
+        let mgr_main_3 = chats.lsp_manager_for("proj-1", &main_root, &empty, true).unwrap();
+        let mgr_other_2 = chats.lsp_manager_for("proj-2", &main_root, &empty, true).unwrap();
+        assert!(!Arc::ptr_eq(&mgr_main_1, &mgr_main_3));
+        assert!(Arc::ptr_eq(&mgr_other, &mgr_other_2));
     }
 }

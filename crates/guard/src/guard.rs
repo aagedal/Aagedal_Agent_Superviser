@@ -414,6 +414,63 @@ impl Guard {
         }
         review.reason.is_none() || !self.config.block
     }
+
+    /// Records a fail-closed block (such as a streaming buffer overflow) in `flagged`, the
+    /// journal, and the `on_event` activity sink, returning the replacement notice text.
+    pub(crate) async fn record_blocked(&mut self, name: &str, reason: &str) -> String {
+        let blocked = Blocked { name: name.to_string(), reason: reason.to_string() };
+        let notice = blocked.notice();
+        self.flagged.push(blocked);
+
+        let time = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64());
+        let model = self
+            .model_label
+            .clone()
+            .or_else(|| self.request.get("model").and_then(Value::as_str).map(str::to_string))
+            .unwrap_or_default();
+
+        let mut journal_id = None;
+        if self.config.journal.is_some() {
+            let stored_task = truncate_suffix_bytes(&task_text(&self.request), MAX_JOURNAL_TASK_BYTES);
+            let mut entry = Map::new();
+            entry.insert("time".into(), time.into());
+            entry.insert("verdict".into(), serde_json::to_value(Verdict::Blocked).unwrap());
+            entry.insert("tool".into(), name.into());
+            entry.insert("arguments".into(), String::new().into());
+            entry.insert("reason".into(), reason.into());
+            entry.insert("signals".into(), serde_json::to_value(Vec::<Signal>::new()).unwrap());
+            entry.insert("judge".into(), Value::Null);
+            entry.insert("model".into(), model.clone().into());
+            entry.insert("task".into(), stored_task.into());
+            if let Some(project) = &self.project {
+                entry.insert("project".into(), project.name.clone().into());
+            }
+            let cfg = self.config.clone();
+            match tokio::task::spawn_blocking(move || cfg.journal.as_ref().map(|j| j.append(entry))).await {
+                Ok(Some(Ok(id))) => journal_id = Some(id),
+                Ok(Some(Err(e))) => tracing::warn!("guard journal: {e}"),
+                Ok(None) => {}
+                Err(e) => tracing::warn!("guard journal task: {e}"),
+            }
+        }
+        tracing::warn!("guard Blocked call to `{name}`: {reason}");
+        if let Some(sink) = &self.config.on_event {
+            let event = CallEvent {
+                time,
+                verdict: Verdict::Blocked,
+                tool: name.to_string(),
+                summary: String::new(),
+                reason: Some(reason.to_string()),
+                signals: Vec::new(),
+                judge: None,
+                model,
+                journal_id,
+                project: self.project.as_ref().map(|p| p.name.clone()),
+            };
+            sink(&event);
+        }
+        notice
+    }
 }
 
 #[cfg(test)]

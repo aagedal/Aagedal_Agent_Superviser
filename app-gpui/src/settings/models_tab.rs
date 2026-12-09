@@ -61,55 +61,6 @@ impl SettingsWindow {
 
         v_flex()
             .gap_4()
-            // Inline room confirmation when loading a model requires unloading another
-            .when_some(self.pending_load.as_ref(), |col, pending| {
-                let mid = pending.model_id.clone();
-                let unload_ids = pending.unload_ids.clone();
-                let names = pending.unload_names.join(" and ");
-                let verb = if pending.unload_ids.len() == 1 {
-                    "uses"
-                } else {
-                    "use"
-                };
-                col.child(
-                    h_flex()
-                        .p_3()
-                        .gap_3()
-                        .items_center()
-                        .rounded(px(8.0))
-                        .bg(p.warn.opacity(0.14))
-                        .border_1()
-                        .border_color(p.warn)
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .text_xs()
-                                .child(format!(
-                                    "Loading {} needs the memory {names} {verb}. Unload {names} to make room?",
-                                    pending.model_name
-                                )),
-                        )
-                        .child(
-                            Button::new("confirm-room-load")
-                                .primary()
-                                .small()
-                                .label("Unload & load")
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.dispatch_load(mid.clone(), unload_ids.clone(), cx);
-                                })),
-                        )
-                        .child(
-                            Button::new("cancel-room-load")
-                                .small()
-                                .label("Cancel")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.pending_load = None;
-                                    cx.notify();
-                                })),
-                        ),
-                )
-            })
             .child(
                 h_flex().child({
                     let mut bar = TabBar::new("model-filter")

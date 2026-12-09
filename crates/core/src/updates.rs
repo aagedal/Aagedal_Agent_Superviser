@@ -514,6 +514,15 @@ pub async fn update_mlx_runtime(
     paths: &Paths,
     mlx_in_use: bool,
 ) -> anyhow::Result<MlxUpdateStatus> {
+    update_mlx_runtime_with(paths, || mlx_in_use).await
+}
+
+/// Like [`update_mlx_runtime`], evaluating `is_mlx_in_use` freshly right before mutating
+/// `paths.mlx_venv()` so an MLX model loaded during the network check is never disrupted.
+pub async fn update_mlx_runtime_with(
+    paths: &Paths,
+    is_mlx_in_use: impl Fn() -> bool,
+) -> anyhow::Result<MlxUpdateStatus> {
     if !mlx::is_supported_platform() {
         return Ok(MlxUpdateStatus::Skipped);
     }
@@ -577,7 +586,7 @@ pub async fn update_mlx_runtime(
         return Ok(MlxUpdateStatus::UpToDate);
     }
 
-    if mlx_in_use {
+    if is_mlx_in_use() {
         tracing::info!(
             "newer mlx-lm {target_version} available; deferring upgrade while an MLX model is loaded"
         );
@@ -608,6 +617,17 @@ pub async fn check_and_update_runtimes(
     paths: &Paths,
     force: bool,
     mlx_in_use: bool,
+) -> RuntimeUpdateOutcome {
+    check_and_update_runtimes_with(paths, force, || mlx_in_use).await
+}
+
+/// Like [`check_and_update_runtimes`], re-checking `is_mlx_in_use` immediately before mutating
+/// the managed MLX virtual environment (avoiding a TOCTOU race across the `llama.cpp` download
+/// and PyPI metadata fetch).
+pub async fn check_and_update_runtimes_with(
+    paths: &Paths,
+    force: bool,
+    is_mlx_in_use: impl Fn() -> bool,
 ) -> RuntimeUpdateOutcome {
     let _guard = update_lock().lock().await;
 
@@ -645,7 +665,7 @@ pub async fn check_and_update_runtimes(
     }
 
     if check_mlx {
-        match update_mlx_runtime(paths, mlx_in_use).await {
+        match update_mlx_runtime_with(paths, &is_mlx_in_use).await {
             Ok(MlxUpdateStatus::Updated(ver)) => {
                 state.mlx_last_checked_secs = now;
                 state.last_checked_secs = now;
