@@ -25,14 +25,18 @@ impl SettingsWindow {
 
         let rx = self.backend.stop_server();
         cx.spawn(async move |this, cx| {
-            let _ = rx.await;
+            let res = rx.await;
             let _ = this.update(cx, |this, cx| {
                 this.server_transitioning = false;
-                this.set_notice(
-                    "Server stopped and models unloaded. Click Start server when you're ready.",
-                    false,
-                    cx,
-                );
+                if res.is_ok() {
+                    this.set_notice(
+                        "Server stopped and models unloaded. Click Start server when you're ready.",
+                        false,
+                        cx,
+                    );
+                } else {
+                    this.set_notice("Stopping the server was interrupted.", true, cx);
+                }
             });
         })
         .detach();
@@ -189,9 +193,11 @@ impl SettingsWindow {
                     div()
                         .text_xs()
                         .text_color(p.warn)
-                        .child(format!(
-                            "{active_reqs_count} in flight — stop anyway?"
-                        )),
+                        .child(if active_reqs_count > 0 {
+                            format!("{active_reqs_count} in flight — stop anyway?")
+                        } else {
+                            "Stop the local server?".to_string()
+                        }),
                 )
                 .child(
                     Button::new("status-confirm-stop")
@@ -1312,7 +1318,7 @@ impl SettingsWindow {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let autostart_supported = autostart::is_supported();
-        let launch_at_login = self.backend.app.launch_at_login_enabled();
+        let launch_at_login = self.launch_at_login;
         let startup_policy = self.backend.app.server_startup_model();
         let last_model_id = self
             .backend
@@ -1336,9 +1342,18 @@ impl SettingsWindow {
         let is_previous = matches!(startup_policy, StartupModelPolicy::Previous);
         let is_specific = matches!(startup_policy, StartupModelPolicy::Specific { .. });
 
+        let is_connect_model =
+            |id: &str| connect_models.iter().any(|(m, _)| m.id == id);
         let default_specific_id = selected_specific_id
-            .clone()
-            .or_else(|| last_model_id.clone())
+            .as_deref()
+            .filter(|id| is_connect_model(id))
+            .map(str::to_string)
+            .or_else(|| {
+                last_model_id
+                    .as_deref()
+                    .filter(|id| is_connect_model(id))
+                    .map(str::to_string)
+            })
             .or_else(|| connect_models.first().map(|(m, _)| m.id.clone()));
 
         let policy_explanation = match &startup_policy {
@@ -1396,30 +1411,10 @@ impl SettingsWindow {
                     .child(
                         Checkbox::new("status-launch-at-login")
                             .checked(launch_at_login)
-                            .disabled(!autostart_supported)
+                            .disabled(!autostart_supported || self.launch_at_login_saving)
                             .label("Launch automatically in the menu bar when Mac starts")
                             .on_click(cx.listener(move |this, checked: &bool, _, cx| {
-                                let next = *checked;
-                                match this.backend.app.set_launch_at_login(next) {
-                                    Ok(()) => {
-                                        this.set_notice(
-                                            if next {
-                                                "Agent Superviser will now launch in the menu bar when your Mac starts."
-                                            } else {
-                                                "Removed Agent Superviser from macOS login items."
-                                            },
-                                            false,
-                                            cx,
-                                        );
-                                    }
-                                    Err(e) => {
-                                        this.set_notice(
-                                            format!("Could not update launch at login: {e:#}"),
-                                            true,
-                                            cx,
-                                        );
-                                    }
-                                }
+                                this.set_launch_at_login_async(*checked, cx);
                             })),
                     )
                     .child(
@@ -1643,10 +1638,9 @@ impl SettingsWindow {
 /// Chooses a clean round scale ceiling (tokens/sec) for the speedometer dial based on live and
 /// session-peak throughput so both large dense models and fast MoE models read clearly.
 pub(super) fn speedometer_scale_max(live_tps: Option<f64>, max_tps: Option<f64>) -> f64 {
-    let peak = live_tps
-        .unwrap_or(0.0)
-        .max(max_tps.unwrap_or(0.0))
-        .max(0.0);
+    let live = live_tps.filter(|v| v.is_finite() && *v > 0.0).unwrap_or(0.0);
+    let peak_max = max_tps.filter(|v| v.is_finite() && *v > 0.0).unwrap_or(0.0);
+    let peak = live.max(peak_max).min(1_000_000.0);
     for step in [50.0, 100.0, 150.0, 200.0, 300.0, 500.0, 1000.0] {
         if peak <= step * 0.92 {
             return step;
@@ -1662,13 +1656,14 @@ fn render_speedometer_card(
     max_tps: Option<f64>,
     p: crate::theme::Palette,
 ) -> impl IntoElement {
-    let is_live = live_tps.is_some_and(|v| v > 0.0);
-    let current = live_tps.unwrap_or(0.0).max(0.0);
+    let live_tps = live_tps.filter(|v| v.is_finite() && *v > 0.0);
+    let avg_tps = avg_tps.filter(|v| v.is_finite() && *v >= 0.0);
+    let max_tps = max_tps.filter(|v| v.is_finite() && *v > 0.0);
+    let is_live = live_tps.is_some();
+    let current = live_tps.unwrap_or(0.0);
     let scale_max = speedometer_scale_max(live_tps, max_tps);
     let ratio = (current / scale_max).clamp(0.0, 1.0) as f32;
-    let peak_ratio = max_tps
-        .filter(|v| v.is_finite() && *v > 0.0)
-        .map(|v| (v / scale_max).clamp(0.0, 1.0) as f32);
+    let peak_ratio = max_tps.map(|v| (v / scale_max).clamp(0.0, 1.0) as f32);
 
     let active_color = if is_live { p.good } else { p.accent };
     let track_color = p.chip;
@@ -1737,7 +1732,7 @@ fn render_speedometer_card(
             div()
                 .relative()
                 .w(px(184.0))
-                .h(px(116.0))
+                .h(px(130.0))
                 .mx_auto()
                 .child(
                     canvas(
@@ -1745,12 +1740,13 @@ fn render_speedometer_card(
                         move |_bounds, bounds, window: &mut Window, _cx: &mut App| {
                             let w = bounds.size.width.as_f32();
                             let h = bounds.size.height.as_f32();
-                            let dial_size = w.min(h * 1.45).max(80.0);
+                            let dial_size = w.min(h * 1.24).max(80.0);
                             let outer = (dial_size / 2.0 - 4.0).max(28.0);
                             let inner = (outer - 11.0).max(16.0);
-                            // Place arc center slightly below vertical midpoint so the 240° sweep fills cleanly.
+                            // Place arc center so the 240° sweep (+/- 120°, bottom tips at cy + 0.5*outer)
+                            // stays completely inside the container with room for the readout below.
                             let cx_f = bounds.origin.x.as_f32() + w / 2.0;
-                            let cy_f = bounds.origin.y.as_f32() + outer + 6.0;
+                            let cy_f = bounds.origin.y.as_f32() + outer + 4.0;
                             let dial_bounds = Bounds {
                                 origin: point(px(cx_f - outer), px(cy_f - outer)),
                                 size: gpui_kit::size(px(outer * 2.0), px(outer * 2.0)),
@@ -2290,5 +2286,7 @@ mod tests {
         assert_eq!(speedometer_scale_max(Some(48.0), Some(48.0)), 100.0);
         assert_eq!(speedometer_scale_max(Some(120.0), Some(180.0)), 200.0);
         assert_eq!(speedometer_scale_max(None, Some(290.0)), 500.0);
+        assert_eq!(speedometer_scale_max(Some(f64::NAN), Some(f64::INFINITY)), 50.0);
+        assert_eq!(speedometer_scale_max(Some(-10.0), Some(f64::NEG_INFINITY)), 50.0);
     }
 }

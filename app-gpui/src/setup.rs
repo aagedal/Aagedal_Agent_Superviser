@@ -91,8 +91,9 @@ pub struct SetupWindow {
     step: usize,
     chosen_model: Option<String>,
     chosen_project: Option<String>,
-    downloads: HashMap<String, (DownloadEvent, Instant)>,
+    downloads: HashMap<String, (DownloadEvent, Instant, u64)>,
     last_progress_notify: Instant,
+    progress_notify_pending: bool,
     error: Option<String>,
 }
 
@@ -115,7 +116,8 @@ impl SetupWindow {
 
         let mut downloads = HashMap::new();
         for dl in backend.app.active_downloads() {
-            downloads.insert(dl.id.clone(), (dl, Instant::now()));
+            let baseline_done = dl.done;
+            downloads.insert(dl.id.clone(), (dl, Instant::now(), baseline_done));
         }
 
         let mut rx = backend.app.bus.subscribe();
@@ -134,25 +136,21 @@ impl SetupWindow {
                                 this.chosen_model = Some(dl.id);
                             }
                             this.last_progress_notify = Instant::now();
+                            this.progress_notify_pending = false;
                             cx.notify();
                         } else {
-                            let started = this
+                            let (started, baseline_done) = this
                                 .downloads
                                 .get(&dl.id)
-                                .map(|(_, t)| *t)
-                                .unwrap_or_else(Instant::now);
-                            this.downloads.insert(dl.id.clone(), (dl, started));
-                            if this.last_progress_notify.elapsed().as_millis() >= 100 {
-                                this.last_progress_notify = Instant::now();
-                                cx.notify();
-                            }
+                                .map(|(_, t, base)| (*t, *base))
+                                .unwrap_or_else(|| (Instant::now(), dl.done));
+                            this.downloads
+                                .insert(dl.id.clone(), (dl, started, baseline_done));
+                            this.schedule_progress_notify(cx);
                         }
                     }
                     AppEvent::LoadProgress { .. } => {
-                        if this.last_progress_notify.elapsed().as_millis() >= 100 {
-                            this.last_progress_notify = Instant::now();
-                            cx.notify();
-                        }
+                        this.schedule_progress_notify(cx);
                     }
                     AppEvent::Mode(_) => {
                         this.clamp_step();
@@ -184,7 +182,33 @@ impl SetupWindow {
             chosen_project: None,
             downloads,
             last_progress_notify: Instant::now(),
+            progress_notify_pending: false,
             error: None,
+        }
+    }
+
+    fn schedule_progress_notify(&mut self, cx: &mut Context<Self>) {
+        if self.last_progress_notify.elapsed().as_millis() >= 100 {
+            self.last_progress_notify = Instant::now();
+            self.progress_notify_pending = false;
+            cx.notify();
+        } else if !self.progress_notify_pending {
+            self.progress_notify_pending = true;
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            self.backend.tokio.spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                let _ = tx.send(());
+            });
+            cx.spawn(async move |this, cx| {
+                if rx.await.is_ok() {
+                    let _ = this.update(cx, |this, cx| {
+                        this.last_progress_notify = Instant::now();
+                        this.progress_notify_pending = false;
+                        cx.notify();
+                    });
+                }
+            })
+            .detach();
         }
     }
 
@@ -328,7 +352,11 @@ impl SetupWindow {
         }
         cx.global::<AppGlobals>().refresh_tray();
 
-        // Start loading the chosen model in the background so Chat or Server finds it loading immediately.
+        // Ensure the guarded local server is running (fast no-op when already started), then
+        // begin loading the chosen model in the background so Chat or Server finds it ready.
+        if matches!(target, FinishTarget::Chat | FinishTarget::ServerConnect) {
+            self.backend.spawn_start_server();
+        }
         if matches!(target, FinishTarget::Chat | FinishTarget::ServerConnect)
             && let Some(mid) = model_id
             && !self.backend.app.loading_or_loaded(&mid)
@@ -357,19 +385,20 @@ impl SetupWindow {
         }
         let is_dark = cx.theme().mode == ThemeMode::Dark;
         let p = palette(is_dark);
-        let mut active: Vec<(DownloadEvent, Instant)> = self.downloads.values().cloned().collect();
+        let mut active: Vec<(DownloadEvent, Instant, u64)> =
+            self.downloads.values().cloned().collect();
         active.sort_by(|a, b| a.0.name.cmp(&b.0.name));
 
         Some(
             v_flex()
                 .gap_2()
-                .children(active.into_iter().enumerate().map(|(i, (dl, started))| {
+                .children(active.into_iter().enumerate().map(|(i, (dl, started, baseline_done))| {
                     let pct = if dl.total > 0 {
                         ((dl.done as f64 / dl.total as f64) * 100.0).clamp(0.0, 100.0)
                     } else {
                         0.0
                     };
-                    let eta = format_eta(dl.done, dl.total, started);
+                    let eta = format_eta(dl.done, dl.total, started, baseline_done);
                     let dl_id = dl.id.clone();
                     v_flex()
                         .p_3()
@@ -648,15 +677,19 @@ impl Render for SetupWindow {
         let downloading_model = self
             .downloads
             .values()
-            .find(|(d, _)| is_chat_model_download(&d.id))
-            .map(|(d, _)| d.name.clone());
+            .find(|(d, _, _)| is_chat_model_download(&d.id))
+            .map(|(d, _, _)| d.name.clone());
 
         if !mode_chosen {
             let top_pick = picks.first().cloned();
             let top_pick_local = top_pick.as_ref().and_then(|pk| {
                 installed
                     .iter()
-                    .find(|m| m.model.repo.eq_ignore_ascii_case(&pk.offer.model.repo))
+                    .find(|m| {
+                        m.model.repo.eq_ignore_ascii_case(&pk.offer.model.repo)
+                            && m.model.format == pk.offer.model.format
+                            && self.backend.app.fit(&m.model).is_some()
+                    })
                     .cloned()
             });
             let top_pick_downloading = top_pick.as_ref().is_some_and(|pk| {
@@ -1066,10 +1099,7 @@ impl Render for SetupWindow {
             }
         };
 
-        let (judge_on, judge_fail_closed) = {
-            let s = self.backend.app.settings.lock_or_recover();
-            (s.judge, s.judge_fail_closed)
-        };
+        let judge_on = self.backend.app.settings.lock_or_recover().judge;
         let judge_fits = self.backend.app.judge_fits();
         let judge_installed = self.backend.app.judge_installed().is_some();
         let judge_mem = self
@@ -1402,6 +1432,8 @@ impl Render for SetupWindow {
                                                 m.model
                                                     .repo
                                                     .eq_ignore_ascii_case(&pick.offer.model.repo)
+                                                    && m.model.format == pick.offer.model.format
+                                                    && self.backend.app.fit(&m.model).is_some()
                                             });
                                             let catalog_id = installed::model_id(&pick.offer.model);
                                             let is_downloading =
@@ -1684,6 +1716,7 @@ impl Render for SetupWindow {
                                                                         let backend = this.backend.clone();
                                                                         if enable
                                                                             && !judge_installed
+                                                                            && !this.downloads.contains_key(JUDGE_DOWNLOAD)
                                                                             && let Err(e) = backend.start_download_judge()
                                                                         {
                                                                             this.error = Some(e);
@@ -1694,7 +1727,7 @@ impl Render for SetupWindow {
                                                                         let app = backend.app.clone();
                                                                         backend.tokio.spawn(async move {
                                                                             let res = app
-                                                                                .set_judge(enable, judge_fail_closed)
+                                                                                .update_judge(Some(enable), None)
                                                                                 .await
                                                                                 .map_err(|e| format!("{e:#}"));
                                                                             let _ = tx.send(res);
@@ -1790,13 +1823,19 @@ impl Render for SetupWindow {
     }
 }
 
-pub(crate) fn format_eta(done: u64, total: u64, started: Instant) -> String {
+pub(crate) fn format_eta(
+    done: u64,
+    total: u64,
+    started: Instant,
+    baseline_done: u64,
+) -> String {
     let elapsed = started.elapsed().as_secs_f64();
-    if elapsed < 2.0 || done == 0 || total <= done {
+    let delta = done.saturating_sub(baseline_done);
+    if elapsed < 2.0 || delta == 0 || total <= done {
         return String::new();
     }
-    let rate = done as f64 / elapsed;
-    if rate <= 0.0 {
+    let rate = delta as f64 / elapsed;
+    if !rate.is_finite() || rate <= 0.0 {
         return String::new();
     }
     let secs = ((total - done) as f64 / rate).round() as u64;

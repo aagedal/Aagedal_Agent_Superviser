@@ -436,7 +436,14 @@ impl SettingsWindow {
                                     .children(self.search_results.iter().enumerate().map(|(i, hit)| {
                                         let repo = hit.id.clone();
                                         let checking = self.checking_hf.contains(&repo);
-                                        let checked = self.checked_hf.get(&repo).cloned();
+                                        // Recompute fit dynamically so toggling Judge or KV cache policy
+                                        // immediately updates HF search results without stale "Too large" states.
+                                        let checked = self.checked_hf.get(&repo).map(|res| match res {
+                                            Ok((model, _)) => {
+                                                Ok((model.clone(), self.backend.app.fit(model)))
+                                            }
+                                            Err(err) => Err(err.clone()),
+                                        });
                                         v_flex()
                                             .id(("hf-hit", i))
                                             .p_2()
@@ -1098,8 +1105,14 @@ impl SettingsWindow {
                                                         .checked(use_other)
                                                         .label("Use models other apps already downloaded (LM Studio, Ollama, oMLX, HF cache)")
                                                         .on_click(cx.listener(|this, checked, _, cx| {
-                                                            this.backend.app.settings.lock_or_recover().use_other_apps = *checked;
+                                                            let prev = {
+                                                                let mut s = this.backend.app.settings.lock_or_recover();
+                                                                let prev = s.use_other_apps;
+                                                                s.use_other_apps = *checked;
+                                                                prev
+                                                            };
                                                             if let Err(e) = this.backend.app.save_settings() {
+                                                                this.backend.app.settings.lock_or_recover().use_other_apps = prev;
                                                                 this.set_notice(format!("{e:#}"), true, cx);
                                                                 return;
                                                             }
@@ -1284,14 +1297,10 @@ impl SettingsWindow {
                                 .child(
                                     Checkbox::new("save-conversations")
                                         .checked(save_convs)
+                                        .disabled(self.save_convs_saving)
                                         .label("Save each model's last conversation to disk for instant resume")
                                         .on_click(cx.listener(|this, checked, _, cx| {
-                                            if let Err(e) = this.backend.app.set_save_conversations(*checked) {
-                                                this.set_notice(format!("{e:#}"), true, cx);
-                                            } else {
-                                                this.refresh_local_storage_info(cx);
-                                                cx.notify();
-                                            }
+                                            this.set_save_conversations_async(*checked, cx);
                                         })),
                                 )
                                 .when(conv_summary.count > 0, |row| {
