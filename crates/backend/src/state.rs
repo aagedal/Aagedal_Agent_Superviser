@@ -5067,6 +5067,15 @@ impl App {
         }
     }
 
+    /// Creates a new project directory inside `~/Developer/<name>` (creating `~/Developer` if
+    /// needed) and registers it as a project.
+    pub fn create_project_in_developer(&self, name: &str) -> anyhow::Result<Project> {
+        let folder = superviser_core::project::suggest_project_folder(name)?;
+        std::fs::create_dir_all(&folder)
+            .with_context(|| format!("creating project folder {}", folder.display()))?;
+        self.project_for_folder(&folder)
+    }
+
     /// Opens a project in OpenCode, in a new Terminal window, isolated and limited as it says.
     /// OpenCode's config is refreshed first so it talks to the guard about the running model.
     pub fn open_project(&self, id: &str) -> anyhow::Result<sandbox::Launched> {
