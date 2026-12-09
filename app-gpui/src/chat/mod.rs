@@ -3347,127 +3347,138 @@ impl ChatWindow {
                 let placeholder_color = p.muted.opacity(0.68);
                 let link_underline = p.muted.opacity(0.55);
 
+                let editor_pad_x = gpui_kit::component::Size::Medium.input_px();
+                let editor_pad_y = gpui_kit::component::Size::Medium.input_py();
+
                 div()
-                    .relative()
                     .w_full()
                     .min_w_0()
                     .px_3p5()
                     .pt_3()
                     .pb_1()
                     .child(
-                        Textarea::new(&self.composer)
-                            .appearance(false)
-                            .bordered(false)
-                            .h(composer_h)
-                            .on_paste(move |item, window, cx| {
-                                let Some(view) = view_for_paste.upgrade() else {
-                                    return false;
-                                };
-                                view.update(cx, |this, cx| {
-                                    this.attach_clipboard_item(item, window, cx)
-                                })
+                        div()
+                            .relative()
+                            .w_full()
+                            .min_w_0()
+                            .child(
+                                Textarea::new(&self.composer)
+                                    .appearance(false)
+                                    .bordered(false)
+                                    .h(composer_h)
+                                    .on_paste(move |item, window, cx| {
+                                        let Some(view) = view_for_paste.upgrade() else {
+                                            return false;
+                                        };
+                                        view.update(cx, |this, cx| {
+                                            this.attach_clipboard_item(item, window, cx)
+                                        })
+                                    }),
+                            )
+                            .when(composer_is_empty, |wrap| {
+                                wrap.child(
+                                    h_flex()
+                                        .id("composer-placeholder-overlay")
+                                        .absolute()
+                                        .top(editor_pad_y)
+                                        .left(editor_pad_x)
+                                        .right(editor_pad_x)
+                                        .flex_wrap()
+                                        .items_baseline()
+                                        .text_sm()
+                                        .line_height(gpui_kit::rems(1.25))
+                                        .text_color(placeholder_color)
+                                        .cursor_text()
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _, window, cx| {
+                                                this.focus_composer(window, cx);
+                                            }),
+                                        )
+                                        .child("Ask anything… ")
+                                        .map(|row| match idea_pair {
+                                            None => row.child(
+                                                "Type @ for files, / for commands & skills",
+                                            ),
+                                            Some(((label_a, prompt_a), (label_b, prompt_b))) => {
+                                                let prompt_a_str = prompt_a.to_string();
+                                                let prompt_b_str = prompt_b.to_string();
+                                                row.child("Like '")
+                                                    .child(
+                                                        div()
+                                                            .id("composer-hint-idea-a")
+                                                            .cursor_pointer()
+                                                            .border_b_1()
+                                                            .border_color(link_underline)
+                                                            .text_color(p.muted.opacity(0.88))
+                                                            .hover(move |d| {
+                                                                d.text_color(p.accent)
+                                                                    .border_color(p.accent)
+                                                            })
+                                                            .on_mouse_down(
+                                                                MouseButton::Left,
+                                                                |_, _, cx| cx.stop_propagation(),
+                                                            )
+                                                            .on_click(cx.listener(
+                                                                move |this, _, window, cx| {
+                                                                    cx.stop_propagation();
+                                                                    this.composer.update(
+                                                                        cx,
+                                                                        |state, cx| {
+                                                                            state.set_value(
+                                                                                prompt_a_str
+                                                                                    .clone(),
+                                                                                window,
+                                                                                cx,
+                                                                            );
+                                                                            state.focus(window, cx);
+                                                                        },
+                                                                    );
+                                                                },
+                                                            ))
+                                                            .child(label_a),
+                                                    )
+                                                    .child("' or '")
+                                                    .child(
+                                                        div()
+                                                            .id("composer-hint-idea-b")
+                                                            .cursor_pointer()
+                                                            .border_b_1()
+                                                            .border_color(link_underline)
+                                                            .text_color(p.muted.opacity(0.88))
+                                                            .hover(move |d| {
+                                                                d.text_color(p.accent)
+                                                                    .border_color(p.accent)
+                                                            })
+                                                            .on_mouse_down(
+                                                                MouseButton::Left,
+                                                                |_, _, cx| cx.stop_propagation(),
+                                                            )
+                                                            .on_click(cx.listener(
+                                                                move |this, _, window, cx| {
+                                                                    cx.stop_propagation();
+                                                                    this.composer.update(
+                                                                        cx,
+                                                                        |state, cx| {
+                                                                            state.set_value(
+                                                                                prompt_b_str
+                                                                                    .clone(),
+                                                                                window,
+                                                                                cx,
+                                                                            );
+                                                                            state.focus(window, cx);
+                                                                        },
+                                                                    );
+                                                                },
+                                                            ))
+                                                            .child(label_b),
+                                                    )
+                                                    .child("'")
+                                            }
+                                        }),
+                                )
                             }),
                     )
-                    .when(composer_is_empty, |wrap| {
-                        wrap.child(
-                            h_flex()
-                                .id("composer-placeholder-overlay")
-                                .absolute()
-                                .top_3()
-                                .left_3p5()
-                                .right_3p5()
-                                .flex_wrap()
-                                .items_baseline()
-                                .text_sm()
-                                .text_color(placeholder_color)
-                                .cursor_text()
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|this, _, window, cx| {
-                                        this.focus_composer(window, cx);
-                                    }),
-                                )
-                                .child("Ask anything… ")
-                                .map(|row| match idea_pair {
-                                    None => row.child(
-                                        "Type @ for files, / for commands & skills",
-                                    ),
-                                    Some(((label_a, prompt_a), (label_b, prompt_b))) => {
-                                        let prompt_a_str = prompt_a.to_string();
-                                        let prompt_b_str = prompt_b.to_string();
-                                        row.child("Like '")
-                                            .child(
-                                                div()
-                                                    .id("composer-hint-idea-a")
-                                                    .cursor_pointer()
-                                                    .border_b_1()
-                                                    .border_color(link_underline)
-                                                    .text_color(p.muted.opacity(0.88))
-                                                    .hover(move |d| {
-                                                        d.text_color(p.accent)
-                                                            .border_color(p.accent)
-                                                    })
-                                                    .on_mouse_down(
-                                                        MouseButton::Left,
-                                                        |_, _, cx| cx.stop_propagation(),
-                                                    )
-                                                    .on_click(cx.listener(
-                                                        move |this, _, window, cx| {
-                                                            cx.stop_propagation();
-                                                            this.composer.update(
-                                                                cx,
-                                                                |state, cx| {
-                                                                    state.set_value(
-                                                                        prompt_a_str.clone(),
-                                                                        window,
-                                                                        cx,
-                                                                    );
-                                                                    state.focus(window, cx);
-                                                                },
-                                                            );
-                                                        },
-                                                    ))
-                                                    .child(label_a),
-                                            )
-                                            .child("' or '")
-                                            .child(
-                                                div()
-                                                    .id("composer-hint-idea-b")
-                                                    .cursor_pointer()
-                                                    .border_b_1()
-                                                    .border_color(link_underline)
-                                                    .text_color(p.muted.opacity(0.88))
-                                                    .hover(move |d| {
-                                                        d.text_color(p.accent)
-                                                            .border_color(p.accent)
-                                                    })
-                                                    .on_mouse_down(
-                                                        MouseButton::Left,
-                                                        |_, _, cx| cx.stop_propagation(),
-                                                    )
-                                                    .on_click(cx.listener(
-                                                        move |this, _, window, cx| {
-                                                            cx.stop_propagation();
-                                                            this.composer.update(
-                                                                cx,
-                                                                |state, cx| {
-                                                                    state.set_value(
-                                                                        prompt_b_str.clone(),
-                                                                        window,
-                                                                        cx,
-                                                                    );
-                                                                    state.focus(window, cx);
-                                                                },
-                                                            );
-                                                        },
-                                                    ))
-                                                    .child(label_b),
-                                            )
-                                            .child("'")
-                                    }
-                                }),
-                        )
-                    })
             })
             // Unified bottom action row (Left: attach + mode/tool pills · Right: meta + model + send/stop)
             .child(
