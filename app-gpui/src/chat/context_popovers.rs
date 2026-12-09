@@ -1418,7 +1418,11 @@ impl ChatWindow {
         let view_for_open = view.clone();
 
         Popover::new("header-model-thinking-popover")
-            .anchor(Anchor::TopRight)
+            .anchor(if in_composer {
+                Anchor::BottomRight
+            } else {
+                Anchor::TopRight
+            })
             .arrow(true)
             .open(self.show_model_popover)
             .on_open_change(move |open, _window, cx| {
@@ -1447,15 +1451,24 @@ impl ChatWindow {
                 selected: self.show_model_popover,
                 compact: in_composer,
             })
-            .content(move |_state, _window, cx| {
+            .content(move |_state, window, cx| {
                 let pop_state = cx.entity().downgrade();
                 let view_harness = view.clone();
                 let view_models = view.clone();
                 let view_sub = view.clone();
                 let view_think = view.clone();
-                v_flex()
+                let max_pop_h =
+                    px((window.viewport_size().height.as_f32() - 100.0).clamp(240.0, 620.0));
+                div()
+                    .id("header-model-thinking-popover-scroll")
                     .w(px(332.0))
-                    .gap_2p5()
+                    .max_h(max_pop_h)
+                    .overflow_y_scroll()
+                    .pr_1()
+                    .child(
+                        v_flex()
+                            .w_full()
+                            .gap_2p5()
                     // Section 0: Model source switcher (Local on this Mac vs added Subscription harnesses)
                     .child(
                         v_flex()
@@ -1508,6 +1521,7 @@ impl ChatWindow {
                                             .when(!is_subscription, |b| b.primary())
                                             .label("Local (This Mac)")
                                             .on_click(move |_, window, cx| {
+                                                let mut should_dismiss = false;
                                                 if let Some(v) = view_l.upgrade() {
                                                     v.update(cx, |this, cx| {
                                                         this.request_switch_engine(
@@ -1515,10 +1529,13 @@ impl ChatWindow {
                                                             window,
                                                             cx,
                                                         );
-                                                        this.show_model_popover = false;
+                                                        should_dismiss =
+                                                            this.pending_harness_switch.is_some();
                                                     });
                                                 }
-                                                if let Some(pop) = pop_l.upgrade() {
+                                                if should_dismiss
+                                                    && let Some(pop) = pop_l.upgrade()
+                                                {
                                                     pop.update(cx, |s, cx| s.dismiss(window, cx));
                                                 }
                                             })
@@ -2192,7 +2209,8 @@ impl ChatWindow {
                                         .child("Saved per model. Controls how deeply the model reasons before replying."),
                                 ),
                         )
-                    })
+                    }),
+                )
             })
     }
 
