@@ -64,8 +64,10 @@ pub fn set_enabled(enabled: bool) -> anyhow::Result<()> {
     let tmp = path.with_extension("plist.tmp");
     std::fs::write(&tmp, plist.as_bytes())
         .with_context(|| format!("writing temporary LaunchAgent {}", tmp.display()))?;
-    std::fs::rename(&tmp, &path)
-        .with_context(|| format!("installing LaunchAgent at {}", path.display()))?;
+    if let Err(e) = std::fs::rename(&tmp, &path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e).with_context(|| format!("installing LaunchAgent at {}", path.display()));
+    }
     Ok(())
 }
 
