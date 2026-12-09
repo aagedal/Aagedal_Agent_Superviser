@@ -805,6 +805,9 @@ impl ChatWindow {
                             this.focus_composer(window, cx);
                             this.git_notice = Some(GitNotice::new(text, None, false));
                             this.refresh_git(also_push, cx);
+                            if this.show_diff_drawer {
+                                this.refresh_diff_drawer(cx);
+                            }
                         }
                     }
                     Ok(Err(err)) => {

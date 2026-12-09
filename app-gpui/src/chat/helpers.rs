@@ -214,19 +214,27 @@ fn read_contained_preview_file(workspace_root: &std::path::Path, rel_or_abs: &st
 
 /// Computes a colored unified-diff preview for `edit` (single or multi-hunk `edits`) and `write`
 /// calls so users can inspect exact changes before clicking Allow under `Approvals::Everything`.
+///
+/// When `allow_disk_read` is `false` (replay / UI-thread fast path), never reads the workspace
+/// from disk so historical replays stay fast and never diff against stale post-write disk state.
 pub(super) fn compute_tool_diff_preview(
     workspace_root: Option<&std::path::Path>,
     tool_name: &str,
     raw_input: &Value,
+    allow_disk_read: bool,
 ) -> Vec<DiffLine> {
     let rel_path = raw_input["path"]
         .as_str()
         .or_else(|| raw_input["filePath"].as_str())
         .map(str::trim)
         .unwrap_or("");
-    let existing = workspace_root
-        .filter(|_| !rel_path.is_empty())
-        .and_then(|root| read_contained_preview_file(root, rel_path));
+    let existing = if allow_disk_read {
+        workspace_root
+            .filter(|_| !rel_path.is_empty())
+            .and_then(|root| read_contained_preview_file(root, rel_path))
+    } else {
+        None
+    };
 
     let is_write = tool_name == "write"
         || (raw_input.get("content").and_then(Value::as_str).is_some()
@@ -1280,7 +1288,7 @@ mod work_group_tests {
                 { "old_string": "let y = 2;", "new_string": "let y = 20;" }
             ]
         });
-        let lines = compute_tool_diff_preview(Some(&dir), "edit", &multi);
+        let lines = compute_tool_diff_preview(Some(&dir), "edit", &multi, true);
         assert!(lines.iter().any(|l| l.kind == DiffKind::Hunk));
         assert!(lines.iter().any(|l| l.kind == DiffKind::Del && l.text.contains("let x = 1;")));
         assert!(lines.iter().any(|l| l.kind == DiffKind::Add && l.text.contains("let x = 10;")));
@@ -1291,9 +1299,14 @@ mod work_group_tests {
             "path": "new.txt",
             "content": "hello\nworld\n"
         });
-        let wlines = compute_tool_diff_preview(Some(&dir), "write", &write_in);
+        let wlines = compute_tool_diff_preview(Some(&dir), "write", &write_in, true);
         assert!(wlines.iter().any(|l| l.kind == DiffKind::Add && l.text == "hello"));
         assert!(wlines.iter().any(|l| l.kind == DiffKind::Add && l.text == "world"));
+
+        // Replay mode (`allow_disk_read = false`) does not diff against the already-written file on disk.
+        std::fs::write(dir.join("new.txt"), "hello\nworld\n").unwrap();
+        let replay_wlines = compute_tool_diff_preview(Some(&dir), "write", &write_in, false);
+        assert!(replay_wlines.iter().any(|l| l.kind == DiffKind::Add && l.text == "hello"));
 
         // Write tool with `append: true` previews only appended lines without deleting existing content.
         std::fs::write(dir.join("log.txt"), "line 1\nline 2\n").unwrap();
@@ -1302,7 +1315,7 @@ mod work_group_tests {
             "content": "line 3\n",
             "append": true
         });
-        let alines = compute_tool_diff_preview(Some(&dir), "write", &append_in);
+        let alines = compute_tool_diff_preview(Some(&dir), "write", &append_in, true);
         assert!(alines.iter().any(|l| l.kind == DiffKind::Add && l.text == "line 3"));
         assert!(!alines.iter().any(|l| l.kind == DiffKind::Del && l.text == "line 1"));
 

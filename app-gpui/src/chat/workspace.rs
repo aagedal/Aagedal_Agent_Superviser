@@ -6,6 +6,8 @@ impl ChatWindow {
     // --- @file fuzzy workspace autocomplete ---
 
     pub(super) fn refresh_workspace_files(&mut self, cx: &mut Context<Self>) {
+        self.workspace_files_gen += 1;
+        let mine = self.workspace_files_gen;
         let Some(pid) = self.selected_project.clone() else {
             self.workspace_files.clear();
             self.workspace_files_project = None;
@@ -27,7 +29,9 @@ impl ChatWindow {
         cx.spawn(async move |this, cx| {
             let Ok(files) = rx.await else { return };
             let _ = this.update(cx, |this, cx| {
-                if this.workspace_files_project.as_deref() == Some(pid.as_str()) {
+                if this.workspace_files_gen == mine
+                    && this.workspace_files_project.as_deref() == Some(pid.as_str())
+                {
                     this.workspace_files = files;
                     cx.notify();
                 }
@@ -147,7 +151,7 @@ impl ChatWindow {
 
     pub(super) fn queue_followup_current(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let raw = self.composer.read(cx).value().trim().to_string();
-        if raw.is_empty() && self.pending_images.is_empty() {
+        if raw.is_empty() && self.pending_images.is_empty() && self.active_skill.is_none() {
             return;
         }
         let model_id = if let Some(provider) = self.engine.subscription() {
