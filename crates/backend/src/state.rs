@@ -5380,6 +5380,9 @@ impl App {
         &self,
         defaults: superviser_core::project::ProjectDefaults,
     ) -> anyhow::Result<()> {
+        if let Err(why) = sandbox::backend(defaults.isolation).available() {
+            bail!("{why}");
+        }
         let changed = {
             let mut settings = self.settings.lock().unwrap();
             if settings.project_defaults == defaults {
@@ -5402,7 +5405,11 @@ impl App {
         match existing {
             Some(project) => Ok(project),
             None => {
-                let defaults = self.project_defaults();
+                let mut defaults = self.project_defaults();
+                let backend = sandbox::backend(defaults.isolation);
+                if backend.available().and_then(|()| backend.suits(folder)).is_err() {
+                    defaults.isolation = Isolation::default();
+                }
                 self.save_project(Project::new_with_defaults(folder.to_path_buf(), defaults))
             }
         }
@@ -5852,8 +5859,13 @@ mod tests {
         assert_eq!(existing.network, Network::Internet);
         assert!(existing.allow_common_dirs);
 
+        let vm_available = sandbox::backend(Isolation::LinuxVm).available().is_ok();
         let custom = superviser_core::project::ProjectDefaults {
-            isolation: Isolation::LinuxVm,
+            isolation: if vm_available {
+                Isolation::LinuxVm
+            } else {
+                Isolation::MacosSandbox
+            },
             network: Network::LocalOnly,
             approvals: superviser_core::project::Approvals::Never,
             judge: superviser_core::project::ProjectJudge::On,
@@ -5865,6 +5877,14 @@ mod tests {
         let existing_after = app.project(&existing.id).unwrap();
         assert_eq!(existing_after.isolation, Isolation::MacosSandbox);
         assert_eq!(existing_after.network, Network::Internet);
+        assert_eq!(
+            existing_after.approvals,
+            superviser_core::project::Approvals::Commands
+        );
+        assert_eq!(
+            existing_after.judge,
+            superviser_core::project::ProjectJudge::Default
+        );
         assert!(existing_after.allow_common_dirs);
 
         // Reloading preserves saved defaults, and newly created projects inherit them.
@@ -5874,6 +5894,16 @@ mod tests {
         std::fs::create_dir_all(&fresh_dir).unwrap();
         let fresh = reloaded.project_for_folder(&fresh_dir).unwrap();
         assert!(custom.matches(&fresh));
+
+        // Verify isolation field propagation regardless of host OS VM availability.
+        let vm_defaults = superviser_core::project::ProjectDefaults {
+            isolation: Isolation::LinuxVm,
+            ..custom
+        };
+        let mut proj = Project::new_with_defaults(fresh_dir.clone(), vm_defaults);
+        assert_eq!(proj.isolation, Isolation::LinuxVm);
+        custom.apply_to(&mut proj);
+        assert!(custom.matches(&proj));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
