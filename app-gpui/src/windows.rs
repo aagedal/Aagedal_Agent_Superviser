@@ -469,6 +469,20 @@ pub fn open_settings(initial_tab: Option<SettingsTab>, cx: &mut App) {
     });
 }
 
+pub fn open_learn(cx: &mut App) {
+    cx.defer(move |cx| {
+        if let Some((handle, entity)) = cx.global::<AppGlobals>().main_window.clone() {
+            let ok = handle.update(cx, |_, window, cx| {
+                entity.update(cx, |view, cx| view.open_learn_view(window, cx));
+                window.activate_window();
+            });
+            if ok.is_ok() {
+                activate_regular(cx);
+            }
+        }
+    });
+}
+
 /// Opens the Chat window first and then closes the Setup window so the app never drops
 /// to `ActivationPolicy::Accessory` during the handoff.
 pub fn open_chat_and_close_setup(project_id: Option<String>, cx: &mut App) {

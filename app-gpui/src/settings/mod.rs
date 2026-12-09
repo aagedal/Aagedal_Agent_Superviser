@@ -14,7 +14,6 @@
 use std::collections::{HashMap, HashSet};
 mod connect_tab;
 mod knowledge_tab;
-mod learn_tab;
 mod models_tab;
 mod projects_tab;
 mod safety_tab;
@@ -51,8 +50,8 @@ use superviser_core::hub::{SearchFormat, SearchHit};
 use superviser_core::installed::{self, Source};
 use superviser_core::mlx::{self, MlxRuntimeStatus};
 use superviser_core::project::{
-    Approvals, Folder, Project, ProjectJudge, SUGGESTED_ALLOWED_COMMANDS, SUGGESTED_PROGRAMS,
-    TOOL_GROUPS,
+    Approvals, Folder, Project, ProjectDefaults, ProjectJudge, SUGGESTED_ALLOWED_COMMANDS,
+    SUGGESTED_PROGRAMS, TOOL_GROUPS,
 };
 use superviser_core::providers::{self, AuthState as ProviderAuthState, ProviderProbe, SubscriptionProvider};
 use superviser_core::sandbox::{self, Isolation, Network, seatbelt};
@@ -80,7 +79,6 @@ pub enum SettingsTab {
     Knowledge,
     Safety,
     Connect,
-    Learn,
 }
 
 impl SettingsTab {
@@ -91,7 +89,6 @@ impl SettingsTab {
                 Self::Projects,
                 Self::Knowledge,
                 Self::Safety,
-                Self::Learn,
             ],
             AppMode::Server => &[
                 Self::Status,
@@ -99,7 +96,6 @@ impl SettingsTab {
                 Self::Connect,
                 Self::Knowledge,
                 Self::Safety,
-                Self::Learn,
             ],
         }
     }
@@ -112,7 +108,6 @@ impl SettingsTab {
             Self::Knowledge => "Knowledge",
             Self::Safety => "Safety",
             Self::Connect => "Connect",
-            Self::Learn => "Learn",
         }
     }
 
@@ -153,6 +148,13 @@ impl ProjectEditorTab {
             Self::Safety => "Safety",
         }
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum ProjectsSelection {
+    AllProjects,
+    NewProject,
+    Project(String),
 }
 
 pub(super) struct ProjectEditor {
@@ -244,7 +246,9 @@ pub struct SettingsWindow {
     focus_handle: FocusHandle,
     scroll_handle: ScrollHandle,
     active_tab: SettingsTab,
-    model_filter: usize, // 0 = Suggested, 1 = On this Mac, 2 = Subscriptions
+    models_adding: bool,
+    add_models_source: usize, // 0 = Local (GGUF & MLX), 1 = Cloud & Harnesses
+    show_hf_token: bool,
     search_input: Entity<InputState>,
     hf_token_input: Entity<InputState>,
     safety_search_input: Entity<InputState>,
@@ -285,9 +289,15 @@ pub struct SettingsWindow {
     launch_at_login: bool,
     launch_at_login_saving: bool,
     save_convs_saving: bool,
+    projects_selection: ProjectsSelection,
+    all_projects_draft: ProjectDefaults,
+    projects_list_scroll: ScrollHandle,
+    projects_detail_scroll: ScrollHandle,
     editing_project: Option<ProjectEditor>,
     connect_info: ConnectInfo,
     provider_probes: HashMap<SubscriptionProvider, ProviderProbe>,
+    provider_models: HashMap<SubscriptionProvider, Vec<superviser_backend::AcpModelOption>>,
+    expanded_provider_models: HashSet<SubscriptionProvider>,
     providers_checking: HashSet<SubscriptionProvider>,
     connect_project: Option<String>,
     expanded_guide: Option<&'static str>,
@@ -304,10 +314,6 @@ pub struct SettingsWindow {
     show_all_models: bool,
     show_model_storage_settings: bool,
     show_shortcuts_help: bool,
-    learn_concept_id: &'static str,
-    learn_category: Option<crate::learn::ConceptCategory>,
-    show_learn_glossary: bool,
-    learn_cmd_input: Entity<InputState>,
     global_prompt_input: Entity<TextareaState>,
     knowledge_search_input: Entity<InputState>,
     knowledge_searching: bool,
@@ -349,11 +355,6 @@ impl SettingsWindow {
         let safety_search_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("Filter by tool, command, reason, or project…")
         });
-        let learn_cmd_input = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("Type or paste any shell command (e.g. git diff --staged --stat)…")
-                .default_value("git diff --staged --stat")
-        });
         let knowledge_search_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("e.g. wikipedia, mdn, python, archlinux…")
         });
@@ -378,15 +379,6 @@ impl SettingsWindow {
         );
         let safety_sub = cx.subscribe_in(
             &safety_search_input,
-            window,
-            |_this, _, event: &InputEvent, _window, cx| {
-                if matches!(event, InputEvent::Change) {
-                    cx.notify();
-                }
-            },
-        );
-        let learn_cmd_sub = cx.subscribe_in(
-            &learn_cmd_input,
             window,
             |_this, _, event: &InputEvent, _window, cx| {
                 if matches!(event, InputEvent::Change) {
@@ -519,12 +511,23 @@ impl SettingsWindow {
         .detach();
 
         let mode = backend.app.mode();
+        let initial_project_defaults = backend.app.project_defaults();
+        let initial_projects_selection = backend
+            .app
+            .settings
+            .lock_or_recover()
+            .projects
+            .first()
+            .map(|p| ProjectsSelection::Project(p.id.clone()))
+            .unwrap_or(ProjectsSelection::AllProjects);
         let mut this = Self {
             backend,
             focus_handle,
             scroll_handle: ScrollHandle::new(),
             active_tab: initial_tab.coerce_for_mode(mode),
-            model_filter: 0,
+            models_adding: false,
+            add_models_source: 0,
+            show_hf_token: false,
             search_input,
             hf_token_input,
             safety_search_input,
@@ -569,12 +572,18 @@ impl SettingsWindow {
             launch_at_login: initial_launch_at_login,
             launch_at_login_saving: false,
             save_convs_saving: false,
+            projects_selection: initial_projects_selection,
+            all_projects_draft: initial_project_defaults,
+            projects_list_scroll: ScrollHandle::new(),
+            projects_detail_scroll: ScrollHandle::new(),
             editing_project: None,
             connect_info: ConnectInfo::default(),
             provider_probes: SubscriptionProvider::ALL
                 .iter()
                 .map(|&p| (p, ProviderProbe::unknown(p)))
                 .collect(),
+            provider_models: HashMap::new(),
+            expanded_provider_models: HashSet::new(),
             providers_checking: HashSet::new(),
             connect_project: None,
             expanded_guide: None,
@@ -591,10 +600,6 @@ impl SettingsWindow {
             show_all_models: false,
             show_model_storage_settings: false,
             show_shortcuts_help: false,
-            learn_concept_id: "harness",
-            learn_category: None,
-            show_learn_glossary: false,
-            learn_cmd_input,
             global_prompt_input,
             knowledge_search_input,
             knowledge_searching: false,
@@ -611,7 +616,6 @@ impl SettingsWindow {
                 sub,
                 hf_sub,
                 safety_sub,
-                learn_cmd_sub,
                 knowledge_sub,
                 global_prompt_sub,
             ],
@@ -791,7 +795,8 @@ impl SettingsWindow {
 
     pub fn open_subscriptions_tab(&mut self, cx: &mut Context<Self>) {
         self.active_tab = SettingsTab::Models;
-        self.model_filter = 2;
+        self.models_adding = true;
+        self.add_models_source = 1;
         if !self.ensure_initialized(cx) {
             self.refresh_subscription_providers(cx);
         }
@@ -815,6 +820,9 @@ impl SettingsWindow {
         let backend = superviser_backend::AcpBackend::from_subscription_provider(provider);
         let (cached_models, _) = self.backend.app.engines.cached_models(backend, None);
         let has_live_models = !cached_models.is_empty();
+        if has_live_models {
+            self.provider_models.insert(provider, cached_models.clone());
+        }
 
         self.providers_checking.insert(provider);
         cx.notify();
@@ -822,9 +830,25 @@ impl SettingsWindow {
         let app = self.backend.app.clone();
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.backend.tokio.spawn(async move {
-            let mut probe = tokio::task::spawn_blocking(move || providers::probe(provider))
-                .await
-                .unwrap_or_else(|_| ProviderProbe::unknown(provider));
+            let (mut probe, cli_models) = tokio::task::spawn_blocking(move || {
+                let probe = providers::probe(provider);
+                let cli_models: Vec<superviser_backend::AcpModelOption> =
+                    if probe.is_signed_in() || has_live_models {
+                        providers::probe_cli_models(provider)
+                            .into_iter()
+                            .map(|m| superviser_backend::AcpModelOption {
+                                id: m.id,
+                                name: m.name,
+                                description: m.description,
+                            })
+                            .collect()
+                    } else {
+                        Vec::new()
+                    };
+                (probe, cli_models)
+            })
+            .await
+            .unwrap_or_else(|_| (ProviderProbe::unknown(provider), Vec::new()));
             if has_live_models && probe.can_launch() {
                 probe.auth = ProviderAuthState::SignedIn;
             }
@@ -833,14 +857,28 @@ impl SettingsWindow {
                 // never customized subscription providers, keep Antigravity enabled in Chat.
                 app.seed_default_subscription_providers(&[SubscriptionProvider::Antigravity]);
             }
-            let _ = tx.send(probe);
+            let merged_models = if !cached_models.is_empty() {
+                let mut merged = cached_models;
+                for m in cli_models {
+                    if !merged.iter().any(|e| e.id == m.id) {
+                        merged.push(m);
+                    }
+                }
+                merged
+            } else {
+                cli_models
+            };
+            let _ = tx.send((probe, merged_models));
         });
         cx.spawn(async move |this, cx| {
             let res = rx.await;
             let _ = this.update(cx, |this, cx| {
                 this.providers_checking.remove(&provider);
-                if let Ok(probe) = res {
+                if let Ok((probe, models)) = res {
                     this.provider_probes.insert(provider, probe);
+                    if !models.is_empty() {
+                        this.provider_models.insert(provider, models);
+                    }
                 }
                 cx.notify();
             });
@@ -860,6 +898,18 @@ impl SettingsWindow {
             .set_subscription_provider_enabled(provider, enabled)
         {
             Ok(()) => {
+                if enabled {
+                    self.expanded_provider_models.insert(provider);
+                    if self
+                        .provider_models
+                        .get(&provider)
+                        .is_none_or(Vec::is_empty)
+                    {
+                        self.refresh_subscription_provider(provider, cx);
+                    }
+                } else {
+                    self.expanded_provider_models.remove(&provider);
+                }
                 let msg = if enabled {
                     format!(
                         "Added {} ({}) to Chat Mode.",
@@ -1069,8 +1119,8 @@ impl SettingsWindow {
     pub fn on_mode_changed(&mut self, mode: AppMode, cx: &mut Context<Self>) {
         self.active_tab = self.active_tab.coerce_for_mode(mode);
         if mode == AppMode::Server {
-            if self.model_filter == 2 {
-                self.model_filter = 0;
+            if self.add_models_source == 1 {
+                self.add_models_source = 0;
             }
             self.editing_project = None;
             self.confirm_delete_project = None;
@@ -1093,10 +1143,86 @@ impl SettingsWindow {
         }
         self.ensure_initialized(cx);
         self.active_tab = SettingsTab::Projects;
+        self.confirm_delete_project = None;
         if let Some(proj) = self.backend.app.project(project_id) {
+            self.projects_selection = ProjectsSelection::Project(proj.id.clone());
             self.start_editing_project(proj, tab.unwrap_or(ProjectEditorTab::Folders), window, cx);
         } else {
+            self.projects_selection = ProjectsSelection::AllProjects;
+            self.editing_project = None;
             cx.notify();
+        }
+    }
+
+    pub(super) fn save_all_projects_defaults(&mut self, cx: &mut Context<Self>) {
+        match self.backend.app.set_project_defaults(self.all_projects_draft) {
+            Ok(()) => {
+                self.set_notice(
+                    "Saved as default for new projects (existing projects unchanged).",
+                    false,
+                    cx,
+                );
+            }
+            Err(e) => {
+                self.set_notice(format!("{e:#}"), true, cx);
+            }
+        }
+    }
+
+    pub(super) fn apply_all_projects_defaults(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let defaults = self.all_projects_draft;
+        let project_ids: Vec<String> = self
+            .backend
+            .app
+            .settings
+            .lock_or_recover()
+            .projects
+            .iter()
+            .map(|p| p.id.clone())
+            .collect();
+        if project_ids.is_empty() {
+            return;
+        }
+        let mut updated = 0usize;
+        let mut first_err: Option<String> = None;
+        for pid in &project_ids {
+            match self
+                .backend
+                .app
+                .update_project(pid, |pr| defaults.apply_to(pr))
+            {
+                Ok(_) => updated += 1,
+                Err(e) if first_err.is_none() => first_err = Some(format!("{e:#}")),
+                Err(_) => {}
+            }
+        }
+        let app = self.backend.app.clone();
+        self.backend.tokio.spawn(async move {
+            app.sync_judge().await;
+        });
+        // Keep any currently loaded inline editor synced with the updated project on disk.
+        if let Some(ed) = self.editing_project.as_ref() {
+            let pid = ed.project.id.clone();
+            let tab = ed.tab;
+            if let Some(fresh) = self.backend.app.project(&pid) {
+                self.start_editing_project(fresh, tab, window, cx);
+            }
+        }
+        if let Some(err) = first_err {
+            self.set_notice(format!("Updated {updated} project(s); error: {err}"), true, cx);
+        } else {
+            self.set_notice(
+                format!(
+                    "Updated all {updated} existing project{}.",
+                    if updated == 1 { "" } else { "s" }
+                ),
+                false,
+                cx,
+            );
         }
     }
 
@@ -1143,11 +1269,12 @@ impl SettingsWindow {
                 self.pending_core_folder_warning = None;
                 self.new_project_name_input
                     .update(cx, |s, cx| s.set_value("", window, cx));
-                self.set_notice(
-                    format!("Created project {} in {}.", project.name, project.main().display()),
-                    false,
-                    cx,
-                );
+                let pid = project.id.clone();
+                let pname = project.name.clone();
+                let ppath = project.main().display().to_string();
+                self.projects_selection = ProjectsSelection::Project(pid);
+                self.start_editing_project(project, ProjectEditorTab::Folders, window, cx);
+                self.set_notice(format!("Created project {pname} in {ppath}."), false, cx);
             }
             Err(e) => {
                 self.set_notice(format!("Couldn't create project folder: {e:#}"), true, cx);
@@ -1184,6 +1311,8 @@ impl SettingsWindow {
             Ok(project) => {
                 cx.global::<AppGlobals>().refresh_tray();
                 self.pending_core_folder_warning = None;
+                self.projects_selection = ProjectsSelection::Project(project.id.clone());
+                self.editing_project = None;
                 self.set_notice(
                     format!("Added project {} ({}).", project.name, project.main().display()),
                     false,
@@ -1407,11 +1536,6 @@ impl SettingsWindow {
                 .focus_handle(cx)
                 .is_focused(window)
             || self
-                .learn_cmd_input
-                .read(cx)
-                .focus_handle(cx)
-                .is_focused(window)
-            || self
                 .knowledge_search_input
                 .read(cx)
                 .focus_handle(cx)
@@ -1514,6 +1638,7 @@ impl SettingsWindow {
         let mods = &event.keystroke.modifiers;
         if (mods.platform || mods.control)
             && (key == "s" || key == "enter")
+            && self.active_tab == SettingsTab::Projects
             && self.editing_project.is_some()
         {
             cx.stop_propagation();
@@ -1536,11 +1661,16 @@ impl SettingsWindow {
             || self.confirm_delete_pack.take().is_some()
             || self.pending_knowledge_swap.take().is_some()
             || self.pending_load.take().is_some()
-            || self.editing_project.take().is_some()
             || std::mem::take(&mut self.confirm_clear_convs)
             || std::mem::take(&mut self.confirm_regen_key)
             || std::mem::take(&mut self.confirm_stop_server)
         {
+            self.focus_handle.focus(window, cx);
+            cx.notify();
+        } else if self.active_tab == SettingsTab::Models && self.models_adding {
+            self.models_adding = false;
+            self.scroll_handle
+                .set_offset(gpui_kit::point(px(0.0), px(0.0)));
             self.focus_handle.focus(window, cx);
             cx.notify();
         } else if self.backend.app.mode() == AppMode::Chat {
@@ -2053,12 +2183,14 @@ impl SettingsWindow {
 
         match self.backend.app.save_project(project) {
             Ok(saved) => {
-                self.editing_project = None;
-                self.focus_handle.focus(window, cx);
+                if let Some(ed) = self.editing_project.as_mut() {
+                    ed.project = saved.clone();
+                }
                 let app = self.backend.app.clone();
                 self.backend.tokio.spawn(async move {
                     app.sync_judge().await;
                 });
+                let _ = window;
                 self.set_notice(format!("Saved {}.", saved.name), false, cx);
             }
             Err(e) => {
@@ -2164,11 +2296,9 @@ impl SettingsWindow {
                 .w_full()
                 .min_w_0()
                 .max_w(px(660.0))
-                .rounded(px(10.0))
+                .rounded(crate::design::radius::LG)
                 .bg(p.panel)
-                .border_1()
-                .border_color(p.bad.opacity(0.65))
-                .shadow_lg()
+                .shadow(crate::design::shadow::notice(p.bad, is_dark))
                 .overflow_hidden()
                 .on_scroll(|_, _, cx| {
                     cx.stop_propagation();
@@ -2288,11 +2418,9 @@ impl SettingsWindow {
                 .gap_2()
                 .items_center()
                 .justify_between()
-                .rounded(px(10.0))
+                .rounded(crate::design::radius::LG)
                 .bg(p.panel)
-                .border_1()
-                .border_color(p.good.opacity(0.65))
-                .shadow_lg()
+                .shadow(crate::design::shadow::notice(p.good, is_dark))
                 .child(
                     h_flex()
                         .flex_1()
@@ -2620,13 +2748,49 @@ impl SettingsWindow {
 }
 
 impl Render for SettingsWindow {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let is_dark = cx.theme().mode == ThemeMode::Dark;
         let p = palette(is_dark);
         let mode = self.backend.app.mode();
         let tabs = SettingsTab::for_mode(mode);
         let active_tab = self.active_tab.coerce_for_mode(mode);
         let selected_ix = tabs.iter().position(|&t| t == active_tab).unwrap_or(0);
+
+        // Keep split Projects master-detail selection & inline editor synchronized.
+        if active_tab == SettingsTab::Projects {
+            let projects = self.backend.app.settings.lock_or_recover().projects.clone();
+            match &self.projects_selection {
+                ProjectsSelection::Project(pid) => {
+                    if let Some(proj) = projects.iter().find(|pr| pr.id == *pid).cloned() {
+                        if self
+                            .editing_project
+                            .as_ref()
+                            .is_none_or(|ed| ed.project.id != proj.id)
+                        {
+                            self.start_editing_project(
+                                proj,
+                                ProjectEditorTab::Folders,
+                                window,
+                                cx,
+                            );
+                        }
+                    } else if let Some(first) = projects.first().cloned() {
+                        self.projects_selection = ProjectsSelection::Project(first.id.clone());
+                        self.start_editing_project(first, ProjectEditorTab::Folders, window, cx);
+                    } else {
+                        self.projects_selection = ProjectsSelection::NewProject;
+                        self.editing_project = None;
+                    }
+                }
+                ProjectsSelection::AllProjects => {
+                    if projects.is_empty() {
+                        self.projects_selection = ProjectsSelection::NewProject;
+                        self.editing_project = None;
+                    }
+                }
+                ProjectsSelection::NewProject => {}
+            }
+        }
 
         let mut tab_bar = TabBar::new("settings-tabs")
             .underline()
@@ -2683,13 +2847,10 @@ impl Render for SettingsWindow {
                     SettingsTab::Safety => {
                         this.safety_search_input.update(cx, |s, cx| s.focus(window, cx));
                     }
-                    SettingsTab::Learn => {
-                        this.learn_cmd_input.update(cx, |s, cx| s.focus(window, cx));
-                    }
                     _ => {
                         this.active_tab = SettingsTab::Models;
-                        this.model_filter = 0;
-                        this.show_all_models = true;
+                        this.models_adding = true;
+                        this.add_models_source = 0;
                         this.search_input.update(cx, |s, cx| s.focus(window, cx));
                     }
                 }
@@ -2708,18 +2869,20 @@ impl Render for SettingsWindow {
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
                 this.handle_key_down(ev, window, cx);
             }))
-            // Mode-scoped navigation tabs
+            // Mode-scoped navigation tabs:
+            // - Server mode sits flush below the `p.bg` TitleBar as one continuous header strip
+            // - Chat Settings sheet uses an elevated `p.panel` header over the `p.bg` sheet body
             .child(
                 h_flex()
                     .flex_shrink_0()
-                    .px_4()
-                    .pt_2()
+                    .px(if mode == AppMode::Chat { px(20.0) } else { px(16.0) })
+                    .pt(if mode == AppMode::Chat { px(10.0) } else { px(2.0) })
                     .items_center()
                     .justify_between()
                     .gap_3()
-                    .bg(p.panel)
+                    .bg(if mode == AppMode::Chat { p.panel } else { p.bg })
                     .border_b_1()
-                    .border_color(p.line)
+                    .border_color(p.line.opacity(0.75))
                     .child(tab_bar)
                     .child(
                         h_flex()
@@ -2752,10 +2915,10 @@ impl Render for SettingsWindow {
             .when(self.show_shortcuts_help, |col| {
                 let shortcuts_text = match mode {
                     AppMode::Chat => {
-                        "Shortcuts: ⌘1–5 switch tabs · ⌃Tab / ⌘⇧[ ] cycle tabs · ⌘F search models · ⌘S / ⌘↵ save project · Esc dismiss · Tab / ⇧Tab move focus"
+                        "Shortcuts: ⌘1–4 switch tabs · ⌃Tab / ⌘⇧[ ] cycle tabs · ⌘F search models · ⌘S / ⌘↵ save project · Esc dismiss · Tab / ⇧Tab move focus"
                     }
                     AppMode::Server => {
-                        "Shortcuts: ⌘1–6 switch tabs · ⌃Tab / ⌘⇧[ ] cycle tabs · ⌘F search models · Esc dismiss · Tab / ⇧Tab move focus"
+                        "Shortcuts: ⌘1–5 switch tabs · ⌃Tab / ⌘⇧[ ] cycle tabs · ⌘F search models · Esc dismiss · Tab / ⇧Tab move focus"
                     }
                 };
                 col.child(
@@ -2789,7 +2952,9 @@ impl Render for SettingsWindow {
                     .flex_1()
                     .min_h_0()
                     .w_full()
-                    .child(
+                    .child(if active_tab == SettingsTab::Projects {
+                        self.render_projects_tab(cx).into_any_element()
+                    } else {
                         div()
                             .id("settings-scroll")
                             .track_scroll(&self.scroll_handle)
@@ -2860,7 +3025,7 @@ impl Render for SettingsWindow {
                                             self.render_models_tab(cx).into_any_element()
                                         }
                                         SettingsTab::Projects => {
-                                            self.render_projects_tab(cx).into_any_element()
+                                            unreachable!("handled by split layout branch")
                                         }
                                         SettingsTab::Knowledge => {
                                             self.render_knowledge_tab(cx).into_any_element()
@@ -2871,16 +3036,11 @@ impl Render for SettingsWindow {
                                         SettingsTab::Connect => {
                                             self.render_connect_tab(cx).into_any_element()
                                         }
-                                        SettingsTab::Learn => {
-                                            self.render_learn_tab(cx).into_any_element()
-                                        }
                                     }),
-                            ),
-                    ),
+                            )
+                            .into_any_element()
+                    }),
             )
-            .when_some(self.editing_project.as_ref(), |root, editor| {
-                root.child(self.render_project_editor_overlay(editor, cx))
-            })
             .when_some(self.render_notice_overlay(cx), |root, overlay| {
                 root.child(overlay)
             })
@@ -2959,7 +3119,6 @@ mod tests {
                 SettingsTab::Projects,
                 SettingsTab::Knowledge,
                 SettingsTab::Safety,
-                SettingsTab::Learn,
             ]
         );
         assert_eq!(
@@ -2970,7 +3129,6 @@ mod tests {
                 SettingsTab::Connect,
                 SettingsTab::Knowledge,
                 SettingsTab::Safety,
-                SettingsTab::Learn,
             ]
         );
     }
@@ -2996,14 +3154,6 @@ mod tests {
         assert_eq!(
             SettingsTab::Safety.coerce_for_mode(AppMode::Server),
             SettingsTab::Safety
-        );
-        assert_eq!(
-            SettingsTab::Learn.coerce_for_mode(AppMode::Chat),
-            SettingsTab::Learn
-        );
-        assert_eq!(
-            SettingsTab::Learn.coerce_for_mode(AppMode::Server),
-            SettingsTab::Learn
         );
     }
 

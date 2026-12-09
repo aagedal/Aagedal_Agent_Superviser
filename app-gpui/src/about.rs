@@ -202,7 +202,7 @@ impl Render for AboutWindow {
                             .size(px(68.0))
                             .rounded(px(16.0))
                             .overflow_hidden()
-                            .shadow_md()
+                            .shadow(crate::design::shadow::frame_lifted(is_dark))
                             .child(
                                 img(self.app_icon.clone())
                                     .size(px(68.0))

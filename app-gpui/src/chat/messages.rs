@@ -603,9 +603,9 @@ impl ChatWindow {
             } else if has_pending_approval {
                 p.warn.opacity(0.6)
             } else {
-                p.bg
+                hsla(0.0, 0.0, 0.0, 0.0)
             })
-            .hover(|s| s.bg(p.panel.opacity(0.65)))
+            .hover(|s| s.bg(p.hover))
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.toggle_work_group(group_id, cx);
             }))
@@ -830,9 +830,9 @@ impl ChatWindow {
             } else if has_pending_approval {
                 p.warn.opacity(0.6)
             } else {
-                p.bg
+                hsla(0.0, 0.0, 0.0, 0.0)
             })
-            .hover(|s| s.bg(p.panel.opacity(0.65)))
+            .hover(|s| s.bg(p.hover))
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.toggle_cli_group(cli_group_id, cx);
             }))
@@ -985,8 +985,12 @@ impl ChatWindow {
                     .items_center()
                     .rounded(px(6.0))
                     .border_1()
-                    .border_color(if is_focused { p.accent } else { p.bg })
-                    .hover(|s| s.bg(p.panel.opacity(0.65)))
+                    .border_color(if is_focused {
+                        p.accent
+                    } else {
+                        hsla(0.0, 0.0, 0.0, 0.0)
+                    })
+                    .hover(|s| s.bg(p.hover))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.toggle_block_open(block_id, cx);
                     }))
@@ -1103,9 +1107,13 @@ impl ChatWindow {
                 .items_center()
                 .rounded(px(6.0))
                 .border_1()
-                .border_color(if inspected { p.accent } else { p.bg })
-                .when(inspected, |d| d.bg(p.panel.opacity(0.6)))
-                .hover(|s| s.bg(p.panel.opacity(0.65)))
+                .border_color(if inspected {
+                    p.accent
+                } else {
+                    hsla(0.0, 0.0, 0.0, 0.0)
+                })
+                .when(inspected, |d| d.bg(p.selected))
+                .hover(|s| s.bg(p.hover))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.toggle_inspect_subagent(sub_id_row.clone(), cx);
                 }))
@@ -1331,7 +1339,7 @@ impl ChatWindow {
         } else if is_open {
             p.line
         } else {
-            p.bg
+            hsla(0.0, 0.0, 0.0, 0.0)
         };
 
         let header = h_flex()
@@ -1343,8 +1351,8 @@ impl ChatWindow {
             .rounded(px(6.0))
             .border_1()
             .border_color(row_border)
-            .when(is_open, |d| d.bg(p.panel.opacity(0.45)))
-            .hover(|s| s.bg(p.panel.opacity(0.65)))
+            .when(is_open, |d| d.bg(p.surface_subtle))
+            .hover(|s| s.bg(p.hover))
             .child(
                 h_flex()
                     .id(("tool-head", block_id))
@@ -1741,24 +1749,27 @@ impl ChatWindow {
                 v_flex()
                     .w_full()
                     .flex_shrink_0()
+                    .mt_1()
                     .items_end()
                     .gap_1()
                     .child(
                         v_flex()
-                            .max_w(px(560.0))
-                            .px_3()
-                            .py_2()
+                            .max_w(px(580.0))
+                            .px_3p5()
+                            .py_2p5()
                             .gap_2()
-                            .rounded(px(10.0))
-                            .bg(p.accent)
-                            .text_color(p.accent_text)
+                            .rounded(crate::design::radius::XL)
+                            .bg(p.user_bubble_bg)
+                            .border_1()
+                            .border_color(p.user_bubble_border)
+                            .text_color(p.user_bubble_text)
                             .text_sm()
                             .when(*steered, |bubble| {
                                 bubble.child(
                                     div()
                                         .text_size(px(10.0))
                                         .font_weight(gpui_kit::FontWeight::MEDIUM)
-                                        .text_color(p.accent_text.opacity(0.8))
+                                        .text_color(p.muted)
                                         .child("↳ Steered mid-turn"),
                                 )
                             })
@@ -1794,12 +1805,12 @@ impl ChatWindow {
                                                 .when_some(attached.preview.clone(), |card, preview| {
                                                     card.child(
                                                         div()
-                                                            .rounded(px(6.0))
+                                                            .rounded(crate::design::radius::SM)
                                                             .border_1()
-                                                            .border_color(p.accent_text.opacity(0.25))
+                                                            .border_color(p.user_bubble_border)
                                                             .hover(|d| {
                                                                 d.border_color(
-                                                                    p.accent_text.opacity(0.75),
+                                                                    p.accent.opacity(0.65),
                                                                 )
                                                             })
                                                             .overflow_hidden()
@@ -1814,7 +1825,7 @@ impl ChatWindow {
                                                 .child(
                                                     div()
                                                         .text_size(px(10.0))
-                                                        .text_color(p.accent_text.opacity(0.85))
+                                                        .text_color(p.muted)
                                                         .truncate()
                                                         .child(attached.attachment.name.clone()),
                                                 )
@@ -1823,7 +1834,7 @@ impl ChatWindow {
                             })
                             .when(!text.is_empty(), |bubble| bubble.child(text.clone())),
                     )
-                    .when(!text.is_empty(), |col| {
+                    .when(!text.is_empty() || cp_idx.is_some(), |col| {
                         let block_idx = self
                             .blocks
                             .iter()
@@ -1835,99 +1846,99 @@ impl ChatWindow {
                         col.child(
                             h_flex()
                                 .justify_end()
+                                .items_center()
                                 .gap_1()
-                                .child(
-                                    Button::new(("copy-user-msg", user_copy_id))
-                                        .ghost()
-                                        .xsmall()
-                                        .icon(if copied_user {
-                                            IconName::Check
-                                        } else {
-                                            IconName::Copy
-                                        })
-                                        .label(if copied_user { "Copied" } else { "Copy" })
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            cx.write_to_clipboard(ClipboardItem::new_string(
-                                                copy_text.clone(),
-                                            ));
-                                            this.copied_block = Some(user_copy_id);
-                                            cx.notify();
-                                            cx.spawn(async move |this, cx| {
-                                                cx.background_executor()
-                                                    .timer(Duration::from_secs(2))
-                                                    .await;
-                                                let _ = this.update(cx, |this, cx| {
-                                                    if this.copied_block == Some(user_copy_id) {
-                                                        this.copied_block = None;
-                                                        cx.notify();
-                                                    }
-                                                });
+                                .opacity(if copied_user || rewind_open { 1.0 } else { 0.68 })
+                                .hover(|s| s.opacity(1.0))
+                                .when(!text.is_empty(), |row| {
+                                    row.child(
+                                        Button::new(("copy-user-msg", user_copy_id))
+                                            .ghost()
+                                            .xsmall()
+                                            .icon(if copied_user {
+                                                IconName::Check
+                                            } else {
+                                                IconName::Copy
                                             })
-                                            .detach();
-                                        })),
-                                ),
+                                            .label(if copied_user { "Copied" } else { "Copy" })
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                cx.write_to_clipboard(ClipboardItem::new_string(
+                                                    copy_text.clone(),
+                                                ));
+                                                this.copied_block = Some(user_copy_id);
+                                                cx.notify();
+                                                cx.spawn(async move |this, cx| {
+                                                    cx.background_executor()
+                                                        .timer(Duration::from_secs(2))
+                                                        .await;
+                                                    let _ = this.update(cx, |this, cx| {
+                                                        if this.copied_block == Some(user_copy_id) {
+                                                            this.copied_block = None;
+                                                            cx.notify();
+                                                        }
+                                                    });
+                                                })
+                                                .detach();
+                                            })),
+                                    )
+                                })
+                                .when_some(cp_idx, |row, idx| {
+                                    row.child(
+                                        Button::new(("rewind-toggle", idx))
+                                            .ghost()
+                                            .xsmall()
+                                            .label(if rewind_open { "Rewind ▾" } else { "↺ Rewind" })
+                                            .tooltip("Restore workspace files and/or chat to before this message")
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.rewind_menu_msg = if this.rewind_menu_msg == Some(idx) {
+                                                    None
+                                                } else {
+                                                    Some(idx)
+                                                };
+                                                cx.notify();
+                                            })),
+                                    )
+                                }),
                         )
                     })
-                    .when_some(cp_idx, |col, idx| {
+                    .when_some(cp_idx.filter(|_| rewind_open), |col, idx| {
                         col.child(
                             h_flex()
-                                .gap_1()
+                                .px_2()
+                                .py_1p5()
+                                .gap_1p5()
                                 .items_center()
+                                .rounded(crate::design::radius::MD)
+                                .bg(p.surface_subtle)
+                                .border_1()
+                                .border_color(p.accent.opacity(0.45))
                                 .child(
-                                    Button::new(("rewind-toggle", idx))
-                                        .ghost()
+                                    Button::new(("rewind-both", idx))
+                                        .primary()
                                         .xsmall()
-                                        .label(if rewind_open { "Rewind ▾" } else { "↺ Rewind" })
-                                        .tooltip("Restore workspace files and/or chat to before this message")
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.rewind_menu_msg = if this.rewind_menu_msg == Some(idx) {
-                                                None
-                                            } else {
-                                                Some(idx)
-                                            };
-                                            cx.notify();
+                                        .label("Restore code & chat")
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.rewind_to_checkpoint(idx, true, true, window, cx);
+                                        })),
+                                )
+                                .child(
+                                    Button::new(("rewind-code", idx))
+                                        .xsmall()
+                                        .label("Restore code only")
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.rewind_to_checkpoint(idx, true, false, window, cx);
+                                        })),
+                                )
+                                .child(
+                                    Button::new(("rewind-chat", idx))
+                                        .xsmall()
+                                        .ghost()
+                                        .label("Branch chat only")
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.rewind_to_checkpoint(idx, false, true, window, cx);
                                         })),
                                 ),
                         )
-                        .when(rewind_open, |col| {
-                            col.child(
-                                h_flex()
-                                    .px_2()
-                                    .py_1p5()
-                                    .gap_1p5()
-                                    .items_center()
-                                    .rounded(px(8.0))
-                                    .bg(p.panel)
-                                    .border_1()
-                                    .border_color(p.accent.opacity(0.5))
-                                    .child(
-                                        Button::new(("rewind-both", idx))
-                                            .primary()
-                                            .xsmall()
-                                            .label("Restore code & chat")
-                                            .on_click(cx.listener(move |this, _, window, cx| {
-                                                this.rewind_to_checkpoint(idx, true, true, window, cx);
-                                            })),
-                                    )
-                                    .child(
-                                        Button::new(("rewind-code", idx))
-                                            .xsmall()
-                                            .label("Restore code only")
-                                            .on_click(cx.listener(move |this, _, window, cx| {
-                                                this.rewind_to_checkpoint(idx, true, false, window, cx);
-                                            })),
-                                    )
-                                    .child(
-                                        Button::new(("rewind-chat", idx))
-                                            .xsmall()
-                                            .ghost()
-                                            .label("Branch chat only")
-                                            .on_click(cx.listener(move |this, _, window, cx| {
-                                                this.rewind_to_checkpoint(idx, false, true, window, cx);
-                                            })),
-                                    ),
-                            )
-                        })
                     })
             }
             ChatBlock::Thinking { id, text, open, .. } => {
@@ -2069,10 +2080,10 @@ impl ChatWindow {
                                             .py(px(2.0))
                                             .gap_1()
                                             .items_center()
-                                            .rounded(px(6.0))
-                                            .bg(p.panel)
+                                            .rounded(crate::design::radius::SM)
+                                            .bg(p.surface_subtle)
                                             .border_1()
-                                            .border_color(p.line)
+                                            .border_color(p.line.opacity(0.75))
                                             .child(
                                                 div()
                                                     .text_xs()
@@ -2134,40 +2145,35 @@ impl ChatWindow {
                         col.child(
                             h_flex()
                                 .mt_0p5()
-                                .gap_1p5()
+                                .gap_1()
                                 .items_center()
                                 .child(
                                     div()
                                         .id(("copy-msg", block_id))
-                                        .size(px(26.0))
+                                        .size(px(24.0))
                                         .flex()
                                         .items_center()
                                         .justify_center()
-                                        .rounded(px(6.0))
+                                        .rounded(crate::design::radius::SM)
                                         .cursor_pointer()
-                                        .border_1()
                                         .bg(if copied {
                                             p.good.opacity(0.12)
                                         } else {
-                                            p.panel
+                                            hsla(0.0, 0.0, 0.0, 0.0)
                                         })
-                                        .border_color(if copied {
-                                            p.good.opacity(0.55)
+                                        .text_color(if copied {
+                                            p.good
                                         } else {
-                                            p.line
+                                            p.muted.opacity(0.78)
                                         })
-                                        .text_color(if copied { p.good } else { p.muted })
                                         .hover(move |s| {
                                             if copied {
                                                 s.bg(p.good.opacity(0.18))
-                                                    .border_color(p.good.opacity(0.75))
                                             } else {
-                                                s.bg(p.chip)
-                                                    .border_color(p.accent.opacity(0.65))
-                                                    .text_color(p.text)
+                                                s.bg(p.hover).text_color(p.text)
                                             }
                                         })
-                                        .active(move |s| s.bg(p.accent.opacity(0.18)))
+                                        .active(move |s| s.bg(p.selected))
                                         .tooltip(move |window, cx| {
                                             Tooltip::new(copy_tip.clone()).build(window, cx)
                                         })
@@ -2203,22 +2209,15 @@ impl ChatWindow {
                                     row.child(
                                         div()
                                             .id(("fork-msg", block_id))
-                                            .size(px(26.0))
+                                            .size(px(24.0))
                                             .flex()
                                             .items_center()
                                             .justify_center()
-                                            .rounded(px(6.0))
+                                            .rounded(crate::design::radius::SM)
                                             .cursor_pointer()
-                                            .border_1()
-                                            .bg(p.panel)
-                                            .border_color(p.line)
-                                            .text_color(p.muted)
-                                            .hover(move |s| {
-                                                s.bg(p.chip)
-                                                    .border_color(p.accent.opacity(0.65))
-                                                    .text_color(p.text)
-                                            })
-                                            .active(move |s| s.bg(p.accent.opacity(0.18)))
+                                            .text_color(p.muted.opacity(0.78))
+                                            .hover(move |s| s.bg(p.hover).text_color(p.text))
+                                            .active(move |s| s.bg(p.selected))
                                             .tooltip(|window, cx| {
                                                 Tooltip::new("Branch a new chat from this reply")
                                                     .build(window, cx)
@@ -2238,18 +2237,18 @@ impl ChatWindow {
                                     row.child(
                                         h_flex()
                                             .id(("review-turn-edits", block_id))
-                                            .h(px(26.0))
+                                            .h(px(24.0))
                                             .px_2()
                                             .gap_1p5()
                                             .items_center()
-                                            .rounded(px(6.0))
+                                            .rounded(crate::design::radius::SM)
                                             .cursor_pointer()
                                             .border_1()
-                                            .bg(p.panel)
-                                            .border_color(p.line)
+                                            .bg(p.surface_subtle)
+                                            .border_color(p.line.opacity(0.8))
                                             .hover(move |s| {
-                                                s.bg(p.chip)
-                                                    .border_color(p.accent.opacity(0.65))
+                                                s.bg(p.hover)
+                                                    .border_color(p.accent.opacity(0.5))
                                             })
                                             .tooltip(move |w, cx| {
                                                 Tooltip::new(review_tip.clone()).build(w, cx)
@@ -2299,21 +2298,16 @@ impl ChatWindow {
                                         row.child(
                                             h_flex()
                                                 .id(("undo-turn-edits", block_id))
-                                                .h(px(26.0))
+                                                .h(px(24.0))
                                                 .px_2()
                                                 .gap_1()
                                                 .items_center()
-                                                .rounded(px(6.0))
+                                                .rounded(crate::design::radius::SM)
                                                 .cursor_pointer()
-                                                .border_1()
-                                                .bg(p.panel)
-                                                .border_color(p.line)
                                                 .text_xs()
-                                                .text_color(p.muted)
+                                                .text_color(p.muted.opacity(0.8))
                                                 .hover(move |s| {
-                                                    s.bg(p.chip)
-                                                        .border_color(p.accent.opacity(0.65))
-                                                        .text_color(p.text)
+                                                    s.bg(p.hover).text_color(p.text)
                                                 })
                                                 .tooltip(|w, cx| {
                                                     Tooltip::new(
@@ -2339,7 +2333,6 @@ impl ChatWindow {
                 open,
             } => {
                 let block_id = *id;
-                let arrow = if *open { "▾" } else { "▸" };
                 let count_prefix = if *before_index == 1 {
                     "1 earlier message".to_string()
                 } else {
@@ -2348,10 +2341,10 @@ impl ChatWindow {
                 v_flex()
                     .w_full()
                     .flex_shrink_0()
-                    .rounded(px(8.0))
+                    .rounded(crate::design::radius::MD)
                     .border_1()
-                    .border_color(p.line)
-                    .bg(p.panel)
+                    .border_color(p.line.opacity(0.75))
+                    .bg(p.surface_subtle)
                     .child(
                         h_flex()
                             .id(("compaction-head", block_id))
@@ -2363,7 +2356,16 @@ impl ChatWindow {
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.toggle_block_open(block_id, cx);
                             }))
-                            .child(div().text_xs().text_color(p.muted).child(arrow))
+                            .child(
+                                Icon::new(if *open {
+                                    IconName::ChevronDown
+                                } else {
+                                    IconName::ChevronRight
+                                })
+                                .size(px(12.0))
+                                .flex_shrink_0()
+                                .text_color(p.muted.opacity(0.8)),
+                            )
                             .child(
                                 h_flex()
                                     .gap_1()
@@ -2640,8 +2642,11 @@ impl ChatWindow {
             .filter(|w| w.project_id == s.project_id)
             .cloned();
 
+        let row_grp: SharedString = format!("session-row-{idx}").into();
+        let show_row_actions = active || is_focused || confirming_del;
         let card = v_flex()
             .id(("session-row", idx))
+            .group(row_grp.clone())
             .track_focus(&focus_handle)
             .tab_stop(true)
             .tab_index(0)
@@ -2649,21 +2654,19 @@ impl ChatWindow {
             .min_w_0()
             .cursor_pointer()
             .px_2p5()
-            .py_2()
-            .gap_1()
-            .rounded(px(8.0))
+            .py_1p5()
+            .gap_0p5()
+            .rounded(crate::design::radius::MD)
             .border_1()
             .border_color(if confirming_del {
                 p.bad.opacity(0.8)
             } else if is_focused {
                 p.accent
-            } else if active {
-                p.line
             } else {
-                p.panel
+                hsla(0.0, 0.0, 0.0, 0.0)
             })
-            .when(active || is_focused, |d| d.bg(p.chip))
-            .hover(|d| d.bg(p.chip.opacity(0.75)))
+            .when(active || is_focused, |d| d.bg(p.selected))
+            .hover(|d| d.bg(p.hover))
             .on_click(cx.listener(move |this, _, window, cx| {
                 this.open_session(pid_open.clone(), sid_open.clone(), engine_open, window, cx);
             }))
@@ -2758,14 +2761,14 @@ impl ChatWindow {
                                 .gap_1p5()
                                 .child(
                                     h_flex()
-                                        .size(px(18.0))
+                                        .size(px(16.0))
                                         .flex_shrink_0()
-                                        .rounded(px(4.0))
+                                        .rounded(crate::design::radius::XS)
                                         .items_center()
                                         .justify_center()
                                         .bg(badge_bg)
                                         .text_color(badge_fg)
-                                        .text_size(px(9.0))
+                                        .text_size(px(8.5))
                                         .font_weight(gpui_kit::FontWeight::BOLD)
                                         .child(monogram),
                                 )
@@ -2773,7 +2776,8 @@ impl ChatWindow {
                                     div()
                                         .flex_1()
                                         .min_w_0()
-                                        .text_xs()
+                                        .text_size(px(11.0))
+                                        .font_weight(gpui_kit::FontWeight::MEDIUM)
                                         .text_color(p.muted)
                                         .truncate()
                                         .child(s.project_name.clone()),
@@ -2911,9 +2915,9 @@ impl ChatWindow {
                                         .flex_shrink_0()
                                         .px_1()
                                         .py(px(0.5))
-                                        .rounded(px(4.0))
+                                        .rounded(crate::design::radius::XS)
                                         .bg(if harness_is_sub {
-                                            p.accent.opacity(0.14)
+                                            p.accent.opacity(0.11)
                                         } else {
                                             p.chip
                                         })
@@ -2932,8 +2936,8 @@ impl ChatWindow {
                                         .max_w(px(108.0))
                                         .px_1()
                                         .py(px(0.5))
-                                        .rounded(px(4.0))
-                                        .bg(p.accent.opacity(0.14))
+                                        .rounded(crate::design::radius::XS)
+                                        .bg(p.accent.opacity(0.11))
                                         .text_size(px(9.5))
                                         .font_weight(gpui_kit::FontWeight::MEDIUM)
                                         .text_color(p.accent)
@@ -2961,8 +2965,8 @@ impl ChatWindow {
                                         .gap_1()
                                         .px_1()
                                         .py(px(0.5))
-                                        .rounded(px(4.0))
-                                        .bg(dot_color.opacity(0.14))
+                                        .rounded(crate::design::radius::XS)
+                                        .bg(dot_color.opacity(0.11))
                                         .text_size(px(9.5))
                                         .font_weight(gpui_kit::FontWeight::MEDIUM)
                                         .text_color(dot_color)
@@ -2983,8 +2987,8 @@ impl ChatWindow {
                                     div()
                                         .flex_1()
                                         .min_w_0()
-                                        .text_xs()
-                                        .text_color(p.muted)
+                                        .text_size(px(11.0))
+                                        .text_color(p.muted.opacity(0.82))
                                         .truncate()
                                         .child(footer_meta),
                                 )
@@ -2995,6 +2999,9 @@ impl ChatWindow {
                             .flex_shrink_0()
                             .gap_0p5()
                             .items_center()
+                            .when(!show_row_actions, |el| {
+                                el.opacity(0.0).group_hover(row_grp, |s| s.opacity(1.0))
+                            })
                             .child(
                                 Button::new(("session-arch", idx))
                                     .ghost()
@@ -3193,10 +3200,14 @@ impl ChatWindow {
                 .py(px(2.0))
                 .gap_1p5()
                 .items_center()
-                .rounded(px(6.0))
-                .bg(if is_open { p.bg } else { p.panel })
+                .rounded(crate::design::radius::SM)
+                .bg(if is_open { p.selected } else { p.panel })
                 .border_1()
-                .border_color(if is_open { p.accent } else { p.line })
+                .border_color(if is_open {
+                    p.accent.opacity(0.6)
+                } else {
+                    p.line.opacity(0.75)
+                })
                 .child(
                     Button::new(("kcite-pill", chip_id))
                         .ghost()
@@ -3233,10 +3244,10 @@ impl ChatWindow {
             .w_full()
             .p_2p5()
             .gap_1p5()
-            .rounded(px(8.0))
-            .bg(p.panel)
+            .rounded(crate::design::radius::MD)
+            .bg(p.surface_subtle)
             .border_1()
-            .border_color(p.line)
+            .border_color(p.line.opacity(0.75))
             .child(
                 h_flex()
                     .justify_between()

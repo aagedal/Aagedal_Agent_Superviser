@@ -22,11 +22,110 @@ use superviser_guard::Verdict;
 
 use crate::backend::{Backend, MutexExt};
 use crate::chat::ChatWindow;
+use crate::learn_view::LearnView;
 use crate::settings::{SettingsTab, SettingsWindow};
 use crate::theme::palette;
-use crate::windows::{main_window_title, open_settings, switch_mode};
+use crate::windows::{main_window_title, open_learn, open_settings, switch_mode};
 
 pub const UNIFIED_TOOLBAR_HEIGHT: f32 = 44.0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NavView {
+    Chat,
+    Server,
+    Learn,
+}
+
+/// Shared Chat / Server / Learn segmented controller rendered at the exact same size
+/// and position across Chat, Server, and Learn views.
+/// Learn displays only its book icon when unselected to save space, revealing "Learn" when active.
+pub fn render_mode_switcher(active: NavView, p: crate::theme::Palette) -> impl IntoElement {
+    let segment = |id: &'static str,
+                   icon: IconName,
+                   label: Option<&'static str>,
+                   is_active: bool,
+                   tip: &'static str,
+                   target: NavView| {
+        h_flex()
+            .id(id)
+            .h(px(24.0))
+            .px(if label.is_some() { px(8.0) } else { px(6.5) })
+            .gap(px(5.0))
+            .items_center()
+            .justify_center()
+            .rounded(crate::design::radius::SM)
+            .cursor_pointer()
+            .bg(if is_active {
+                p.accent
+            } else {
+                hsla(0.0, 0.0, 0.0, 0.0)
+            })
+            .text_color(if is_active { p.accent_text } else { p.muted })
+            .when(!is_active, |el| {
+                el.hover(move |d| d.bg(p.hover).text_color(p.text))
+            })
+            .tooltip(move |w, cx| Tooltip::new(tip).build(w, cx))
+            .on_mouse_down(gpui_kit::MouseButton::Left, |_, window, _| {
+                window.prevent_default();
+            })
+            .on_click(move |_, _, cx| {
+                cx.stop_propagation();
+                match target {
+                    NavView::Chat => switch_mode(AppMode::Chat, false, cx),
+                    NavView::Server => switch_mode(AppMode::Server, false, cx),
+                    NavView::Learn => open_learn(cx),
+                }
+            })
+            .child(
+                Icon::new(icon)
+                    .size(px(12.5))
+                    .flex_shrink_0()
+                    .text_color(if is_active { p.accent_text } else { p.muted }),
+            )
+            .when_some(label, |el, lbl| {
+                el.child(
+                    div()
+                        .text_size(px(12.0))
+                        .font_weight(gpui_kit::FontWeight::MEDIUM)
+                        .child(lbl),
+                )
+            })
+    };
+
+    h_flex()
+        .flex_shrink_0()
+        .p(px(2.0))
+        .gap(px(2.0))
+        .items_center()
+        .rounded(crate::design::radius::MD)
+        .bg(p.chip)
+        .border_1()
+        .border_color(p.line.opacity(0.75))
+        .child(segment(
+            "toolbar-mode-chat",
+            IconName::Bot,
+            Some("Chat"),
+            active == NavView::Chat,
+            "Chat Mode: integrated chat, projects & local models",
+            NavView::Chat,
+        ))
+        .child(segment(
+            "toolbar-mode-server",
+            IconName::Globe,
+            Some("Server"),
+            active == NavView::Server,
+            "Server Mode: guarded local API for external harnesses & Chat UIs",
+            NavView::Server,
+        ))
+        .child(segment(
+            "toolbar-mode-learn",
+            IconName::BookOpen,
+            (active == NavView::Learn).then_some("Learn"),
+            active == NavView::Learn,
+            "Learn: interactive concept map & shell command explainer",
+            NavView::Learn,
+        ))
+}
 
 struct ServerModelTrigger {
     label: SharedString,
@@ -109,6 +208,8 @@ pub struct MainWindow {
     backend: Arc<Backend>,
     chat: Entity<ChatWindow>,
     settings: Entity<SettingsWindow>,
+    learn: Entity<LearnView>,
+    show_learn: bool,
     settings_overlay_open: bool,
     show_server_model_popover: bool,
     copied_url: bool,
@@ -131,6 +232,9 @@ impl MainWindow {
         let chat = cx.new(|cx| {
             ChatWindow::new(backend.clone(), initial_project, chat_visible, window, cx)
         });
+        if settings_overlay_open {
+            chat.update(cx, |view, cx| view.set_settings_overlay_open(true, cx));
+        }
         let settings = cx.new(|cx| {
             SettingsWindow::new(
                 backend.clone(),
@@ -140,6 +244,7 @@ impl MainWindow {
                 cx,
             )
         });
+        let learn = cx.new(|cx| LearnView::new(window, cx));
 
         if mode == AppMode::Chat && !settings_overlay_open {
             chat.update(cx, |view, cx| view.focus_composer(window, cx));
@@ -210,6 +315,7 @@ impl MainWindow {
                             if let AppEvent::Mode(mode) = event {
                                 if mode == AppMode::Server {
                                     this.settings_overlay_open = false;
+                                    this.sync_chat_settings_overlay(cx);
                                     this.settings.update(cx, |view, cx| {
                                         view.ensure_initialized(cx);
                                     });
@@ -236,6 +342,8 @@ impl MainWindow {
             backend,
             chat,
             settings,
+            learn,
+            show_learn: false,
             settings_overlay_open,
             show_server_model_popover: false,
             copied_url: false,
@@ -248,13 +356,30 @@ impl MainWindow {
         cx.notify();
     }
 
+    fn sync_chat_settings_overlay(&self, cx: &mut Context<Self>) {
+        let open = self.settings_overlay_open;
+        self.chat
+            .update(cx, |view, cx| view.set_settings_overlay_open(open, cx));
+    }
+
+    pub fn open_learn_view(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.show_learn = true;
+        self.settings_overlay_open = false;
+        self.show_server_model_popover = false;
+        self.sync_chat_settings_overlay(cx);
+        self.learn.update(cx, |view, cx| view.focus(window, cx));
+        cx.notify();
+    }
+
     pub fn open_chat_view(
         &mut self,
         project_id: Option<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.show_learn = false;
         self.settings_overlay_open = false;
+        self.sync_chat_settings_overlay(cx);
         self.chat.update(cx, |view, cx| {
             view.ensure_initialized(cx);
             if let Some(pid) = project_id {
@@ -272,7 +397,9 @@ impl MainWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.show_learn = false;
         self.settings_overlay_open = false;
+        self.sync_chat_settings_overlay(cx);
         self.chat.update(cx, |view, cx| {
             view.ensure_initialized(cx);
             view.use_subscription(provider, window, cx);
@@ -281,9 +408,11 @@ impl MainWindow {
     }
 
     pub fn open_settings_subscriptions(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.show_learn = false;
         let mode = self.backend.app.mode();
         if mode == AppMode::Chat {
             self.settings_overlay_open = true;
+            self.sync_chat_settings_overlay(cx);
         }
         self.settings.update(cx, |view, cx| {
             view.open_subscriptions_tab(cx);
@@ -298,9 +427,11 @@ impl MainWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.show_learn = false;
         let mode = self.backend.app.mode();
         if mode == AppMode::Chat {
             self.settings_overlay_open = true;
+            self.sync_chat_settings_overlay(cx);
         }
         self.settings.update(cx, |view, cx| {
             let initialized_now = view.ensure_initialized(cx);
@@ -316,6 +447,7 @@ impl MainWindow {
     }
 
     pub fn toggle_settings_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.show_learn = false;
         if self.backend.app.mode() != AppMode::Chat {
             self.settings.update(cx, |view, cx| view.focus(window, cx));
             cx.notify();
@@ -325,6 +457,7 @@ impl MainWindow {
             self.close_settings_overlay(window, cx);
         } else {
             self.settings_overlay_open = true;
+            self.sync_chat_settings_overlay(cx);
             self.settings.update(cx, |view, cx| {
                 if !view.ensure_initialized(cx) {
                     view.refresh_subscription_providers(cx);
@@ -340,6 +473,7 @@ impl MainWindow {
             return;
         }
         self.settings_overlay_open = false;
+        self.sync_chat_settings_overlay(cx);
         self.chat.update(cx, |view, cx| {
             view.ensure_initialized(cx);
             view.focus_composer(window, cx);
@@ -358,6 +492,7 @@ impl MainWindow {
             return;
         }
         self.settings_overlay_open = true;
+        self.sync_chat_settings_overlay(cx);
         self.settings.update(cx, |view, cx| {
             view.open_project_settings(project_id, tab, window, cx);
             view.focus(window, cx);
@@ -373,7 +508,9 @@ impl MainWindow {
         cx: &mut Context<Self>,
     ) {
         window.set_window_title(main_window_title(mode));
+        self.show_learn = false;
         self.settings_overlay_open = false;
+        self.sync_chat_settings_overlay(cx);
         self.show_server_model_popover = false;
         self.copied_url = false;
         self.settings.update(cx, |view, cx| {
@@ -517,9 +654,9 @@ impl MainWindow {
                 dot_color,
                 text_color: p.text,
                 muted_color: p.muted,
-                bg_color: p.bg,
+                bg_color: if is_dark { p.surface_subtle } else { p.panel },
                 border_color: p.line,
-                hover_bg: p.chip,
+                hover_bg: p.hover,
                 tooltip: if running_count == 0 {
                     "Click to select and load a model".into()
                 } else {
@@ -975,8 +1112,10 @@ impl MainWindow {
                         .rounded(px(6.0))
                         .bg(if copied_url {
                             p.good.opacity(0.16)
+                        } else if is_dark {
+                            p.surface_subtle
                         } else {
-                            p.bg
+                            p.panel
                         })
                         .border_1()
                         .border_color(if copied_url {
@@ -1049,109 +1188,71 @@ impl MainWindow {
             .into_any_element()
     }
 
-    fn render_toolbar(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_server_toolbar(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let is_dark = cx.theme().mode == ThemeMode::Dark;
         let p = palette(is_dark);
-        let mode = self.backend.app.mode();
-
-        let mode_switcher = h_flex()
-            .flex_shrink_0()
-            .p_0p5()
-            .gap_0p5()
-            .items_center()
-            .rounded(px(8.0))
-            .bg(p.bg)
-            .border_1()
-            .border_color(p.line)
-            .child(
-                Button::new("toolbar-mode-chat")
-                    .small()
-                    .icon(IconName::Bot)
-                    .when(mode == AppMode::Chat, |b| b.primary())
-                    .when(mode != AppMode::Chat, |b| b.ghost())
-                    .label("Chat")
-                    .tooltip("Chat Mode: integrated chat, projects & local models")
-                    .on_click(|_, _, cx| switch_mode(AppMode::Chat, false, cx)),
-            )
-            .child(
-                Button::new("toolbar-mode-server")
-                    .small()
-                    .icon(IconName::Globe)
-                    .when(mode == AppMode::Server, |b| b.primary())
-                    .when(mode != AppMode::Server, |b| b.ghost())
-                    .label("Server")
-                    .tooltip("Server Mode: guarded local API for external harnesses & Chat UIs")
-                    .on_click(|_, _, cx| switch_mode(AppMode::Server, false, cx)),
-            );
-
-        let right_controls: gpui_kit::AnyElement = match mode {
-            AppMode::Chat => {
-                let chat_controls = self
-                    .chat
-                    .update(cx, |chat, cx| chat.render_toolbar_controls(cx));
-                let overlay_open = self.settings_overlay_open;
-                h_flex()
-                    .flex_shrink_0()
-                    .gap_2()
-                    .items_center()
-                    .child(chat_controls)
-                    .child(div().w(px(1.0)).h(px(18.0)).bg(p.line))
-                    .child(
-                        Button::new("toolbar-settings-toggle")
-                            .small()
-                            .icon(IconName::Settings)
-                            .when(overlay_open, |b| b.primary())
-                            .when(!overlay_open, |b| b.ghost())
-                            .tooltip(if overlay_open {
-                                "Close Settings (⌘, / Esc)"
-                            } else {
-                                "Settings (⌘,)"
-                            })
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.toggle_settings_overlay(window, cx);
-                            })),
-                    )
-                    .into_any_element()
-            }
-            AppMode::Server => self.render_server_toolbar_controls(cx),
+        // `TitleBar` adds `rems(0.75)` (12px) inside its `#bar` when fullscreen, so zero out
+        // outer `pl` in fullscreen to keep the mode switcher pixel-locked with Chat mode.
+        let left_pad = if window.is_fullscreen() {
+            px(0.0)
+        } else {
+            crate::design::traffic_light_left_padding(window)
         };
 
         TitleBar::new()
             .h(px(UNIFIED_TOOLBAR_HEIGHT))
+            .pl(left_pad)
             .pr_3()
-            .child(mode_switcher)
-            .child(right_controls)
+            .bg(p.bg)
+            .border_b_0()
+            .child(render_mode_switcher(NavView::Server, p))
+            .child(self.render_server_toolbar_controls(cx))
     }
 }
 
 impl Render for MainWindow {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let is_dark = cx.theme().mode == ThemeMode::Dark;
         let p = palette(is_dark);
         let mode = self.backend.app.mode();
+        let active_nav = if self.show_learn {
+            NavView::Learn
+        } else if mode == AppMode::Server {
+            NavView::Server
+        } else {
+            NavView::Chat
+        };
 
         v_flex()
             .size_full()
             .bg(p.bg)
             .text_color(p.text)
-            .child(self.render_toolbar(cx))
+            .when(active_nav == NavView::Server, |root| {
+                root.child(self.render_server_toolbar(window, cx))
+            })
             .child(
                 div()
                     .relative()
                     .flex_1()
                     .min_h_0()
                     .w_full()
-                    .child(match mode {
-                        AppMode::Chat => div()
+                    .child(match active_nav {
+                        NavView::Chat => div()
                             .size_full()
                             .child(self.chat.clone())
                             .into_any_element(),
-                        AppMode::Server => div()
+                        NavView::Server => div()
                             .size_full()
                             .child(self.settings.clone())
                             .into_any_element(),
+                        NavView::Learn => div()
+                            .size_full()
+                            .child(self.learn.clone())
+                            .into_any_element(),
                     })
-                    .when(mode == AppMode::Chat && self.settings_overlay_open, |body| {
+                    .when(
+                        active_nav == NavView::Chat && self.settings_overlay_open,
+                        |body| {
                         body.child(
                             h_flex()
                                 .id("settings-overlay-backdrop")
@@ -1176,12 +1277,10 @@ impl Render for MainWindow {
                                         .max_w(px(940.0))
                                         .h_full()
                                         .max_h(px(740.0))
-                                        .rounded(px(12.0))
+                                        .rounded(crate::design::radius::XL)
                                         .overflow_hidden()
                                         .bg(p.bg)
-                                        .border_1()
-                                        .border_color(p.line)
-                                        .shadow_lg()
+                                        .shadow(crate::design::shadow::dialog(is_dark))
                                         .on_click(|_, _, cx| {
                                             cx.stop_propagation();
                                         })

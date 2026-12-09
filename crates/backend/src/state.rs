@@ -304,6 +304,9 @@ pub struct Settings {
     /// Whether the user has explicitly chosen Chat or Server mode on first launch (or switched modes).
     #[serde(default)]
     pub mode_chosen: bool,
+    /// Group chat threads by project in the sidebar (`true`) or show a unified chronological list (`false`).
+    #[serde(default = "default_true")]
+    pub sidebar_group_by_project: bool,
     pub guard_port: u16,
     /// Block flagged calls (true) or only log them.
     pub block: bool,
@@ -370,6 +373,12 @@ pub struct Settings {
     /// Remembered selected model ID per external subscription harness.
     #[serde(default)]
     pub subscription_models: HashMap<SubscriptionProvider, String>,
+    /// Model IDs explicitly hidden from the main Chat model picker per external subscription harness.
+    #[serde(default)]
+    pub hidden_subscription_models: HashMap<SubscriptionProvider, Vec<String>>,
+    /// Default isolation, network, approvals, judge, and sandbox folder rules for newly created projects.
+    #[serde(default)]
+    pub project_defaults: superviser_core::project::ProjectDefaults,
     /// Optional global custom instructions appended to the built-in agent's system prompt.
     #[serde(default)]
     pub custom_system_prompt: String,
@@ -407,6 +416,7 @@ impl Default for Settings {
         Self {
             mode: AppMode::default(),
             mode_chosen: false,
+            sidebar_group_by_project: true,
             guard_port: DEFAULT_GUARD_PORT,
             block: true,
             judge: false,
@@ -430,6 +440,8 @@ impl Default for Settings {
             enabled_subscription_providers: Vec::new(),
             subscription_providers_configured: false,
             subscription_models: HashMap::new(),
+            hidden_subscription_models: HashMap::new(),
+            project_defaults: superviser_core::project::ProjectDefaults::default(),
             custom_system_prompt: String::new(),
             pr_watch_default_fix_target: crate::pr_watch::PrFixTarget::CurrentThread,
             pr_watch_default_merge_method: crate::git::PrMergeMethod::Squash,
@@ -1113,6 +1125,25 @@ impl App {
         self.settings.lock().unwrap().mode_chosen
     }
 
+    /// Whether the chat sidebar groups threads by project (`true`) or shows a unified list (`false`).
+    pub fn sidebar_group_by_project(&self) -> bool {
+        self.settings.lock().unwrap().sidebar_group_by_project
+    }
+
+    /// Persists the chat sidebar thread grouping preference.
+    pub fn set_sidebar_group_by_project(&self, grouped: bool) -> anyhow::Result<()> {
+        let changed = {
+            let mut settings = self.settings.lock().unwrap();
+            let changed = settings.sidebar_group_by_project != grouped;
+            settings.sidebar_group_by_project = grouped;
+            changed
+        };
+        if changed {
+            self.save_settings()?;
+        }
+        Ok(())
+    }
+
     /// Sets and persists the UI mode (marking mode as chosen) and notifies all open windows
     /// and tray controllers.
     pub fn set_mode(&self, mode: AppMode) -> anyhow::Result<()> {
@@ -1233,6 +1264,88 @@ impl App {
             }
         }
         self.save_settings()
+    }
+
+    /// Model IDs hidden from the main Chat model picker for an external subscription harness.
+    pub fn hidden_subscription_models(&self, provider: SubscriptionProvider) -> Vec<String> {
+        self.settings
+            .lock()
+            .unwrap()
+            .hidden_subscription_models
+            .get(&provider)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// Whether a specific model ID from an external subscription harness is hidden from Chat.
+    pub fn is_subscription_model_hidden(
+        &self,
+        provider: SubscriptionProvider,
+        model_id: &str,
+    ) -> bool {
+        self.settings
+            .lock()
+            .unwrap()
+            .hidden_subscription_models
+            .get(&provider)
+            .is_some_and(|list| list.iter().any(|id| id == model_id))
+    }
+
+    /// Shows or hides a single model from an external subscription harness in Chat's model picker.
+    pub fn set_subscription_model_visible(
+        &self,
+        provider: SubscriptionProvider,
+        model_id: &str,
+        visible: bool,
+    ) -> anyhow::Result<()> {
+        let model_id = model_id.trim();
+        if model_id.is_empty() {
+            return Ok(());
+        }
+        let changed = {
+            let mut settings = self.settings.lock().unwrap();
+            let entry = settings
+                .hidden_subscription_models
+                .entry(provider)
+                .or_default();
+            let was_hidden = entry.iter().any(|id| id == model_id);
+            if visible && was_hidden {
+                entry.retain(|id| id != model_id);
+                if entry.is_empty() {
+                    settings.hidden_subscription_models.remove(&provider);
+                }
+                true
+            } else if !visible && !was_hidden {
+                entry.push(model_id.to_string());
+                true
+            } else {
+                false
+            }
+        };
+        if changed {
+            self.save_settings()?;
+            self.bus.emit(AppEvent::Providers);
+        }
+        Ok(())
+    }
+
+    /// Clears all hidden models for a subscription harness so every model is visible in Chat again.
+    pub fn show_all_subscription_models(
+        &self,
+        provider: SubscriptionProvider,
+    ) -> anyhow::Result<()> {
+        let changed = {
+            let mut settings = self.settings.lock().unwrap();
+            settings
+                .hidden_subscription_models
+                .remove(&provider)
+                .is_some_and(|v| !v.is_empty())
+        };
+        if changed {
+            self.save_settings()?;
+            self.bus.emit(AppEvent::Providers);
+        }
+        Ok(())
     }
 
     /// Whether to offer the setup guide / first-launch mode chooser:
@@ -5257,12 +5370,48 @@ impl App {
         Ok(())
     }
 
+    /// Default isolation, network, approvals, judge, and sandbox folder rules for newly created projects.
+    pub fn project_defaults(&self) -> superviser_core::project::ProjectDefaults {
+        self.settings.lock().unwrap().project_defaults
+    }
+
+    /// Saves default rules for newly created projects without modifying existing ones.
+    pub fn set_project_defaults(
+        &self,
+        defaults: superviser_core::project::ProjectDefaults,
+    ) -> anyhow::Result<()> {
+        if let Err(why) = sandbox::backend(defaults.isolation).available() {
+            bail!("{why}");
+        }
+        let changed = {
+            let mut settings = self.settings.lock().unwrap();
+            if settings.project_defaults == defaults {
+                false
+            } else {
+                settings.project_defaults = defaults;
+                true
+            }
+        };
+        if changed {
+            self.save_settings()?;
+            self.bus.emit(AppEvent::Projects);
+        }
+        Ok(())
+    }
+
     /// The project whose main folder is `folder`, made if there is none.
     pub fn project_for_folder(&self, folder: &std::path::Path) -> anyhow::Result<Project> {
         let existing = self.settings.lock().unwrap().projects.iter().find(|p| p.main() == folder).cloned();
         match existing {
             Some(project) => Ok(project),
-            None => self.save_project(Project::new(folder.to_path_buf())),
+            None => {
+                let mut defaults = self.project_defaults();
+                let backend = sandbox::backend(defaults.isolation);
+                if backend.available().and_then(|()| backend.suits(folder)).is_err() {
+                    defaults.isolation = Isolation::default();
+                }
+                self.save_project(Project::new_with_defaults(folder.to_path_buf(), defaults))
+            }
         }
     }
 
@@ -5698,6 +5847,67 @@ mod tests {
     }
 
     #[test]
+    fn persists_project_defaults_without_mutating_existing_projects() {
+        let dir = std::env::temp_dir().join(format!("superviser-proj-defaults-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let app = App::new_with_paths(Paths::at(&dir), false).unwrap();
+
+        let existing_dir = dir.join("existing");
+        std::fs::create_dir_all(&existing_dir).unwrap();
+        let existing = app.project_for_folder(&existing_dir).unwrap();
+        assert_eq!(existing.isolation, Isolation::MacosSandbox);
+        assert_eq!(existing.network, Network::Internet);
+        assert!(existing.allow_common_dirs);
+
+        let vm_available = sandbox::backend(Isolation::LinuxVm).available().is_ok();
+        let custom = superviser_core::project::ProjectDefaults {
+            isolation: if vm_available {
+                Isolation::LinuxVm
+            } else {
+                Isolation::MacosSandbox
+            },
+            network: Network::LocalOnly,
+            approvals: superviser_core::project::Approvals::Never,
+            judge: superviser_core::project::ProjectJudge::On,
+            allow_common_dirs: false,
+        };
+        app.set_project_defaults(custom).unwrap();
+
+        // Existing project must remain untouched when defaults change.
+        let existing_after = app.project(&existing.id).unwrap();
+        assert_eq!(existing_after.isolation, Isolation::MacosSandbox);
+        assert_eq!(existing_after.network, Network::Internet);
+        assert_eq!(
+            existing_after.approvals,
+            superviser_core::project::Approvals::Commands
+        );
+        assert_eq!(
+            existing_after.judge,
+            superviser_core::project::ProjectJudge::Default
+        );
+        assert!(existing_after.allow_common_dirs);
+
+        // Reloading preserves saved defaults, and newly created projects inherit them.
+        let reloaded = App::new_with_paths(Paths::at(&dir), false).unwrap();
+        assert_eq!(reloaded.project_defaults(), custom);
+        let fresh_dir = dir.join("fresh");
+        std::fs::create_dir_all(&fresh_dir).unwrap();
+        let fresh = reloaded.project_for_folder(&fresh_dir).unwrap();
+        assert!(custom.matches(&fresh));
+
+        // Verify isolation field propagation regardless of host OS VM availability.
+        let vm_defaults = superviser_core::project::ProjectDefaults {
+            isolation: Isolation::LinuxVm,
+            ..custom
+        };
+        let mut proj = Project::new_with_defaults(fresh_dir.clone(), vm_defaults);
+        assert_eq!(proj.isolation, Isolation::LinuxVm);
+        custom.apply_to(&mut proj);
+        assert!(custom.matches(&proj));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn persists_subscription_providers_and_models_in_canonical_order() {
         let dir = std::env::temp_dir().join(format!("superviser-sub-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -5736,9 +5946,13 @@ mod tests {
             ]
         );
 
-        // Per-provider selected model persists across restarts.
+        // Per-provider selected model & hidden model filter persist across restarts.
         app.set_subscription_model(SubscriptionProvider::Claude, Some("claude-sonnet".into()))
             .unwrap();
+        assert!(!app.is_subscription_model_hidden(SubscriptionProvider::Claude, "claude-sonnet"));
+        app.set_subscription_model_visible(SubscriptionProvider::Claude, "claude-sonnet", false)
+            .unwrap();
+        assert!(app.is_subscription_model_hidden(SubscriptionProvider::Claude, "claude-sonnet"));
         let reloaded = App::new_with_paths(Paths::at(&dir), false).unwrap();
         assert_eq!(
             reloaded.enabled_subscription_providers(),
@@ -5751,6 +5965,13 @@ mod tests {
             reloaded.subscription_model(SubscriptionProvider::Claude).as_deref(),
             Some("claude-sonnet")
         );
+        assert!(reloaded.is_subscription_model_hidden(SubscriptionProvider::Claude, "claude-sonnet"));
+        assert!(!reloaded.is_subscription_model_hidden(SubscriptionProvider::Claude, "claude-opus"));
+        reloaded
+            .show_all_subscription_models(SubscriptionProvider::Claude)
+            .unwrap();
+        assert!(!reloaded.is_subscription_model_hidden(SubscriptionProvider::Claude, "claude-sonnet"));
+        assert!(reloaded.hidden_subscription_models(SubscriptionProvider::Claude).is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

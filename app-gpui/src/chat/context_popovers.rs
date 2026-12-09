@@ -1271,8 +1271,25 @@ impl ChatWindow {
         let sub_auth_needed = active_sub
             .and_then(|pr| self.provider_auth_needed.get(&pr).copied())
             .unwrap_or(false);
-        let sub_models = active_sub
+        let all_sub_models = active_sub
             .and_then(|pr| self.provider_models.get(&pr).cloned())
+            .unwrap_or_default();
+        let sub_hidden_count = active_sub
+            .map(|pr| {
+                all_sub_models
+                    .iter()
+                    .filter(|m| self.backend.app.is_subscription_model_hidden(pr, &m.id))
+                    .count()
+            })
+            .unwrap_or(0);
+        let sub_models: Vec<AcpModelOption> = active_sub
+            .map(|pr| {
+                all_sub_models
+                    .iter()
+                    .filter(|m| !self.backend.app.is_subscription_model_hidden(pr, &m.id))
+                    .cloned()
+                    .collect()
+            })
             .unwrap_or_default();
         let sub_selected = active_sub
             .and_then(|pr| self.provider_selected_model.get(&pr).cloned());
@@ -1866,6 +1883,12 @@ impl ChatWindow {
                                                 provider.label(),
                                                 provider.account_label()
                                             )
+                                        } else if sub_hidden_count > 0 {
+                                            format!(
+                                                "All {} {} models are hidden. Re-enable models in Settings → Models.",
+                                                sub_hidden_count,
+                                                provider.label()
+                                            )
                                         } else {
                                             format!(
                                                 "Using {}'s default model. Available subscription models appear automatically once a session starts.",
@@ -2253,7 +2276,9 @@ impl ChatWindow {
             self.diff_report = None;
             self.diff_loading = false;
             self.diff_error = None;
-            self.diff_selected_file = None;
+            self.diff_expanded_files.clear();
+            self.diff_copied_path = None;
+            self.diff_show_filter = false;
             self.skill_editor = None;
             self.skill_notice = None;
             self.confirm_delete_skill = None;

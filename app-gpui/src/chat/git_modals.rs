@@ -1604,28 +1604,41 @@ impl ChatWindow {
                         )
                     })
                     .when(dirty > 0, |row| {
+                        let diff_open = self.show_diff_drawer;
+                        let diff_tip = if diff_open {
+                            "Hide Diff Review (⌘⇧D)".to_string()
+                        } else {
+                            format!(
+                                "{dirty} changed file{} · Open Diff Review (⌘⇧D)",
+                                if dirty == 1 { "" } else { "s" }
+                            )
+                        };
                         row.child(
                             h_flex()
                                 .id("git-open-diff-dirty")
                                 .cursor_pointer()
                                 .px_1p5()
                                 .py(px(2.0))
-                                .gap_1p5()
+                                .gap_1()
                                 .items_center()
-                                .rounded(px(5.0))
-                                .hover(move |d| d.bg(p.chip))
-                                .tooltip(|w, cx| {
-                                    Tooltip::new("Review working-tree and per-chat diffs (⌘⇧D)")
-                                        .build(w, cx)
-                                })
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.toggle_diff_drawer(Some(DiffScope::WorkingTree), cx);
+                                .rounded(crate::design::radius::SM)
+                                .when(diff_open, |d| d.bg(p.selected))
+                                .hover(move |d| d.bg(p.hover))
+                                .tooltip(move |w, cx| Tooltip::new(diff_tip.clone()).build(w, cx))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    if this.show_diff_drawer {
+                                        this.show_diff_drawer = false;
+                                        this.focus_composer(window, cx);
+                                        cx.notify();
+                                    } else {
+                                        this.toggle_diff_drawer(Some(DiffScope::WorkingTree), cx);
+                                    }
                                 }))
                                 .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(p.text)
-                                        .child(format!("{dirty} changed")),
+                                    Icon::new(IconName::FileDiff)
+                                        .size(px(12.5))
+                                        .flex_shrink_0()
+                                        .text_color(if diff_open { p.text } else { p.muted }),
                                 )
                                 .when(has_diff_stats, |pill| {
                                     pill.child(
@@ -1645,18 +1658,35 @@ impl ChatWindow {
                                             ),
                                     )
                                 })
-                                .child(div().text_xs().text_color(p.muted).child("▸")),
+                                .when(!has_diff_stats, |pill| {
+                                    pill.child(
+                                        div().text_xs().text_color(p.muted).child("Diff"),
+                                    )
+                                }),
                         )
                     })
                     .when(dirty == 0 && st.ahead == 0 && st.behind == 0, |row| {
+                        let diff_open = self.show_diff_drawer;
                         row.child(
                             Button::new("git-open-diff-clean")
-                                .ghost()
+                                .when(diff_open, |b| b.primary())
+                                .when(!diff_open, |b| b.ghost())
                                 .xsmall()
+                                .icon(IconName::FileDiff)
                                 .label("Diff")
-                                .tooltip("Open Diff Review Drawer (⌘⇧D)")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.toggle_diff_drawer(None, cx);
+                                .tooltip(if diff_open {
+                                    "Hide Diff Review (⌘⇧D)"
+                                } else {
+                                    "Open Diff Review (⌘⇧D)"
+                                })
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    if this.show_diff_drawer {
+                                        this.show_diff_drawer = false;
+                                        this.focus_composer(window, cx);
+                                        cx.notify();
+                                    } else {
+                                        this.toggle_diff_drawer(None, cx);
+                                    }
                                 })),
                         )
                     })
@@ -3050,17 +3080,15 @@ impl ChatWindow {
                 v_flex()
                     .id("projects-popout-card")
                     .absolute()
-                    .top(px(76.0))
+                    .top(px(116.0))
                     .left(px(12.0))
                     .w(px(264.0))
                     .max_h(px(420.0))
                     .p_2()
                     .gap_1()
-                    .rounded(px(10.0))
+                    .rounded(crate::design::radius::LG)
                     .bg(p.panel)
-                    .border_1()
-                    .border_color(p.line)
-                    .shadow_lg()
+                    .shadow(crate::design::shadow::popover(is_dark))
                     .on_click(|_, _, cx| {
                         cx.stop_propagation();
                     })
@@ -3273,11 +3301,9 @@ impl ChatWindow {
                     .id("new-chat-modal-card")
                     .w(px(520.0))
                     .max_h(px(460.0))
-                    .rounded(px(12.0))
+                    .rounded(crate::design::radius::XL)
                     .bg(p.panel)
-                    .border_1()
-                    .border_color(p.line)
-                    .shadow_lg()
+                    .shadow(crate::design::shadow::dialog(is_dark))
                     .overflow_hidden()
                     .on_click(|_, _, cx| {
                         cx.stop_propagation();
@@ -3514,6 +3540,7 @@ impl ChatWindow {
             }
         };
         let can_create = superviser_core::project::sanitize_project_folder_name(&typed).is_ok();
+        let is_dark = cx.theme().mode == ThemeMode::Dark;
         let warning_state = self.pending_core_folder_warning.clone();
         let error_msg = self.new_project_error.clone();
 
@@ -3535,11 +3562,9 @@ impl ChatWindow {
                     .id("new-project-card")
                     .w(px(460.0))
                     .max_w_full()
-                    .rounded(px(12.0))
+                    .rounded(crate::design::radius::XL)
                     .bg(p.panel)
-                    .border_1()
-                    .border_color(p.line)
-                    .shadow_lg()
+                    .shadow(crate::design::shadow::dialog(is_dark))
                     .overflow_hidden()
                     .on_click(|_, _, cx| cx.stop_propagation())
                     // Header
@@ -3860,6 +3885,7 @@ impl ChatWindow {
         }
         meta_parts.push(format!("~{} tokens", format_tokens(est_tok)));
         let meta_line = meta_parts.join(" · ");
+        let is_dark = cx.theme().mode == ThemeMode::Dark;
         let source_path = attached.attachment.source_path.clone();
 
         h_flex()
@@ -3880,11 +3906,9 @@ impl ChatWindow {
                     .id("image-lightbox-card")
                     .max_w(px(1040.0))
                     .max_h(px(760.0))
-                    .rounded(px(12.0))
+                    .rounded(crate::design::radius::XL)
                     .bg(p.panel)
-                    .border_1()
-                    .border_color(p.line)
-                    .shadow_lg()
+                    .shadow(crate::design::shadow::dialog(is_dark))
                     .overflow_hidden()
                     .on_click(|_, _, cx| {
                         cx.stop_propagation();

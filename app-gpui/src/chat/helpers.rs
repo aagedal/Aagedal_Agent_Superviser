@@ -634,7 +634,7 @@ pub(super) fn format_working_compact(secs: u64) -> String {
     }
 }
 
-pub(super) fn project_monogram(name: &str) -> String {
+pub(crate) fn project_monogram(name: &str) -> String {
     let words: Vec<&str> = name
         .split(|c: char| !c.is_alphanumeric())
         .filter(|w| !w.is_empty())
@@ -653,7 +653,7 @@ pub(super) fn project_monogram(name: &str) -> String {
     }
 }
 
-pub(super) fn project_badge_colors(id: &str, is_dark: bool) -> (Hsla, Hsla) {
+pub(crate) fn project_badge_colors(id: &str, is_dark: bool) -> (Hsla, Hsla) {
     let palette: &[(u32, u32)] = if is_dark {
         &[
             (0x2f3542, 0xcbd5e1), // slate

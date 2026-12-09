@@ -24,8 +24,6 @@ pub enum ConceptCategory {
 }
 
 impl ConceptCategory {
-    pub const ALL: &'static [Self] = &[Self::Core, Self::Models, Self::Speed, Self::Safety];
-
     pub fn label(self) -> &'static str {
         match self {
             Self::Core => "Core AI",

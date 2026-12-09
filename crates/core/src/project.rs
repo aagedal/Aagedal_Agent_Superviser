@@ -149,9 +149,61 @@ pub struct Project {
     pub custom_system_prompt: String,
 }
 
+/// Default rules applied to newly created projects (and optionally pushed to existing ones).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectDefaults {
+    #[serde(default)]
+    pub isolation: Isolation,
+    #[serde(default)]
+    pub network: Network,
+    #[serde(default)]
+    pub approvals: Approvals,
+    #[serde(default)]
+    pub judge: ProjectJudge,
+    #[serde(default = "default_true")]
+    pub allow_common_dirs: bool,
+}
+
+impl Default for ProjectDefaults {
+    fn default() -> Self {
+        Self {
+            isolation: Isolation::default(),
+            network: Network::default(),
+            approvals: Approvals::default(),
+            judge: ProjectJudge::default(),
+            allow_common_dirs: true,
+        }
+    }
+}
+
+impl ProjectDefaults {
+    /// Applies these settings onto `project`, preserving its folders, name, allow/block lists, and prompt.
+    pub fn apply_to(&self, project: &mut Project) {
+        project.isolation = self.isolation;
+        project.network = self.network;
+        project.approvals = self.approvals;
+        project.judge = self.judge;
+        project.allow_common_dirs = self.allow_common_dirs;
+    }
+
+    /// Whether `project` matches every setting in `self`.
+    pub fn matches(&self, project: &Project) -> bool {
+        project.isolation == self.isolation
+            && project.network == self.network
+            && project.approvals == self.approvals
+            && project.judge == self.judge
+            && project.allow_common_dirs == self.allow_common_dirs
+    }
+}
+
 impl Project {
     /// A project for `folder`, named after it, with the default rules.
     pub fn new(folder: PathBuf) -> Self {
+        Self::new_with_defaults(folder, ProjectDefaults::default())
+    }
+
+    /// A project for `folder`, named after it, initialized with `defaults`.
+    pub fn new_with_defaults(folder: PathBuf, defaults: ProjectDefaults) -> Self {
         let name = folder.file_name().map_or_else(|| folder.display().to_string(), |n| n.to_string_lossy().into_owned());
         let mut id = [0u8; 6];
         getrandom::fill(&mut id).expect("system randomness");
@@ -159,16 +211,16 @@ impl Project {
             id: hex::encode(id),
             name,
             folders: vec![Folder { path: folder, writable: true }],
-            isolation: Isolation::default(),
-            network: Network::default(),
+            isolation: defaults.isolation,
+            network: defaults.network,
             allowed_hosts: Vec::new(),
             tools_off: Vec::new(),
             blocked_programs: Vec::new(),
             allowed_commands: Vec::new(),
-            allow_common_dirs: true,
-            judge: ProjectJudge::default(),
+            allow_common_dirs: defaults.allow_common_dirs,
+            judge: defaults.judge,
             mcp_off: Vec::new(),
-            approvals: Approvals::default(),
+            approvals: defaults.approvals,
             custom_system_prompt: String::new(),
         }
     }

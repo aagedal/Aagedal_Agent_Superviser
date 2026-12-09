@@ -1,6 +1,8 @@
-//! Settings → Projects tab and modal project settings overlay (Folders, Capabilities, Safety).
+//! Settings → Projects split master-detail view ("All Projects" bulk settings, New Project, and
+//! inline per-project editor for Folders, Capabilities, and Safety).
 
 use super::*;
+use crate::chat::{project_badge_colors, project_monogram};
 
 impl SettingsWindow {
     pub(super) fn render_projects_tab(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -8,576 +10,1149 @@ impl SettingsWindow {
         let p = palette(is_dark);
         let projects = self.backend.app.settings.lock_or_recover().projects.clone();
 
-        v_flex()
-            .gap_3()
+        let effective_sel = match &self.projects_selection {
+            ProjectsSelection::Project(id) if projects.iter().any(|pr| pr.id == *id) => {
+                ProjectsSelection::Project(id.clone())
+            }
+            ProjectsSelection::NewProject => ProjectsSelection::NewProject,
+            _ => ProjectsSelection::AllProjects,
+        };
+
+        let is_all_selected = matches!(effective_sel, ProjectsSelection::AllProjects);
+        let is_new_selected = matches!(effective_sel, ProjectsSelection::NewProject);
+
+        let left_rail = v_flex()
+            .w(px(236.0))
+            .flex_shrink_0()
+            .h_full()
+            .min_h_0()
+            .bg(p.bg)
+            .p_3()
+            .gap_2()
+            // Top action: + New project
+            .child(
+                Button::new("projects-sidebar-new")
+                    .small()
+                    .when(is_new_selected, |b| b.primary())
+                    .when(!is_new_selected, |b| b.ghost())
+                    .icon(IconName::Plus)
+                    .label("New project")
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.projects_selection = ProjectsSelection::NewProject;
+                        this.editing_project = None;
+                        this.confirm_delete_project = None;
+                        this.projects_detail_scroll
+                            .set_offset(gpui_kit::point(px(0.0), px(0.0)));
+                        this.new_project_name_input
+                            .update(cx, |s, cx| s.focus(window, cx));
+                        cx.notify();
+                    })),
+            )
+            // Pinned "All Projects" entry
+            .child(
+                h_flex()
+                    .id("projects-rail-all")
+                    .w_full()
+                    .px_2p5()
+                    .py_2()
+                    .gap_2()
+                    .items_center()
+                    .rounded(crate::design::radius::MD)
+                    .cursor_pointer()
+                    .bg(if is_all_selected {
+                        p.selected
+                    } else {
+                        hsla(0.0, 0.0, 0.0, 0.0)
+                    })
+                    .hover(|s| s.bg(if is_all_selected { p.selected } else { p.hover }))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.projects_selection = ProjectsSelection::AllProjects;
+                        this.editing_project = None;
+                        this.confirm_delete_project = None;
+                        this.projects_detail_scroll
+                            .set_offset(gpui_kit::point(px(0.0), px(0.0)));
+                        cx.notify();
+                    }))
+                    .child(
+                        div()
+                            .w(px(22.0))
+                            .h(px(22.0))
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(crate::design::radius::SM)
+                            .bg(p.panel)
+                            .border_1()
+                            .border_color(p.line)
+                            .child(
+                                Icon::new(IconName::Layers)
+                                    .size(px(12.0))
+                                    .text_color(if is_all_selected { p.text } else { p.muted }),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_size(px(13.0))
+                            .font_weight(if is_all_selected {
+                                gpui_kit::FontWeight::SEMIBOLD
+                            } else {
+                                gpui_kit::FontWeight::MEDIUM
+                            })
+                            .text_color(p.text)
+                            .truncate()
+                            .child("All Projects"),
+                    )
+                    .child(
+                        div()
+                            .px_1p5()
+                            .py(px(1.0))
+                            .rounded_full()
+                            .bg(p.panel)
+                            .border_1()
+                            .border_color(p.line)
+                            .text_size(px(10.5))
+                            .text_color(p.muted)
+                            .child(projects.len().to_string()),
+                    ),
+            )
+            .when(!projects.is_empty(), |rail| {
+                rail.child(div().w_full().h(px(1.0)).bg(p.line.opacity(0.75)))
+            })
+            // Scrollable project list
             .child(
                 div()
-                    .text_lg()
-                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                    .child("Projects"),
-            )
-            .child(div().text_sm().text_color(p.muted).child(
-                "A project is a main folder, optional related folders, and the isolation, capability, and safety rules enforced by both the sandbox and the guard.",
-            ))
-            .child({
-                let typed = self.new_project_name_input.read(cx).value().to_string();
-                let preview_path = if typed.trim().is_empty() {
-                    "~/Developer/my-project".to_string()
-                } else {
-                    match superviser_core::project::sanitize_project_folder_name(&typed) {
-                        Ok(clean) => format!("~/Developer/{clean}"),
-                        Err(_) => "~/Developer/…".to_string(),
-                    }
-                };
-                let can_create =
-                    superviser_core::project::sanitize_project_folder_name(&typed).is_ok();
-                v_flex()
-                    .p_3()
-                    .gap_2()
-                    .rounded(px(10.0))
-                    .bg(p.panel)
-                    .border_1()
-                    .border_color(p.line)
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .overflow_hidden()
                     .child(
-                        h_flex()
-                            .justify_between()
-                            .items_center()
-                            .gap_2()
-                            .flex_wrap()
+                        div()
+                            .id("projects-list-scroll")
+                            .track_scroll(&self.projects_list_scroll)
+                            .absolute()
+                            .inset_0()
+                            .overflow_y_scroll()
                             .child(
-                                div()
-                                    .text_xs()
-                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                    .child("Create a new project folder in ~/Developer"),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_family("Menlo")
-                                    .text_color(p.muted)
-                                    .child(preview_path),
-                            ),
-                    )
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .items_center()
-                            .flex_wrap()
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w(px(180.0))
-                                    .child(Input::new(&self.new_project_name_input)),
-                            )
-                            .child(
-                                Button::new("new-project-dev")
-                                    .primary()
-                                    .disabled(!can_create)
-                                    .label("Create in ~/Developer")
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.create_developer_project_in_settings(window, cx);
-                                    })),
-                            )
-                            .child(
-                                Button::new("new-project-existing")
-                                    .ghost()
-                                    .icon(IconName::FolderOpen)
-                                    .label("Use existing folder…")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.choose_existing_folder_in_settings(cx);
-                                    })),
-                            ),
-                    )
-                    .when_some(
-                        self.pending_core_folder_warning.clone(),
-                        |card, (folder, warning)| {
-                            let folder_confirm = folder.clone();
-                            card.child(
                                 v_flex()
-                                    .p_2p5()
-                                    .gap_2()
-                                    .rounded(px(8.0))
-                                    .bg(p.warn.opacity(0.12))
-                                    .border_1()
-                                    .border_color(p.warn)
-                                    .child(
-                                        h_flex()
-                                            .items_start()
-                                            .gap_2()
-                                            .child(
-                                                Icon::new(IconName::TriangleAlert)
-                                                    .size(px(15.0))
-                                                    .flex_shrink_0()
-                                                    .text_color(p.warn),
+                                    .w_full()
+                                    .gap_0p5()
+                                    .pb_2()
+                                    .when(projects.is_empty(), |list| {
+                                        list.child(
+                                            div()
+                                                .px_2p5()
+                                                .py_3()
+                                                .text_xs()
+                                                .text_color(p.muted)
+                                                .child("No projects yet."),
+                                        )
+                                    })
+                                    .children(projects.iter().enumerate().map(|(i, proj)| {
+                                        let is_sel = matches!(
+                                            &effective_sel,
+                                            ProjectsSelection::Project(id) if id == &proj.id
+                                        );
+                                        let (badge_bg, badge_fg) =
+                                            project_badge_colors(&proj.id, is_dark);
+                                        let mono = project_monogram(&proj.name);
+                                        let folder_hint = proj
+                                            .main()
+                                            .file_name()
+                                            .and_then(|s| s.to_str())
+                                            .map(str::to_string)
+                                            .unwrap_or_else(|| proj.main().display().to_string());
+                                        let has_core_warn =
+                                            superviser_core::project::core_folder_warning(
+                                                proj.main(),
                                             )
-                                            .child(
-                                                v_flex()
-                                                    .flex_1()
-                                                    .min_w_0()
-                                                    .gap_0p5()
-                                                    .child(
-                                                        div()
-                                                            .text_xs()
-                                                            .font_weight(
-                                                                gpui_kit::FontWeight::SEMIBOLD,
-                                                            )
-                                                            .child(format!(
-                                                                "Core folder selected: {}",
-                                                                folder.display()
-                                                            )),
-                                                    )
-                                                    .child(
-                                                        div()
-                                                            .text_xs()
-                                                            .text_color(p.text.opacity(0.9))
-                                                            .child(warning),
-                                                    ),
-                                            ),
-                                    )
-                                    .child(
-                                        h_flex()
-                                            .justify_end()
-                                            .gap_2()
-                                            .child(
-                                                Button::new("settings-core-pick-other")
-                                                    .ghost()
-                                                    .xsmall()
-                                                    .label("Pick another folder…")
-                                                    .on_click(cx.listener(|this, _, _, cx| {
-                                                        this.choose_existing_folder_in_settings(cx);
-                                                    })),
-                                            )
-                                            .child(
-                                                Button::new("settings-core-use-anyway")
-                                                    .danger()
-                                                    .xsmall()
-                                                    .label("Use anyway")
-                                                    .on_click(cx.listener(
-                                                        move |this, _, _, cx| {
-                                                            this.confirm_project_folder_in_settings(
-                                                                folder_confirm.clone(),
-                                                                cx,
-                                                            );
-                                                        },
-                                                    )),
-                                            ),
-                                    ),
-                            )
-                        },
-                    )
-            })
-            .when(projects.is_empty(), |box_| {
-                box_.child(
-                    div()
-                        .text_sm()
-                        .text_color(p.muted)
-                        .child("No projects yet. Pick a folder to add one."),
-                )
-            })
-            .children(projects.iter().enumerate().map(|(i, proj)| {
-                let pid = proj.id.clone();
-                let pid_chat = pid.clone();
-                let pid_shell = pid.clone();
-                let pid_del = pid.clone();
-                let proj_clone = proj.clone();
-                let confirming_del = self.confirm_delete_project.as_deref() == Some(proj.id.as_str());
-                let iso_label = match proj.isolation {
-                    Isolation::MacosSandbox => "macOS sandbox",
-                    Isolation::LinuxVm => "Linux VM",
-                };
-                let net_label = if proj.network == Network::Internet {
-                    "Internet on"
-                } else {
-                    "Internet off"
-                };
-                let judge_badge = match proj.judge {
-                    ProjectJudge::Default => None,
-                    ProjectJudge::On => Some("Judge on"),
-                    ProjectJudge::Off => Some("Judge off"),
-                };
-                let strict_dirs =
-                    proj.isolation == Isolation::MacosSandbox && !proj.allow_common_dirs;
-                let folder_open = proj.main().to_path_buf();
-                let core_warn = superviser_core::project::core_folder_warning(&folder_open);
+                                            .is_some();
+                                        let proj_clone = proj.clone();
+                                        let pid = proj.id.clone();
 
-                v_flex()
-                    .p_3()
-                    .gap_2()
-                    .rounded(px(10.0))
-                    .bg(p.panel)
-                    .border_1()
-                    .border_color(if core_warn.is_some() { p.warn.opacity(0.65) } else { p.line })
-                    .child(
-                        h_flex()
-                            .gap_3()
-                            .items_center()
-                            .child(
-                                v_flex()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .gap_1()
-                                    .child(
-                                        div()
-                                            .text_sm()
-                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                            .child(proj.name.clone()),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(p.muted)
-                                            .truncate()
-                                            .child(proj.main().display().to_string()),
-                                    )
-                                    .child(
                                         h_flex()
-                                            .flex_wrap()
-                                            .gap_1()
-                                            .child(Tag::secondary().small().child(iso_label))
-                                            .child(Tag::secondary().small().child(net_label))
-                                            .when(!proj.related().is_empty(), |tags| {
-                                                tags.child(Tag::secondary().small().child(format!(
-                                                    "+{} folder{}",
-                                                    proj.related().len(),
-                                                    if proj.related().len() == 1 { "" } else { "s" }
-                                                )))
+                                            .id(("projects-rail-item", i))
+                                            .w_full()
+                                            .px_2p5()
+                                            .py_2()
+                                            .gap_2()
+                                            .items_center()
+                                            .rounded(crate::design::radius::MD)
+                                            .cursor_pointer()
+                                            .bg(if is_sel {
+                                                p.selected
+                                            } else {
+                                                hsla(0.0, 0.0, 0.0, 0.0)
                                             })
-                                            .when(strict_dirs, |tags| {
-                                                tags.child(Tag::secondary().small().child("Strict folders"))
+                                            .hover(|s| {
+                                                s.bg(if is_sel { p.selected } else { p.hover })
                                             })
-                                            .when(!proj.allowed_commands.is_empty(), |tags| {
-                                                tags.child(Tag::secondary().small().child(format!(
-                                                    "{} auto-allowed",
-                                                    proj.allowed_commands.len()
-                                                )))
-                                            })
-                                            .when(!proj.blocked_programs.is_empty(), |tags| {
-                                                tags.child(Tag::secondary().small().child(format!(
-                                                    "{} blocked",
-                                                    proj.blocked_programs.len()
-                                                )))
-                                            })
-                                            .when_some(judge_badge, |tags, label| {
-                                                tags.child(Tag::secondary().small().child(label))
-                                            })
-                                            .when_some(core_warn, |tags, warn| {
-                                                tags.child(
-                                                    div()
-                                                        .id(("proj-core-warn", i))
-                                                        .px_1p5()
-                                                        .py(px(1.0))
-                                                        .rounded(px(4.0))
-                                                        .bg(p.warn.opacity(0.16))
-                                                        .text_size(px(10.5))
-                                                        .font_weight(gpui_kit::FontWeight::MEDIUM)
-                                                        .text_color(p.warn)
-                                                        .tooltip(move |w, cx| {
-                                                            gpui_kit::component::tooltip::Tooltip::new(
-                                                                warn.clone(),
-                                                            )
-                                                            .build(w, cx)
-                                                        })
-                                                        .child("Core personal folder"),
-                                                )
-                                            }),
-                                    ),
-                            )
-                            .child(
-                                h_flex()
-                                    .gap_2()
-                                    .child(
-                                        Button::new(("proj-open-folder", i))
-                                            .ghost()
-                                            .small()
-                                            .icon(IconName::FolderOpen)
-                                            .tooltip(format!(
-                                                "Open {} in Finder",
-                                                folder_open.display()
-                                            ))
-                                            .on_click(move |_, _, _| {
-                                                open_folder_in_file_manager(&folder_open);
-                                            }),
-                                    )
-                                    .child(
-                                        Button::new(("proj-chat", i))
-                                            .primary()
-                                            .small()
-                                            .label("Chat")
-                                            .on_click(move |_, _, cx| {
-                                                open_chat(Some(pid_chat.clone()), cx);
-                                            }),
-                                    )
-                                    .child(
-                                        Button::new(("proj-shell", i))
-                                            .small()
-                                            .label("Shell")
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.launch_project_harness(
-                                                    pid_shell.clone(),
-                                                    sandbox::ExternalHarness::Shell,
-                                                    cx,
-                                                );
-                                            })),
-                                    )
-                                    .child(
-                                        Button::new(("proj-edit", i))
-                                            .small()
-                                            .label("Edit")
                                             .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.projects_selection =
+                                                    ProjectsSelection::Project(pid.clone());
+                                                this.confirm_delete_project = None;
                                                 this.start_editing_project(
                                                     proj_clone.clone(),
                                                     ProjectEditorTab::Folders,
                                                     window,
                                                     cx,
                                                 );
-                                            })),
-                                    )
-                                    .child(
-                                        Button::new(("proj-del", i))
-                                            .ghost()
-                                            .small()
-                                            .label("Delete")
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.confirm_delete_project = Some(pid_del.clone());
-                                                cx.notify();
-                                            })),
-                                    ),
+                                            }))
+                                            .child(
+                                                div()
+                                                    .w(px(22.0))
+                                                    .h(px(22.0))
+                                                    .flex_shrink_0()
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .rounded(crate::design::radius::SM)
+                                                    .bg(badge_bg)
+                                                    .text_size(px(10.0))
+                                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                    .text_color(badge_fg)
+                                                    .child(mono),
+                                            )
+                                            .child(
+                                                v_flex()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .gap(px(1.0))
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(13.0))
+                                                            .font_weight(if is_sel {
+                                                                gpui_kit::FontWeight::SEMIBOLD
+                                                            } else {
+                                                                gpui_kit::FontWeight::MEDIUM
+                                                            })
+                                                            .text_color(p.text)
+                                                            .truncate()
+                                                            .child(proj.name.clone()),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(11.0))
+                                                            .text_color(p.muted)
+                                                            .truncate()
+                                                            .child(folder_hint),
+                                                    ),
+                                            )
+                                            .when(has_core_warn, |row| {
+                                                row.child(
+                                                    Icon::new(IconName::TriangleAlert)
+                                                        .size(px(12.5))
+                                                        .flex_shrink_0()
+                                                        .text_color(p.warn),
+                                                )
+                                            })
+                                    })),
                             ),
                     )
-                    .when(confirming_del, |card| {
-                        let pid_confirm = pid.clone();
-                        let pname = proj.name.clone();
-                        card.child(
-                            h_flex()
-                                .p_2()
-                                .gap_2()
-                                .items_center()
-                                .rounded(px(6.0))
-                                .bg(p.bad.opacity(0.12))
-                                .child(div().flex_1().text_xs().child(format!(
-                                    "Remove project \"{pname}\" from Agent Superviser? (Your files on disk are not touched.)"
-                                )))
-                                .child(
-                                    Button::new(("confirm-del-proj", i))
-                                        .danger()
-                                        .small()
-                                        .label("Remove")
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.confirm_delete_project = None;
-                                            if this
-                                                .editing_project
-                                                .as_ref()
-                                                .is_some_and(|e| e.project.id == pid_confirm)
-                                            {
-                                                this.editing_project = None;
-                                            }
-                                            if let Err(e) = this.backend.app.delete_project(&pid_confirm) {
-                                                this.set_notice(format!("{e:#}"), true, cx);
-                                            } else {
-                                                let app = this.backend.app.clone();
-                                                this.backend.tokio.spawn(async move {
-                                                    app.sync_judge().await;
-                                                });
-                                                cx.notify();
-                                            }
-                                        })),
-                                )
-                                .child(
-                                    Button::new(("cancel-del-proj", i))
-                                        .small()
-                                        .label("Cancel")
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.confirm_delete_project = None;
-                                            cx.notify();
-                                        })),
-                                ),
-                        )
-                    })
-            }))
-            .child({
-                let installed_editors = files::editors();
-                let configured = self.backend.app.default_editor();
-                let resolved = files::resolve_default_editor(configured.as_deref());
-                v_flex()
-                    .p_3()
-                    .gap_2()
-                    .rounded(px(10.0))
-                    .bg(p.panel)
-                    .border_1()
-                    .border_color(p.line)
+                    .vertical_scrollbar(&self.projects_list_scroll),
+            );
+
+        let right_detail = div()
+            .flex_1()
+            .h_full()
+            .min_w_0()
+            .min_h_0()
+            .bg(p.panel)
+            .shadow(crate::design::shadow::plane(is_dark))
+            .overflow_hidden()
+            .child(match &effective_sel {
+                ProjectsSelection::AllProjects => self
+                    .render_all_projects_panel(&projects, p, cx)
+                    .into_any_element(),
+                ProjectsSelection::NewProject => self
+                    .render_new_project_panel(p, cx)
+                    .into_any_element(),
+                ProjectsSelection::Project(_) => {
+                    if let Some(editor) = self.editing_project.as_ref() {
+                        self.render_inline_project_editor(editor, is_dark, p, cx)
+                            .into_any_element()
+                    } else {
+                        self.render_all_projects_panel(&projects, p, cx)
+                            .into_any_element()
+                    }
+                }
+            });
+
+        h_flex()
+            .size_full()
+            .min_h_0()
+            .bg(p.bg)
+            .child(left_rail)
+            .child(right_detail)
+    }
+
+    fn render_all_projects_panel(
+        &self,
+        projects: &[Project],
+        p: crate::theme::Palette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let count = projects.len();
+        let draft = self.all_projects_draft;
+        let saved_defaults = self.backend.app.project_defaults();
+        let defaults_dirty = draft != saved_defaults;
+        let all_match_draft = count > 0 && projects.iter().all(|pr| draft.matches(pr));
+
+        let iso_summary = if count == 0 {
+            None
+        } else if projects
+            .iter()
+            .all(|pr| pr.isolation == Isolation::MacosSandbox)
+        {
+            Some("Existing: All macOS sandbox")
+        } else if projects.iter().all(|pr| pr.isolation == Isolation::LinuxVm) {
+            Some("Existing: All Linux VM")
+        } else {
+            Some("Existing: Mixed")
+        };
+
+        let net_summary = if count == 0 {
+            None
+        } else if projects.iter().all(|pr| pr.network == Network::LocalOnly) {
+            Some("Existing: All offline")
+        } else if projects.iter().all(|pr| pr.network == Network::Internet) {
+            Some("Existing: All internet")
+        } else {
+            Some("Existing: Mixed")
+        };
+
+        let app_summary = if count == 0 {
+            None
+        } else if projects.iter().all(|pr| pr.approvals == Approvals::Commands) {
+            Some("Existing: All before commands")
+        } else if projects
+            .iter()
+            .all(|pr| pr.approvals == Approvals::Everything)
+        {
+            Some("Existing: All commands & edits")
+        } else if projects.iter().all(|pr| pr.approvals == Approvals::Never) {
+            Some("Existing: All auto (guarded)")
+        } else {
+            Some("Existing: Mixed")
+        };
+
+        let judge_summary = if count == 0 {
+            None
+        } else if projects.iter().all(|pr| pr.judge == ProjectJudge::Default) {
+            Some("Existing: All follow global")
+        } else if projects.iter().all(|pr| pr.judge == ProjectJudge::On) {
+            Some("Existing: All always on")
+        } else if projects.iter().all(|pr| pr.judge == ProjectJudge::Off) {
+            Some("Existing: All off")
+        } else {
+            Some("Existing: Mixed")
+        };
+
+        let dirs_summary = if count == 0 {
+            None
+        } else if projects.iter().all(|pr| pr.allow_common_dirs) {
+            Some("Existing: All standard tool dirs")
+        } else if projects.iter().all(|pr| !pr.allow_common_dirs) {
+            Some("Existing: All strict project-only")
+        } else {
+            Some("Existing: Mixed")
+        };
+
+        let installed_editors = files::editors();
+        let configured_editor = self.backend.app.default_editor();
+        let resolved_editor = files::resolve_default_editor(configured_editor.as_deref());
+
+        let saved_prompt = self.backend.app.custom_system_prompt();
+        let draft_prompt = self.global_prompt_input.read(cx).value().trim().to_string();
+        let prompt_dirty = draft_prompt != saved_prompt;
+        let prompt_has_text = !draft_prompt.is_empty();
+
+        let footer_hint = if defaults_dirty {
+            "Save as default for future projects, or update all existing projects."
+        } else if count > 0 && !all_match_draft {
+            "Saved as default for new projects · Existing projects differ."
+        } else {
+            "Matches saved defaults for new projects."
+        };
+        let update_all_label = if count == 0 {
+            "Update All".to_string()
+        } else {
+            format!("Update All ({count})")
+        };
+
+        div()
+            .relative()
+            .size_full()
+            .overflow_hidden()
+            .child(
+                div()
+                    .id("projects-all-detail-scroll")
+                    .track_scroll(&self.projects_detail_scroll)
+                    .absolute()
+                    .inset_0()
+                    .overflow_y_scroll()
                     .child(
-                        div()
-                            .text_sm()
-                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                            .child("Default code editor"),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(p.muted)
-                            .child("Used when opening highlighted files from chat or the Diff Review Drawer in a code editor."),
-                    )
-                    .child(
-                        h_flex()
-                            .flex_wrap()
-                            .gap_1p5()
-                            .child({
-                                let auto_label = match files::resolve_default_editor(None) {
-                                    Some(ed) => format!("Auto ({})", files::short_editor_label(ed)),
-                                    None => "Auto".into(),
-                                };
-                                let btn = Button::new("editor-auto").small().label(auto_label);
-                                let btn = if configured.is_none() { btn.primary() } else { btn.ghost() };
-                                btn.on_click(cx.listener(|this, _, _, cx| {
-                                    if let Err(e) = this.backend.app.set_default_editor(None) {
-                                        this.set_notice(format!("{e:#}"), true, cx);
-                                    } else {
-                                        cx.notify();
-                                    }
-                                }))
-                            })
-                            .children(installed_editors.iter().enumerate().map(|(i, &ed)| {
-                                let is_sel = configured.as_deref() == Some(ed);
-                                let ed_name = ed.to_string();
-                                let btn = Button::new(("editor-pick", i))
-                                    .small()
-                                    .label(files::short_editor_label(ed));
-                                let btn = if is_sel { btn.primary() } else { btn.ghost() };
-                                btn.on_click(cx.listener(move |this, _, _, cx| {
-                                    if let Err(e) = this
-                                        .backend
-                                        .app
-                                        .set_default_editor(Some(ed_name.clone()))
-                                    {
-                                        this.set_notice(format!("{e:#}"), true, cx);
-                                    } else {
-                                        cx.notify();
-                                    }
-                                }))
-                            })),
-                    )
-                    .when(resolved.is_none(), |card| {
-                        card.child(
-                            div()
-                                .text_xs()
-                                .text_color(p.muted)
-                                .child("No supported code editors detected in /Applications."),
-                        )
-                    })
-            })
-            .child({
-                let saved_prompt = self.backend.app.custom_system_prompt();
-                let draft_prompt = self.global_prompt_input.read(cx).value().trim().to_string();
-                let dirty = draft_prompt != saved_prompt;
-                let has_text = !draft_prompt.is_empty();
-                v_flex()
-                    .p_3()
-                    .gap_2()
-                    .rounded(px(10.0))
-                    .bg(p.panel)
-                    .border_1()
-                    .border_color(p.line)
-                    .child(
-                        h_flex()
-                            .justify_between()
-                            .items_center()
-                            .gap_2()
+                        v_flex()
+                            .w_full()
+                            .max_w(px(740.0))
+                            .px_6()
+                            .py_5()
+                            .gap_5()
+                            // Header
                             .child(
-                                div()
-                                    .text_sm()
-                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                    .child("Global custom instructions"),
+                                v_flex()
+                                    .gap_1()
+                                    .child(
+                                        h_flex()
+                                            .items_center()
+                                            .gap_2()
+                                            .child(
+                                                div()
+                                                    .text_lg()
+                                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                    .text_color(p.text)
+                                                    .child("All Projects"),
+                                            )
+                                            .when(count > 0, |row| {
+                                                row.child(Tag::secondary().small().child(format!(
+                                                    "{count} project{}",
+                                                    if count == 1 { "" } else { "s" }
+                                                )))
+                                            }),
+                                    )
+                                    .child(
+                                        div().text_sm().text_color(p.muted).child(
+                                            "Configure defaults for new projects, or push settings to all existing projects at once.",
+                                        ),
+                                    ),
                             )
-                            .when(dirty, |row| {
-                                row.child(Tag::secondary().small().child("Unsaved"))
-                            }),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(p.muted)
-                            .child("Appended to the system prompt for all built-in chats across every project without replacing tool or safety rules. Use this for your style and workflow preferences (use /memory for repo-specific facts)."),
-                    )
-                    .child(Textarea::new(&self.global_prompt_input))
-                    .child(
-                        h_flex()
-                            .justify_between()
-                            .items_center()
-                            .gap_2()
+                            // Defaults & Bulk controls card
                             .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(p.muted)
-                                    .child("You can also add project-specific instructions inside each project's Capabilities settings."),
+                                v_flex()
+                                    .rounded(crate::design::radius::LG)
+                                    .bg(p.surface_subtle)
+                                    .border_1()
+                                    .border_color(p.line)
+                                    .overflow_hidden()
+                                    // Row: Isolation
+                                    .child(bulk_setting_row(
+                                        "Isolation backend",
+                                        "Sandbox or Linux VM isolation used when running commands.",
+                                        iso_summary,
+                                        p,
+                                        h_flex()
+                                            .gap_1()
+                                            .child(
+                                                Button::new("bulk-iso-macos")
+                                                    .small()
+                                                    .when(
+                                                        draft.isolation == Isolation::MacosSandbox,
+                                                        |b| b.primary(),
+                                                    )
+                                                    .when(
+                                                        draft.isolation != Isolation::MacosSandbox,
+                                                        |b| b.ghost(),
+                                                    )
+                                                    .label("macOS sandbox")
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.all_projects_draft.isolation =
+                                                            Isolation::MacosSandbox;
+                                                        cx.notify();
+                                                    })),
+                                            )
+                                            .child(
+                                                Button::new("bulk-iso-vm")
+                                                    .small()
+                                                    .when(
+                                                        draft.isolation == Isolation::LinuxVm,
+                                                        |b| b.primary(),
+                                                    )
+                                                    .when(
+                                                        draft.isolation != Isolation::LinuxVm,
+                                                        |b| b.ghost(),
+                                                    )
+                                                    .label("Linux VM")
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.all_projects_draft.isolation =
+                                                            Isolation::LinuxVm;
+                                                        cx.notify();
+                                                    })),
+                                            ),
+                                    ))
+                                    .child(div().w_full().h(px(1.0)).bg(p.line.opacity(0.75)))
+                                    // Row: Network
+                                    .child(bulk_setting_row(
+                                        "Network access",
+                                        "Allow or block outbound internet inside project sandboxes.",
+                                        net_summary,
+                                        p,
+                                        h_flex()
+                                            .gap_1()
+                                            .child(
+                                                Button::new("bulk-net-offline")
+                                                    .small()
+                                                    .when(
+                                                        draft.network == Network::LocalOnly,
+                                                        |b| b.primary(),
+                                                    )
+                                                    .when(
+                                                        draft.network != Network::LocalOnly,
+                                                        |b| b.ghost(),
+                                                    )
+                                                    .label("Offline")
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.all_projects_draft.network =
+                                                            Network::LocalOnly;
+                                                        cx.notify();
+                                                    })),
+                                            )
+                                            .child(
+                                                Button::new("bulk-net-internet")
+                                                    .small()
+                                                    .when(
+                                                        draft.network == Network::Internet,
+                                                        |b| b.primary(),
+                                                    )
+                                                    .when(
+                                                        draft.network != Network::Internet,
+                                                        |b| b.ghost(),
+                                                    )
+                                                    .label("Internet")
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.all_projects_draft.network =
+                                                            Network::Internet;
+                                                        cx.notify();
+                                                    })),
+                                            ),
+                                    ))
+                                    .child(div().w_full().h(px(1.0)).bg(p.line.opacity(0.75)))
+                                    // Row: Approvals
+                                    .child(bulk_setting_row(
+                                        "Approvals",
+                                        "Controls when the agent pauses for your confirmation.",
+                                        app_summary,
+                                        p,
+                                        h_flex()
+                                            .flex_wrap()
+                                            .gap_1()
+                                            .child(
+                                                Button::new("bulk-app-cmd")
+                                                    .small()
+                                                    .when(
+                                                        draft.approvals == Approvals::Commands,
+                                                        |b| b.primary(),
+                                                    )
+                                                    .when(
+                                                        draft.approvals != Approvals::Commands,
+                                                        |b| b.ghost(),
+                                                    )
+                                                    .label("Ask commands")
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.all_projects_draft.approvals =
+                                                            Approvals::Commands;
+                                                        cx.notify();
+                                                    })),
+                                            )
+                                            .child(
+                                                Button::new("bulk-app-both")
+                                                    .small()
+                                                    .when(
+                                                        draft.approvals == Approvals::Everything,
+                                                        |b| b.primary(),
+                                                    )
+                                                    .when(
+                                                        draft.approvals != Approvals::Everything,
+                                                        |b| b.ghost(),
+                                                    )
+                                                    .label("Ask all")
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.all_projects_draft.approvals =
+                                                            Approvals::Everything;
+                                                        cx.notify();
+                                                    })),
+                                            )
+                                            .child(
+                                                Button::new("bulk-app-auto")
+                                                    .small()
+                                                    .when(
+                                                        draft.approvals == Approvals::Never,
+                                                        |b| b.primary(),
+                                                    )
+                                                    .when(
+                                                        draft.approvals != Approvals::Never,
+                                                        |b| b.ghost(),
+                                                    )
+                                                    .label("Auto (guarded)")
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.all_projects_draft.approvals =
+                                                            Approvals::Never;
+                                                        cx.notify();
+                                                    })),
+                                            ),
+                                    ))
+                                    .child(div().w_full().h(px(1.0)).bg(p.line.opacity(0.75)))
+                                    // Row: Safety judge
+                                    .child(bulk_setting_row(
+                                        "Safety judge",
+                                        "Override the global safety judge setting per project.",
+                                        judge_summary,
+                                        p,
+                                        h_flex()
+                                            .flex_wrap()
+                                            .gap_1()
+                                            .child(
+                                                Button::new("bulk-judge-default")
+                                                    .small()
+                                                    .when(
+                                                        draft.judge == ProjectJudge::Default,
+                                                        |b| b.primary(),
+                                                    )
+                                                    .when(
+                                                        draft.judge != ProjectJudge::Default,
+                                                        |b| b.ghost(),
+                                                    )
+                                                    .label("Follow global")
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.all_projects_draft.judge =
+                                                            ProjectJudge::Default;
+                                                        cx.notify();
+                                                    })),
+                                            )
+                                            .child(
+                                                Button::new("bulk-judge-on")
+                                                    .small()
+                                                    .when(
+                                                        draft.judge == ProjectJudge::On,
+                                                        |b| b.primary(),
+                                                    )
+                                                    .when(
+                                                        draft.judge != ProjectJudge::On,
+                                                        |b| b.ghost(),
+                                                    )
+                                                    .label("Always on")
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.all_projects_draft.judge =
+                                                            ProjectJudge::On;
+                                                        cx.notify();
+                                                    })),
+                                            )
+                                            .child(
+                                                Button::new("bulk-judge-off")
+                                                    .small()
+                                                    .when(
+                                                        draft.judge == ProjectJudge::Off,
+                                                        |b| b.primary(),
+                                                    )
+                                                    .when(
+                                                        draft.judge != ProjectJudge::Off,
+                                                        |b| b.ghost(),
+                                                    )
+                                                    .label("Off")
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.all_projects_draft.judge =
+                                                            ProjectJudge::Off;
+                                                        cx.notify();
+                                                    })),
+                                            ),
+                                    ))
+                                    .child(div().w_full().h(px(1.0)).bg(p.line.opacity(0.75)))
+                                    // Row: macOS sandbox common dirs
+                                    .child(bulk_setting_row(
+                                        "macOS sandbox folders",
+                                        "Allow read-only access to standard developer tool directories (~/.cargo, Homebrew, etc.).",
+                                        dirs_summary,
+                                        p,
+                                        h_flex()
+                                            .flex_wrap()
+                                            .gap_1()
+                                            .child(
+                                                Button::new("bulk-dirs-std")
+                                                    .small()
+                                                    .when(draft.allow_common_dirs, |b| b.primary())
+                                                    .when(!draft.allow_common_dirs, |b| b.ghost())
+                                                    .label("Standard tool dirs")
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.all_projects_draft.allow_common_dirs =
+                                                            true;
+                                                        cx.notify();
+                                                    })),
+                                            )
+                                            .child(
+                                                Button::new("bulk-dirs-strict")
+                                                    .small()
+                                                    .when(!draft.allow_common_dirs, |b| b.primary())
+                                                    .when(draft.allow_common_dirs, |b| b.ghost())
+                                                    .label("Strict project-only")
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.all_projects_draft.allow_common_dirs =
+                                                            false;
+                                                        cx.notify();
+                                                    })),
+                                            ),
+                                    ))
+                                    // Action footer: Set as Default | Update All
+                                    .child(
+                                        h_flex()
+                                            .w_full()
+                                            .px_3p5()
+                                            .py_3()
+                                            .gap_3()
+                                            .items_center()
+                                            .justify_between()
+                                            .flex_wrap()
+                                            .bg(p.bg.opacity(0.6))
+                                            .border_t_1()
+                                            .border_color(p.line)
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w(px(180.0))
+                                                    .text_xs()
+                                                    .text_color(p.muted)
+                                                    .child(footer_hint),
+                                            )
+                                            .child(
+                                                h_flex()
+                                                    .flex_shrink_0()
+                                                    .gap_1p5()
+                                                    .items_center()
+                                                    .when(defaults_dirty, |row| {
+                                                        row.child(
+                                                            Button::new("all-projects-reset")
+                                                                .ghost()
+                                                                .small()
+                                                                .label("Reset")
+                                                                .on_click(cx.listener(
+                                                                    move |this, _, _, cx| {
+                                                                        this.all_projects_draft =
+                                                                            saved_defaults;
+                                                                        cx.notify();
+                                                                    },
+                                                                )),
+                                                        )
+                                                    })
+                                                    .child(
+                                                        Button::new("all-projects-set-default")
+                                                            .small()
+                                                            .when(defaults_dirty, |b| b.primary())
+                                                            .disabled(!defaults_dirty)
+                                                            .label("Set as Default")
+                                                            .tooltip(
+                                                                "Save these settings as the default for newly created projects without changing existing projects",
+                                                            )
+                                                            .on_click(cx.listener(
+                                                                |this, _, _, cx| {
+                                                                    this.save_all_projects_defaults(
+                                                                        cx,
+                                                                    );
+                                                                },
+                                                            )),
+                                                    )
+                                                    .child(
+                                                        Button::new("all-projects-update-all")
+                                                            .small()
+                                                            .when(
+                                                                !defaults_dirty
+                                                                    && count > 0
+                                                                    && !all_match_draft,
+                                                                |b| b.primary(),
+                                                            )
+                                                            .disabled(count == 0)
+                                                            .label(update_all_label)
+                                                            .tooltip(
+                                                                "Apply these settings to all existing projects",
+                                                            )
+                                                            .on_click(cx.listener(
+                                                                |this, _, window, cx| {
+                                                                    this.apply_all_projects_defaults(
+                                                                        window, cx,
+                                                                    );
+                                                                },
+                                                            )),
+                                                    ),
+                                            ),
+                                    ),
                             )
+                            // Default code editor
                             .child(
-                                h_flex()
-                                    .gap_1p5()
-                                    .items_center()
-                                    .when(has_text, |row| {
-                                        row.child(
-                                            Button::new("global-prompt-clear")
-                                                .ghost()
-                                                .small()
-                                                .label("Clear")
-                                                .on_click(cx.listener(|this, _, window, cx| {
-                                                    this.global_prompt_input.update(cx, |s, cx| {
-                                                        s.set_value("", window, cx);
-                                                    });
+                                v_flex()
+                                    .p_4()
+                                    .gap_2()
+                                    .rounded(crate::design::radius::LG)
+                                    .bg(p.surface_subtle)
+                                    .border_1()
+                                    .border_color(p.line)
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                            .child("Default code editor"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(p.muted)
+                                            .child("Used when opening highlighted files from chat or the Diff Review Drawer in a code editor."),
+                                    )
+                                    .child(
+                                        h_flex()
+                                            .flex_wrap()
+                                            .gap_1p5()
+                                            .child({
+                                                let auto_label = match files::resolve_default_editor(None) {
+                                                    Some(ed) => format!("Auto ({})", files::short_editor_label(ed)),
+                                                    None => "Auto".into(),
+                                                };
+                                                let btn = Button::new("editor-auto").small().label(auto_label);
+                                                let btn = if configured_editor.is_none() { btn.primary() } else { btn.ghost() };
+                                                btn.on_click(cx.listener(|this, _, _, cx| {
+                                                    if let Err(e) = this.backend.app.set_default_editor(None) {
+                                                        this.set_notice(format!("{e:#}"), true, cx);
+                                                    } else {
+                                                        cx.notify();
+                                                    }
+                                                }))
+                                            })
+                                            .children(installed_editors.iter().enumerate().map(|(i, &ed)| {
+                                                let is_sel = configured_editor.as_deref() == Some(ed);
+                                                let ed_name = ed.to_string();
+                                                let btn = Button::new(("editor-pick", i))
+                                                    .small()
+                                                    .label(files::short_editor_label(ed));
+                                                let btn = if is_sel { btn.primary() } else { btn.ghost() };
+                                                btn.on_click(cx.listener(move |this, _, _, cx| {
                                                     if let Err(e) = this
                                                         .backend
                                                         .app
-                                                        .set_custom_system_prompt(String::new())
+                                                        .set_default_editor(Some(ed_name.clone()))
                                                     {
                                                         this.set_notice(format!("{e:#}"), true, cx);
                                                     } else {
-                                                        this.set_notice(
-                                                            "Cleared global custom instructions.",
-                                                            false,
-                                                            cx,
-                                                        );
+                                                        cx.notify();
                                                     }
-                                                })),
-                                        )
-                                    })
-                                    .child(
-                                        Button::new("global-prompt-save")
-                                            .small()
-                                            .when(dirty, |b| b.primary())
-                                            .disabled(!dirty)
-                                            .label("Save instructions")
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                let val = this
-                                                    .global_prompt_input
-                                                    .read(cx)
-                                                    .value()
-                                                    .trim()
-                                                    .to_string();
-                                                if let Err(e) =
-                                                    this.backend.app.set_custom_system_prompt(val)
-                                                {
-                                                    this.set_notice(format!("{e:#}"), true, cx);
-                                                } else {
-                                                    this.set_notice(
-                                                        "Saved global custom instructions.",
-                                                        false,
-                                                        cx,
-                                                    );
-                                                }
+                                                }))
                                             })),
+                                    )
+                                    .when(resolved_editor.is_none(), |card| {
+                                        card.child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(p.muted)
+                                                .child("No supported code editors detected in /Applications."),
+                                        )
+                                    }),
+                            )
+                            // Global custom instructions
+                            .child(
+                                v_flex()
+                                    .p_4()
+                                    .gap_2()
+                                    .rounded(crate::design::radius::LG)
+                                    .bg(p.surface_subtle)
+                                    .border_1()
+                                    .border_color(p.line)
+                                    .child(
+                                        h_flex()
+                                            .justify_between()
+                                            .items_center()
+                                            .gap_2()
+                                            .child(
+                                                div()
+                                                    .text_sm()
+                                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                    .child("Global custom instructions"),
+                                            )
+                                            .when(prompt_dirty, |row| {
+                                                row.child(Tag::secondary().small().child("Unsaved"))
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(p.muted)
+                                            .child("Appended to the system prompt for all built-in chats across every project without replacing tool or safety rules. Use this for your style and workflow preferences (use /memory for repo-specific facts)."),
+                                    )
+                                    .child(Textarea::new(&self.global_prompt_input))
+                                    .child(
+                                        h_flex()
+                                            .justify_between()
+                                            .items_center()
+                                            .gap_2()
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(p.muted)
+                                                    .child("You can also add project-specific instructions inside each project's Capabilities tab."),
+                                            )
+                                            .child(
+                                                h_flex()
+                                                    .gap_1p5()
+                                                    .items_center()
+                                                    .when(prompt_has_text, |row| {
+                                                        row.child(
+                                                            Button::new("global-prompt-clear")
+                                                                .ghost()
+                                                                .small()
+                                                                .label("Clear")
+                                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                                    this.global_prompt_input.update(cx, |s, cx| {
+                                                                        s.set_value("", window, cx);
+                                                                    });
+                                                                    if let Err(e) = this
+                                                                        .backend
+                                                                        .app
+                                                                        .set_custom_system_prompt(String::new())
+                                                                    {
+                                                                        this.set_notice(format!("{e:#}"), true, cx);
+                                                                    } else {
+                                                                        this.set_notice(
+                                                                            "Cleared global custom instructions.",
+                                                                            false,
+                                                                            cx,
+                                                                        );
+                                                                    }
+                                                                })),
+                                                        )
+                                                    })
+                                                    .child(
+                                                        Button::new("global-prompt-save")
+                                                            .small()
+                                                            .when(prompt_dirty, |b| b.primary())
+                                                            .disabled(!prompt_dirty)
+                                                            .label("Save instructions")
+                                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                                let val = this
+                                                                    .global_prompt_input
+                                                                    .read(cx)
+                                                                    .value()
+                                                                    .trim()
+                                                                    .to_string();
+                                                                if let Err(e) =
+                                                                    this.backend.app.set_custom_system_prompt(val)
+                                                                {
+                                                                    this.set_notice(format!("{e:#}"), true, cx);
+                                                                } else {
+                                                                    this.set_notice(
+                                                                        "Saved global custom instructions.",
+                                                                        false,
+                                                                        cx,
+                                                                    );
+                                                                }
+                                                            })),
+                                                    ),
+                                            ),
                                     ),
                             ),
-                    )
-            })
+                    ),
+            )
+            .vertical_scrollbar(&self.projects_detail_scroll)
     }
 
-    pub(super) fn render_project_editor_overlay(
+    fn render_new_project_panel(
         &self,
-        editor: &ProjectEditor,
+        p: crate::theme::Palette,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let is_dark = cx.theme().mode == ThemeMode::Dark;
-        let p = palette(is_dark);
+        let typed = self.new_project_name_input.read(cx).value().to_string();
+        let preview_path = if typed.trim().is_empty() {
+            "~/Developer/my-project".to_string()
+        } else {
+            match superviser_core::project::sanitize_project_folder_name(&typed) {
+                Ok(clean) => format!("~/Developer/{clean}"),
+                Err(_) => "~/Developer/…".to_string(),
+            }
+        };
+        let can_create = superviser_core::project::sanitize_project_folder_name(&typed).is_ok();
+
+        div()
+            .relative()
+            .size_full()
+            .overflow_hidden()
+            .child(
+                div()
+                    .id("projects-new-detail-scroll")
+                    .track_scroll(&self.projects_detail_scroll)
+                    .absolute()
+                    .inset_0()
+                    .overflow_y_scroll()
+                    .child(
+                        v_flex()
+                            .w_full()
+                            .max_w(px(640.0))
+                            .px_6()
+                            .py_5()
+                            .gap_4()
+                            .child(
+                                v_flex()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .text_lg()
+                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                            .text_color(p.text)
+                                            .child("New project"),
+                                    )
+                                    .child(
+                                        div().text_sm().text_color(p.muted).child(
+                                            "A project pairs a main folder with isolation, capability, and safety rules enforced by both the sandbox and the guard.",
+                                        ),
+                                    ),
+                            )
+                            .child(
+                                v_flex()
+                                    .p_4()
+                                    .gap_3()
+                                    .rounded(crate::design::radius::LG)
+                                    .bg(p.surface_subtle)
+                                    .border_1()
+                                    .border_color(p.line)
+                                    .child(
+                                        h_flex()
+                                            .justify_between()
+                                            .items_center()
+                                            .gap_2()
+                                            .flex_wrap()
+                                            .child(
+                                                div()
+                                                    .text_sm()
+                                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                    .child("Create in ~/Developer"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_family("Menlo")
+                                                    .text_color(p.muted)
+                                                    .child(preview_path),
+                                            ),
+                                    )
+                                    .child(Input::new(&self.new_project_name_input))
+                                    .child(
+                                        h_flex()
+                                            .gap_2()
+                                            .items_center()
+                                            .flex_wrap()
+                                            .child(
+                                                Button::new("new-project-dev")
+                                                    .primary()
+                                                    .disabled(!can_create)
+                                                    .label("Create in ~/Developer")
+                                                    .on_click(cx.listener(|this, _, window, cx| {
+                                                        this.create_developer_project_in_settings(
+                                                            window, cx,
+                                                        );
+                                                    })),
+                                            )
+                                            .child(
+                                                Button::new("new-project-existing")
+                                                    .ghost()
+                                                    .icon(IconName::FolderOpen)
+                                                    .label("Use existing folder…")
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.choose_existing_folder_in_settings(cx);
+                                                    })),
+                                            ),
+                                    )
+                                    .when_some(
+                                        self.pending_core_folder_warning.clone(),
+                                        |card, (folder, warning)| {
+                                            let folder_confirm = folder.clone();
+                                            card.child(
+                                                v_flex()
+                                                    .p_2p5()
+                                                    .gap_2()
+                                                    .rounded(crate::design::radius::MD)
+                                                    .bg(p.warn.opacity(0.12))
+                                                    .border_1()
+                                                    .border_color(p.warn)
+                                                    .child(
+                                                        h_flex()
+                                                            .items_start()
+                                                            .gap_2()
+                                                            .child(
+                                                                Icon::new(IconName::TriangleAlert)
+                                                                    .size(px(15.0))
+                                                                    .flex_shrink_0()
+                                                                    .text_color(p.warn),
+                                                            )
+                                                            .child(
+                                                                v_flex()
+                                                                    .flex_1()
+                                                                    .min_w_0()
+                                                                    .gap_0p5()
+                                                                    .child(
+                                                                        div()
+                                                                            .text_xs()
+                                                                            .font_weight(
+                                                                                gpui_kit::FontWeight::SEMIBOLD,
+                                                                            )
+                                                                            .child(format!(
+                                                                                "Core folder selected: {}",
+                                                                                folder.display()
+                                                                            )),
+                                                                    )
+                                                                    .child(
+                                                                        div()
+                                                                            .text_xs()
+                                                                            .text_color(
+                                                                                p.text.opacity(0.9),
+                                                                            )
+                                                                            .child(warning),
+                                                                    ),
+                                                            ),
+                                                    )
+                                                    .child(
+                                                        h_flex()
+                                                            .justify_end()
+                                                            .gap_2()
+                                                            .child(
+                                                                Button::new("settings-core-pick-other")
+                                                                    .ghost()
+                                                                    .xsmall()
+                                                                    .label("Pick another folder…")
+                                                                    .on_click(cx.listener(
+                                                                        |this, _, _, cx| {
+                                                                            this.choose_existing_folder_in_settings(
+                                                                                cx,
+                                                                            );
+                                                                        },
+                                                                    )),
+                                                            )
+                                                            .child(
+                                                                Button::new("settings-core-use-anyway")
+                                                                    .danger()
+                                                                    .xsmall()
+                                                                    .label("Use anyway")
+                                                                    .on_click(cx.listener(
+                                                                        move |this, _, _, cx| {
+                                                                            this.confirm_project_folder_in_settings(
+                                                                                folder_confirm
+                                                                                    .clone(),
+                                                                                cx,
+                                                                            );
+                                                                        },
+                                                                    )),
+                                                            ),
+                                                    ),
+                                            )
+                                        },
+                                    ),
+                            ),
+                    ),
+            )
+            .vertical_scrollbar(&self.projects_detail_scroll)
+    }
+
+    fn render_inline_project_editor(
+        &self,
+        editor: &ProjectEditor,
+        is_dark: bool,
+        p: crate::theme::Palette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let live_name = editor.name_input.read(cx).value().trim().to_string();
         let display_name = if live_name.is_empty() {
             editor.project.name.clone()
@@ -585,6 +1160,16 @@ impl SettingsWindow {
             live_name
         };
         let main_path = editor.project.main().display().to_string();
+        let folder_open = editor.project.main().to_path_buf();
+        let pid = editor.project.id.clone();
+        let pid_chat = pid.clone();
+        let pid_shell = pid.clone();
+        let pid_del = pid.clone();
+        let pid_reset = pid.clone();
+        let confirming_del = self.confirm_delete_project.as_deref() == Some(pid.as_str());
+        let (badge_bg, badge_fg) = project_badge_colors(&pid, is_dark);
+        let mono = project_monogram(&display_name);
+
         let active_tab = editor.tab;
         let selected_ix = ProjectEditorTab::ALL
             .iter()
@@ -608,64 +1193,52 @@ impl SettingsWindow {
             tab_bar = tab_bar.child(Tab::new().label(tab.label()));
         }
 
-        h_flex()
-            .id("project-editor-backdrop")
-            .occlude()
-            .absolute()
-            .inset_0()
+        v_flex()
             .size_full()
-            .p_4()
-            .items_center()
-            .justify_center()
-            .bg(hsla(0.0, 0.0, 0.0, if is_dark { 0.56 } else { 0.34 }))
-            .on_scroll(|_, _, cx| {
-                cx.stop_propagation();
-            })
-            .on_click(cx.listener(|this, _, window, cx| {
-                this.editing_project = None;
-                this.focus_handle.focus(window, cx);
-                cx.notify();
-            }))
+            .min_h_0()
+            // Header
             .child(
-                v_flex()
-                    .id("project-editor-sheet")
-                    .occlude()
-                    .w_full()
-                    .max_w(px(720.0))
-                    .h_full()
-                    .max_h(px(640.0))
-                    .min_h_0()
-                    .rounded(px(12.0))
-                    .overflow_hidden()
-                    .bg(p.bg)
-                    .border_1()
-                    .border_color(p.line)
-                    .shadow_lg()
-                    .on_click(|_, _, cx| {
-                        cx.stop_propagation();
-                    })
-                    // Header
+                h_flex()
+                    .flex_shrink_0()
+                    .px_6()
+                    .pt_4()
+                    .pb_3()
+                    .gap_3()
+                    .items_center()
+                    .justify_between()
                     .child(
                         h_flex()
-                            .flex_shrink_0()
-                            .px_5()
-                            .pt_4()
-                            .pb_3()
-                            .gap_3()
-                            .items_start()
-                            .justify_between()
-                            .bg(p.panel)
+                            .flex_1()
+                            .min_w_0()
+                            .gap_2p5()
+                            .items_center()
+                            .child(
+                                div()
+                                    .w(px(28.0))
+                                    .h(px(28.0))
+                                    .flex_shrink_0()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .rounded(crate::design::radius::MD)
+                                    .bg(badge_bg)
+                                    .text_size(px(11.5))
+                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                    .text_color(badge_fg)
+                                    .child(mono),
+                            )
                             .child(
                                 v_flex()
                                     .flex_1()
                                     .min_w_0()
-                                    .gap_0p5()
+                                    .gap(px(1.0))
                                     .child(
                                         div()
                                             .text_base()
                                             .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                            .text_color(p.text)
                                             .truncate()
-                                            .child(format!("Project settings · {display_name}")),
+                                            .child(display_name.clone()),
                                     )
                                     .child(
                                         div()
@@ -675,99 +1248,201 @@ impl SettingsWindow {
                                             .truncate()
                                             .child(main_path),
                                     ),
-                            )
-                            .child(
-                                Button::new("close-project-editor")
-                                    .ghost()
-                                    .small()
-                                    .label("×")
-                                    .tooltip("Close (Esc)")
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.editing_project = None;
-                                        this.focus_handle.focus(window, cx);
-                                        cx.notify();
-                                    })),
                             ),
                     )
-                    // Section tab bar
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .px_4()
-                            .bg(p.panel)
-                            .border_b_1()
-                            .border_color(p.line)
-                            .child(tab_bar),
-                    )
-                    // Scrollable section content
-                    .child(
-                        div()
-                            .relative()
-                            .flex_1()
-                            .min_h_0()
-                            .w_full()
-                            .overflow_hidden()
-                            .child(
-                                div()
-                                    .id("project-editor-scroll")
-                                    .track_scroll(&editor.scroll_handle)
-                                    .absolute()
-                                    .inset_0()
-                                    .overflow_y_scroll()
-                                    .child(v_flex().w_full().p_5().gap_4().child(match active_tab {
-                                        ProjectEditorTab::Folders => {
-                                            self.render_project_folders_section(editor, cx).into_any_element()
-                                        }
-                                        ProjectEditorTab::Capabilities => {
-                                            self.render_project_capabilities_section(editor, cx).into_any_element()
-                                        }
-                                        ProjectEditorTab::Safety => {
-                                            self.render_project_safety_section(editor, cx).into_any_element()
-                                        }
-                                    })),
-                            )
-                            .vertical_scrollbar(&editor.scroll_handle),
-                    )
-                    // Sticky footer
                     .child(
                         h_flex()
                             .flex_shrink_0()
-                            .px_5()
-                            .py_3()
-                            .gap_2()
+                            .gap_1p5()
                             .items_center()
-                            .justify_between()
-                            .bg(p.panel)
-                            .border_t_1()
-                            .border_color(p.line)
                             .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(p.muted)
-                                    .child("⌘S to save · Esc to close"),
+                                Button::new("proj-inline-chat")
+                                    .primary()
+                                    .small()
+                                    .label("Chat")
+                                    .on_click(move |_, _, cx| {
+                                        open_chat(Some(pid_chat.clone()), cx);
+                                    }),
                             )
                             .child(
-                                h_flex()
-                                    .gap_2()
-                                    .child(
-                                        Button::new("cancel-edit-proj")
-                                            .small()
-                                            .label("Cancel")
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                this.editing_project = None;
-                                                this.focus_handle.focus(window, cx);
-                                                cx.notify();
-                                            })),
-                                    )
-                                    .child(
-                                        Button::new("save-edit-proj")
-                                            .primary()
-                                            .small()
-                                            .label("Save changes")
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                this.save_editing_project(window, cx);
-                                            })),
-                                    ),
+                                Button::new("proj-inline-shell")
+                                    .small()
+                                    .ghost()
+                                    .label("Shell")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.launch_project_harness(
+                                            pid_shell.clone(),
+                                            sandbox::ExternalHarness::Shell,
+                                            cx,
+                                        );
+                                    })),
+                            )
+                            .child(
+                                Button::new("proj-inline-finder")
+                                    .ghost()
+                                    .small()
+                                    .icon(IconName::FolderOpen)
+                                    .tooltip(format!("Open {} in Finder", folder_open.display()))
+                                    .on_click(move |_, _, _| {
+                                        open_folder_in_file_manager(&folder_open);
+                                    }),
+                            )
+                            .child(
+                                Button::new("proj-inline-delete")
+                                    .ghost()
+                                    .small()
+                                    .icon(IconName::Trash)
+                                    .tooltip("Remove project")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.confirm_delete_project = Some(pid_del.clone());
+                                        cx.notify();
+                                    })),
+                            ),
+                    ),
+            )
+            // Inline delete confirmation banner
+            .when(confirming_del, |root| {
+                let pid_confirm = pid.clone();
+                let pname = display_name.clone();
+                root.child(
+                    h_flex()
+                        .flex_shrink_0()
+                        .mx_6()
+                        .mb_2()
+                        .p_2p5()
+                        .gap_2()
+                        .items_center()
+                        .rounded(crate::design::radius::MD)
+                        .bg(p.bad.opacity(0.12))
+                        .border_1()
+                        .border_color(p.bad.opacity(0.45))
+                        .child(div().flex_1().text_xs().child(format!(
+                            "Remove project \"{pname}\" from Agent Superviser? (Your files on disk are not touched.)"
+                        )))
+                        .child(
+                            Button::new("confirm-del-proj-inline")
+                                .danger()
+                                .small()
+                                .label("Remove")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.confirm_delete_project = None;
+                                    this.editing_project = None;
+                                    this.projects_selection = ProjectsSelection::AllProjects;
+                                    if let Err(e) = this.backend.app.delete_project(&pid_confirm) {
+                                        this.set_notice(format!("{e:#}"), true, cx);
+                                    } else {
+                                        let app = this.backend.app.clone();
+                                        this.backend.tokio.spawn(async move {
+                                            app.sync_judge().await;
+                                        });
+                                        cx.notify();
+                                    }
+                                })),
+                        )
+                        .child(
+                            Button::new("cancel-del-proj-inline")
+                                .small()
+                                .ghost()
+                                .label("Cancel")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.confirm_delete_project = None;
+                                    cx.notify();
+                                })),
+                        ),
+                )
+            })
+            // Section tab bar
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .px_5()
+                    .border_b_1()
+                    .border_color(p.line)
+                    .child(tab_bar),
+            )
+            // Scrollable section content
+            .child(
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .id("project-editor-scroll")
+                            .track_scroll(&editor.scroll_handle)
+                            .absolute()
+                            .inset_0()
+                            .overflow_y_scroll()
+                            .child(
+                                v_flex()
+                                    .w_full()
+                                    .max_w(px(740.0))
+                                    .px_6()
+                                    .py_5()
+                                    .gap_4()
+                                    .child(match active_tab {
+                                        ProjectEditorTab::Folders => self
+                                            .render_project_folders_section(editor, cx)
+                                            .into_any_element(),
+                                        ProjectEditorTab::Capabilities => self
+                                            .render_project_capabilities_section(editor, cx)
+                                            .into_any_element(),
+                                        ProjectEditorTab::Safety => self
+                                            .render_project_safety_section(editor, cx)
+                                            .into_any_element(),
+                                    }),
+                            ),
+                    )
+                    .vertical_scrollbar(&editor.scroll_handle),
+            )
+            // Sticky footer
+            .child(
+                h_flex()
+                    .flex_shrink_0()
+                    .px_6()
+                    .py_3()
+                    .gap_2()
+                    .items_center()
+                    .justify_between()
+                    .border_t_1()
+                    .border_color(p.line)
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(p.muted)
+                            .child("⌘S to save changes"),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .child(
+                                Button::new("reset-edit-proj")
+                                    .ghost()
+                                    .small()
+                                    .label("Reset")
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        let tab = this
+                                            .editing_project
+                                            .as_ref()
+                                            .map(|e| e.tab)
+                                            .unwrap_or(ProjectEditorTab::Folders);
+                                        if let Some(fresh) =
+                                            this.backend.app.project(&pid_reset)
+                                        {
+                                            this.start_editing_project(fresh, tab, window, cx);
+                                        }
+                                    })),
+                            )
+                            .child(
+                                Button::new("save-edit-proj")
+                                    .primary()
+                                    .small()
+                                    .label("Save changes")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.save_editing_project(window, cx);
+                                    })),
                             ),
                     ),
             )
@@ -1787,4 +2462,60 @@ impl SettingsWindow {
                     ),
             )
     }
+}
+
+fn bulk_setting_row(
+    title: &'static str,
+    description: &'static str,
+    summary: Option<&'static str>,
+    p: crate::theme::Palette,
+    controls: impl IntoElement,
+) -> impl IntoElement {
+    h_flex()
+        .w_full()
+        .p_3p5()
+        .gap_3()
+        .items_center()
+        .justify_between()
+        .flex_wrap()
+        .child(
+            v_flex()
+                .flex_1()
+                .min_w(px(220.0))
+                .gap_0p5()
+                .child(
+                    h_flex()
+                        .items_center()
+                        .gap_1p5()
+                        .flex_wrap()
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                .text_color(p.text)
+                                .child(title),
+                        )
+                        .when_some(summary, |row, sum| {
+                            row.child(
+                                div()
+                                    .px_1p5()
+                                    .py(px(1.0))
+                                    .rounded(crate::design::radius::SM)
+                                    .bg(p.panel)
+                                    .border_1()
+                                    .border_color(p.line)
+                                    .text_size(px(10.5))
+                                    .text_color(p.muted)
+                                    .child(sum),
+                            )
+                        }),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(p.muted)
+                        .child(description),
+                ),
+        )
+        .child(div().flex_shrink_0().child(controls))
 }
