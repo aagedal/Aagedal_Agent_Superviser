@@ -57,6 +57,7 @@ async fn main() -> anyhow::Result<()> {
         lazy_engram: superviser_core::runtime::LazyEngram::None,
         reasoning_budget: None,
         kv: superviser_core::catalog::KvType::F16,
+        ubatch_size: None,
         slot_dir: None,
     })
     .await?;

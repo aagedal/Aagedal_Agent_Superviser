@@ -517,6 +517,15 @@ impl ChatWindow {
             .any(|b| matches!(b, ChatBlock::Assistant { .. } | ChatBlock::ToolCall(_)));
         let runtime_profile_line = (self.show_context_popover && self.engine == ChatEngine::Builtin)
             .then(|| superviser_backend::agent::detect_local_runtime_profile(bd.size).summary());
+        let kv_precision_tag: Option<&'static str> = if !self.engine.is_subscription() {
+            self.selected_model
+                .as_deref()
+                .and_then(|mid| self.backend.app.find_installed(mid))
+                .and_then(|m| self.backend.app.fit(&m.model))
+                .map(|f| f.kv.short_label())
+        } else {
+            None
+        };
         let view = cx.entity().downgrade();
         let view_for_open = view.clone();
 
@@ -753,15 +762,34 @@ impl ChatWindow {
                                                     ),
                                             )
                                             .child(
-                                                div()
-                                                    .px_1p5()
-                                                    .py(px(1.0))
-                                                    .rounded(px(4.0))
-                                                    .bg(kv_color.opacity(0.16))
-                                                    .text_xs()
-                                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                                    .text_color(kv_color)
-                                                    .child(kv_badge),
+                                                h_flex()
+                                                    .items_center()
+                                                    .gap_1()
+                                                    .when_some(kv_precision_tag, |row, tag| {
+                                                        row.child(
+                                                            div()
+                                                                .px_1p5()
+                                                                .py(px(1.0))
+                                                                .rounded(px(4.0))
+                                                                .bg(p.chip)
+                                                                .text_size(px(10.0))
+                                                                .text_color(p.muted)
+                                                                .child(tag),
+                                                        )
+                                                    })
+                                                    .child(
+                                                        div()
+                                                            .px_1p5()
+                                                            .py(px(1.0))
+                                                            .rounded(px(4.0))
+                                                            .bg(kv_color.opacity(0.16))
+                                                            .text_xs()
+                                                            .font_weight(
+                                                                gpui_kit::FontWeight::SEMIBOLD,
+                                                            )
+                                                            .text_color(kv_color)
+                                                            .child(kv_badge),
+                                                    ),
                                             ),
                                     )
                                     .when(prompt_tokens > 0, |card| {
@@ -1192,6 +1220,7 @@ impl ChatWindow {
     pub(super) fn render_model_thinking_popover(
         &self,
         loaded: &[superviser_backend::LoadedModel],
+        in_composer: bool,
         p: crate::theme::Palette,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
@@ -1397,11 +1426,12 @@ impl ChatWindow {
                 dot_color,
                 text_color: p.text,
                 muted_color: p.muted,
-                bg_color: p.bg,
-                border_color: p.line,
+                bg_color: if in_composer { p.panel.opacity(0.0) } else { p.bg },
+                border_color: if in_composer { p.line.opacity(0.7) } else { p.line },
                 hover_bg: p.chip,
                 tooltip: trigger_tooltip,
                 selected: self.show_model_popover,
+                compact: in_composer,
             })
             .content(move |_state, _window, cx| {
                 let pop_state = cx.entity().downgrade();

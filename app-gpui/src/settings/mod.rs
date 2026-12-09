@@ -45,7 +45,7 @@ use superviser_backend::{
     AppEvent, AppMode, DownloadEvent, GuardProbeResult, InstalledCompanions, JUDGE_DOWNLOAD,
     JudgeStatus, LoadState,
 };
-use superviser_core::catalog::{Catalog, CatalogModel, Fit, ModelFormat, Role};
+use superviser_core::catalog::{Catalog, CatalogModel, Fit, KvCachePolicy, ModelFormat, Role};
 use superviser_core::connect::{self, AutoSetupHarness};
 use superviser_core::hub::{SearchFormat, SearchHit};
 use superviser_core::installed::{self, Source};

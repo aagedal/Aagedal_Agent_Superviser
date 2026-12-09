@@ -2,8 +2,13 @@
 //! live telemetry & connection statistics, served models & memory budget, connected clients,
 //! per-model usage breakdown, and live/recent API request feed.
 
+use std::f32::consts::{FRAC_PI_2, FRAC_PI_3};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use gpui_kit::component::plot::shape::{Arc as PlotArc, ArcData};
+use gpui_kit::{Bounds, PathBuilder, Pixels, canvas, point};
+use superviser_backend::StartupModelPolicy;
+use superviser_core::autostart;
 use superviser_guard::{ClientStats, ModelStats, ProxyStatsSnapshot};
 
 use super::*;
@@ -309,6 +314,8 @@ impl SettingsWindow {
                 p,
                 cx,
             ))
+            // Startup & Mac restart automation (auto-launch + optional startup model loading)
+            .child(self.render_server_startup_card(&connect_models, p, cx))
             .child(
                 h_flex().pt_1().child(
                     Button::new("status-open-about")
@@ -364,8 +371,10 @@ impl SettingsWindow {
         let total_toks = prompt_toks.saturating_add(comp_toks);
         let bytes_in = stats.map_or(0, |s| s.bytes_in);
         let bytes_out = stats.map_or(0, |s| s.bytes_out);
+        let live_tps = stats.and_then(|s| s.live_tok_per_sec);
         let last_tps = stats.and_then(|s| s.last_tok_per_sec);
         let avg_tps = stats.and_then(|s| s.avg_tok_per_sec);
+        let max_tps = stats.and_then(|s| s.max_tok_per_sec);
         let avg_ttft = stats.and_then(|s| s.avg_ttft_ms);
         let avg_latency = stats.and_then(|s| s.avg_latency_ms);
         let active_reqs = stats.map(|s| s.active_requests.as_slice()).unwrap_or(&[]);
@@ -559,84 +568,107 @@ impl SettingsWindow {
                         ),
                 )
             })
-            // 4-column KPI tile strip
+            // Live Speedometer + 2x2 KPI tile cluster
             .child(
                 h_flex()
-                    .gap_2()
+                    .gap_2p5()
+                    .items_stretch()
                     .flex_wrap()
-                    .child(metric_tile(
-                        "REQUESTS",
-                        total_reqs.to_string(),
-                        req_detail,
-                        if failed_reqs > 0 || unauth_reqs > 0 {
-                            p.warn
-                        } else {
-                            p.text
-                        },
-                        p,
-                    ))
-                    .child(metric_tile(
-                        "TOKENS",
-                        format_compact_tokens(total_toks),
-                        token_detail,
-                        p.text,
-                        p,
-                    ))
-                    .child(metric_tile(
-                        "SPEED & LATENCY",
-                        speed_value,
-                        speed_detail,
-                        if last_tps.is_some() { p.good } else { p.text },
-                        p,
-                    ))
+                    .child(render_speedometer_card(live_tps, avg_tps, max_tps, p))
                     .child(
                         v_flex()
-                            .id("status-stat-safety")
                             .flex_1()
-                            .min_w(px(145.0))
-                            .p_2p5()
-                            .gap_1()
-                            .rounded(px(8.0))
-                            .bg(p.bg)
-                            .border_1()
-                            .border_color(p.line)
-                            .cursor_pointer()
-                            .hover(|d| d.bg(p.chip.opacity(0.55)))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.set_tab(SettingsTab::Safety, cx);
-                            }))
+                            .min_w(px(300.0))
+                            .gap_2()
+                            .justify_between()
                             .child(
                                 h_flex()
-                                    .justify_between()
-                                    .items_center()
+                                    .flex_1()
+                                    .gap_2()
+                                    .items_stretch()
+                                    .child(metric_tile(
+                                        "REQUESTS",
+                                        total_reqs.to_string(),
+                                        req_detail,
+                                        if failed_reqs > 0 || unauth_reqs > 0 {
+                                            p.warn
+                                        } else {
+                                            p.text
+                                        },
+                                        p,
+                                    ))
+                                    .child(metric_tile(
+                                        "TOKENS",
+                                        format_compact_tokens(total_toks),
+                                        token_detail,
+                                        p.text,
+                                        p,
+                                    )),
+                            )
+                            .child(
+                                h_flex()
+                                    .flex_1()
+                                    .gap_2()
+                                    .items_stretch()
+                                    .child(metric_tile(
+                                        "LAST & LATENCY",
+                                        speed_value,
+                                        speed_detail,
+                                        if last_tps.is_some() { p.good } else { p.text },
+                                        p,
+                                    ))
                                     .child(
-                                        div()
-                                            .text_size(px(10.0))
-                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                            .text_color(p.muted)
-                                            .child("SAFETY GUARD"),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(px(10.0))
-                                            .text_color(p.accent)
-                                            .child("Log →"),
+                                        v_flex()
+                                            .id("status-stat-safety")
+                                            .flex_1()
+                                            .min_w(px(140.0))
+                                            .p_2p5()
+                                            .gap_1()
+                                            .rounded(px(8.0))
+                                            .bg(p.bg)
+                                            .border_1()
+                                            .border_color(p.line)
+                                            .cursor_pointer()
+                                            .hover(|d| d.bg(p.chip.opacity(0.55)))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.set_tab(SettingsTab::Safety, cx);
+                                            }))
+                                            .child(
+                                                h_flex()
+                                                    .justify_between()
+                                                    .items_center()
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(10.0))
+                                                            .font_weight(
+                                                                gpui_kit::FontWeight::SEMIBOLD,
+                                                            )
+                                                            .text_color(p.muted)
+                                                            .child("SAFETY GUARD"),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(10.0))
+                                                            .text_color(p.accent)
+                                                            .child("Log →"),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_lg()
+                                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                    .font_family("Menlo")
+                                                    .text_color(guard_color)
+                                                    .child(format!("{} calls", guard_totals.total)),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(11.0))
+                                                    .text_color(p.muted)
+                                                    .truncate()
+                                                    .child(guard_detail),
+                                            ),
                                     ),
-                            )
-                            .child(
-                                div()
-                                    .text_lg()
-                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                    .font_family("Menlo")
-                                    .text_color(guard_color)
-                                    .child(format!("{} calls", guard_totals.total)),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(11.0))
-                                    .text_color(p.muted)
-                                    .truncate()
-                                    .child(guard_detail),
                             ),
                     ),
             )
@@ -1272,6 +1304,645 @@ impl SettingsWindow {
                 )
             })
     }
+
+    fn render_server_startup_card(
+        &self,
+        connect_models: &[(installed::InstalledModel, u64)],
+        p: crate::theme::Palette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let autostart_supported = autostart::is_supported();
+        let launch_at_login = self.backend.app.launch_at_login_enabled();
+        let startup_policy = self.backend.app.server_startup_model();
+        let last_model_id = self
+            .backend
+            .app
+            .settings
+            .lock_or_recover()
+            .last_model
+            .clone();
+        let last_model_name = last_model_id.as_deref().and_then(|id| {
+            connect_models
+                .iter()
+                .find(|(m, _)| m.id == id)
+                .map(|(m, _)| m.model.name.clone())
+        });
+
+        let selected_specific_id = match &startup_policy {
+            StartupModelPolicy::Specific { model_id } => Some(model_id.clone()),
+            _ => None,
+        };
+        let is_on_demand = matches!(startup_policy, StartupModelPolicy::OnDemand);
+        let is_previous = matches!(startup_policy, StartupModelPolicy::Previous);
+        let is_specific = matches!(startup_policy, StartupModelPolicy::Specific { .. });
+
+        let default_specific_id = selected_specific_id
+            .clone()
+            .or_else(|| last_model_id.clone())
+            .or_else(|| connect_models.first().map(|(m, _)| m.id.clone()));
+
+        let policy_explanation = match &startup_policy {
+            StartupModelPolicy::OnDemand => {
+                "Starts the server immediately using no model memory. The first API request automatically loads the requested model.".to_string()
+            }
+            StartupModelPolicy::Previous => match &last_model_name {
+                Some(name) => format!(
+                    "Automatically loads whichever model you used last (currently {name})."
+                ),
+                None => {
+                    "Automatically loads whichever model you used last once you have loaded one."
+                        .to_string()
+                }
+            },
+            StartupModelPolicy::Specific { model_id } => {
+                let name = connect_models
+                    .iter()
+                    .find(|(m, _)| &m.id == model_id)
+                    .map(|(m, _)| m.model.name.as_str());
+                match name {
+                    Some(n) => format!("Automatically loads {n} whenever Agent Superviser starts in Server Mode."),
+                    None => "Pick an installed model below to load automatically on startup.".to_string(),
+                }
+            }
+        };
+
+        v_flex()
+            .p_3()
+            .gap_3()
+            .rounded(px(10.0))
+            .bg(p.panel)
+            .border_1()
+            .border_color(p.line)
+            .child(
+                v_flex()
+                    .gap_0p5()
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                            .child("Startup & Mac restart"),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(p.muted)
+                            .child("Optionally start Agent Superviser in the menu bar when your Mac boots and choose whether to pre-load a model."),
+                    ),
+            )
+            // Auto-launch at login checkbox
+            .child(
+                v_flex()
+                    .gap_1()
+                    .child(
+                        Checkbox::new("status-launch-at-login")
+                            .checked(launch_at_login)
+                            .disabled(!autostart_supported)
+                            .label("Launch automatically in the menu bar when Mac starts")
+                            .on_click(cx.listener(move |this, checked: &bool, _, cx| {
+                                let next = *checked;
+                                match this.backend.app.set_launch_at_login(next) {
+                                    Ok(()) => {
+                                        this.set_notice(
+                                            if next {
+                                                "Agent Superviser will now launch in the menu bar when your Mac starts."
+                                            } else {
+                                                "Removed Agent Superviser from macOS login items."
+                                            },
+                                            false,
+                                            cx,
+                                        );
+                                    }
+                                    Err(e) => {
+                                        this.set_notice(
+                                            format!("Could not update launch at login: {e:#}"),
+                                            true,
+                                            cx,
+                                        );
+                                    }
+                                }
+                            })),
+                    )
+                    .child(
+                        div()
+                            .pl_5()
+                            .text_xs()
+                            .text_color(p.muted)
+                            .child(if autostart_supported {
+                                "Runs quietly in the menu bar (--tray-only) via ~/Library/LaunchAgents so your local API stays ready after a restart."
+                            } else {
+                                "Automatic launch at login is currently supported on macOS only."
+                            }),
+                    ),
+            )
+            // Model to auto-load on startup
+            .child(
+                v_flex()
+                    .pt_2p5()
+                    .gap_2()
+                    .border_t_1()
+                    .border_color(p.line)
+                    .child(
+                        h_flex()
+                            .justify_between()
+                            .items_center()
+                            .gap_2()
+                            .flex_wrap()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                    .text_color(p.text)
+                                    .child("Model on startup"),
+                            )
+                            .child(
+                                h_flex()
+                                    .gap_1()
+                                    .items_center()
+                                    .flex_wrap()
+                                    .child({
+                                        let btn = Button::new("startup-policy-ondemand")
+                                            .xsmall()
+                                            .label("None (load on API request)");
+                                        let btn = if is_on_demand {
+                                            btn.primary()
+                                        } else {
+                                            btn.ghost()
+                                        };
+                                        btn.on_click(cx.listener(|this, _, _, cx| {
+                                            if let Err(e) = this
+                                                .backend
+                                                .app
+                                                .set_server_startup_model(StartupModelPolicy::OnDemand)
+                                            {
+                                                this.set_notice(
+                                                    format!("Could not save startup setting: {e:#}"),
+                                                    true,
+                                                    cx,
+                                                );
+                                            } else {
+                                                cx.notify();
+                                            }
+                                        }))
+                                    })
+                                    .child({
+                                        let btn = Button::new("startup-policy-previous")
+                                            .xsmall()
+                                            .label("Previous model");
+                                        let btn = if is_previous {
+                                            btn.primary()
+                                        } else {
+                                            btn.ghost()
+                                        };
+                                        btn.on_click(cx.listener(|this, _, _, cx| {
+                                            if let Err(e) = this
+                                                .backend
+                                                .app
+                                                .set_server_startup_model(StartupModelPolicy::Previous)
+                                            {
+                                                this.set_notice(
+                                                    format!("Could not save startup setting: {e:#}"),
+                                                    true,
+                                                    cx,
+                                                );
+                                            } else {
+                                                cx.notify();
+                                            }
+                                        }))
+                                    })
+                                    .child({
+                                        let default_id = default_specific_id.clone();
+                                        let btn = Button::new("startup-policy-specific")
+                                            .xsmall()
+                                            .disabled(default_id.is_none())
+                                            .label("Specific model");
+                                        let btn = if is_specific {
+                                            btn.primary()
+                                        } else {
+                                            btn.ghost()
+                                        };
+                                        btn.on_click(cx.listener(move |this, _, _, cx| {
+                                            if let Some(model_id) = default_id.clone() {
+                                                if let Err(e) = this.backend.app.set_server_startup_model(
+                                                    StartupModelPolicy::Specific { model_id },
+                                                ) {
+                                                    this.set_notice(
+                                                        format!("Could not save startup setting: {e:#}"),
+                                                        true,
+                                                        cx,
+                                                    );
+                                                } else {
+                                                    cx.notify();
+                                                }
+                                            }
+                                        }))
+                                    }),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(p.muted)
+                            .child(policy_explanation),
+                    )
+                    .when(is_specific, |col| {
+                        col.child(if connect_models.is_empty() {
+                            div()
+                                .px_2p5()
+                                .py_2()
+                                .rounded(px(6.0))
+                                .bg(p.bg)
+                                .border_1()
+                                .border_color(p.line)
+                                .text_xs()
+                                .text_color(p.muted)
+                                .child("No compatible models installed yet. Download one in the Models tab first.")
+                                .into_any_element()
+                        } else {
+                            v_flex()
+                                .gap_1()
+                                .children(connect_models.iter().enumerate().map(|(i, (m, ctx))| {
+                                    let is_chosen =
+                                        selected_specific_id.as_deref() == Some(m.id.as_str());
+                                    let mid = m.id.clone();
+                                    let meta = format!("{} · {}k", m.model.quant.label, ctx / 1024);
+                                    h_flex()
+                                        .id(("startup-specific-model", i))
+                                        .w_full()
+                                        .cursor_pointer()
+                                        .px_2p5()
+                                        .py_1p5()
+                                        .gap_2()
+                                        .items_center()
+                                        .justify_between()
+                                        .rounded(px(7.0))
+                                        .bg(if is_chosen { p.accent.opacity(0.12) } else { p.bg })
+                                        .border_1()
+                                        .border_color(if is_chosen { p.accent } else { p.line })
+                                        .hover(|d| d.bg(p.chip.opacity(0.65)))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            if let Err(e) = this.backend.app.set_server_startup_model(
+                                                StartupModelPolicy::Specific {
+                                                    model_id: mid.clone(),
+                                                },
+                                            ) {
+                                                this.set_notice(
+                                                    format!("Could not save startup model: {e:#}"),
+                                                    true,
+                                                    cx,
+                                                );
+                                            } else {
+                                                cx.notify();
+                                            }
+                                        }))
+                                        .child(
+                                            h_flex()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .gap_2()
+                                                .items_center()
+                                                .child(
+                                                    div()
+                                                        .size(px(7.0))
+                                                        .flex_shrink_0()
+                                                        .rounded_full()
+                                                        .bg(if is_chosen {
+                                                            p.accent
+                                                        } else {
+                                                            p.line
+                                                        }),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .font_weight(if is_chosen {
+                                                            gpui_kit::FontWeight::SEMIBOLD
+                                                        } else {
+                                                            gpui_kit::FontWeight::MEDIUM
+                                                        })
+                                                        .text_color(p.text)
+                                                        .truncate()
+                                                        .child(m.model.name.clone()),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .text_size(px(10.5))
+                                                .font_family("Menlo")
+                                                .text_color(p.muted)
+                                                .child(meta),
+                                        )
+                                }))
+                                .into_any_element()
+                        })
+                    }),
+            )
+    }
+}
+
+/// Chooses a clean round scale ceiling (tokens/sec) for the speedometer dial based on live and
+/// session-peak throughput so both large dense models and fast MoE models read clearly.
+pub(super) fn speedometer_scale_max(live_tps: Option<f64>, max_tps: Option<f64>) -> f64 {
+    let peak = live_tps
+        .unwrap_or(0.0)
+        .max(max_tps.unwrap_or(0.0))
+        .max(0.0);
+    for step in [50.0, 100.0, 150.0, 200.0, 300.0, 500.0, 1000.0] {
+        if peak <= step * 0.92 {
+            return step;
+        }
+    }
+    ((peak / 100.0).ceil() * 100.0).max(1000.0)
+}
+
+/// Live tokens-per-second speedometer gauge with session Average and Max stats beneath it.
+fn render_speedometer_card(
+    live_tps: Option<f64>,
+    avg_tps: Option<f64>,
+    max_tps: Option<f64>,
+    p: crate::theme::Palette,
+) -> impl IntoElement {
+    let is_live = live_tps.is_some_and(|v| v > 0.0);
+    let current = live_tps.unwrap_or(0.0).max(0.0);
+    let scale_max = speedometer_scale_max(live_tps, max_tps);
+    let ratio = (current / scale_max).clamp(0.0, 1.0) as f32;
+    let peak_ratio = max_tps
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .map(|v| (v / scale_max).clamp(0.0, 1.0) as f32);
+
+    let active_color = if is_live { p.good } else { p.accent };
+    let track_color = p.chip;
+    let tick_color = p.muted.opacity(0.45);
+    let needle_color = if is_live { p.text } else { p.muted.opacity(0.65) };
+    let peak_color = p.warn;
+
+    let current_label = if is_live {
+        if current >= 100.0 {
+            format!("{current:.0}")
+        } else {
+            format!("{current:.1}")
+        }
+    } else {
+        "0.0".to_string()
+    };
+    let avg_label = avg_tps
+        .map(|v| format!("{v:.1} t/s"))
+        .unwrap_or_else(|| "—".into());
+    let max_label = max_tps
+        .map(|v| format!("{v:.1} t/s"))
+        .unwrap_or_else(|| "—".into());
+    let scale_max_label = format!("{}", scale_max as u64);
+
+    v_flex()
+        .w(px(210.0))
+        .flex_shrink_0()
+        .p_2p5()
+        .gap_2()
+        .rounded(px(8.0))
+        .bg(p.bg)
+        .border_1()
+        .border_color(if is_live { p.good.opacity(0.55) } else { p.line })
+        .child(
+            h_flex()
+                .justify_between()
+                .items_center()
+                .child(
+                    div()
+                        .text_size(px(10.0))
+                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                        .text_color(p.muted)
+                        .child("LIVE SPEED"),
+                )
+                .child(
+                    h_flex()
+                        .gap_1()
+                        .items_center()
+                        .child(
+                            div()
+                                .size(px(6.0))
+                                .rounded_full()
+                                .bg(if is_live { p.good } else { p.muted.opacity(0.35) }),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(10.0))
+                                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                .text_color(if is_live { p.good } else { p.muted })
+                                .child(if is_live { "Live" } else { "Idle" }),
+                        ),
+                ),
+        )
+        // 240-degree speedometer dial
+        .child(
+            div()
+                .relative()
+                .w(px(184.0))
+                .h(px(116.0))
+                .mx_auto()
+                .child(
+                    canvas(
+                        move |bounds: Bounds<Pixels>, _window: &mut Window, _cx: &mut App| bounds,
+                        move |_bounds, bounds, window: &mut Window, _cx: &mut App| {
+                            let w = bounds.size.width.as_f32();
+                            let h = bounds.size.height.as_f32();
+                            let dial_size = w.min(h * 1.45).max(80.0);
+                            let outer = (dial_size / 2.0 - 4.0).max(28.0);
+                            let inner = (outer - 11.0).max(16.0);
+                            // Place arc center slightly below vertical midpoint so the 240° sweep fills cleanly.
+                            let cx_f = bounds.origin.x.as_f32() + w / 2.0;
+                            let cy_f = bounds.origin.y.as_f32() + outer + 6.0;
+                            let dial_bounds = Bounds {
+                                origin: point(px(cx_f - outer), px(cy_f - outer)),
+                                size: gpui_kit::size(px(outer * 2.0), px(outer * 2.0)),
+                            };
+
+                            let start = -2.0 * FRAC_PI_3;
+                            let sweep = 4.0 * FRAC_PI_3;
+                            let arc = PlotArc::new().inner_radius(inner).outer_radius(outer);
+
+                            // Background dial track
+                            arc.paint(
+                                &ArcData::new(&(), 0, 100.0, start, start + sweep),
+                                track_color,
+                                &dial_bounds,
+                                window,
+                            );
+
+                            // Subtle major ticks at 0%, 25%, 50%, 75%, 100%
+                            let tick_arc = PlotArc::new()
+                                .inner_radius(outer - 3.5)
+                                .outer_radius(outer + 1.0);
+                            for i in 0..=4 {
+                                let a = start + sweep * (i as f32 / 4.0);
+                                tick_arc.paint(
+                                    &ArcData::new(&(), 10 + i, 1.0, a - 0.016, a + 0.016),
+                                    tick_color,
+                                    &dial_bounds,
+                                    window,
+                                );
+                            }
+
+                            // Active live speed sweep
+                            if ratio > 0.0 {
+                                let active_end = start + sweep * ratio.max(0.015);
+                                arc.paint(
+                                    &ArcData::new(&(), 1, ratio * 100.0, start, active_end),
+                                    active_color,
+                                    &dial_bounds,
+                                    window,
+                                );
+                            }
+
+                            // Session max peak marker notch on the dial rim
+                            if let Some(pr) = peak_ratio {
+                                let pa = start + sweep * pr;
+                                let peak_arc = PlotArc::new()
+                                    .inner_radius(inner - 2.0)
+                                    .outer_radius(outer + 2.0);
+                                peak_arc.paint(
+                                    &ArcData::new(&(), 20, 1.0, pa - 0.025, pa + 0.025),
+                                    peak_color,
+                                    &dial_bounds,
+                                    window,
+                                );
+                            }
+
+                            // Precision needle pointing to current speed angle
+                            let needle_angle = start + sweep * ratio;
+                            let theta = needle_angle - FRAC_PI_2;
+                            let tip_r = inner - 3.0;
+                            let tail_r = 7.0;
+                            let half_w = 2.4;
+                            let perp = theta + FRAC_PI_2;
+
+                            let mut builder = PathBuilder::fill();
+                            builder.move_to(point(
+                                px(cx_f + theta.cos() * tip_r),
+                                px(cy_f + theta.sin() * tip_r),
+                            ));
+                            builder.line_to(point(
+                                px(cx_f + perp.cos() * half_w - theta.cos() * tail_r),
+                                px(cy_f + perp.sin() * half_w - theta.sin() * tail_r),
+                            ));
+                            builder.line_to(point(
+                                px(cx_f - perp.cos() * half_w - theta.cos() * tail_r),
+                                px(cy_f - perp.sin() * half_w - theta.sin() * tail_r),
+                            ));
+                            builder.close();
+                            if let Ok(path) = builder.build() {
+                                window.paint_path(path, needle_color);
+                            }
+
+                            // Center pivot cap
+                            let hub = PlotArc::new().inner_radius(0.0).outer_radius(4.5);
+                            hub.paint(
+                                &ArcData::new(&(), 30, 100.0, 0.0, std::f32::consts::TAU),
+                                needle_color,
+                                &dial_bounds,
+                                window,
+                            );
+                        },
+                    )
+                    .absolute()
+                    .size_full(),
+                )
+                // Scale min/max labels and live readout nestled under the pivot
+                .child(
+                    v_flex()
+                        .absolute()
+                        .inset_0()
+                        .justify_end()
+                        .items_center()
+                        .pb_0p5()
+                        .child(
+                            div()
+                                .text_lg()
+                                .font_weight(gpui_kit::FontWeight::BOLD)
+                                .font_family("Menlo")
+                                .text_color(if is_live { p.good } else { p.text })
+                                .child(current_label),
+                        )
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .px_2()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .text_size(px(9.5))
+                                        .font_family("Menlo")
+                                        .text_color(p.muted)
+                                        .child("0"),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(10.0))
+                                        .text_color(p.muted)
+                                        .child("tok/s"),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(9.5))
+                                        .font_family("Menlo")
+                                        .text_color(p.muted)
+                                        .child(scale_max_label),
+                                ),
+                        ),
+                ),
+        )
+        // Session Average & Max stats directly beneath the speedometer
+        .child(
+            h_flex()
+                .w_full()
+                .pt_1p5()
+                .gap_2()
+                .border_t_1()
+                .border_color(p.line)
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .items_center()
+                        .child(
+                            div()
+                                .text_size(px(9.5))
+                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                .text_color(p.muted)
+                                .child("AVG"),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                .font_family("Menlo")
+                                .text_color(p.text)
+                                .child(avg_label),
+                        ),
+                )
+                .child(div().w(px(1.0)).h(px(24.0)).bg(p.line))
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .items_center()
+                        .child(
+                            div()
+                                .text_size(px(9.5))
+                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                .text_color(p.muted)
+                                .child("MAX"),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                .font_family("Menlo")
+                                .text_color(if max_tps.is_some() { p.warn } else { p.text })
+                                .child(max_label),
+                        ),
+                ),
+        )
 }
 
 fn metric_tile(
@@ -1613,5 +2284,11 @@ mod tests {
         assert_eq!(format_duration_ms(42), "42 ms");
         assert_eq!(format_duration_ms(1_550), "1.6s");
         assert_eq!(format_duration_ms(65_000), "1m 5s");
+
+        assert_eq!(speedometer_scale_max(None, None), 50.0);
+        assert_eq!(speedometer_scale_max(Some(35.0), Some(40.0)), 50.0);
+        assert_eq!(speedometer_scale_max(Some(48.0), Some(48.0)), 100.0);
+        assert_eq!(speedometer_scale_max(Some(120.0), Some(180.0)), 200.0);
+        assert_eq!(speedometer_scale_max(None, Some(290.0)), 500.0);
     }
 }

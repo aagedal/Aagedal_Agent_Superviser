@@ -34,7 +34,7 @@ pub use pr_watch::{
 pub use state::{
     App, AppMode, ChatWorktree, CompanionAddons, DEFAULT_GUARD_PORT, GuardProbeResult, GuardTotals,
     InstalledCompanions, JUDGE_DOWNLOAD, JUDGE_NAME, JudgeStatus, LoadState, LoadedModel,
-    ReasoningLevel, Room, ServerStatus, Settings,
+    ReasoningLevel, Room, ServerStatus, Settings, StartupModelPolicy,
 };
 pub use subagents::{SubagentFollowUp, SubagentRecord, SubagentState, SubagentStep};
 pub use entropy::{

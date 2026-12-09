@@ -3,7 +3,7 @@
 use super::*;
 
 /// Share of context window from which we suggest archiving and starting a new chat.
-pub(super) const LONG_CHAT_RATIO: f64 = 0.6;
+pub(super) const LONG_CHAT_RATIO: f64 = 0.78;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum ChatEngine {
@@ -224,6 +224,7 @@ pub(super) struct ModelThinkingTrigger {
     pub(super) hover_bg: Hsla,
     pub(super) tooltip: SharedString,
     pub(super) selected: bool,
+    pub(super) compact: bool,
 }
 
 impl Selectable for ModelThinkingTrigger {
@@ -245,12 +246,12 @@ impl IntoElement for ModelThinkingTrigger {
         let tip = self.tooltip;
         div()
             .id("header-model-thinking-trigger")
-            .h(px(28.0))
-            .px_2p5()
+            .h(px(if self.compact { 26.0 } else { 28.0 }))
+            .px(px(if self.compact { 8.0 } else { 10.0 }))
             .flex()
             .items_center()
             .gap_1p5()
-            .rounded(px(6.0))
+            .rounded(px(if self.compact { 7.0 } else { 6.0 }))
             .cursor_pointer()
             .bg(if self.selected { hover_bg } else { self.bg_color })
             .border_1()
@@ -266,7 +267,7 @@ impl IntoElement for ModelThinkingTrigger {
             )
             .child(
                 div()
-                    .max_w(px(164.0))
+                    .max_w(px(if self.compact { 150.0 } else { 164.0 }))
                     .text_xs()
                     .font_weight(gpui_kit::FontWeight::MEDIUM)
                     .text_color(self.text_color)
@@ -286,6 +287,58 @@ impl IntoElement for ModelThinkingTrigger {
                 Icon::new(IconName::ChevronDown)
                     .size(px(12.0))
                     .text_color(self.muted_color),
+            )
+    }
+}
+
+pub(super) struct ComposerPlusTrigger {
+    pub(super) text_color: Hsla,
+    pub(super) hover_bg: Hsla,
+    pub(super) border_color: Hsla,
+    pub(super) selected: bool,
+}
+
+impl Selectable for ComposerPlusTrigger {
+    fn selected(mut self, selected: bool) -> Self {
+        self.selected = selected;
+        self
+    }
+
+    fn is_selected(&self) -> bool {
+        self.selected
+    }
+}
+
+impl IntoElement for ComposerPlusTrigger {
+    type Element = Stateful<Div>;
+
+    fn into_element(self) -> Self::Element {
+        let hover_bg = self.hover_bg;
+        div()
+            .id("composer-plus-trigger")
+            .size(px(26.0))
+            .flex()
+            .flex_shrink_0()
+            .items_center()
+            .justify_center()
+            .rounded(px(7.0))
+            .cursor_pointer()
+            .when(self.selected, move |d| d.bg(hover_bg))
+            .border_1()
+            .border_color(if self.selected {
+                self.border_color
+            } else {
+                self.border_color.opacity(0.0)
+            })
+            .hover(move |d| d.bg(hover_bg))
+            .tooltip(|w, cx| {
+                Tooltip::new("Attach image & chat options (Web search, Auto-check, Memory, Skills)")
+                    .build(w, cx)
+            })
+            .child(
+                Icon::new(IconName::Plus)
+                    .size(px(14.0))
+                    .text_color(self.text_color),
             )
     }
 }

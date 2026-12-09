@@ -958,6 +958,7 @@ async fn forward_inner(state: &Arc<AppState>, request: Request) -> Response {
                                 tracker.set_first_token_at(Some(ft));
                             }
                             tracker.absorb_usage(rewriter.usage());
+                            tracker.update_stream_tokens(rewriter.streamed_tokens());
                             if !out.is_empty() {
                                 tracker.add_bytes_out(out.len() as u64);
                                 yield Ok::<Bytes, std::io::Error>(Bytes::from(out));

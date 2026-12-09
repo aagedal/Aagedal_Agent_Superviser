@@ -1664,6 +1664,55 @@ impl ChatWindow {
             })
     }
 
+    /// Summarizes file edits performed in the turn immediately preceding `assistant_block_id`.
+    /// Returns `(unique_files, added_lines, deleted_lines, is_latest_edit_turn)` when at least
+    /// one edit/write/delete/move tool succeeded in this turn.
+    fn turn_edit_summary(&self, assistant_block_id: usize) -> Option<(usize, usize, usize, bool)> {
+        let pos = self.blocks.iter().position(|b| match b {
+            ChatBlock::Assistant { id, .. } => *id == assistant_block_id,
+            _ => false,
+        })?;
+        let mut files = HashSet::new();
+        let mut adds = 0usize;
+        let mut dels = 0usize;
+        let mut count = 0usize;
+        for b in self.blocks[..pos].iter().rev() {
+            match b {
+                ChatBlock::User { .. } => break,
+                ChatBlock::ToolCall(tc) => {
+                    let is_edit_kind = matches!(tc.kind.as_str(), "edit" | "delete" | "move")
+                        || !tc.diff.is_empty();
+                    let failed_or_declined =
+                        matches!(tc.status.as_str(), "declined" | "failed" | "blocked");
+                    if is_edit_kind && !failed_or_declined {
+                        count += 1;
+                        if !tc.subject.trim().is_empty() {
+                            files.insert(tc.subject.trim().to_string());
+                        }
+                        for line in &tc.diff {
+                            match line.kind {
+                                DiffKind::Add => adds += 1,
+                                DiffKind::Del => dels += 1,
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        if count == 0 {
+            return None;
+        }
+        // Check if any later block in the transcript also edited files.
+        let has_later_edits = self.blocks[pos + 1..].iter().any(|b| {
+            matches!(b, ChatBlock::ToolCall(tc)
+                if (matches!(tc.kind.as_str(), "edit" | "delete" | "move") || !tc.diff.is_empty())
+                    && !matches!(tc.status.as_str(), "declined" | "failed" | "blocked"))
+        });
+        Some((files.len().max(1), adds, dels, !has_later_edits))
+    }
+
     pub(super) fn render_block(
         &self,
         block: &ChatBlock,
@@ -1906,6 +1955,22 @@ impl ChatWindow {
                 let turn_citations = (*msg_index)
                     .and_then(|idx| self.citations_by_msg.get(&idx))
                     .cloned();
+                let turn_edits = show_actions
+                    .then(|| self.turn_edit_summary(block_id))
+                    .flatten();
+                let can_undo_latest = turn_edits.is_some_and(|(_, _, _, is_latest)| is_latest)
+                    && self.engine == ChatEngine::Builtin
+                    && !self.busy
+                    && !self.compacting
+                    && !self.plan_mode
+                    && !self.checkpoint_busy
+                    && !self.checkpoints.is_empty();
+                let review_scope = if self.engine == ChatEngine::Builtin && !self.checkpoints.is_empty()
+                {
+                    DiffScope::ThisChat
+                } else {
+                    DiffScope::WorkingTree
+                };
                 v_flex()
                     .w_full()
                     .flex_shrink_0()
@@ -1913,21 +1978,60 @@ impl ChatWindow {
                     .when(has_text, |col| {
                         let chat_entity = cx.entity().clone();
                         let loaded_model_name = self.loaded_explain_model().map(|(_, name)| name);
-                        col.child(
-                            div()
-                                .w_full()
-                                .text_sm()
-                                .child(
-                                    TextView::markdown(("md-msg", block_id), text.clone())
-                                        .selectable(true)
-                                        .code_block_actions(make_code_block_actions(
-                                            block_id,
-                                            chat_entity,
-                                            p,
-                                            loaded_model_name,
-                                        )),
-                                ),
-                        )
+                        let parts = visuals::split_markdown_visuals(text);
+                        let has_visual = parts
+                            .iter()
+                            .any(|part| matches!(part, visuals::MarkdownPart::Visual { .. }));
+                        if !has_visual {
+                            col.child(
+                                div()
+                                    .w_full()
+                                    .text_sm()
+                                    .child(
+                                        TextView::markdown(("md-msg", block_id), text.clone())
+                                            .selectable(true)
+                                            .code_block_actions(make_code_block_actions(
+                                                block_id,
+                                                chat_entity,
+                                                p,
+                                                loaded_model_name,
+                                            )),
+                                    ),
+                            )
+                        } else {
+                            col.child(
+                                v_flex()
+                                    .w_full()
+                                    .gap_2p5()
+                                    .children(parts.into_iter().enumerate().map(|(seg_ix, part)| {
+                                        let seg_id =
+                                            block_id.saturating_mul(64).saturating_add(seg_ix);
+                                        match part {
+                                            visuals::MarkdownPart::Markdown(md) => div()
+                                                .w_full()
+                                                .text_sm()
+                                                .child(
+                                                    TextView::markdown(("md-msg-seg", seg_id), md)
+                                                        .selectable(true)
+                                                        .code_block_actions(
+                                                            make_code_block_actions(
+                                                                seg_id,
+                                                                chat_entity.clone(),
+                                                                p,
+                                                                loaded_model_name.clone(),
+                                                            ),
+                                                        ),
+                                                )
+                                                .into_any_element(),
+                                            visuals::MarkdownPart::Visual { raw, spec } => {
+                                                visuals::render_visual_card(
+                                                    seg_id, raw, &spec, p, is_dark,
+                                                )
+                                            }
+                                        }
+                                    })),
+                            )
+                        }
                     })
                     .when_some(turn_citations, |col, citations| {
                         col.child(self.render_offline_sources_card(block_id, citations, cx))
@@ -2114,6 +2218,105 @@ impl ChatWindow {
                                             }))
                                             .child(Icon::new(IconName::GitBranch).size(px(13.0))),
                                     )
+                                })
+                                .when_some(turn_edits, |row, (file_count, adds, dels, _)| {
+                                    let review_tip = if file_count == 1 {
+                                        "Review the file changes made in this chat (⌘⇧D)".to_string()
+                                    } else {
+                                        format!("Review changes across {file_count} files (⌘⇧D)")
+                                    };
+                                    row.child(
+                                        h_flex()
+                                            .id(("review-turn-edits", block_id))
+                                            .h(px(26.0))
+                                            .px_2()
+                                            .gap_1p5()
+                                            .items_center()
+                                            .rounded(px(6.0))
+                                            .cursor_pointer()
+                                            .border_1()
+                                            .bg(p.panel)
+                                            .border_color(p.line)
+                                            .hover(move |s| {
+                                                s.bg(p.chip)
+                                                    .border_color(p.accent.opacity(0.65))
+                                            })
+                                            .tooltip(move |w, cx| {
+                                                Tooltip::new(review_tip.clone()).build(w, cx)
+                                            })
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.toggle_diff_drawer(Some(review_scope), cx);
+                                            }))
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                                    .text_color(p.text)
+                                                    .child("Review changes"),
+                                            )
+                                            .when(adds > 0 || dels > 0, |pill| {
+                                                pill.child(
+                                                    h_flex()
+                                                        .gap_1()
+                                                        .font_family("Menlo")
+                                                        .text_size(px(10.5))
+                                                        .child(
+                                                            div()
+                                                                .text_color(p.good)
+                                                                .child(format!("+{adds}")),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .text_color(p.bad)
+                                                                .child(format!("-{dels}")),
+                                                        ),
+                                                )
+                                            })
+                                            .when(adds == 0 && dels == 0, |pill| {
+                                                pill.child(
+                                                    div()
+                                                        .text_size(px(10.5))
+                                                        .text_color(p.muted)
+                                                        .child(if file_count == 1 {
+                                                            "1 file".to_string()
+                                                        } else {
+                                                            format!("{file_count} files")
+                                                        }),
+                                                )
+                                            }),
+                                    )
+                                    .when(can_undo_latest, |row| {
+                                        row.child(
+                                            h_flex()
+                                                .id(("undo-turn-edits", block_id))
+                                                .h(px(26.0))
+                                                .px_2()
+                                                .gap_1()
+                                                .items_center()
+                                                .rounded(px(6.0))
+                                                .cursor_pointer()
+                                                .border_1()
+                                                .bg(p.panel)
+                                                .border_color(p.line)
+                                                .text_xs()
+                                                .text_color(p.muted)
+                                                .hover(move |s| {
+                                                    s.bg(p.chip)
+                                                        .border_color(p.accent.opacity(0.65))
+                                                        .text_color(p.text)
+                                                })
+                                                .tooltip(|w, cx| {
+                                                    Tooltip::new(
+                                                        "Undo the agent's latest file changes (/undo)",
+                                                    )
+                                                    .build(w, cx)
+                                                })
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.undo_latest_checkpoint(cx);
+                                                }))
+                                                .child("↩ Undo"),
+                                        )
+                                    })
                                 }),
                         )
                     })
@@ -2318,6 +2521,7 @@ impl ChatWindow {
         s: &SessionMeta,
         depth: usize,
         is_archived: bool,
+        show_project_header: bool,
         active_subagents: &HashMap<(String, String), usize>,
         active_pr_watches: &HashMap<String, PrWatchRecord>,
         p: crate::theme::Palette,
@@ -2481,119 +2685,172 @@ impl ChatWindow {
                     _ => {}
                 }
             }))
-            // Row 1: Project monogram + project name on left, live Working / relative time on right
-            .child(
-                h_flex()
-                    .w_full()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .child(
-                        h_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .items_center()
-                            .gap_1p5()
-                            .child(
-                                h_flex()
-                                    .size(px(18.0))
-                                    .flex_shrink_0()
-                                    .rounded(px(4.0))
-                                    .items_center()
-                                    .justify_center()
-                                    .bg(badge_bg)
-                                    .text_color(badge_fg)
-                                    .text_size(px(9.0))
-                                    .font_weight(gpui_kit::FontWeight::BOLD)
-                                    .child(monogram),
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .text_xs()
-                                    .text_color(p.muted)
-                                    .truncate()
-                                    .child(s.project_name.clone()),
-                            ),
-                    )
-                    .when(awaiting_approval, |row| {
-                        row.child(
+            // Row 1: When shown flat/searched, display Project badge + status; when grouped under
+            // a project header, show the chat title + status inline on a single crisp row.
+            .when(show_project_header, |card| {
+                let status_right = if awaiting_approval {
+                    h_flex()
+                        .flex_shrink_0()
+                        .items_center()
+                        .gap_1()
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                .text_color(p.warn)
+                                .child("⚠ Approval"),
+                        )
+                        .into_any_element()
+                } else if let Some(elapsed) = working_elapsed.clone() {
+                    h_flex()
+                        .flex_shrink_0()
+                        .items_center()
+                        .gap_1()
+                        .child(div().size(px(6.0)).rounded_full().bg(p.accent))
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                .text_color(p.accent)
+                                .child(format!("Working {elapsed}")),
+                        )
+                        .into_any_element()
+                } else if is_done {
+                    div()
+                        .flex_shrink_0()
+                        .text_xs()
+                        .font_weight(gpui_kit::FontWeight::MEDIUM)
+                        .text_color(p.good)
+                        .child("✓ Done")
+                        .into_any_element()
+                } else if let Some(t) = rel_time.clone() {
+                    div()
+                        .flex_shrink_0()
+                        .text_xs()
+                        .text_color(p.muted)
+                        .child(t)
+                        .into_any_element()
+                } else {
+                    div().into_any_element()
+                };
+                card.child(
+                    h_flex()
+                        .w_full()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
                             h_flex()
-                                .flex_shrink_0()
+                                .flex_1()
+                                .min_w_0()
                                 .items_center()
-                                .gap_1()
+                                .gap_1p5()
+                                .child(
+                                    h_flex()
+                                        .size(px(18.0))
+                                        .flex_shrink_0()
+                                        .rounded(px(4.0))
+                                        .items_center()
+                                        .justify_center()
+                                        .bg(badge_bg)
+                                        .text_color(badge_fg)
+                                        .text_size(px(9.0))
+                                        .font_weight(gpui_kit::FontWeight::BOLD)
+                                        .child(monogram),
+                                )
                                 .child(
                                     div()
+                                        .flex_1()
+                                        .min_w_0()
                                         .text_xs()
-                                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                        .text_color(p.warn)
-                                        .child("⚠ Approval"),
+                                        .text_color(p.muted)
+                                        .truncate()
+                                        .child(s.project_name.clone()),
                                 ),
                         )
-                    })
-                    .when(!awaiting_approval, |row| {
-                        row.when_some(working_elapsed, |row, elapsed| {
-                            row.child(
-                                h_flex()
-                                    .flex_shrink_0()
-                                    .items_center()
-                                    .gap_1()
-                                    .child(div().size(px(6.0)).rounded_full().bg(p.accent))
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .font_weight(gpui_kit::FontWeight::MEDIUM)
-                                            .text_color(p.accent)
-                                            .child(format!("Working {elapsed}")),
-                                    ),
-                            )
+                        .child(status_right),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .text_sm()
+                        .line_height(px(18.0))
+                        .max_h(px(38.0))
+                        .overflow_hidden()
+                        .text_color(if active { p.text } else { p.text.opacity(0.92) })
+                        .font_weight(if active {
+                            gpui_kit::FontWeight::SEMIBOLD
+                        } else {
+                            gpui_kit::FontWeight::MEDIUM
                         })
-                        .when(
-                            !self.working_since_by_session.contains_key(&s.id) && is_done,
-                            |row| {
-                                row.child(
-                                    div()
-                                        .flex_shrink_0()
-                                        .text_xs()
-                                        .font_weight(gpui_kit::FontWeight::MEDIUM)
-                                        .text_color(p.good)
-                                        .child("✓ Done"),
-                                )
-                            },
+                        .child(s.title.clone()),
+                )
+            })
+            .when(!show_project_header, |card| {
+                let status_right = if awaiting_approval {
+                    div()
+                        .flex_shrink_0()
+                        .text_xs()
+                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                        .text_color(p.warn)
+                        .child("⚠ Approval")
+                        .into_any_element()
+                } else if let Some(elapsed) = working_elapsed.clone() {
+                    h_flex()
+                        .flex_shrink_0()
+                        .items_center()
+                        .gap_1()
+                        .child(div().size(px(6.0)).rounded_full().bg(p.accent))
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                .text_color(p.accent)
+                                .child(elapsed),
                         )
-                        .when(
-                            !self.working_since_by_session.contains_key(&s.id) && !is_done,
-                            |row| {
-                                row.when_some(rel_time, |row, t| {
-                                    row.child(
-                                        div()
-                                            .flex_shrink_0()
-                                            .text_xs()
-                                            .text_color(p.muted)
-                                            .child(t),
-                                    )
+                        .into_any_element()
+                } else if is_done {
+                    div()
+                        .flex_shrink_0()
+                        .text_xs()
+                        .font_weight(gpui_kit::FontWeight::MEDIUM)
+                        .text_color(p.good)
+                        .child("✓")
+                        .into_any_element()
+                } else if let Some(t) = rel_time.clone() {
+                    div()
+                        .flex_shrink_0()
+                        .text_size(px(11.0))
+                        .text_color(p.muted)
+                        .child(t)
+                        .into_any_element()
+                } else {
+                    div().into_any_element()
+                };
+                card.child(
+                    h_flex()
+                        .w_full()
+                        .items_start()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_sm()
+                                .line_height(px(18.0))
+                                .text_color(if active { p.text } else { p.text.opacity(0.92) })
+                                .font_weight(if active {
+                                    gpui_kit::FontWeight::SEMIBOLD
+                                } else {
+                                    gpui_kit::FontWeight::MEDIUM
                                 })
-                            },
+                                .truncate()
+                                .child(s.title.clone()),
                         )
-                    }),
-            )
-            // Row 2: Multi-line auto-named chat title
-            .child(
-                div()
-                    .w_full()
-                    .text_sm()
-                    .line_height(px(18.0))
-                    .max_h(px(38.0))
-                    .overflow_hidden()
-                    .text_color(if active { p.text } else { p.text.opacity(0.92) })
-                    .font_weight(if active {
-                        gpui_kit::FontWeight::SEMIBOLD
-                    } else {
-                        gpui_kit::FontWeight::MEDIUM
-                    })
-                    .child(s.title.clone()),
-            )
+                        .child(status_right),
+                )
+            })
             // Optional full-text search excerpt when matched via ChatStore::search
             .when_some(search_hit, |card, hit| {
                 let role_lbl = match hit.role.as_str() {

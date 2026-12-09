@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, bail};
 use serde::{Deserialize, Serialize};
 use superviser_core::awake::Awake;
-use superviser_core::catalog::{self, Catalog, CatalogModel, Fit, KvType, ModelFormat};
+use superviser_core::catalog::{self, Catalog, CatalogModel, Fit, KvCachePolicy, KvType, ModelFormat};
 use superviser_core::conversations::{self, Conversations};
 use superviser_core::discover::{self, Discovery, Locations};
 use superviser_core::hardware::Hardware;
@@ -267,6 +267,20 @@ impl AppMode {
     }
 }
 
+/// Which model (if any) Server Mode should automatically load when Agent Superviser launches
+/// (for example after a Mac restart or login).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "policy", rename_all = "snake_case")]
+pub enum StartupModelPolicy {
+    /// Start the server immediately without loading any model; wait until an API request arrives.
+    #[default]
+    OnDemand,
+    /// Automatically load whichever model was loaded most recently (`settings.last_model`).
+    Previous,
+    /// Automatically load a specific installed model by its installed ID.
+    Specific { model_id: String },
+}
+
 fn default_true() -> bool {
     true
 }
@@ -305,9 +319,28 @@ pub struct Settings {
     /// the model starts again.
     pub save_conversations: bool,
     /// Optional idle timeout (in minutes) after which an unused model is automatically unloaded
-    /// (saving its conversation first when `save_conversations` is enabled). `None` disables it.
+    /// (saving its conversation first when `save_conversations` is enabled). `None` disables it
+    /// once `idle_unload_configured` is true; on Macs with ≤ 24 GB RAM it defaults to 15 minutes
+    /// until the user explicitly chooses another value or Off.
     #[serde(default)]
     pub idle_unload_minutes: Option<u32>,
+    /// True once the user has explicitly selected an idle-unload setting (including Off).
+    #[serde(default)]
+    pub idle_unload_configured: bool,
+    /// Show an OS desktop notification when an idle model is automatically unloaded so the user
+    /// knows memory was freed and the model will reload automatically on the next request.
+    #[serde(default = "default_true")]
+    pub notify_idle_unload: bool,
+    /// KV cache quantization policy (`auto` allows `K=q8_0 / V=q4_0` when needed to reach 64k;
+    /// `always_q8` stays strictly at 8-bit).
+    #[serde(default)]
+    pub kv_cache_policy: KvCachePolicy,
+    /// Launch Agent Superviser automatically in the menu bar when macOS starts/logs in.
+    #[serde(default)]
+    pub launch_at_login: bool,
+    /// Which model (if any) Server Mode should automatically load when the app starts.
+    #[serde(default)]
+    pub server_startup_model: StartupModelPolicy,
     /// Include local file paths alongside dragged & dropped images so the agent can inspect
     /// metadata or run local image tools on them inside the sandbox.
     #[serde(default = "default_true")]
@@ -379,6 +412,11 @@ impl Default for Settings {
             setup_done: false,
             save_conversations: true,
             idle_unload_minutes: None,
+            idle_unload_configured: false,
+            notify_idle_unload: true,
+            kv_cache_policy: KvCachePolicy::Auto,
+            launch_at_login: false,
+            server_startup_model: StartupModelPolicy::OnDemand,
             include_image_paths: true,
             model_reasoning: HashMap::new(),
             default_editor: None,
@@ -572,6 +610,7 @@ fn classify_gguf_startup_failure(log: &str) -> GgufStartupHint {
                 || lower.contains("error")
                 || lower.contains("fail")
                 || lower.contains("q8_0")
+                || lower.contains("q4_0")
                 || lower.contains("quant")
                 || lower.contains("cache")))
         || (lower.contains("kv cache")
@@ -579,8 +618,9 @@ fn classify_gguf_startup_failure(log: &str) -> GgufStartupHint {
                 || lower.contains("invalid")
                 || lower.contains("fail")
                 || lower.contains("q8_0")
+                || lower.contains("q4_0")
                 || lower.contains("type")))
-        || (lower.contains("q8_0")
+        || ((lower.contains("q8_0") || lower.contains("q4_0"))
             && (lower.contains("unsupported")
                 || lower.contains("invalid")
                 || lower.contains("cache")
@@ -1142,6 +1182,62 @@ impl App {
         self.bus.emit(AppEvent::Discovery);
     }
 
+    /// Returns whether launch-at-login is currently enabled (reading the live macOS LaunchAgent
+    /// plist when supported so manual removals stay reflected in the UI).
+    pub fn launch_at_login_enabled(&self) -> bool {
+        if superviser_core::autostart::is_supported() {
+            superviser_core::autostart::is_enabled()
+        } else {
+            self.settings.lock().unwrap().launch_at_login
+        }
+    }
+
+    /// Enables or disables macOS launch-at-login and persists the setting.
+    pub fn set_launch_at_login(&self, enabled: bool) -> anyhow::Result<()> {
+        superviser_core::autostart::set_enabled(enabled)?;
+        self.settings.lock().unwrap().launch_at_login = enabled;
+        self.save_settings()?;
+        Ok(())
+    }
+
+    /// Returns the configured Server Mode startup model loading policy.
+    pub fn server_startup_model(&self) -> StartupModelPolicy {
+        self.settings.lock().unwrap().server_startup_model.clone()
+    }
+
+    /// Persists which model (if any) Server Mode should automatically load on startup.
+    pub fn set_server_startup_model(&self, policy: StartupModelPolicy) -> anyhow::Result<()> {
+        self.settings.lock().unwrap().server_startup_model = policy;
+        self.save_settings()?;
+        Ok(())
+    }
+
+    /// Resolves which installed, fitting model (if any) should be auto-loaded on app startup
+    /// in Server Mode, returning `None` when configured for on-demand loading, when not in
+    /// Server Mode, when the guard isn't running, or when the target model is unavailable/already
+    /// loading.
+    pub fn startup_model_to_load(&self) -> Option<String> {
+        if self.mode() != AppMode::Server || self.guard_url().is_none() {
+            return None;
+        }
+        let (policy, last_model) = {
+            let s = self.settings.lock().unwrap();
+            (s.server_startup_model.clone(), s.last_model.clone())
+        };
+        let target_id = match policy {
+            StartupModelPolicy::OnDemand => return None,
+            StartupModelPolicy::Previous => last_model?,
+            StartupModelPolicy::Specific { model_id } => model_id,
+        };
+        if self.loading_or_loaded(&target_id) {
+            return None;
+        }
+        let installed = self.installed();
+        let model = installed.into_iter().find(|m| m.id == target_id)?;
+        self.fit(&model.model)?;
+        Some(model.id)
+    }
+
     /// Whether either the global setting or at least one project opts into the decision judge.
     pub fn judge_wanted(&self) -> bool {
         let s = self.settings.lock().unwrap();
@@ -1158,10 +1254,15 @@ impl App {
 
     /// Whether the judge fits beside at least one curated model at its smallest context.
     pub fn judge_fits(&self) -> bool {
-        self.catalog
-            .judge
-            .as_ref()
-            .is_some_and(|judge| !self.catalog.offers(&self.hardware.less(judge.judge_required())).is_empty())
+        self.catalog.judge.as_ref().is_some_and(|judge| {
+            !self
+                .catalog
+                .offers_with_policy(
+                    &self.hardware.less(judge.judge_required()),
+                    self.kv_cache_policy(),
+                )
+                .is_empty()
+        })
     }
 
     /// The judge's model, if downloaded.
@@ -1424,6 +1525,7 @@ impl App {
             reasoning_budget: None,
             // The judge's threshold was set with a 16-bit cache.
             kv: KvType::F16,
+            ubatch_size: None,
             slot_dir: None,
         };
         let mut server = LlamaServer::start(config)
@@ -2693,8 +2795,28 @@ impl App {
         Ok(())
     }
 
+    /// User-configured KV cache quantization policy (`Auto` vs `AlwaysQ8`).
+    pub fn kv_cache_policy(&self) -> KvCachePolicy {
+        self.settings.lock().unwrap().kv_cache_policy
+    }
+
+    /// Persists the KV cache quantization policy and refreshes offered/available model fits.
+    pub fn set_kv_cache_policy(&self, policy: KvCachePolicy) -> anyhow::Result<()> {
+        self.settings.lock().unwrap().kv_cache_policy = policy;
+        self.save_settings()?;
+        self.sync_available_models();
+        self.bus.emit(AppEvent::Discovery);
+        Ok(())
+    }
+
+    /// Curated catalog offers sized for this machine under the active KV cache policy.
+    pub fn catalog_offers(&self) -> Vec<catalog::Offer> {
+        self.catalog
+            .offers_with_policy(&self.model_hardware(), self.kv_cache_policy())
+    }
+
     pub fn fit(&self, model: &CatalogModel) -> Option<Fit> {
-        model.fit(self.model_hardware().model_budget)
+        model.fit_with_policy(self.model_hardware().model_budget, self.kv_cache_policy())
     }
 
     /// Every loaded, loading or failed model, most recently used first.
@@ -2808,14 +2930,29 @@ impl App {
     }
 
     /// Configured idle auto-unload timeout in minutes (`None` = never auto-unload).
+    /// On memory-constrained machines (≤ 24 GiB RAM) this defaults to 15 minutes until the user
+    /// explicitly selects another timeout or turns it off.
     pub fn idle_unload_minutes(&self) -> Option<u32> {
-        self.settings.lock().unwrap().idle_unload_minutes
+        let s = self.settings.lock().unwrap();
+        effective_idle_unload_minutes(&s, self.hardware.total_memory)
     }
 
     /// Updates the idle auto-unload timeout (`None` or `Some(0)` disables it).
     pub fn set_idle_unload_minutes(&self, minutes: Option<u32>) -> anyhow::Result<()> {
         let normalized = minutes.filter(|&m| m > 0);
-        self.settings.lock().unwrap().idle_unload_minutes = normalized;
+        {
+            let mut s = self.settings.lock().unwrap();
+            s.idle_unload_configured = true;
+            s.idle_unload_minutes = normalized;
+        }
+        self.save_settings()
+    }
+
+    /// Updates whether an OS notification is shown when an idle model is automatically unloaded.
+    pub fn set_notify_idle_unload(&self, enabled: bool) -> anyhow::Result<()> {
+        {
+            self.settings.lock().unwrap().notify_idle_unload = enabled;
+        }
         self.save_settings()
     }
 
@@ -2901,22 +3038,41 @@ impl App {
         }
         let timeout = Duration::from_secs(u64::from(mins) * 60);
         let now = Instant::now();
-        let running_ids: Vec<String> = self
+        let running_models: Vec<(String, String, u64)> = self
             .models
             .lock()
             .unwrap()
             .iter()
             .filter(|m| matches!(m.state, LoadState::Running { .. }))
-            .map(|m| m.id.clone())
+            .map(|m| (m.id.clone(), m.name.clone(), m.memory))
             .collect();
+        let running_ids: Vec<String> = running_models.iter().map(|(id, _, _)| id.clone()).collect();
         let to_unload = {
             let activity = self.last_activity.lock().unwrap();
             let active = self.active_calls.lock().unwrap();
             idle_models_to_unload(&running_ids, &activity, &active, now, timeout)
         };
+        let (notify_unload, save_conversations) = {
+            let s = self.settings.lock().unwrap();
+            (s.notify_idle_unload, s.save_conversations)
+        };
         for id in to_unload {
+            let (model_name, freed_bytes) = running_models
+                .iter()
+                .find(|(rid, _, _)| rid == &id)
+                .map(|(_, name, mem)| (name.clone(), *mem))
+                .unwrap_or_else(|| (id.clone(), 0));
             tracing::info!("auto-unloading idle model {id} after {mins}m of inactivity");
             self.unload_model(Some(&id)).await;
+            if notify_unload {
+                let (title, subtitle, body) = format_idle_unload_notification(
+                    &model_name,
+                    mins,
+                    freed_bytes,
+                    save_conversations,
+                );
+                crate::notify::send_system_notification(&title, Some(&subtitle), &body, false);
+            }
         }
     }
 
@@ -3002,24 +3158,30 @@ impl App {
         model.fit_with(self.model_hardware().model_budget.checked_sub(total_used)?, kv)
     }
 
-    fn initial_kv_for(&self, model: &CatalogModel) -> KvType {
-        if model.format.is_mlx()
+    fn fit_beside_policy(&self, models: &[LoadedModel], model: &CatalogModel, id: &str, force_f16: bool) -> Option<Fit> {
+        let (used, _) = Self::used(models, id);
+        let (unloading_gpu, _) = self.unloading_used(id);
+        let total_used = used.saturating_add(unloading_gpu);
+        let remaining = self.model_hardware().model_budget.checked_sub(total_used)?;
+        if force_f16 {
+            model.fit_with(remaining, KvType::F16)
+        } else {
+            model.fit_with_policy(remaining, self.kv_cache_policy())
+        }
+    }
+
+    fn force_f16_kv(&self, model: &CatalogModel) -> bool {
+        model.format.is_mlx()
             && matches!(
                 mlx::find_mlx_runtime(&self.paths).map(|r| r.kind),
                 Some(mlx::MlxBackendKind::VllmMlx)
             )
-        {
-            // `vllm-mlx` does not accept `--kv-bits 8`, so size memory for a 16-bit KV cache.
-            KvType::F16
-        } else {
-            KvType::default()
-        }
     }
 
     /// Whether `id` can load now, else what to unload first.
     pub fn room_for(&self, id: &str) -> anyhow::Result<Room> {
         let model = self.find_installed(id).with_context(|| format!("{id} is not installed"))?;
-        let kv = self.initial_kv_for(&model.model);
+        let force_f16 = self.force_f16_kv(&model.model);
         let mut models = self.models.lock().unwrap().clone();
         // Account for detached on-demand loads that have been spawned but have not yet inserted
         // their `LoadState::Loading` entry into `self.models`, preventing concurrent memory races.
@@ -3033,8 +3195,12 @@ impl App {
             .collect();
         for pending_id in pending_ids {
             if let Some(pending) = self.find_installed(&pending_id) {
-                let p_kv = self.initial_kv_for(&pending.model);
-                if let Some(p_fit) = pending.model.fit_with(self.model_hardware().model_budget, p_kv) {
+                let p_fit = if self.force_f16_kv(&pending.model) {
+                    pending.model.fit_with(self.model_hardware().model_budget, KvType::F16)
+                } else {
+                    self.fit(&pending.model)
+                };
+                if let Some(p_fit) = p_fit {
                     models.push(LoadedModel {
                         id: pending.id,
                         name: pending.model.name,
@@ -3050,7 +3216,7 @@ impl App {
             }
         }
         if models.iter().any(|m| m.id == id && !matches!(m.state, LoadState::Loading { .. } | LoadState::Failed { .. }))
-            || self.fit_beside_with(&models, &model.model, id, kv).is_some()
+            || self.fit_beside_policy(&models, &model.model, id, force_f16).is_some()
         {
             return Ok(Room { fits: true, unload: Vec::new() });
         }
@@ -3058,7 +3224,7 @@ impl App {
         let mut unload = Vec::new();
         while let Some(index) = models.iter().rposition(|m| matches!(m.state, LoadState::Running { .. })) {
             unload.push(models.remove(index).id);
-            if self.fit_beside_with(&models, &model.model, id, kv).is_some() {
+            if self.fit_beside_policy(&models, &model.model, id, force_f16).is_some() {
                 return Ok(Room { fits: false, unload });
             }
         }
@@ -3067,7 +3233,12 @@ impl App {
             .filter(|m| m.id != id && matches!(m.state, LoadState::Loading { .. }))
             .map(|m| m.name.clone())
             .collect();
-        if !loading.is_empty() && model.model.fit_with(self.model_hardware().model_budget, kv).is_some() {
+        let fits_alone = if force_f16 {
+            model.model.fit_with(self.model_hardware().model_budget, KvType::F16).is_some()
+        } else {
+            self.fit(&model.model).is_some()
+        };
+        if !loading.is_empty() && fits_alone {
             bail!("{} is still loading; wait for it or unload it first", loading.join(" and "));
         }
         bail!("{} doesn't fit in this machine's memory", model.model.name)
@@ -3145,15 +3316,10 @@ impl App {
         let effective_engram_bytes = companion_engram
             .as_ref()
             .map_or(model.model.lazy_bytes, |e| e.size.max(model.model.lazy_bytes));
-        let initial_kv = if matches!(
+        let force_f16 = matches!(
             existing_mlx_runtime.as_ref().map(|r| r.kind),
             Some(mlx::MlxBackendKind::VllmMlx)
-        ) {
-            // `vllm-mlx` does not accept `--kv-bits 8`, so size memory for a 16-bit KV cache.
-            KvType::F16
-        } else {
-            KvType::default()
-        };
+        );
         // Check the room and claim it in one go, so two loads can't both take it.
         let claimed = 'claim: {
             let mut models = self.models.lock().unwrap();
@@ -3164,7 +3330,7 @@ impl App {
                     LoadState::Failed { .. } => {}
                 }
             }
-            let fit = match self.fit_beside_with(&models, &model.model, id, initial_kv) {
+            let fit = match self.fit_beside_policy(&models, &model.model, id, force_f16) {
                 Some(fit) => fit,
                 None => {
                     let others: Vec<&str> = models
@@ -3546,6 +3712,9 @@ impl App {
                 }
                 let mut spec_failed = false;
                 let mut spec_downgraded = false;
+                let low_mem_ubatch = (self.hardware.total_memory > 0
+                    && self.hardware.total_memory <= 16 * (1u64 << 30))
+                    .then_some(256);
                 let mut config = ServerConfig {
                     binary,
                     model_path: entry.clone(),
@@ -3563,6 +3732,7 @@ impl App {
                     speculative: initial_speculative,
                     lazy_engram: initial_lazy_engram,
                     kv: fit.kv,
+                    ubatch_size: low_mem_ubatch,
                     slot_dir: slot_dir.clone(),
                 };
                 loop {
@@ -3648,23 +3818,36 @@ impl App {
                                     self.loading_pids.lock().unwrap().remove(&load_id);
                                     clear_pid_if_owned();
                                     let mut models = self.models.lock().unwrap();
-                                    let Some(f16) = self.fit_beside_with(&models, &model.model, id, KvType::F16) else {
+                                    // Step up to the next safer KV precision (`Q8K4V -> Q8 -> F16`).
+                                    let next_fit = match config.kv.safer_fallback() {
+                                        Some(KvType::Q8) => self
+                                            .fit_beside_with(&models, &model.model, id, KvType::Q8)
+                                            .or_else(|| {
+                                                self.fit_beside_with(&models, &model.model, id, KvType::F16)
+                                            }),
+                                        Some(KvType::F16) => {
+                                            self.fit_beside_with(&models, &model.model, id, KvType::F16)
+                                        }
+                                        _ => None,
+                                    };
+                                    let Some(safer) = next_fit else {
                                         break Err(e.context(format!(
-                                            "{} needs a 16-bit context cache here, which doesn't fit beside the loaded models",
+                                            "{} needs a higher-precision context cache here, which doesn't fit beside the loaded models",
                                             model.model.name
                                         )));
                                     };
                                     tracing::warn!(
-                                        "{}: {e:#}; loading it again with a 16-bit cache at {}k context",
+                                        "{}: {e:#}; loading it again with {} KV cache at {}k context",
                                         model.alias,
-                                        f16.context / 1024
+                                        safer.kv.short_label(),
+                                        safer.context / 1024
                                     );
                                     let (gpu_used, ram_used) = Self::used(&models, id);
             let (unloading_gpu, unloading_ram) = self.unloading_used(id);
             let gpu_used = gpu_used.saturating_add(unloading_gpu);
             let ram_used = ram_used.saturating_add(unloading_ram);
                                     let hw = self.model_hardware();
-                                    fit = f16;
+                                    fit = safer;
                                     let spare_gpu = hw.model_budget.saturating_sub(
                                         gpu_used.saturating_add(fit.required).saturating_add(mmproj_reserve),
                                     );
@@ -4926,6 +5109,56 @@ fn idle_models_to_unload(
         .collect()
 }
 
+/// Effective idle auto-unload timeout in minutes (`None` = never auto-unload).
+/// Defaults to 15 minutes on ≤ 24 GiB machines until the user explicitly configures a choice.
+fn effective_idle_unload_minutes(settings: &Settings, total_memory: u64) -> Option<u32> {
+    if settings.idle_unload_minutes.is_some() {
+        settings.idle_unload_minutes
+    } else if settings.idle_unload_configured {
+        None
+    } else if total_memory > 0 && total_memory <= 24 * (1u64 << 30) {
+        Some(15)
+    } else {
+        None
+    }
+}
+
+/// Formats the OS notification shown after an idle model is automatically unloaded.
+fn format_idle_unload_notification(
+    model_name: &str,
+    idle_minutes: u32,
+    freed_bytes: u64,
+    conversation_saved: bool,
+) -> (String, String, String) {
+    let duration = if idle_minutes >= 60 && idle_minutes.is_multiple_of(60) {
+        let hours = idle_minutes / 60;
+        if hours == 1 {
+            "1 hour".to_string()
+        } else {
+            format!("{hours} hours")
+        }
+    } else if idle_minutes == 1 {
+        "1 minute".to_string()
+    } else {
+        format!("{idle_minutes} minutes")
+    };
+    let freed = if freed_bytes > 0 {
+        format!(" (~{:.1} GiB freed)", freed_bytes as f64 / (1u64 << 30) as f64)
+    } else {
+        String::new()
+    };
+    let tail = if conversation_saved {
+        "Your conversation was saved and the model will reload automatically when needed."
+    } else {
+        "It will reload automatically when needed."
+    };
+    (
+        "Model unloaded to free memory".to_string(),
+        model_name.to_string(),
+        format!("Unloaded after {duration} idle{freed}. {tail}"),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4934,14 +5167,61 @@ mod tests {
     fn settings_idle_unload_defaults_to_none_and_round_trips() {
         let parsed: Settings = serde_json::from_str(r#"{"guard_port": 8787}"#).unwrap();
         assert_eq!(parsed.idle_unload_minutes, None);
+        assert!(!parsed.idle_unload_configured);
+        assert!(parsed.notify_idle_unload);
+        assert_eq!(parsed.kv_cache_policy, KvCachePolicy::Auto);
 
         let settings = Settings {
             idle_unload_minutes: Some(30),
+            idle_unload_configured: true,
+            notify_idle_unload: false,
+            kv_cache_policy: KvCachePolicy::AlwaysQ8,
             ..Default::default()
         };
         let json = serde_json::to_string(&settings).unwrap();
         let back: Settings = serde_json::from_str(&json).unwrap();
         assert_eq!(back.idle_unload_minutes, Some(30));
+        assert!(back.idle_unload_configured);
+        assert!(!back.notify_idle_unload);
+        assert_eq!(back.kv_cache_policy, KvCachePolicy::AlwaysQ8);
+    }
+
+    #[test]
+    fn idle_unload_notification_copy_explains_memory_and_reload() {
+        let (title, sub, body) =
+            format_idle_unload_notification("Gemma 4 12B", 15, 8 * (1u64 << 30), true);
+        assert_eq!(title, "Model unloaded to free memory");
+        assert_eq!(sub, "Gemma 4 12B");
+        assert!(body.contains("15 minutes idle"));
+        assert!(body.contains("~8.0 GiB freed"));
+        assert!(body.contains("conversation was saved"));
+
+        let (_, _, body_hr) = format_idle_unload_notification("Qwen3.5 9B", 60, 0, false);
+        assert!(body_hr.contains("1 hour idle"));
+        assert!(!body_hr.contains("GiB"));
+        assert!(body_hr.contains("reload automatically"));
+    }
+
+    #[test]
+    fn effective_idle_unload_defaults_to_15m_on_24gb_or_less_unless_explicitly_disabled() {
+        let low_ram = Settings::default();
+        assert_eq!(effective_idle_unload_minutes(&low_ram, 16 * (1 << 30)), Some(15));
+        assert_eq!(effective_idle_unload_minutes(&low_ram, 24 * (1 << 30)), Some(15));
+        assert_eq!(effective_idle_unload_minutes(&low_ram, 32 * (1 << 30)), None);
+
+        let explicit_off = Settings {
+            idle_unload_minutes: None,
+            idle_unload_configured: true,
+            ..Default::default()
+        };
+        assert_eq!(effective_idle_unload_minutes(&explicit_off, 16 * (1 << 30)), None);
+
+        let explicit_on = Settings {
+            idle_unload_minutes: Some(60),
+            idle_unload_configured: true,
+            ..Default::default()
+        };
+        assert_eq!(effective_idle_unload_minutes(&explicit_on, 32 * (1 << 30)), Some(60));
     }
 
     #[test]

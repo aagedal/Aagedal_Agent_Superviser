@@ -56,10 +56,20 @@ impl Backend {
             )
         };
 
-        // Scan other apps' model caches off the startup path.
+        // Scan other apps' model caches off the startup path, then honor Server Mode's
+        // optional startup auto-load policy once installed + discovered models are known.
         let scan_app = app.clone();
+        let startup_handle = tokio.handle().clone();
         std::thread::spawn(move || {
             scan_app.rescan_and_notify();
+            if let Some(model_id) = scan_app.startup_model_to_load() {
+                tracing::info!("server startup: auto-loading {model_id}");
+                startup_handle.spawn(async move {
+                    if let Err(e) = scan_app.load_model(&model_id).await {
+                        tracing::warn!("server startup auto-load of {model_id} failed: {e:#}");
+                    }
+                });
+            }
         });
 
         Ok(Arc::new(Self {
