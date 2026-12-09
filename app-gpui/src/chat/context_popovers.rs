@@ -275,6 +275,10 @@ impl ChatWindow {
                     4u8.hash(&mut hasher);
                     tc.call_id.len().hash(&mut hasher);
                     tc.status.len().hash(&mut hasher);
+                    tc.raw.get("rawInput").is_some_and(|v| !v.is_null()).hash(&mut hasher);
+                    if let Some(obj) = tc.raw.get("rawInput").and_then(|v| v.as_object()) {
+                        obj.len().hash(&mut hasher);
+                    }
                     tc.output.as_ref().map_or(0usize, String::len).hash(&mut hasher);
                 }
                 ChatBlock::StatusNote { .. } => {}
@@ -353,7 +357,7 @@ impl ChatWindow {
                 } else if image_tokens > 0 {
                     // Never show more estimated image tokens than the real total minus text & output.
                     let headroom = u.used.saturating_sub(output_tokens.saturating_add(input_tokens));
-                    image_tokens = image_tokens.min(headroom.max(u.used.saturating_sub(output_tokens)));
+                    image_tokens = image_tokens.min(headroom);
                 }
                 let kv_prompt = if !u.estimated && u.prompt > 0 {
                     u.prompt
@@ -558,7 +562,9 @@ impl ChatWindow {
                 tooltip,
                 selected: self.show_context_popover,
             })
-            .content(move |state, _window, cx| {
+            .content(move |state, window, cx| {
+                let max_pop_h =
+                    px((window.viewport_size().height.as_f32() - 100.0).clamp(240.0, 620.0));
                 let pop_state = cx.entity().downgrade();
                 let view_for_compact = view.clone();
                 let view_for_kv = view.clone();
@@ -637,18 +643,25 @@ impl ChatWindow {
                     None
                 };
 
-                v_flex()
+                div()
+                    .id("header-context-popover-scroll")
                     .w(px(348.0))
-                    .gap_3()
+                    .max_h(max_pop_h)
+                    .overflow_y_scroll()
+                    .pr_1()
                     .child(
                         v_flex()
-                            .gap_1p5()
+                            .w_full()
+                            .gap_3()
                             .child(
-                                h_flex()
-                                    .justify_between()
-                                    .items_center()
+                                v_flex()
+                                    .gap_1p5()
                                     .child(
-                                        div()
+                                        h_flex()
+                                            .justify_between()
+                                            .items_center()
+                                            .child(
+                                                div()
                                             .text_sm()
                                             .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                             .child("Context Window"),
@@ -1213,7 +1226,8 @@ impl ChatWindow {
                                         }))
                                 }),
                         )
-                    })
+                    }),
+                )
             })
     }
 
@@ -1404,7 +1418,11 @@ impl ChatWindow {
         let view_for_open = view.clone();
 
         Popover::new("header-model-thinking-popover")
-            .anchor(Anchor::TopRight)
+            .anchor(if in_composer {
+                Anchor::BottomRight
+            } else {
+                Anchor::TopRight
+            })
             .arrow(true)
             .open(self.show_model_popover)
             .on_open_change(move |open, _window, cx| {
@@ -1433,15 +1451,24 @@ impl ChatWindow {
                 selected: self.show_model_popover,
                 compact: in_composer,
             })
-            .content(move |_state, _window, cx| {
+            .content(move |_state, window, cx| {
                 let pop_state = cx.entity().downgrade();
                 let view_harness = view.clone();
                 let view_models = view.clone();
                 let view_sub = view.clone();
                 let view_think = view.clone();
-                v_flex()
+                let max_pop_h =
+                    px((window.viewport_size().height.as_f32() - 100.0).clamp(240.0, 620.0));
+                div()
+                    .id("header-model-thinking-popover-scroll")
                     .w(px(332.0))
-                    .gap_2p5()
+                    .max_h(max_pop_h)
+                    .overflow_y_scroll()
+                    .pr_1()
+                    .child(
+                        v_flex()
+                            .w_full()
+                            .gap_2p5()
                     // Section 0: Model source switcher (Local on this Mac vs added Subscription harnesses)
                     .child(
                         v_flex()
@@ -1494,6 +1521,7 @@ impl ChatWindow {
                                             .when(!is_subscription, |b| b.primary())
                                             .label("Local (This Mac)")
                                             .on_click(move |_, window, cx| {
+                                                let mut should_dismiss = false;
                                                 if let Some(v) = view_l.upgrade() {
                                                     v.update(cx, |this, cx| {
                                                         this.request_switch_engine(
@@ -1501,10 +1529,13 @@ impl ChatWindow {
                                                             window,
                                                             cx,
                                                         );
-                                                        this.show_model_popover = false;
+                                                        should_dismiss =
+                                                            this.pending_harness_switch.is_some();
                                                     });
                                                 }
-                                                if let Some(pop) = pop_l.upgrade() {
+                                                if should_dismiss
+                                                    && let Some(pop) = pop_l.upgrade()
+                                                {
                                                     pop.update(cx, |s, cx| s.dismiss(window, cx));
                                                 }
                                             })
@@ -1697,7 +1728,11 @@ impl ChatWindow {
                                     )
                                     .children(rows_to_render.into_iter().map(|(title, win)| {
                                         let pct = win.remaining_rounded();
-                                        let ratio = (win.remaining_pct / 100.0).clamp(0.0, 1.0);
+                                        let ratio = if win.remaining_pct.is_finite() {
+                                            (win.remaining_pct / 100.0).clamp(0.0, 1.0)
+                                        } else {
+                                            0.0
+                                        };
                                         let bar_color = if pct < 10 {
                                             p.bad
                                         } else if pct < 25 {
@@ -2174,7 +2209,8 @@ impl ChatWindow {
                                         .child("Saved per model. Controls how deeply the model reasons before replying."),
                                 ),
                         )
-                    })
+                    }),
+                )
             })
     }
 

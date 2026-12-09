@@ -802,7 +802,14 @@ impl RequestTracker {
     /// Uses a 1.5s sliding window of emitted token counts and throttles UI notifications so
     /// the Server Status speedometer updates smoothly without overwhelming the event bus.
     pub fn update_stream_tokens(&mut self, streamed_tokens: u64) {
-        let total = self.usage.completion_tokens.unwrap_or(0).max(streamed_tokens);
+        // Keep the sliding window on a single consistent counter: once SSE delta tokens are being
+        // counted, avoid jumping to `usage.completion_tokens` on the final chunk (which often
+        // reports a larger total all at once and would spike live/max tok/s).
+        let total = if streamed_tokens > 0 {
+            streamed_tokens
+        } else {
+            self.usage.completion_tokens.unwrap_or(0)
+        };
         if total == 0 {
             return;
         }
@@ -831,7 +838,7 @@ impl RequestTracker {
             self.recent_token_samples.pop_front();
         }
 
-        let live_tps = self
+        let Some(live_tps) = self
             .recent_token_samples
             .front()
             .and_then(|&(oldest_t, oldest_n)| {
@@ -839,7 +846,10 @@ impl RequestTracker {
                 let dn = total.saturating_sub(oldest_n);
                 (dt >= 0.05 && dn >= 2).then(|| dn as f64 / dt)
             })
-            .filter(|v| v.is_finite() && *v > 0.0);
+            .filter(|v| v.is_finite() && *v > 0.0)
+        else {
+            return;
+        };
 
         let should_publish = self
             .last_live_notify
@@ -852,14 +862,10 @@ impl RequestTracker {
             let mut inner = self.stats.inner.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(entry) = inner.active.iter_mut().find(|e| e.id == self.id) {
                 entry.last_token_at = Some(now);
-                if let Some(tps) = live_tps {
-                    entry.live_tok_per_sec = Some(tps);
-                }
+                entry.live_tok_per_sec = Some(live_tps);
             }
-            if let Some(tps) = live_tps
-                && total >= 6
-            {
-                inner.max_tok_per_sec = Some(inner.max_tok_per_sec.map_or(tps, |m| m.max(tps)));
+            if total >= 6 {
+                inner.max_tok_per_sec = Some(inner.max_tok_per_sec.map_or(live_tps, |m| m.max(live_tps)));
             }
         }
         self.stats.notify();
@@ -893,18 +899,23 @@ impl RequestTracker {
             self.error = Some("client disconnected".into());
         }
 
-        let tok_per_sec = self.usage.predicted_per_second.or_else(|| {
-            let comp = self.usage.completion_tokens?;
-            if comp < 2 {
-                return None;
-            }
-            let gen_dur = match self.first_token_at {
-                Some(t) if finished_at > t => finished_at.saturating_duration_since(t),
-                _ => duration,
-            };
-            let secs = gen_dur.as_secs_f64();
-            (secs >= 0.02).then(|| comp as f64 / secs)
-        });
+        let tok_per_sec = self
+            .usage
+            .predicted_per_second
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .or_else(|| {
+                let comp = self.usage.completion_tokens?;
+                if comp < 2 {
+                    return None;
+                }
+                let gen_dur = match self.first_token_at {
+                    Some(t) if finished_at > t => finished_at.saturating_duration_since(t),
+                    _ => duration,
+                };
+                let secs = gen_dur.as_secs_f64();
+                (secs >= 0.02).then(|| comp as f64 / secs)
+            })
+            .filter(|v| v.is_finite() && *v > 0.0);
 
         let now_unix = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -1206,5 +1217,47 @@ mod tests {
         assert_eq!(after.live_tok_per_sec, None);
         assert_eq!(after.avg_tok_per_sec, None);
         assert_eq!(after.max_tok_per_sec, None);
+    }
+
+    #[test]
+    fn ignores_non_finite_predicted_tps_and_final_usage_jump_in_live_window() {
+        let addr: SocketAddr = "127.0.0.1:8787".parse().unwrap();
+        let stats = Arc::new(ProxyStats::new(addr, None));
+        let headers = HeaderMap::new();
+
+        // Non-finite predicted_per_second must not poison session average or max.
+        let mut bad = stats.begin_request(&headers, "POST", "/v1/chat/completions".into());
+        bad.set_status(200);
+        bad.set_model_request(true);
+        bad.absorb_usage(&UsageSample {
+            prompt_tokens: Some(10),
+            completion_tokens: Some(1),
+            cached_tokens: None,
+            predicted_per_second: Some(f64::INFINITY),
+        });
+        bad.finish();
+        let snap = stats.snapshot();
+        assert_eq!(snap.avg_tok_per_sec, None);
+        assert_eq!(snap.max_tok_per_sec, None);
+
+        // Final-chunk completion_tokens larger than streamed delta count must not spike max_tok_per_sec.
+        let mut s = stats.begin_request(&headers, "POST", "/v1/chat/completions".into());
+        s.set_streaming(true);
+        s.set_first_token_at(Some(Instant::now() - Duration::from_millis(500)));
+        s.update_stream_tokens(20);
+        let baseline_max = stats.snapshot().max_tok_per_sec.expect("baseline live max");
+        s.absorb_usage(&UsageSample {
+            prompt_tokens: Some(50),
+            completion_tokens: Some(500),
+            cached_tokens: None,
+            predicted_per_second: None,
+        });
+        s.update_stream_tokens(20);
+        let after_usage_max = stats.snapshot().max_tok_per_sec.expect("max after usage");
+        assert!(
+            (after_usage_max - baseline_max).abs() < 1e-6,
+            "final usage jump should not spike live max: before={baseline_max}, after={after_usage_max}"
+        );
+        s.finish();
     }
 }

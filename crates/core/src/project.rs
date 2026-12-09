@@ -263,6 +263,165 @@ fn host(text: &str) -> String {
     text.trim_start_matches("*.").trim_end_matches('.').to_ascii_lowercase()
 }
 
+/// Default parent directory for newly created project folders (`~/Developer`).
+/// On macOS, Finder automatically displays `~/Developer` with Apple's Hammer folder icon.
+pub fn default_projects_root() -> Option<PathBuf> {
+    user_home_dir().map(|h| h.join("Developer"))
+}
+
+fn user_home_dir() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| directories::UserDirs::new().map(|d| d.home_dir().to_path_buf()))
+}
+
+/// Sanitizes a user-typed project name into a single safe folder name (no path separators,
+/// traversal segments, control characters, or leading dots).
+pub fn sanitize_project_folder_name(raw: &str) -> anyhow::Result<String> {
+    let mut cleaned = String::with_capacity(raw.len());
+    let mut last_was_space = false;
+    for ch in raw.trim().chars() {
+        if ch.is_control() {
+            continue;
+        }
+        let mapped = match ch {
+            '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '-',
+            c if c.is_whitespace() => ' ',
+            c => c,
+        };
+        if mapped == ' ' {
+            if last_was_space {
+                continue;
+            }
+            last_was_space = true;
+        } else {
+            last_was_space = false;
+        }
+        cleaned.push(mapped);
+    }
+    let trimmed = cleaned.trim().trim_start_matches('.').trim_end_matches(['.', ' ']);
+    anyhow::ensure!(
+        !trimmed.is_empty() && trimmed != "." && trimmed != "..",
+        "Enter a valid project folder name."
+    );
+    Ok(trimmed.to_string())
+}
+
+/// Resolves the target path `~/Developer/<name>` for a newly created project folder.
+pub fn suggest_project_folder(name: &str) -> anyhow::Result<PathBuf> {
+    let root = default_projects_root()
+        .ok_or_else(|| anyhow::anyhow!("Could not determine your Home directory for ~/Developer."))?;
+    suggest_project_folder_in(&root, name)
+}
+
+/// Resolves `<root>/<sanitized name>` for a newly created project folder.
+pub fn suggest_project_folder_in(root: &Path, name: &str) -> anyhow::Result<PathBuf> {
+    let folder_name = sanitize_project_folder_name(name)?;
+    Ok(root.join(folder_name))
+}
+
+/// Returns a human-readable safety warning if `path` is a system directory, the user's Home
+/// folder (`~`), or a core personal macOS home folder (`~/Desktop`, `~/Documents`, `~/Downloads`,
+/// `~/Pictures`, `~/Photos`, `~/Movies`, `~/Music`, `~/Library`, etc.).
+pub fn core_folder_warning(path: &Path) -> Option<String> {
+    let home = user_home_dir();
+    core_folder_warning_for(path, home.as_deref())
+}
+
+/// Pure lexical path normalization (resolves `.` and `..` without touching the filesystem, so
+/// [`core_folder_warning`] is safe to call from UI render paths with zero disk I/O).
+fn normalize_lexical(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+/// Deterministic helper backing [`core_folder_warning`].
+pub fn core_folder_warning_for(path: &Path, home: Option<&Path>) -> Option<String> {
+    let norm = normalize_lexical(path);
+    let norm_home = home.map(normalize_lexical);
+
+    let is_system_root = matches!(
+        norm.to_str(),
+        Some(
+            "/"
+                | "/System"
+                | "/Library"
+                | "/Applications"
+                | "/Users"
+                | "/Volumes"
+                | "/private"
+                | "/etc"
+                | "/usr"
+                | "/var"
+                | "/bin"
+                | "/sbin"
+        )
+    );
+    if is_system_root {
+        return Some(format!(
+            "{} is a system directory. Giving an agent write access here could expose sensitive files or affect macOS. Create a dedicated folder in ~/Developer instead.",
+            norm.display()
+        ));
+    }
+
+    if let Some(ref h) = norm_home {
+        if norm == *h {
+            return Some(
+                "This is your entire Home folder (~). Giving an agent access here exposes personal files across your Mac and slows down searches. Create a dedicated folder in ~/Developer instead."
+                    .to_string(),
+            );
+        }
+        if let Ok(rel) = norm.strip_prefix(h) {
+            let mut comps = rel.components();
+            if let Some(std::path::Component::Normal(first)) = comps.next() {
+                let first_str = first.to_string_lossy();
+                let is_direct_child = comps.next().is_none();
+                const CORE_HOME_FOLDERS: &[&str] = &[
+                    "Desktop",
+                    "Documents",
+                    "Downloads",
+                    "Pictures",
+                    "Photos",
+                    "Movies",
+                    "Music",
+                    "Library",
+                    "Public",
+                    "Applications",
+                ];
+                if is_direct_child
+                    && CORE_HOME_FOLDERS
+                        .iter()
+                        .any(|c| c.eq_ignore_ascii_case(&first_str))
+                {
+                    return Some(format!(
+                        "~/{first_str} is a core personal folder. Giving an agent write access here risks modifying personal files or scanning large libraries. Consider creating a dedicated project folder inside ~/Developer instead."
+                    ));
+                }
+                // iCloud Drive root (`~/Library/Mobile Documents`)
+                if first_str.eq_ignore_ascii_case("Library")
+                    && rel.to_string_lossy().to_ascii_lowercase().starts_with("library/mobile documents")
+                {
+                    return Some(
+                        "This is inside your iCloud Drive / Library folder. Giving an agent write access here risks modifying synced personal files. Consider creating a dedicated folder inside ~/Developer instead."
+                            .to_string(),
+                    );
+                }
+            }
+        }
+    }
+    None
+}
+
 /// Without empty entries and duplicates, in order.
 fn tidy(items: impl Iterator<Item = String>) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
@@ -371,5 +530,43 @@ mod tests {
         assert!(!project.allows("pr"));
         assert!(project.blocked_tools().contains(&"watch_pull_request".to_string()));
         assert!(project.blocked_tools().contains(&"pr_merge".to_string()));
+    }
+
+    #[test]
+    fn sanitizes_developer_project_folder_names() {
+        let root = Path::new("/Users/alice/Developer");
+        assert_eq!(
+            suggest_project_folder_in(root, "  My Cool App  ").unwrap(),
+            PathBuf::from("/Users/alice/Developer/My Cool App")
+        );
+        assert_eq!(
+            suggest_project_folder_in(root, "foo/bar:baz").unwrap(),
+            PathBuf::from("/Users/alice/Developer/foo-bar-baz")
+        );
+        assert!(suggest_project_folder_in(root, "   ").is_err());
+        assert!(suggest_project_folder_in(root, "..").is_err());
+        assert!(suggest_project_folder_in(root, ".hidden").unwrap().ends_with("hidden"));
+    }
+
+    #[test]
+    fn warns_on_home_system_and_core_personal_folders_but_not_developer_projects() {
+        let home = Path::new("/Users/alice");
+        assert!(core_folder_warning_for(home, Some(home)).is_some());
+        assert!(core_folder_warning_for(Path::new("/"), Some(home)).is_some());
+        assert!(core_folder_warning_for(Path::new("/Applications"), Some(home)).is_some());
+        for dir in ["Desktop", "Documents", "Downloads", "Pictures", "Photos", "Movies", "Music", "Library"] {
+            assert!(
+                core_folder_warning_for(&home.join(dir), Some(home)).is_some(),
+                "expected warning for ~/{dir}"
+            );
+        }
+        assert_eq!(
+            core_folder_warning_for(&home.join("Developer/my-app"), Some(home)),
+            None
+        );
+        assert_eq!(
+            core_folder_warning_for(&home.join("Documents/my-code-project"), Some(home)),
+            None
+        );
     }
 }

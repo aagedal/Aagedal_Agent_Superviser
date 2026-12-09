@@ -25,6 +25,8 @@ impl ChatWindow {
         self.confirm_delete_skill = None;
         self.memory_notice = None;
         self.confirm_clear_memory = false;
+        self.empty_chat_entered_at = Instant::now();
+        self.empty_hint_phase = 0;
         self.refresh_workspace_trust();
         self.refresh_skills();
         self.refresh_post_edit_check();
@@ -90,6 +92,9 @@ impl ChatWindow {
         if projects.is_empty() {
             self.sessions.clear();
             self.archived.clear();
+            self.working_since_by_session.clear();
+            self.working_phase_by_session.clear();
+            self.pending_approvals_by_session.clear();
             self.starting_note = None;
             self.sessions_error = None;
             cx.notify();
@@ -359,13 +364,10 @@ impl ChatWindow {
                     .then_with(|| b.updated_at.unwrap_or(0).cmp(&a.updated_at.unwrap_or(0)))
             });
 
-            let pending_map = app.chats.all_pending_approvals();
-
             let _ = tx.send((
                 sessions,
                 archived,
                 busy_map,
-                pending_map,
                 provider_auth_errors,
                 active_engine_error,
             ));
@@ -376,7 +378,6 @@ impl ChatWindow {
                 sessions,
                 archived,
                 _snapshot_busy_map,
-                pending_map,
                 provider_auth_errors,
                 active_engine_error,
             )) = rx.await
@@ -438,7 +439,30 @@ impl ChatWindow {
                 for (sid, since) in busy_map {
                     this.working_since_by_session.entry(sid).or_insert(since);
                 }
-                for (sid, items) in pending_map {
+                // Read live pending built-in approvals on the UI thread (pure in-memory lock)
+                // so a stale Tokio snapshot can never resurrect an already-answered prompt.
+                let live_pending = this.backend.app.chats.all_pending_approvals();
+                let builtin_session_ids: HashSet<String> = this
+                    .sessions
+                    .iter()
+                    .filter(|s| s.engine == ChatEngine::Builtin)
+                    .map(|s| s.id.clone())
+                    .collect();
+                this.pending_approvals_by_session.retain(|sid, list| {
+                    if builtin_session_ids.contains(sid) {
+                        if let Some(live_items) = live_pending.get(sid) {
+                            list.retain(|(call_id, _)| {
+                                live_items.iter().any(|item| item.call == *call_id)
+                            });
+                            !list.is_empty()
+                        } else {
+                            false
+                        }
+                    } else {
+                        true
+                    }
+                });
+                for (sid, items) in live_pending {
                     for item in items {
                         this.record_pending_approval(
                             &sid,
@@ -477,12 +501,15 @@ impl ChatWindow {
         // Detach any pre-turn cancellation handle for the previous chat so pressing Stop
         // or sending in the newly selected chat cannot cancel the previous chat's dispatch.
         self.active_send_cancel = None;
+        self.active_send_loading_model = None;
         self.loading_chat_gen = None;
         self.loading_chat_events.clear();
         let mine = self.chat_gen;
         let my_send = self.last_dispatch_gen;
         self.transcript_find_idx = 0;
         self.active_session = session_id.clone();
+        self.empty_chat_entered_at = Instant::now();
+        self.empty_hint_phase = 0;
         self.draft_open = false;
         self.draft_use_worktree = false;
         self.active_parent_id = None;
@@ -538,37 +565,55 @@ impl ChatWindow {
         self.rewind_menu_msg = None;
         self.queued_followups.clear();
         self.queue_paused = false;
-        self.subagents = match (&self.selected_project, &session_id) {
-            (Some(pid), Some(sid)) => self.backend.app.subagents.for_session(pid, sid),
-            _ => Vec::new(),
-        };
-        self.checkpoints = match (&self.selected_project, &session_id) {
-            (Some(pid), Some(sid)) => self
-                .backend
-                .app
-                .checkpoints
-                .list(pid, sid)
-                .into_iter()
-                .map(|c| c.msg_index)
-                .collect(),
-            _ => HashSet::new(),
-        };
-        self.can_redo = match (&self.selected_project, &session_id) {
-            (Some(pid), Some(sid)) => self.backend.app.checkpoints.can_redo(pid, sid),
-            _ => false,
-        };
-        self.citations_by_msg = match (&self.selected_project, &session_id) {
-            (Some(pid), Some(sid)) => self
-                .backend
-                .app
-                .knowledge
-                .citations
-                .list(pid, sid)
-                .into_iter()
-                .map(|t| (t.msg_index, t))
-                .collect(),
-            _ => HashMap::new(),
-        };
+        self.subagents.clear();
+        self.checkpoints.clear();
+        self.can_redo = false;
+        self.citations_by_msg.clear();
+        if let (Some(pid_meta), Some(sid_meta)) = (self.selected_project.clone(), session_id.clone())
+        {
+            let app_meta = self.backend.app.clone();
+            let (meta_tx, meta_rx) = tokio::sync::oneshot::channel();
+            self.backend.tokio.spawn(async move {
+                let loaded = tokio::task::spawn_blocking(move || {
+                    let subagents = app_meta.subagents.for_session(&pid_meta, &sid_meta);
+                    let checkpoints: HashSet<usize> = app_meta
+                        .checkpoints
+                        .list(&pid_meta, &sid_meta)
+                        .into_iter()
+                        .map(|c| c.msg_index)
+                        .collect();
+                    let can_redo = app_meta.checkpoints.can_redo(&pid_meta, &sid_meta);
+                    let citations_by_msg: HashMap<usize, superviser_backend::TurnCitations> =
+                        app_meta
+                            .knowledge
+                            .citations
+                            .list(&pid_meta, &sid_meta)
+                            .into_iter()
+                            .map(|t| (t.msg_index, t))
+                            .collect();
+                    (subagents, checkpoints, can_redo, citations_by_msg)
+                })
+                .await;
+                if let Ok(payload) = loaded {
+                    let _ = meta_tx.send(payload);
+                }
+            });
+            cx.spawn(async move |this, cx| {
+                if let Ok((subagents, checkpoints, can_redo, citations_by_msg)) = meta_rx.await {
+                    let _ = this.update(cx, |this, cx| {
+                        if this.chat_gen != mine {
+                            return;
+                        }
+                        this.subagents = subagents;
+                        this.checkpoints = checkpoints;
+                        this.can_redo = can_redo;
+                        this.citations_by_msg = citations_by_msg;
+                        cx.notify();
+                    });
+                }
+            })
+            .detach();
+        }
         self.expanded_citation = None;
         self.expanded_consulted_msgs.clear();
         self.model_explanations
@@ -989,7 +1034,14 @@ impl ChatWindow {
         let main_root_for_wt = app.project(&pid).map(|p| p.main().to_path_buf());
         let chat_id_for_cleanup = chat_id.clone();
         self.persistent_shell_overrides.remove(&chat_id_for_cleanup);
+        self.web_search_overrides.remove(&chat_id_for_cleanup);
+        self.web_search_provider_overrides.remove(&chat_id_for_cleanup);
+        self.working_since_by_session.remove(&chat_id_for_cleanup);
+        self.working_phase_by_session.remove(&chat_id_for_cleanup);
+        self.pending_approvals_by_session.remove(&chat_id_for_cleanup);
+        self.done_sessions.remove(&chat_id_for_cleanup);
         let acp_cleanup_key = (pid.clone(), chat_id_for_cleanup);
+        self.archived.remove(&acp_cleanup_key);
         self.acp_live_blocks.remove(&acp_cleanup_key);
         self.acp_bg_updates.remove(&acp_cleanup_key);
         let (tx, rx) = tokio::sync::oneshot::channel();
@@ -1398,6 +1450,9 @@ impl ChatWindow {
                                     .unwrap_or_else(|| id.clone())
                             })
                             .collect();
+                        if let Some(prev) = self.pending_send.take() {
+                            self.restore_pending_send_if_queued(prev);
+                        }
                         self.pending_send = Some(PendingSend {
                             display_text,
                             prompt_text,
@@ -1467,7 +1522,9 @@ impl ChatWindow {
         let Some(pid) = self.selected_project.clone() else {
             return;
         };
-        self.pending_send = None;
+        if let Some(prev) = self.pending_send.take() {
+            self.restore_pending_send_if_queued(prev);
+        }
         self.pending_harness_switch = None;
         self.mid_thread_model_warning = None;
         self.active_skill = None;
@@ -1479,7 +1536,7 @@ impl ChatWindow {
         let send_cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
         self.active_send_cancel = Some(send_cancelled.clone());
         self.active_send_loading_model = (!self.engine.is_subscription()
-            && self.backend.app.loaded(&model_id).is_none())
+            && !self.backend.app.loading_or_loaded(&model_id))
         .then(|| model_id.clone());
         let my_chat = self.chat_gen;
         let start_session = self.active_session.clone();
@@ -1750,6 +1807,7 @@ impl ChatWindow {
                     let _ = this.update_in(cx, |this, window, cx| {
                         if this.chat_gen == my_chat && this.last_dispatch_gen == my_send {
                             this.active_send_cancel = None;
+                            this.active_send_loading_model = None;
                             this.creating_session = false;
                             this.sending_pre_turn = false;
                             let drained = std::mem::take(&mut this.buffered_events);
@@ -1823,6 +1881,7 @@ impl ChatWindow {
                 let superseded = this.last_dispatch_gen != my_send;
                 if !superseded {
                     this.active_send_cancel = None;
+                    this.active_send_loading_model = None;
                     this.creating_session = false;
                     this.sending_pre_turn = false;
                 }
@@ -1904,6 +1963,22 @@ impl ChatWindow {
                     Err(err) => {
                         if cancelled {
                             if !superseded {
+                                if handoff_prefix.is_some() && this.pending_handoff.is_none() {
+                                    this.pending_handoff = handoff_prefix;
+                                }
+                                this.blocks.retain(|b| {
+                                    !matches!(b, ChatBlock::User { key: Some(k), .. } if k == &optimistic_key)
+                                });
+                                if this.composer.read(cx).value().trim().is_empty()
+                                    && !display_text.is_empty()
+                                {
+                                    this.composer.update(cx, |s, cx| {
+                                        s.set_value(display_text.clone(), window, cx)
+                                    });
+                                }
+                                if this.pending_images.is_empty() && !images.is_empty() {
+                                    this.pending_images = images;
+                                }
                                 if let Some(sid) = &this.active_session {
                                     this.working_since_by_session.remove(sid);
                                     this.working_phase_by_session.remove(sid);

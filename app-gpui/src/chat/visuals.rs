@@ -92,18 +92,62 @@ pub(super) struct TableCell {
     pub mono: bool,
 }
 
+fn contains_ascii_ignore_case(haystack: &str, needle: &str) -> bool {
+    let h = haystack.as_bytes();
+    let n = needle.as_bytes();
+    if n.is_empty() || n.len() > h.len() {
+        return false;
+    }
+    h.windows(n.len()).any(|w| w.eq_ignore_ascii_case(n))
+}
+
+/// Parses a CommonMark fenced-code opening line (`<= 3` leading spaces, 3+ `` ` `` or `~`).
+/// For backtick fences, CommonMark forbids `` ` `` inside the info string, which also rejects
+/// single-line inline spans such as ```` ```chart foo``` ````.
+fn parse_fence_open(line: &str) -> Option<(u8, usize, &str)> {
+    let stripped = line.trim_end_matches(['\r', '\n']);
+    let leading_spaces = stripped.bytes().take_while(|&b| b == b' ').count();
+    if leading_spaces > 3 {
+        return None;
+    }
+    let rest = &stripped[leading_spaces..];
+    let fence_char = *rest.as_bytes().first()?;
+    if fence_char != b'`' && fence_char != b'~' {
+        return None;
+    }
+    let fence_len = rest.bytes().take_while(|&b| b == fence_char).count();
+    if fence_len < 3 {
+        return None;
+    }
+    let info = &rest[fence_len..];
+    if fence_char == b'`' && info.as_bytes().contains(&b'`') {
+        return None;
+    }
+    Some((fence_char, fence_len, info.trim()))
+}
+
+/// Returns `true` if `line` is a valid CommonMark closing fence for `(fence_char, min_len)`.
+fn is_fence_close(line: &str, fence_char: u8, min_len: usize) -> bool {
+    let stripped = line.trim_end_matches(['\r', '\n']);
+    let leading_spaces = stripped.bytes().take_while(|&b| b == b' ').count();
+    if leading_spaces > 3 {
+        return false;
+    }
+    let rest = &stripped[leading_spaces..];
+    let fence_len = rest.bytes().take_while(|&b| b == fence_char).count();
+    fence_len >= min_len && rest[fence_len..].bytes().all(|b| b == b' ' || b == b'\t')
+}
+
 /// Returns `true` if `markdown` contains a fenced block that may parse as a native visual.
 pub(super) fn may_contain_visuals(markdown: &str) -> bool {
-    markdown.contains("```")
-        && (markdown.contains("chart")
-            || markdown.contains("dashboard")
-            || markdown.contains("CHART")
-            || markdown.contains("DASHBOARD"))
+    (markdown.contains("```") || markdown.contains("~~~"))
+        && (contains_ascii_ignore_case(markdown, "chart")
+            || contains_ascii_ignore_case(markdown, "dashboard"))
 }
 
 /// Splits `markdown` into alternating Markdown and parsed native visual segments.
-/// Unclosed fences (still streaming) or malformed JSON blocks stay verbatim inside Markdown so
-/// nothing disappears or flickers during generation.
+/// Unclosed fences (still streaming), outer code fences quoting chart/dashboard examples,
+/// or malformed JSON blocks stay verbatim inside Markdown so nothing disappears or corrupts.
 pub(super) fn split_markdown_visuals(markdown: &str) -> Vec<MarkdownPart> {
     if !may_contain_visuals(markdown) {
         return vec![MarkdownPart::Markdown(markdown.to_string())];
@@ -112,24 +156,32 @@ pub(super) fn split_markdown_visuals(markdown: &str) -> Vec<MarkdownPart> {
     let mut parts: Vec<MarkdownPart> = Vec::new();
     let mut md_buf = String::new();
     let lines: Vec<&str> = markdown.split_inclusive('\n').collect();
+    let mut outer_fence: Option<(u8, usize)> = None;
     let mut i = 0;
 
     while i < lines.len() {
         let line = lines[i];
-        let trimmed = line.trim();
-        if let Some(rest) = trimmed.strip_prefix("```") {
-            let lang = rest
+        if let Some((fence_char, fence_len)) = outer_fence {
+            md_buf.push_str(line);
+            if is_fence_close(line, fence_char, fence_len) {
+                outer_fence = None;
+            }
+            i += 1;
+            continue;
+        }
+        if let Some((fence_char, fence_len, info)) = parse_fence_open(line) {
+            let lang = info
                 .split_whitespace()
                 .next()
                 .unwrap_or("")
                 .to_ascii_lowercase();
             if matches!(lang.as_str(), "chart" | "dashboard" | "json-chart") {
-                // Scan ahead for the closing ``` fence.
+                // Scan ahead for a matching closing fence.
                 let mut body = String::new();
                 let mut closed_at = None;
                 let mut j = i + 1;
                 while j < lines.len() {
-                    if lines[j].trim() == "```" {
+                    if is_fence_close(lines[j], fence_char, fence_len) {
                         closed_at = Some(j);
                         break;
                     }
@@ -152,12 +204,15 @@ pub(super) fn split_markdown_visuals(markdown: &str) -> Vec<MarkdownPart> {
                     continue;
                 }
             }
+            // Any non-visual (or streaming/invalid) fence opens an outer fenced block so
+            // quoted examples inside it are left verbatim in Markdown.
+            outer_fence = Some((fence_char, fence_len));
         }
         md_buf.push_str(line);
         i += 1;
     }
 
-    if !md_buf.is_empty() || parts.is_empty() {
+    if !md_buf.trim().is_empty() || parts.is_empty() {
         parts.push(MarkdownPart::Markdown(md_buf));
     }
     parts
@@ -247,6 +302,7 @@ pub(super) fn parse_visual_spec(raw: &str) -> Option<VisualSpec> {
 
     // Also support standalone single-widget JSON objects:
     // { "type": "bar"|"hbar"|"line"|"area"|"pie"|"donut"|"kpis"|"table", ... }
+    let mut standalone_wrapped = false;
     if kpis.is_empty() && charts.is_empty() && tables.is_empty() {
         let kind = get_str(obj, &["type", "kind"])
             .unwrap_or_default()
@@ -262,9 +318,11 @@ pub(super) fn parse_visual_spec(raw: &str) -> Option<VisualSpec> {
         } else if kind == "table" || obj.contains_key("columns") {
             if let Some(t) = parse_table(&val) {
                 tables.push(t);
+                standalone_wrapped = true;
             }
         } else if let Some(c) = parse_chart(&val) {
             charts.push(c);
+            standalone_wrapped = true;
         }
     }
 
@@ -272,14 +330,33 @@ pub(super) fn parse_visual_spec(raw: &str) -> Option<VisualSpec> {
         return None;
     }
 
-    // Avoid repeating title/subtitle twice when a standalone chart/table was wrapped.
-    let single_wrapped = kpis.is_empty()
-        && ((charts.len() == 1 && tables.is_empty() && charts[0].title == title)
-            || (tables.len() == 1 && charts.is_empty() && tables[0].title == title));
+    // Avoid repeating title/subtitle twice when a standalone chart/table was wrapped, or when
+    // a single-child dashboard duplicates the exact same non-empty title/subtitle.
+    let (single_child_title, single_child_subtitle) =
+        if kpis.is_empty() && charts.len() == 1 && tables.is_empty() {
+            (charts[0].title.as_deref(), charts[0].subtitle.as_deref())
+        } else if kpis.is_empty() && tables.len() == 1 && charts.is_empty() {
+            (tables[0].title.as_deref(), tables[0].subtitle.as_deref())
+        } else {
+            (None, None)
+        };
+    let root_title =
+        if standalone_wrapped || (title.is_some() && title.as_deref() == single_child_title) {
+            None
+        } else {
+            title
+        };
+    let root_subtitle = if standalone_wrapped
+        || (subtitle.is_some() && subtitle.as_deref() == single_child_subtitle)
+    {
+        None
+    } else {
+        subtitle
+    };
 
     Some(VisualSpec {
-        title: if single_wrapped { None } else { title },
-        subtitle: if single_wrapped { None } else { subtitle },
+        title: root_title,
+        subtitle: root_subtitle,
         kpis,
         charts,
         tables,
@@ -300,14 +377,20 @@ fn get_str(obj: &serde_json::Map<String, Value>, keys: &[&str]) -> Option<String
 }
 
 fn get_f64(obj: &serde_json::Map<String, Value>, keys: &[&str]) -> Option<f64> {
+    // Cap magnitude well below `f32::MAX` (~3.4e38) so chart scale/arc math in `f32` never overflows to Inf/NaN.
+    const MAX_CHART_MAGNITUDE: f64 = 1e30;
     for key in keys {
         if let Some(v) = obj.get(*key) {
-            if let Some(n) = v.as_f64().filter(|n| n.is_finite()) {
+            if let Some(n) = v
+                .as_f64()
+                .filter(|n| n.is_finite() && n.abs() <= MAX_CHART_MAGNITUDE)
+            {
                 return Some(n);
             }
             if let Some(s) = v.as_str()
                 && let Ok(n) = s.trim().replace(',', "").parse::<f64>()
                 && n.is_finite()
+                && n.abs() <= MAX_CHART_MAGNITUDE
             {
                 return Some(n);
             }
@@ -442,10 +525,13 @@ fn parse_table_cell(v: &Value) -> TableCell {
     match v {
         Value::Object(m) => {
             let badge = get_str(m, &["badge", "status", "tag"]);
-            let text = get_str(m, &["text", "value", "label"]);
+            let mut text = get_str(m, &["text", "value", "label"]);
             let detail = get_str(m, &["detail", "sub", "subtitle"]);
             let tone = get_str(m, &["tone", "color"]);
             let mono = m.get("mono").and_then(Value::as_bool).unwrap_or(false);
+            if badge.is_none() && text.is_none() && detail.is_none() {
+                text = Some("—".into());
+            }
             TableCell {
                 text,
                 badge,
@@ -575,7 +661,13 @@ fn resolve_color(name: Option<&str>, fallback_idx: usize, p: Palette, is_dark: b
 }
 
 fn format_number(val: f64, unit: Option<&str>) -> String {
-    let num = if (val - val.round()).abs() < 1e-6 {
+    if !val.is_finite() {
+        return "—".to_string();
+    }
+    let val = if val.abs() < 1e-9 { 0.0 } else { val };
+    let num = if val.abs() >= 1e15 {
+        format!("{val:.2e}")
+    } else if (val - val.round()).abs() < 1e-6 {
         format!("{}", val.round() as i64)
     } else if val.abs() >= 100.0 {
         format!("{val:.1}")
@@ -594,9 +686,26 @@ fn format_number(val: f64, unit: Option<&str>) -> String {
     }
 }
 
+/// Deterministic FNV-1a mix so visual cards, charts, tables, and copy buttons never share
+/// colliding GPUI `ElementId`s across different messages or segments.
+fn visual_elem_id(id_seed: u64, namespace: u8, idx: usize) -> usize {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in id_seed.to_le_bytes() {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h ^= u64::from(namespace);
+    h = h.wrapping_mul(0x100000001b3);
+    for b in (idx as u64).to_le_bytes() {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h as usize
+}
+
 /// Renders a complete native GPUI dashboard or chart visual inline in chat.
 pub(super) fn render_visual_card(
-    id_seed: usize,
+    id_seed: u64,
     raw_json: String,
     spec: &VisualSpec,
     p: Palette,
@@ -604,6 +713,7 @@ pub(super) fn render_visual_card(
 ) -> AnyElement {
     let copy_json = raw_json;
     let card_bg = if is_dark { p.panel } else { p.bg };
+    let copy_btn_id = visual_elem_id(id_seed, 1, 0);
 
     let mut root = v_flex()
         .w_full()
@@ -636,12 +746,24 @@ pub(super) fn render_visual_card(
                             col.child(div().text_xs().text_color(p.muted).child(s))
                         }),
                 )
-                .child(copy_data_button(id_seed, copy_json.clone())),
+                .child(copy_data_button(copy_btn_id, copy_json.clone())),
         );
     }
 
     // 1. KPI cards strip
     if !spec.kpis.is_empty() {
+        let show_copy_for_kpi_only = spec.title.is_none()
+            && spec.subtitle.is_none()
+            && spec.charts.is_empty()
+            && spec.tables.is_empty();
+        if show_copy_for_kpi_only {
+            root = root.child(
+                h_flex()
+                    .w_full()
+                    .justify_end()
+                    .child(copy_data_button(copy_btn_id, copy_json.clone())),
+            );
+        }
         root = root.child(
             h_flex()
                 .w_full()
@@ -701,9 +823,9 @@ pub(super) fn render_visual_card(
                 .flex_wrap()
                 .items_stretch()
                 .children(spec.charts.iter().enumerate().map(|(ci, chart)| {
-                    let chart_id = id_seed.saturating_mul(32).saturating_add(ci);
+                    let chart_id = visual_elem_id(id_seed, 2, ci);
                     let copy_here =
-                        (show_copy_on_first && ci == 0).then(|| copy_json.clone());
+                        (show_copy_on_first && ci == 0).then(|| (copy_btn_id, copy_json.clone()));
                     render_chart_card(chart_id, chart, two_up, copy_here, p, is_dark)
                 })),
         );
@@ -714,9 +836,10 @@ pub(super) fn render_visual_card(
         let show_copy_on_first =
             spec.title.is_none() && spec.subtitle.is_none() && spec.charts.is_empty();
         for (ti, table) in spec.tables.iter().enumerate() {
-            let copy_here = (show_copy_on_first && ti == 0).then(|| copy_json.clone());
+            let copy_here =
+                (show_copy_on_first && ti == 0).then(|| (copy_btn_id, copy_json.clone()));
             root = root.child(render_table_card(
-                id_seed.saturating_mul(32).saturating_add(16 + ti),
+                visual_elem_id(id_seed, 3, ti),
                 table,
                 copy_here,
                 p,
@@ -743,7 +866,7 @@ fn render_chart_card(
     chart_id: usize,
     chart: &ChartSpec,
     two_up: bool,
-    copy_json: Option<String>,
+    copy_json: Option<(usize, String)>,
     p: Palette,
     is_dark: bool,
 ) -> Div {
@@ -791,8 +914,8 @@ fn render_chart_card(
                                             .child(note),
                                     )
                                 })
-                                .when_some(copy_json, |row, json| {
-                                    row.child(copy_data_button(chart_id, json))
+                                .when_some(copy_json, |row, (btn_id, json)| {
+                                    row.child(copy_data_button(btn_id, json))
                                 }),
                         ),
                 )
@@ -822,9 +945,8 @@ fn render_hbar_body(chart: &ChartSpec, p: Palette, is_dark: bool) -> impl IntoEl
     let max_val = chart
         .items
         .iter()
-        .map(|d| d.value.abs())
-        .fold(0.0_f64, f64::max)
-        .max(1e-9);
+        .map(|d| d.value.max(0.0))
+        .fold(0.0_f64, f64::max);
     let badge_fg: Hsla = if is_dark {
         rgb(0x0b1020).into()
     } else {
@@ -836,7 +958,11 @@ fn render_hbar_body(chart: &ChartSpec, p: Palette, is_dark: bool) -> impl IntoEl
         .gap_2()
         .children(chart.items.iter().enumerate().map(|(i, item)| {
             let color = resolve_color(item.color.as_deref(), i, p, is_dark);
-            let frac = (item.value.max(0.0) / max_val).clamp(0.04, 1.0) as f32;
+            let frac = if max_val > 0.0 {
+                (item.value.max(0.0) / max_val).clamp(0.04, 1.0) as f32
+            } else {
+                0.04
+            };
             let val_text = item
                 .display
                 .clone()
@@ -880,11 +1006,13 @@ fn render_hbar_body(chart: &ChartSpec, p: Palette, is_dark: bool) -> impl IntoEl
                                 .min_w(px(if item.badge.is_some() { 34.0 } else { 8.0 }))
                                 .px_1p5()
                                 .items_center()
+                                .overflow_hidden()
                                 .rounded(px(5.0))
                                 .bg(color)
                                 .when_some(item.badge.clone(), |bar, badge| {
                                     bar.child(
                                         div()
+                                            .min_w_0()
                                             .text_size(px(10.0))
                                             .font_weight(gpui_kit::FontWeight::BOLD)
                                             .font_family("Menlo")
@@ -1011,7 +1139,8 @@ fn render_area_body(
             .stroke(stroke)
             .fill(stroke.opacity(0.22))
             .y_axis(true)
-            .y_tick_format(move |v| format_number(v, unit.as_deref())),
+            .y_tick_format(move |v| format_number(v, unit.as_deref()))
+            .tooltip_value(|d: &PlotRow, _, _| d.display.clone()),
     )
 }
 
@@ -1022,11 +1151,8 @@ fn render_pie_body(
     is_dark: bool,
 ) -> impl IntoElement {
     let rows = to_plot_rows(chart, p, is_dark);
-    let total: f64 = rows
-        .iter()
-        .map(|r| r.value.max(0.0))
-        .sum::<f64>()
-        .max(1e-9);
+    let total: f64 = rows.iter().map(|r| r.value.max(0.0)).sum();
+    let has_positive = total > 0.0;
     let is_donut = chart.kind == ChartKind::Donut;
     let legend_rows = rows.clone();
 
@@ -1037,7 +1163,7 @@ fn render_pie_body(
         .color(|d: &PlotRow| d.color)
         .pad_angle(0.02)
         .tooltip_name(|d: &PlotRow| d.label.clone())
-        .tooltip_value(|d: &PlotRow, _, pct| format!("{} ({:.0}%)", d.display, pct * 100.0).into());
+        .tooltip_value(|d: &PlotRow, _, pct| format!("{} ({pct:.0}%)", d.display).into());
     if is_donut {
         pie = pie.inner_radius_ratio(0.56);
     }
@@ -1047,14 +1173,20 @@ fn render_pie_body(
         .gap_3()
         .items_center()
         .flex_wrap()
-        .child(div().size(px(156.0)).flex_shrink_0().child(pie))
+        .when(has_positive, |row| {
+            row.child(div().size(px(156.0)).flex_shrink_0().child(pie))
+        })
         .child(
             v_flex()
                 .flex_1()
                 .min_w(px(140.0))
                 .gap_1p5()
                 .children(legend_rows.into_iter().map(|row| {
-                    let pct = (row.value.max(0.0) / total * 100.0).round() as u64;
+                    let pct = if total > 0.0 {
+                        (row.value.max(0.0) / total * 100.0).round() as u64
+                    } else {
+                        0
+                    };
                     h_flex()
                         .w_full()
                         .items_center()
@@ -1098,9 +1230,9 @@ fn render_pie_body(
 /// Rich comparison matrix table supporting colored status pills (`PASS`/`FAIL`/`WARN`)
 /// and quiet muted sub-details inside every cell.
 fn render_table_card(
-    table_id: usize,
+    _table_id: usize,
     table: &TableSpec,
-    copy_json: Option<String>,
+    copy_json: Option<(usize, String)>,
     p: Palette,
     is_dark: bool,
 ) -> Div {
@@ -1165,8 +1297,8 @@ fn render_table_card(
                                                     .child(note),
                                             )
                                         })
-                                        .when_some(copy_json, |row, json| {
-                                            row.child(copy_data_button(table_id, json))
+                                        .when_some(copy_json, |row, (btn_id, json)| {
+                                            row.child(copy_data_button(btn_id, json))
                                         }),
                                 ),
                         )
@@ -1365,5 +1497,87 @@ Summary done."#;
         let parts2 = split_markdown_visuals(invalid);
         assert_eq!(parts2.len(), 1);
         assert!(matches!(&parts2[0], MarkdownPart::Markdown(_)));
+    }
+
+    #[test]
+    fn preserves_outer_fences_indented_blocks_and_inline_backticks() {
+        let quoted_backtick = "````markdown\n```chart\n{\"type\":\"bar\",\"items\":[{\"label\":\"A\",\"value\":1}]}\n```\n````\n";
+        let parts = split_markdown_visuals(quoted_backtick);
+        assert_eq!(parts.len(), 1);
+        assert!(matches!(&parts[0], MarkdownPart::Markdown(s) if s == quoted_backtick));
+
+        let quoted_tilde = "~~~markdown\n```dashboard\n{\"kpis\":[{\"label\":\"X\",\"value\":\"1\"}]}\n```\n~~~\n";
+        let parts_tilde = split_markdown_visuals(quoted_tilde);
+        assert_eq!(parts_tilde.len(), 1);
+        assert!(matches!(&parts_tilde[0], MarkdownPart::Markdown(s) if s == quoted_tilde));
+
+        let indented = "    ```chart\n    {\"type\":\"bar\",\"items\":[{\"label\":\"A\",\"value\":1}]}\n    ```\n";
+        let parts_ind = split_markdown_visuals(indented);
+        assert_eq!(parts_ind.len(), 1);
+        assert!(matches!(&parts_ind[0], MarkdownPart::Markdown(_)));
+
+        let inline = "Use ```chart {\"type\":\"bar\"}``` inline.\n";
+        let parts_inline = split_markdown_visuals(inline);
+        assert_eq!(parts_inline.len(), 1);
+        assert!(matches!(&parts_inline[0], MarkdownPart::Markdown(_)));
+    }
+
+    #[test]
+    fn handles_mixed_case_tilde_fences_and_trailing_blank_lines() {
+        let md = "~~~Chart\n{\"type\":\"bar\",\"items\":[{\"label\":\"A\",\"value\":42}]}\n~~~\n\n";
+        assert!(may_contain_visuals(md));
+        let parts = split_markdown_visuals(md);
+        assert_eq!(parts.len(), 1);
+        assert!(matches!(&parts[0], MarkdownPart::Visual { .. }));
+
+        let md_upper = "````Dashboard\n{\"kpis\":[{\"label\":\"Score\",\"value\":\"99%\"}]}\n````\n";
+        assert!(may_contain_visuals(md_upper));
+        let parts_u = split_markdown_visuals(md_upper);
+        assert_eq!(parts_u.len(), 1);
+        assert!(matches!(&parts_u[0], MarkdownPart::Visual { .. }));
+    }
+
+    #[test]
+    fn preserves_root_subtitle_when_single_chart_has_no_title() {
+        let raw = r#"{
+            "subtitle": "Last 24h",
+            "charts": [
+                { "type": "bar", "items": [{ "label": "A", "value": 10 }] }
+            ]
+        }"#;
+        let spec = parse_visual_spec(raw).expect("valid dashboard");
+        assert_eq!(spec.title, None);
+        assert_eq!(spec.subtitle.as_deref(), Some("Last 24h"));
+    }
+
+    #[test]
+    fn formats_extreme_and_non_finite_numbers_safely() {
+        assert_eq!(format_number(f64::NAN, Some("%")), "—");
+        assert_eq!(format_number(f64::INFINITY, None), "—");
+        assert_eq!(format_number(-0.0000000001, None), "0");
+        assert_eq!(format_number(42.0, Some("%")), "42%");
+        assert_eq!(format_number(42.5, Some("tok/s")), "42.50 tok/s");
+        let huge = format_number(1e20, None);
+        assert!(!huge.contains("9223372036854775807"), "must not saturate i64: {huge}");
+
+        // Huge numbers beyond f32 safe range are rejected instead of overflowing to f32::INFINITY.
+        let overflow_json = r#"{"type":"pie","items":[{"label":"Huge","value":1e45},{"label":"Ok","value":10}]}"#;
+        let spec = parse_visual_spec(overflow_json).expect("ok item still parses");
+        assert_eq!(spec.charts[0].items.len(), 1);
+        assert_eq!(spec.charts[0].items[0].label, "Ok");
+    }
+
+    #[test]
+    fn empty_table_object_cell_renders_em_dash_and_trailing_commas_in_strings_survive() {
+        let raw = r#"{
+            "type": "table",
+            "columns": ["Name", "Note"],
+            "rows": [
+                ["a, }", {},],
+            ],
+        }"#;
+        let spec = parse_visual_spec(raw).expect("valid table");
+        assert_eq!(spec.tables[0].rows[0][0].text.as_deref(), Some("a, }"));
+        assert_eq!(spec.tables[0].rows[0][1].text.as_deref(), Some("—"));
     }
 }

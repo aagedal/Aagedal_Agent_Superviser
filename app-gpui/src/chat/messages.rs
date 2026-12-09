@@ -504,14 +504,10 @@ impl ChatWindow {
                 div().mt_2().child(
                     Button::new("empty-new-proj")
                         .primary()
-                        .label("Choose project folder…")
-                        .on_click(|_, _, cx| {
-                            choose_project_folder(
-                                "Choose a folder for the agent to work in",
-                                true,
-                                cx,
-                            );
-                        }),
+                        .label("Create or choose project…")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.open_new_project_modal(window, cx);
+                        })),
                 ),
             )
     }
@@ -588,6 +584,7 @@ impl ChatWindow {
             p.muted
         };
 
+        let has_live_hint = live_hint.is_some();
         let header = h_flex()
             .id(("work-group-head", group_id))
             .track_focus(&focus_handle)
@@ -670,7 +667,7 @@ impl ChatWindow {
                         .child(format!("· {hint}")),
                 )
             })
-            .when(!is_live || group_open || has_pending_approval, |row| {
+            .when(!has_live_hint, |row| {
                 row.child(div().flex_1())
             })
             .when(active_subagents > 0 && !group_open, |row| {
@@ -961,6 +958,7 @@ impl ChatWindow {
             .clone();
         let is_focused = focus_handle.is_focused(window);
         let preview_snippet = (!open).then(|| thought_preview(text)).filter(|s| s != "Thought");
+        let has_preview = preview_snippet.is_some();
         let body_text = text.to_string();
         let label_color = if open { p.text.opacity(0.88) } else { p.muted };
         let underline_color = if open {
@@ -1035,7 +1033,7 @@ impl ChatWindow {
                                 .child(preview),
                         )
                     })
-                    .when(open || text.trim().is_empty(), |row| row.child(div().flex_1()))
+                    .when(!has_preview, |row| row.child(div().flex_1()))
                     .child(
                         Icon::new(if open {
                             IconName::ChevronDown
@@ -1641,7 +1639,10 @@ impl ChatWindow {
                                                     let is_primary = opt.kind == "allow_once";
                                                     let req = req_id.clone();
                                                     let opt_clone = opt.clone();
-                                                    Button::new(("perm-opt", block_id * 16 + i))
+                                                    Button::new((
+                                                        "perm-opt",
+                                                        block_id.saturating_mul(16).saturating_add(i),
+                                                    ))
                                                         .when(is_primary, |b| b.primary())
                                                         .small()
                                                         .label(opt.label)
@@ -1978,7 +1979,7 @@ impl ChatWindow {
                     .when(has_text, |col| {
                         let chat_entity = cx.entity().clone();
                         let loaded_model_name = self.loaded_explain_model().map(|(_, name)| name);
-                        let parts = visuals::split_markdown_visuals(text);
+                        let parts = self.cached_visual_parts(block_id, text);
                         let has_visual = parts
                             .iter()
                             .any(|part| matches!(part, visuals::MarkdownPart::Visual { .. }));
@@ -1992,6 +1993,7 @@ impl ChatWindow {
                                             .selectable(true)
                                             .code_block_actions(make_code_block_actions(
                                                 block_id,
+                                                None,
                                                 chat_entity,
                                                 p,
                                                 loaded_model_name,
@@ -2003,19 +2005,23 @@ impl ChatWindow {
                                 v_flex()
                                     .w_full()
                                     .gap_2p5()
-                                    .children(parts.into_iter().enumerate().map(|(seg_ix, part)| {
-                                        let seg_id =
-                                            block_id.saturating_mul(64).saturating_add(seg_ix);
+                                    .children(parts.iter().enumerate().map(|(seg_ix, part)| {
+                                        let seg_seed =
+                                            visual_segment_seed(block_id, seg_ix);
                                         match part {
                                             visuals::MarkdownPart::Markdown(md) => div()
                                                 .w_full()
                                                 .text_sm()
                                                 .child(
-                                                    TextView::markdown(("md-msg-seg", seg_id), md)
+                                                    TextView::markdown(
+                                                        ("md-msg-seg", seg_seed as usize),
+                                                        md.clone(),
+                                                    )
                                                         .selectable(true)
                                                         .code_block_actions(
                                                             make_code_block_actions(
-                                                                seg_id,
+                                                                block_id,
+                                                                Some(seg_ix),
                                                                 chat_entity.clone(),
                                                                 p,
                                                                 loaded_model_name.clone(),
@@ -2025,7 +2031,11 @@ impl ChatWindow {
                                                 .into_any_element(),
                                             visuals::MarkdownPart::Visual { raw, spec } => {
                                                 visuals::render_visual_card(
-                                                    seg_id, raw, &spec, p, is_dark,
+                                                    seg_seed,
+                                                    raw.clone(),
+                                                    spec,
+                                                    p,
+                                                    is_dark,
                                                 )
                                             }
                                         }
@@ -2400,6 +2410,7 @@ impl ChatWindow {
                                         .selectable(true)
                                         .code_block_actions(make_code_block_actions(
                                             block_id,
+                                            None,
                                             cx.entity().clone(),
                                             p,
                                             self.loaded_explain_model().map(|(_, name)| name),
@@ -3429,13 +3440,50 @@ fn extract_shell_commands(code: &str) -> Vec<String> {
     commands
 }
 
-/// Deterministic FNV-1a key identifying a fenced code block inside a message for copy feedback
-/// and unique GPUI element IDs (including per-message `ordinal` so identical code blocks never collide).
-fn code_block_copy_key(block_id: usize, ordinal: usize, lang: Option<&str>, code: &str) -> u64 {
+/// Deterministic FNV-1a seed for a segmented assistant block `(block_id, seg_ix)`.
+fn visual_segment_seed(block_id: usize, seg_ix: usize) -> u64 {
     let mut hash: u64 = 0xcbf29ce484222325;
     for byte in (block_id as u64).to_le_bytes() {
         hash ^= u64::from(byte);
         hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash ^= 0xa5;
+    hash = hash.wrapping_mul(0x100000001b3);
+    for byte in (seg_ix as u64).to_le_bytes() {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
+}
+
+/// Deterministic FNV-1a key identifying a fenced code block inside a message for copy feedback
+/// and unique GPUI element IDs (including per-message `ordinal` and optional visual segment index
+/// so identical code blocks never collide across messages or segments).
+fn code_block_copy_key(
+    block_id: usize,
+    seg_ix: Option<usize>,
+    ordinal: usize,
+    lang: Option<&str>,
+    code: &str,
+) -> u64 {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for byte in (block_id as u64).to_le_bytes() {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    match seg_ix {
+        Some(seg) => {
+            hash ^= 0x01;
+            hash = hash.wrapping_mul(0x100000001b3);
+            for byte in (seg as u64).to_le_bytes() {
+                hash ^= u64::from(byte);
+                hash = hash.wrapping_mul(0x100000001b3);
+            }
+        }
+        None => {
+            hash ^= 0x00;
+            hash = hash.wrapping_mul(0x100000001b3);
+        }
     }
     for byte in (ordinal as u64).to_le_bytes() {
         hash ^= u64::from(byte);
@@ -3460,6 +3508,7 @@ fn code_block_copy_key(block_id: usize, ordinal: usize, lang: Option<&str>, code
 /// language badge, optional interactive **Explain** popover for shell snippets, and **Copy** button.
 fn make_code_block_actions(
     block_id: usize,
+    seg_ix: Option<usize>,
     chat_entity: Entity<ChatWindow>,
     p: crate::theme::Palette,
     loaded_model_name: Option<String>,
@@ -3477,7 +3526,13 @@ fn make_code_block_actions(
             .map(|l| l.trim().to_string())
             .filter(|l| !l.is_empty());
         let code_str = code_block.code().to_string();
-        let copy_key = code_block_copy_key(block_id, ordinal, lang_owned.as_deref(), &code_str);
+        let copy_key = code_block_copy_key(
+            block_id,
+            seg_ix,
+            ordinal,
+            lang_owned.as_deref(),
+            &code_str,
+        );
         let copied = chat_entity.read(cx).copied_code_key == Some(copy_key);
 
         let shell_cmds = if is_shell_fence_lang(lang_owned.as_deref()) {
@@ -3857,10 +3912,12 @@ echo foo \\
 
     #[test]
     fn code_block_copy_key_distinguishes_blocks_and_languages() {
-        let k1 = code_block_copy_key(1, 0, Some("bash"), "ls -la");
-        let k1_dup = code_block_copy_key(1, 1, Some("bash"), "ls -la");
-        let k2 = code_block_copy_key(2, 0, Some("bash"), "ls -la");
-        let k3 = code_block_copy_key(1, 0, Some("rust"), "ls -la");
+        let k1 = code_block_copy_key(1, None, 0, Some("bash"), "ls -la");
+        let k1_seg = code_block_copy_key(1, Some(0), 0, Some("bash"), "ls -la");
+        let k1_dup = code_block_copy_key(1, None, 1, Some("bash"), "ls -la");
+        let k2 = code_block_copy_key(2, None, 0, Some("bash"), "ls -la");
+        let k3 = code_block_copy_key(1, None, 0, Some("rust"), "ls -la");
+        assert_ne!(k1, k1_seg);
         assert_ne!(k1, k1_dup);
         assert_ne!(k1, k2);
         assert_ne!(k1, k3);

@@ -156,11 +156,12 @@ impl IntoElement for ContextRingTrigger {
     type Element = Stateful<Div>;
 
     fn into_element(self) -> Self::Element {
-        let ratio = (self.pct / 100.0).clamp(0.0, 1.0) as f32;
+        let safe_pct = if self.pct.is_finite() { self.pct } else { 0.0 };
+        let ratio = (safe_pct / 100.0).clamp(0.0, 1.0) as f32;
         let ring_color = self.ring_color;
         let track_color = self.track_color;
         let hover_bg = self.hover_bg;
-        let pct_label = format!("{}%", self.pct.round().clamp(0.0, 100.0) as u64);
+        let pct_label = format!("{}%", safe_pct.round().clamp(0.0, 100.0) as u64);
         let tip = self.tooltip;
 
         div()
@@ -839,22 +840,113 @@ impl IntoElement for GitBranchTrigger {
     }
 }
 
-pub(super) const STARTERS: &[(&str, &str)] = &[
+pub(super) type PromptIdeaPair = ((&'static str, &'static str), (&'static str, &'static str));
+
+/// Contextual composer placeholder suggestion shown when Diff Review is open with changes.
+pub(super) const DIFF_REVIEW_IDEA_PAIR: PromptIdeaPair = (
     (
-        "Explain this project",
-        "Explain what this project does and how its main files fit together. Don't change anything.",
+        "Code review",
+        "Review the current git diff for bugs, edge cases, regressions, and missed tests. Report concrete findings with file paths and line numbers before changing anything.",
     ),
     (
-        "Look for bugs",
-        "Look through this project for bugs. Tell me what you find and how you'd fix each one before changing anything.",
+        "Explain these changes",
+        "Summarize the current git diff and explain the intent and impact of each change before modifying anything.",
+    ),
+);
+
+/// Rotating placeholder prompt pairs shown inside an idle empty chat input when the active
+/// project folder has uncommitted Git changes.
+pub(super) const DIRTY_PROJECT_IDEAS: &[PromptIdeaPair] = &[
+    DIFF_REVIEW_IDEA_PAIR,
+    (
+        (
+            "Look for bugs",
+            "Look through this project for bugs. Tell me what you find and how you'd fix each one before changing anything.",
+        ),
+        (
+            "Make an HTML presentation",
+            "Create a clean, interactive single-file HTML presentation summarizing this project's architecture and key features.",
+        ),
     ),
     (
-        "Write a README",
-        "Write a README.md that explains what this project is, how to set it up and how to run it.",
+        (
+            "Explain this project",
+            "Explain what this project does and how its main files fit together. Don't change anything.",
+        ),
+        (
+            "Add unit tests",
+            "Inspect this project for untested critical logic and add focused unit tests.",
+        ),
+    ),
+];
+
+/// Rotating placeholder prompt pairs shown inside an idle empty chat input when the active
+/// project folder already contains files.
+pub(super) const POPULATED_PROJECT_IDEAS: &[PromptIdeaPair] = &[
+    (
+        (
+            "Look for bugs",
+            "Look through this project for bugs. Tell me what you find and how you'd fix each one before changing anything.",
+        ),
+        (
+            "Make an HTML presentation",
+            "Create a clean, interactive single-file HTML presentation summarizing this project's architecture and key features.",
+        ),
     ),
     (
-        "Start something new",
-        "If this folder is empty, make a simple web page in index.html with a title, a short introduction and a contact link, in plain HTML and CSS. If it already has files, tell me what's here first and don't change anything.",
+        (
+            "Code review",
+            "Do a code review of this project for bugs, edge cases, and maintainability issues. Report concrete findings with file paths and line numbers before changing anything.",
+        ),
+        (
+            "Explain this project",
+            "Explain what this project does and how its main files fit together. Don't change anything.",
+        ),
+    ),
+    (
+        (
+            "Write a README",
+            "Write a README.md that explains what this project is, how to set it up, and how to run it.",
+        ),
+        (
+            "Add unit tests",
+            "Inspect this project for untested critical logic and add focused unit tests.",
+        ),
+    ),
+];
+
+/// Rotating placeholder prompt pairs shown inside an idle empty chat input when the active
+/// project folder is empty (never suggests reading non-existent files like "Explain this project").
+pub(super) const EMPTY_FOLDER_IDEAS: &[PromptIdeaPair] = &[
+    (
+        (
+            "Make an HTML presentation",
+            "Create a clean, interactive single-file HTML presentation in index.html with keyboard slide navigation and modern styling.",
+        ),
+        (
+            "Build a small web app",
+            "Create a self-contained single-page web app in index.html with clean HTML, CSS, and JavaScript.",
+        ),
+    ),
+    (
+        (
+            "Create a Python script",
+            "Write a well-structured Python script in main.py with clear CLI arguments, helpful comments, and a small self-test.",
+        ),
+        (
+            "Draft a project plan",
+            "Create a concise PLAN.md outlining goals, architecture, and milestones for a new project in this folder.",
+        ),
+    ),
+    (
+        (
+            "Make a mini browser game",
+            "Create a fun, responsive single-file HTML5 canvas mini-game in index.html with keyboard controls and score tracking.",
+        ),
+        (
+            "Build an interactive dashboard",
+            "Create a standalone interactive HTML dashboard in index.html with clean charts and sample data I can customize.",
+        ),
     ),
 ];
 

@@ -801,9 +801,13 @@ pub struct App {
     pub discovery: Mutex<Discovery>,
     /// Cached result of [`App::installed`] so UI `render()` calls never walk `paths.models()` per frame.
     installed_cache: Mutex<Option<Vec<InstalledModel>>>,
+    /// Cached result of [`App::judge_installed`] so UI `render()` calls never read the judge manifest per frame.
+    judge_installed_cache: Mutex<Option<Option<InstalledModel>>>,
     /// Generation counter incremented on every invalidation so a concurrent stale scan cannot
     /// overwrite a newer invalidation.
     installed_cache_gen: AtomicU64,
+    /// Serializes project mutations so concurrent UI updates cannot clobber each other.
+    project_update_lock: Mutex<()>,
     /// The built-in agent's turns in progress.
     pub chats: crate::agent::Chats,
     /// OpenCode, run headless for the chat window, by project.
@@ -915,7 +919,9 @@ impl App {
             guard_totals: Mutex::new(GuardTotals::default()),
             discovery: Mutex::new(Discovery::default()),
             installed_cache: Mutex::new(None),
+            judge_installed_cache: Mutex::new(None),
             installed_cache_gen: AtomicU64::new(0),
+            project_update_lock: Mutex::new(()),
             chats: crate::agent::Chats::default(),
             engines: crate::acp::Engines::default(),
             subagents: Arc::new(crate::subagents::SubagentTracker::in_dir(paths.subagents_dir())),
@@ -1174,6 +1180,7 @@ impl App {
         *self.discovery.lock().unwrap() = discovery;
         self.invalidate_installed_cache();
         self.sync_available_models();
+        let _ = self.judge_installed();
     }
 
     /// Rescans other apps' caches and notifies subscribers.
@@ -1229,12 +1236,24 @@ impl App {
             StartupModelPolicy::Previous => last_model?,
             StartupModelPolicy::Specific { model_id } => model_id,
         };
-        if self.loading_or_loaded(&target_id) {
+        if self
+            .models
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|m| !matches!(m.state, LoadState::Failed { .. }))
+        {
             return None;
         }
         let installed = self.installed();
         let model = installed.into_iter().find(|m| m.id == target_id)?;
-        self.fit(&model.model)?;
+        if self.force_f16_kv(&model.model) {
+            model
+                .model
+                .fit_with(self.model_hardware().model_budget, KvType::F16)?;
+        } else {
+            self.fit(&model.model)?;
+        }
         Some(model.id)
     }
 
@@ -1265,9 +1284,22 @@ impl App {
         })
     }
 
-    /// The judge's model, if downloaded.
+    /// The judge's model, if downloaded. Cached in memory so UI `render()` calls never hit disk per frame.
     pub fn judge_installed(&self) -> Option<InstalledModel> {
-        installed::find_judge(&self.paths, self.catalog.judge.as_ref()?)
+        let judge = self.catalog.judge.as_ref()?;
+        let cache_gen = {
+            let cache = self.judge_installed_cache.lock().unwrap();
+            if let Some(cached) = cache.as_ref() {
+                return cached.clone();
+            }
+            self.installed_cache_gen.load(Ordering::SeqCst)
+        };
+        let found = installed::find_judge(&self.paths, judge);
+        let mut cache = self.judge_installed_cache.lock().unwrap();
+        if self.installed_cache_gen.load(Ordering::SeqCst) == cache_gen {
+            *cache = Some(found.clone());
+        }
+        found
     }
 
     /// Serialized partial or full update of the safety judge settings (`None` keeps the latest
@@ -2739,11 +2771,13 @@ impl App {
         self.active_downloads.lock().unwrap().values().cloned().collect()
     }
 
-    /// Invalidates the cached installed-models list (called after downloads, deletions, or rescans).
+    /// Invalidates the cached installed-models and judge lists (called after downloads, deletions, or rescans).
     pub fn invalidate_installed_cache(&self) {
         let mut cache = self.installed_cache.lock().unwrap();
+        let mut judge_cache = self.judge_installed_cache.lock().unwrap();
         self.installed_cache_gen.fetch_add(1, Ordering::SeqCst);
         *cache = None;
+        *judge_cache = None;
     }
 
     /// The app's own models, then those found from other apps (an id the app has wins).
@@ -3057,14 +3091,28 @@ impl App {
             (s.notify_idle_unload, s.save_conversations)
         };
         for id in to_unload {
+            // Re-verify busy / active / idle state right before unloading in case a request
+            // arrived while a previous idle model was saving & stopping.
+            if self.any_chat_busy() {
+                break;
+            }
+            let still_idle = {
+                let activity = self.last_activity.lock().unwrap();
+                let active = self.active_calls.lock().unwrap();
+                !idle_models_to_unload(std::slice::from_ref(&id), &activity, &active, Instant::now(), timeout)
+                    .is_empty()
+            };
+            if !still_idle {
+                continue;
+            }
             let (model_name, freed_bytes) = running_models
                 .iter()
                 .find(|(rid, _, _)| rid == &id)
                 .map(|(_, name, mem)| (name.clone(), *mem))
                 .unwrap_or_else(|| (id.clone(), 0));
             tracing::info!("auto-unloading idle model {id} after {mins}m of inactivity");
-            self.unload_model(Some(&id)).await;
-            if notify_unload {
+            let stopped = self.unload_model_inner(Some(&id)).await;
+            if stopped > 0 && notify_unload {
                 let (title, subtitle, body) = format_idle_unload_notification(
                     &model_name,
                     mins,
@@ -3843,9 +3891,9 @@ impl App {
                                         safer.context / 1024
                                     );
                                     let (gpu_used, ram_used) = Self::used(&models, id);
-            let (unloading_gpu, unloading_ram) = self.unloading_used(id);
-            let gpu_used = gpu_used.saturating_add(unloading_gpu);
-            let ram_used = ram_used.saturating_add(unloading_ram);
+                                    let (unloading_gpu, unloading_ram) = self.unloading_used(id);
+                                    let gpu_used = gpu_used.saturating_add(unloading_gpu);
+                                    let ram_used = ram_used.saturating_add(unloading_ram);
                                     let hw = self.model_hardware();
                                     fit = safer;
                                     let spare_gpu = hw.model_budget.saturating_sub(
@@ -4081,6 +4129,11 @@ impl App {
 
     /// Unloads `id` (or, with `None`, every model), freeing its memory.
     pub async fn unload_model(&self, id: Option<&str>) {
+        let _ = self.unload_model_inner(id).await;
+    }
+
+    /// Unloads `id` (or, with `None`, every model), returning how many running servers were stopped.
+    async fn unload_model_inner(&self, id: Option<&str>) -> usize {
         // Hold `self.running` across removing from `self.models` (matching `load_model`'s
         // `running -> models` lock order) so a concurrent `load_model` finishing `restore()`
         // can never insert an orphaned server after `unload_model` drains `running`.
@@ -4174,6 +4227,7 @@ impl App {
         // GuardServer pointing at a dead server.
         self.sync_upstreams().await;
         self.emit_status();
+        let stopped_count = stopping.len();
         for (model_id, mut running) in stopping {
             self.save_conversation(&model_id, &running).await;
             self.remove_pid_if_matching(&Self::model_file_key(&model_id), running.server.pid());
@@ -4183,6 +4237,7 @@ impl App {
         self.sync_upstreams().await;
         self.sync_judge().await;
         self.emit_status();
+        stopped_count
     }
 
     /// Saves a model's conversation before it stops, if conversations are saved (llama-server only).
@@ -4765,6 +4820,26 @@ impl App {
 
     /// Adds `project`, or replaces the one with its id, and gives the guard its rules.
     pub fn save_project(&self, project: Project) -> anyhow::Result<Project> {
+        let _guard = self.project_update_lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.save_project_locked(project)
+    }
+
+    /// Atomically reads, mutates, validates, and saves an existing project by ID under a lock,
+    /// preventing lost-update races when multiple controls edit different fields concurrently.
+    pub fn update_project(
+        &self,
+        id: &str,
+        mutate: impl FnOnce(&mut Project),
+    ) -> anyhow::Result<Project> {
+        let _guard = self.project_update_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut proj = self
+            .project(id)
+            .with_context(|| format!("project '{id}' not found"))?;
+        mutate(&mut proj);
+        self.save_project_locked(proj)
+    }
+
+    fn save_project_locked(&self, project: Project) -> anyhow::Result<Project> {
         let project = project.normalized()?;
         let backend = sandbox::backend(project.isolation);
         if let Err(why) = backend.available().and_then(|()| backend.suits(project.main())) {
@@ -4990,6 +5065,15 @@ impl App {
             Some(project) => Ok(project),
             None => self.save_project(Project::new(folder.to_path_buf())),
         }
+    }
+
+    /// Creates a new project directory inside `~/Developer/<name>` (creating `~/Developer` if
+    /// needed) and registers it as a project.
+    pub fn create_project_in_developer(&self, name: &str) -> anyhow::Result<Project> {
+        let folder = superviser_core::project::suggest_project_folder(name)?;
+        std::fs::create_dir_all(&folder)
+            .with_context(|| format!("creating project folder {}", folder.display()))?;
+        self.project_for_folder(&folder)
     }
 
     /// Opens a project in OpenCode, in a new Terminal window, isolated and limited as it says.

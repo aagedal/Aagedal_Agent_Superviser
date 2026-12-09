@@ -63,8 +63,9 @@ use crate::backend::{Backend, MutexExt};
 use crate::setup::format_eta;
 use crate::theme::{gib, palette, whole_gib};
 use crate::windows::{
-    choose_file, choose_folder, choose_project_folder, close_settings_overlay, open_chat,
-    open_chat_subscription, open_logs_folder, open_server_connect, open_setup,
+    AppGlobals, choose_file, choose_folder, close_settings_overlay, open_chat,
+    open_chat_subscription, open_folder_in_file_manager, open_logs_folder, open_server_connect,
+    open_setup,
 };
 use crate::{
     Dismiss, FocusSearch, NextTab, PrevTab, SelectTab1, SelectTab2, SelectTab3, SelectTab4,
@@ -270,14 +271,20 @@ pub struct SettingsWindow {
     loading_addons: HashSet<String>,
     fetched_addons: HashMap<String, Result<superviser_backend::CompanionAddons, String>>,
     installed_companions: HashMap<String, InstalledCompanions>,
-    downloads: HashMap<String, (DownloadEvent, Instant)>,
+    downloads: HashMap<String, (DownloadEvent, Instant, u64)>,
     pending_load: Option<PendingLoad>,
     confirm_delete_model: Option<String>,
     confirm_delete_project: Option<String>,
+    new_project_name_input: Entity<InputState>,
+    pending_core_folder_warning: Option<(std::path::PathBuf, String)>,
+    _new_project_name_sub: Subscription,
     confirm_clear_convs: bool,
     confirm_regen_key: bool,
     confirm_stop_server: bool,
     server_transitioning: bool,
+    launch_at_login: bool,
+    launch_at_login_saving: bool,
+    save_convs_saving: bool,
     editing_project: Option<ProjectEditor>,
     connect_info: ConnectInfo,
     provider_probes: HashMap<SubscriptionProvider, ProviderProbe>,
@@ -396,6 +403,22 @@ impl SettingsWindow {
                 }
             },
         );
+        let new_project_name_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("e.g. my-project"));
+        let new_project_name_sub = cx.subscribe_in(
+            &new_project_name_input,
+            window,
+            |this, _, event: &InputEvent, window, cx| match event {
+                InputEvent::Change => {
+                    cx.notify();
+                }
+                InputEvent::PressEnter { .. } => {
+                    this.create_developer_project_in_settings(window, cx);
+                }
+                _ => {}
+            },
+        );
+
         let initial_global_prompt = backend.app.custom_system_prompt();
         let global_prompt_input = cx.new(|cx| {
             let mut s = TextareaState::new(window, cx)
@@ -417,9 +440,11 @@ impl SettingsWindow {
             },
         );
 
+        let initial_launch_at_login = backend.app.settings.lock_or_recover().launch_at_login;
         let mut downloads = HashMap::new();
         for dl in backend.app.active_downloads() {
-            downloads.insert(dl.id.clone(), (dl, Instant::now()));
+            let baseline_done = dl.done;
+            downloads.insert(dl.id.clone(), (dl, Instant::now(), baseline_done));
         }
 
         // Live updates from shared backend EventBus.
@@ -441,12 +466,13 @@ impl SettingsWindow {
                             this.last_progress_notify = Instant::now();
                             cx.notify();
                         } else {
-                            let started = this
+                            let (started, baseline_done) = this
                                 .downloads
                                 .get(&dl.id)
-                                .map(|(_, t)| *t)
-                                .unwrap_or_else(Instant::now);
-                            this.downloads.insert(dl.id.clone(), (dl, started));
+                                .map(|(_, t, base)| (*t, *base))
+                                .unwrap_or_else(|| (Instant::now(), dl.done));
+                            this.downloads
+                                .insert(dl.id.clone(), (dl, started, baseline_done));
                             this.schedule_progress_notify(cx);
                         }
                     }
@@ -533,10 +559,16 @@ impl SettingsWindow {
             pending_load: None,
             confirm_delete_model: None,
             confirm_delete_project: None,
+            new_project_name_input,
+            pending_core_folder_warning: None,
+            _new_project_name_sub: new_project_name_sub,
             confirm_clear_convs: false,
             confirm_regen_key: false,
             confirm_stop_server: false,
             server_transitioning: false,
+            launch_at_login: initial_launch_at_login,
+            launch_at_login_saving: false,
+            save_convs_saving: false,
             editing_project: None,
             connect_info: ConnectInfo::default(),
             provider_probes: SubscriptionProvider::ALL
@@ -655,6 +687,7 @@ impl SettingsWindow {
                     app.conversations.summary(),
                     superviser_core::knowledge::resolve_kiwix_serve(),
                     companions,
+                    app.launch_at_login_enabled(),
                 )
             })
             .await;
@@ -670,6 +703,7 @@ impl SettingsWindow {
                 conv_summary,
                 kiwix_info,
                 installed_companions,
+                launch_at_login,
             )) = rx.await
             {
                 let _ = this.update(cx, |this, cx| {
@@ -679,6 +713,9 @@ impl SettingsWindow {
                     this.conv_summary = conv_summary;
                     this.kiwix_info = kiwix_info;
                     this.installed_companions = installed_companions;
+                    if !this.launch_at_login_saving {
+                        this.launch_at_login = launch_at_login;
+                    }
                     cx.notify();
                 });
             }
@@ -1086,6 +1123,163 @@ impl SettingsWindow {
                     Err(e) => this.set_notice(e, true, cx),
                 });
             }
+        })
+        .detach();
+    }
+
+    pub(super) fn create_developer_project_in_settings(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let name = self.new_project_name_input.read(cx).value().trim().to_string();
+        if name.is_empty() {
+            self.set_notice("Enter a project name first.", true, cx);
+            return;
+        }
+        match self.backend.app.create_project_in_developer(&name) {
+            Ok(project) => {
+                cx.global::<AppGlobals>().refresh_tray();
+                self.pending_core_folder_warning = None;
+                self.new_project_name_input
+                    .update(cx, |s, cx| s.set_value("", window, cx));
+                self.set_notice(
+                    format!("Created project {} in {}.", project.name, project.main().display()),
+                    false,
+                    cx,
+                );
+            }
+            Err(e) => {
+                self.set_notice(format!("Couldn't create project folder: {e:#}"), true, cx);
+            }
+        }
+    }
+
+    pub(super) fn choose_existing_folder_in_settings(&mut self, cx: &mut Context<Self>) {
+        let entity = cx.entity().downgrade();
+        choose_folder(
+            "Choose an existing project folder",
+            move |folder, cx| {
+                if let Some(warning) = superviser_core::project::core_folder_warning(&folder) {
+                    let _ = entity.update(cx, |this, cx| {
+                        this.pending_core_folder_warning = Some((folder, warning));
+                        cx.notify();
+                    });
+                    return;
+                }
+                let _ = entity.update(cx, |this, cx| {
+                    this.confirm_project_folder_in_settings(folder, cx);
+                });
+            },
+            cx,
+        );
+    }
+
+    pub(super) fn confirm_project_folder_in_settings(
+        &mut self,
+        folder: std::path::PathBuf,
+        cx: &mut Context<Self>,
+    ) {
+        match self.backend.app.project_for_folder(&folder) {
+            Ok(project) => {
+                cx.global::<AppGlobals>().refresh_tray();
+                self.pending_core_folder_warning = None;
+                self.set_notice(
+                    format!("Added project {} ({}).", project.name, project.main().display()),
+                    false,
+                    cx,
+                );
+            }
+            Err(e) => {
+                self.set_notice(format!("Couldn't add folder: {e:#}"), true, cx);
+            }
+        }
+    }
+
+    pub(super) fn set_launch_at_login_async(&mut self, next: bool, cx: &mut Context<Self>) {
+        if self.launch_at_login_saving {
+            return;
+        }
+        self.launch_at_login_saving = true;
+        self.launch_at_login = next;
+        cx.notify();
+        let app = self.backend.app.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.backend.tokio.spawn(async move {
+            let res = tokio::task::spawn_blocking(move || {
+                let outcome = app.set_launch_at_login(next).map_err(|e| format!("{e:#}"));
+                let live = app.launch_at_login_enabled();
+                (outcome, live)
+            })
+            .await;
+            let _ = tx.send(res);
+        });
+        cx.spawn(async move |this, cx| {
+            let res = rx.await;
+            let _ = this.update(cx, |this, cx| {
+                this.launch_at_login_saving = false;
+                match res {
+                    Ok(Ok((Ok(()), live))) => {
+                        this.launch_at_login = live;
+                        this.set_notice(
+                            if next {
+                                "Agent Superviser will now launch in the menu bar when your Mac starts."
+                            } else {
+                                "Removed Agent Superviser from macOS login items."
+                            },
+                            false,
+                            cx,
+                        );
+                    }
+                    Ok(Ok((Err(err), live))) => {
+                        this.launch_at_login = live;
+                        this.set_notice(
+                            format!("Could not update launch at login: {err}"),
+                            true,
+                            cx,
+                        );
+                    }
+                    _ => {
+                        this.set_notice("Could not update launch at login.", true, cx);
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn set_save_conversations_async(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        if self.save_convs_saving {
+            return;
+        }
+        self.save_convs_saving = true;
+        cx.notify();
+        let app = self.backend.app.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.backend.tokio.spawn(async move {
+            let res = tokio::task::spawn_blocking(move || {
+                app.set_save_conversations(enabled).map_err(|e| format!("{e:#}"))
+            })
+            .await;
+            let _ = tx.send(res);
+        });
+        cx.spawn(async move |this, cx| {
+            let res = rx.await;
+            let _ = this.update(cx, |this, cx| {
+                this.save_convs_saving = false;
+                match res {
+                    Ok(Ok(Ok(()))) => {
+                        this.refresh_local_storage_info(cx);
+                        cx.notify();
+                    }
+                    Ok(Ok(Err(err))) => {
+                        this.set_notice(err, true, cx);
+                    }
+                    _ => {
+                        this.set_notice("Could not update conversation storage setting.", true, cx);
+                    }
+                }
+            });
         })
         .detach();
     }
@@ -2140,7 +2334,8 @@ impl SettingsWindow {
         }
         let is_dark = cx.theme().mode == ThemeMode::Dark;
         let p = palette(is_dark);
-        let mut active: Vec<(DownloadEvent, Instant)> = self.downloads.values().cloned().collect();
+        let mut active: Vec<(DownloadEvent, Instant, u64)> =
+            self.downloads.values().cloned().collect();
         active.sort_by(|a, b| a.0.name.cmp(&b.0.name));
 
         Some(
@@ -2152,13 +2347,13 @@ impl SettingsWindow {
                 .bg(p.panel)
                 .border_b_1()
                 .border_color(p.line)
-                .children(active.into_iter().enumerate().map(|(i, (dl, started))| {
+                .children(active.into_iter().enumerate().map(|(i, (dl, started, baseline_done))| {
                     let pct = if dl.total > 0 {
                         ((dl.done as f64 / dl.total as f64) * 100.0).clamp(0.0, 100.0)
                     } else {
                         0.0
                     };
-                    let eta = format_eta(dl.done, dl.total, started);
+                    let eta = format_eta(dl.done, dl.total, started, baseline_done);
                     let dl_id = dl.id.clone();
                     v_flex()
                         .gap_1()

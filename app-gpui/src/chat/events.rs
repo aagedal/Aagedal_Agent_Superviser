@@ -722,7 +722,29 @@ impl ChatWindow {
     pub(super) fn clear_file_caches(&self) {
         self.mentioned_files_cache.borrow_mut().clear();
         self.project_file_cache.borrow_mut().clear();
+        self.visual_parts_cache.borrow_mut().clear();
         *self.context_breakdown_cache.borrow_mut() = None;
+    }
+
+    pub(super) fn cached_visual_parts(
+        &self,
+        block_id: usize,
+        text: &str,
+    ) -> std::sync::Arc<Vec<visuals::MarkdownPart>> {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        text.hash(&mut hasher);
+        let key = (block_id, text.len(), hasher.finish());
+        if let Some(hit) = self.visual_parts_cache.borrow().get(&key) {
+            return hit.clone();
+        }
+        let parsed = std::sync::Arc::new(visuals::split_markdown_visuals(text));
+        let mut cache = self.visual_parts_cache.borrow_mut();
+        if cache.len() >= 128 {
+            cache.clear();
+        }
+        cache.insert(key, parsed.clone());
+        parsed
     }
 
     pub(super) fn cached_project_file(&self, pid: &str, path: &str) -> Option<files::FileInfo> {

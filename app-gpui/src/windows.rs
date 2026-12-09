@@ -730,6 +730,11 @@ pub fn open_logs_folder(cx: &App) {
     open_path_in_file_manager(&logs, false);
 }
 
+/// Opens a folder directly in Finder (macOS) / file manager (other OSes) and reaps the child process.
+pub fn open_folder_in_file_manager(path: &std::path::Path) {
+    open_path_in_file_manager(path, false);
+}
+
 /// Reveals a file or folder in Finder (macOS) / file manager (other OSes) and reaps the spawned child process.
 pub fn reveal_in_file_manager(path: &std::path::Path) {
     open_path_in_file_manager(path, true);
