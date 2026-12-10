@@ -570,6 +570,14 @@ pub(super) enum GitPanel {
         private: bool,
         _sub: Subscription,
     },
+    Setup {
+        status: Option<git::GitSetupStatus>,
+        checking: bool,
+        name_input: Entity<InputState>,
+        email_input: Entity<InputState>,
+        _name_sub: Subscription,
+        _email_sub: Subscription,
+    },
 }
 
 #[derive(Clone)]
@@ -788,17 +796,64 @@ impl IntoElement for InlineOpenFileTrigger {
     }
 }
 
-/// Clickable Git branch pill (`⎇ main ▾`) that opens the branch switcher & new-branch popover.
-pub(super) struct GitBranchTrigger {
-    pub(super) label: SharedString,
+/// Builds beginner-friendly tooltip copy explaining what a Git branch (and `main`) is.
+pub(super) fn branch_tooltip_content(
+    branch: &str,
+    detached: bool,
+    worktree_path: Option<&str>,
+) -> (
+    SharedString,
+    SharedString,
+    Vec<(SharedString, SharedString)>,
+    SharedString,
+) {
+    let (title, body) = if detached {
+        (
+            SharedString::from("Git branch: detached HEAD"),
+            SharedString::from(
+                "You're viewing a specific saved snapshot (commit) rather than a named branch. Switch to or create a branch before making new commits.",
+            ),
+        )
+    } else if branch == "main" || branch == "master" {
+        (
+            SharedString::from(format!("Git branch: {branch}")),
+            SharedString::from(format!(
+                "A branch is a separate timeline for edits to your project. \"{branch}\" is the default primary timeline — create a new branch to try out changes without altering \"{branch}\" directly."
+            )),
+        )
+    } else {
+        (
+            SharedString::from(format!("Git branch: {branch}")),
+            SharedString::from(
+                "A branch is a separate timeline for edits to your project, letting you build features or test ideas without altering your main code.",
+            ),
+        )
+    };
+    let points = match worktree_path {
+        Some(path) => vec![(
+            SharedString::from("Linked worktree"),
+            SharedString::from(format!("Isolated folder for this thread: {path}")),
+        )],
+        None => Vec::new(),
+    };
+    let hint = SharedString::from("Click to switch branches or create a new one");
+    (title, body, points, hint)
+}
+
+/// Quiet clickable Git branch selector placed below the chat input (T3 Code–style),
+/// with a rich beginner-friendly tooltip explaining branches and `main`.
+pub(super) struct FooterBranchTrigger {
+    pub(super) id: SharedString,
+    pub(super) branch: SharedString,
+    pub(super) detached: bool,
+    pub(super) worktree_path: Option<String>,
     pub(super) text_color: Hsla,
-    pub(super) bg_color: Hsla,
+    pub(super) accent_color: Hsla,
     pub(super) hover_bg: Hsla,
-    pub(super) border_color: Hsla,
     pub(super) selected: bool,
 }
 
-impl Selectable for GitBranchTrigger {
+impl Selectable for FooterBranchTrigger {
     fn selected(mut self, selected: bool) -> Self {
         self.selected = selected;
         self
@@ -809,32 +864,76 @@ impl Selectable for GitBranchTrigger {
     }
 }
 
-impl IntoElement for GitBranchTrigger {
+impl IntoElement for FooterBranchTrigger {
     type Element = Stateful<Div>;
 
     fn into_element(self) -> Self::Element {
         let hover_bg = self.hover_bg;
         let text_color = self.text_color;
+        let accent_color = self.accent_color;
+        let is_worktree = self.worktree_path.is_some();
+        let (tip_title, tip_body, tip_points, tip_hint) = branch_tooltip_content(
+            self.branch.as_ref(),
+            self.detached,
+            self.worktree_path.as_deref(),
+        );
         div()
-            .id("git-branch-pill")
-            .cursor_pointer()
-            .px_2()
+            .id(self.id)
+            .px_1p5()
             .py(px(2.0))
             .rounded(px(5.0))
-            .border_1()
-            .border_color(self.border_color)
-            .bg(if self.selected { hover_bg } else { self.bg_color })
-            .hover(move |d| d.bg(hover_bg))
+            .cursor_pointer()
             .flex()
             .items_center()
             .gap_1()
             .text_xs()
-            .font_family("Menlo")
             .text_color(text_color)
-            .child(self.label)
+            .when(self.selected, move |d| d.bg(hover_bg))
+            .hover(move |d| d.bg(hover_bg))
+            .tooltip(move |w, cx| {
+                build_info_tooltip(
+                    tip_title.clone(),
+                    tip_body.clone(),
+                    tip_points.clone(),
+                    tip_hint.clone(),
+                    w,
+                    cx,
+                )
+            })
+            .child(
+                Icon::new(IconName::GitBranch)
+                    .size(px(12.0))
+                    .flex_shrink_0()
+                    .text_color(if is_worktree {
+                        accent_color
+                    } else {
+                        text_color
+                    }),
+            )
+            .child(
+                div()
+                    .max_w(px(150.0))
+                    .truncate()
+                    .child(self.branch),
+            )
+            .when(is_worktree, |row| {
+                row.child(
+                    div()
+                        .flex_shrink_0()
+                        .px_1()
+                        .py(px(0.5))
+                        .rounded(crate::design::radius::XS)
+                        .bg(accent_color.opacity(0.14))
+                        .text_size(px(9.5))
+                        .font_weight(gpui_kit::FontWeight::MEDIUM)
+                        .text_color(accent_color)
+                        .child("WT"),
+                )
+            })
             .child(
                 Icon::new(IconName::ChevronDown)
                     .size(px(10.0))
+                    .flex_shrink_0()
                     .text_color(text_color.opacity(0.7)),
             )
     }
@@ -915,6 +1014,73 @@ pub(super) const POPULATED_PROJECT_IDEAS: &[PromptIdeaPair] = &[
     ),
 ];
 
+/// Clickable starter suggestion shown below the centered composer when the active project folder is empty.
+#[derive(Clone, Copy)]
+pub(super) struct EmptyProjectStarter {
+    pub(super) icon: IconName,
+    pub(super) label: &'static str,
+    pub(super) hint: &'static str,
+    pub(super) prompt: &'static str,
+}
+
+/// Curated starter chips for newly created / empty project folders.
+pub(super) const EMPTY_PROJECT_STARTERS: &[EmptyProjectStarter] = &[
+    EmptyProjectStarter {
+        icon: IconName::Gamepad2,
+        label: "Mini browser game",
+        hint: "Playable single-file HTML5 canvas game with keyboard controls and score tracking",
+        prompt: "Create a fun, responsive single-file HTML5 canvas mini-game in index.html with keyboard controls, crisp visuals, and score tracking.",
+    },
+    EmptyProjectStarter {
+        icon: IconName::Presentation,
+        label: "HTML presentation",
+        hint: "Interactive slide deck in index.html with arrow-key navigation",
+        prompt: "Create a clean, interactive single-file HTML presentation in index.html with keyboard slide navigation and modern styling.",
+    },
+    EmptyProjectStarter {
+        icon: IconName::LayoutGrid,
+        label: "Interactive web app",
+        hint: "Self-contained HTML/CSS/JS app you can open right in your browser",
+        prompt: "Create a self-contained single-page web app in index.html with clean HTML, CSS, and JavaScript.",
+    },
+    EmptyProjectStarter {
+        icon: IconName::ChartBar,
+        label: "Data dashboard",
+        hint: "Standalone HTML dashboard with interactive charts and editable sample data",
+        prompt: "Create a standalone interactive HTML dashboard in index.html with clean charts, filters, and sample data I can customize.",
+    },
+    EmptyProjectStarter {
+        icon: IconName::FileCode,
+        label: "Landing page",
+        hint: "Polished responsive website with hero, features, and light/dark theme",
+        prompt: "Create a polished, responsive single-file landing page in index.html with a hero section, feature grid, and dark/light theme support.",
+    },
+    EmptyProjectStarter {
+        icon: IconName::ListTodo,
+        label: "Pomodoro & tasks",
+        hint: "Offline focus timer and checklist saved locally in the browser",
+        prompt: "Build a clean offline-first Pomodoro timer and task list web app in index.html that saves progress to localStorage.",
+    },
+    EmptyProjectStarter {
+        icon: IconName::Palette,
+        label: "Creative canvas toy",
+        hint: "Interactive generative art or physics sandbox in HTML5 Canvas",
+        prompt: "Build an interactive generative art and particle physics playground in index.html with sliders to tweak speed, colors, and patterns.",
+    },
+    EmptyProjectStarter {
+        icon: IconName::Terminal,
+        label: "Python CLI tool",
+        hint: "Structured Python script with CLI flags, comments, and a small test suite",
+        prompt: "Write a well-structured Python CLI script in main.py with argparse flags, helpful comments, and a small self-test.",
+    },
+    EmptyProjectStarter {
+        icon: IconName::FileText,
+        label: "Project plan",
+        hint: "Outline goals, architecture, and milestones in a concise PLAN.md",
+        prompt: "Help me plan a new project in this folder: ask a few quick clarifying questions, then write a concise PLAN.md with goals, architecture, and milestones.",
+    },
+];
+
 /// Rotating placeholder prompt pairs shown inside an idle empty chat input when the active
 /// project folder is empty (never suggests reading non-existent files like "Explain this project").
 pub(super) const EMPTY_FOLDER_IDEAS: &[PromptIdeaPair] = &[
@@ -930,22 +1096,52 @@ pub(super) const EMPTY_FOLDER_IDEAS: &[PromptIdeaPair] = &[
     ),
     (
         (
-            "Create a Python script",
-            "Write a well-structured Python script in main.py with clear CLI arguments, helpful comments, and a small self-test.",
+            "Make a mini browser game",
+            "Create a fun, responsive single-file HTML5 canvas mini-game in index.html with keyboard controls, crisp visuals, and score tracking.",
         ),
         (
-            "Draft a project plan",
-            "Create a concise PLAN.md outlining goals, architecture, and milestones for a new project in this folder.",
+            "Build an interactive dashboard",
+            "Create a standalone interactive HTML dashboard in index.html with clean charts, filters, and sample data I can customize.",
         ),
     ),
     (
         (
-            "Make a mini browser game",
-            "Create a fun, responsive single-file HTML5 canvas mini-game in index.html with keyboard controls and score tracking.",
+            "Build a Pomodoro & tasks app",
+            "Build a clean offline-first Pomodoro timer and task list web app in index.html that saves progress to localStorage.",
         ),
         (
-            "Build an interactive dashboard",
-            "Create a standalone interactive HTML dashboard in index.html with clean charts and sample data I can customize.",
+            "Design a landing page",
+            "Create a polished, responsive single-file landing page in index.html with a hero section, feature grid, and dark/light theme support.",
+        ),
+    ),
+    (
+        (
+            "Build a flashcard study app",
+            "Create an offline single-file HTML flashcard and quiz app in index.html where I can flip cards, track mastery, and add my own deck.",
+        ),
+        (
+            "Create a generative art toy",
+            "Build an interactive generative art and particle physics playground in index.html with sliders to tweak speed, colors, and patterns.",
+        ),
+    ),
+    (
+        (
+            "Create a Python script",
+            "Write a well-structured Python CLI script in main.py with argparse flags, helpful comments, and a small self-test.",
+        ),
+        (
+            "Build a Markdown notes editor",
+            "Create a single-file Markdown notes editor in index.html with live split preview, search, and localStorage persistence.",
+        ),
+    ),
+    (
+        (
+            "Draft a project plan",
+            "Help me plan a new project in this folder: ask a few quick clarifying questions, then write a concise PLAN.md with goals, architecture, and milestones.",
+        ),
+        (
+            "Build an expense calculator",
+            "Create a clean interactive budget and expense tracker in index.html with category breakdowns and CSV export.",
         ),
     ),
 ];

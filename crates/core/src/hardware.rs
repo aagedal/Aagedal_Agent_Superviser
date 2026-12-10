@@ -467,6 +467,154 @@ pub fn parse_macos_swap_used(output: &str) -> Option<u64> {
     Some((val * mult).round() as u64)
 }
 
+/// Live host telemetry snapshot for the floating workspace info panel (CPU, memory, disk, hostname).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct SystemMetrics {
+    pub host_name: String,
+    /// Aggregate CPU utilization percentage (`0.0..=100.0`).
+    pub cpu_percent: f32,
+    /// Used physical RAM in bytes (Activity Monitor–equivalent on macOS).
+    pub memory_used: u64,
+    /// Total physical RAM in bytes.
+    pub memory_total: u64,
+    /// Used space on the volume hosting the active workspace (or root volume) in bytes.
+    pub disk_used: u64,
+    /// Total space on that volume in bytes.
+    pub disk_total: u64,
+    /// Mount point label for the sampled volume (e.g. `"/"` or `"/System/Volumes/Data"`).
+    pub disk_mount: String,
+}
+
+/// Stateful collector that reuses `sysinfo::System` and `sysinfo::Disks` so CPU usage deltas
+/// are accurate and polling stays in-process with zero subprocess overhead.
+pub struct SystemMetricsCollector {
+    system: Option<sysinfo::System>,
+    disks: Option<sysinfo::Disks>,
+    host_name: String,
+    sample_count: u64,
+}
+
+impl Default for SystemMetricsCollector {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SystemMetricsCollector {
+    pub fn new() -> Self {
+        let mut system = sysinfo::System::new().ok();
+        if let Some(sys) = system.as_mut() {
+            sys.refresh_cpu_usage();
+            sys.refresh_memory();
+        }
+        let disks = sysinfo::Disks::new_with_refreshed_list().ok();
+        let host_name = normalize_host_name(sysinfo::System::host_name().ok().as_deref());
+        Self {
+            system,
+            disks,
+            host_name,
+            sample_count: 0,
+        }
+    }
+
+    /// Samples current CPU %, memory usage, and disk usage for `workspace_path` (or the root volume).
+    pub fn sample(&mut self, workspace_path: Option<&std::path::Path>) -> SystemMetrics {
+        self.sample_count = self.sample_count.wrapping_add(1);
+        let (cpu_percent, memory_used, memory_total) = if let Some(sys) = self.system.as_mut() {
+            sys.refresh_cpu_usage();
+            sys.refresh_memory();
+            let cpu = sys.global_cpu_usage();
+            let cpu_clamped = if cpu.is_finite() { cpu.clamp(0.0, 100.0) } else { 0.0 };
+            (cpu_clamped, sys.used_memory(), sys.total_memory())
+        } else {
+            (0.0, 0, 0)
+        };
+
+        // Refresh disk stats on the first sample and periodically (every 5th tick) so we keep
+        // I/O negligible while still reflecting builds/downloads promptly.
+        if let Some(disks) = self.disks.as_mut() {
+            if self.sample_count == 1 || self.sample_count.is_multiple_of(5) {
+                disks.refresh(true);
+            }
+        } else {
+            self.disks = sysinfo::Disks::new_with_refreshed_list().ok();
+        }
+
+        let (disk_used, disk_total, disk_mount) = self
+            .disks
+            .as_ref()
+            .and_then(|disks| pick_disk_stats(disks, workspace_path))
+            .unwrap_or_else(|| (0, 0, String::new()));
+
+        SystemMetrics {
+            host_name: self.host_name.clone(),
+            cpu_percent,
+            memory_used,
+            memory_total,
+            disk_used,
+            disk_total,
+            disk_mount,
+        }
+    }
+}
+
+fn normalize_host_name(raw: Option<&str>) -> String {
+    let trimmed = raw.unwrap_or("").trim();
+    let stripped = trimmed
+        .strip_suffix(".local")
+        .or_else(|| trimmed.strip_suffix(".lan"))
+        .unwrap_or(trimmed)
+        .trim();
+    if stripped.is_empty() {
+        if cfg!(target_os = "macos") {
+            "This Mac".into()
+        } else {
+            "Local machine".into()
+        }
+    } else {
+        stripped.to_string()
+    }
+}
+
+fn pick_disk_stats(
+    disks: &[sysinfo::Disk],
+    workspace_path: Option<&std::path::Path>,
+) -> Option<(u64, u64, String)> {
+    let entries: Vec<(std::path::PathBuf, u64, u64)> = disks
+        .iter()
+        .filter(|d| d.total_space() > 0)
+        .map(|d| (d.mount_point().to_path_buf(), d.total_space(), d.available_space()))
+        .collect();
+    let (mount, total, avail) = select_best_disk_entry(&entries, workspace_path)?;
+    let used = total.saturating_sub(*avail);
+    Some((used, *total, mount.display().to_string()))
+}
+
+fn select_best_disk_entry<'a>(
+    entries: &'a [(std::path::PathBuf, u64, u64)],
+    workspace_path: Option<&std::path::Path>,
+) -> Option<&'a (std::path::PathBuf, u64, u64)> {
+    if entries.is_empty() {
+        return None;
+    }
+    // Prefer the mounted volume with the longest path prefix matching `workspace_path`.
+    if let Some(target) = workspace_path
+        && let Some(best) = entries
+            .iter()
+            .filter(|(mount, _, _)| target.starts_with(mount))
+            .max_by_key(|(mount, total, _)| (mount.as_os_str().len(), *total))
+    {
+        return Some(best);
+    }
+    // On macOS, `/System/Volumes/Data` (or `/`) is the primary user volume.
+    if let Some(data_vol) = entries.iter().find(|(mount, _, _)| {
+        mount == std::path::Path::new("/System/Volumes/Data") || mount == std::path::Path::new("/")
+    }) {
+        return Some(data_vol);
+    }
+    entries.iter().max_by_key(|(_, total, _)| *total)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -593,5 +741,29 @@ Pages occupied by compressor:                 205050.
             high_pressure.can_background_load(4 * GIB),
             Err(BackgroundLoadBlock::ElevatedPressure { level: 2 })
         );
+    }
+
+    #[test]
+    fn normalizes_host_name_and_picks_workspace_disk() {
+        assert_eq!(normalize_host_name(Some("Mac-J0Y6L29KGP.local")), "Mac-J0Y6L29KGP");
+        assert_eq!(normalize_host_name(Some("omarchy.lan")), "omarchy");
+        assert_eq!(normalize_host_name(Some("  workstation  ")), "workstation");
+        assert!(!normalize_host_name(None).is_empty());
+        assert!(!normalize_host_name(Some("   ")).is_empty());
+
+        let entries = vec![
+            (std::path::PathBuf::from("/"), 1_000, 400),
+            (std::path::PathBuf::from("/Volumes/Work"), 2_000, 500),
+            (std::path::PathBuf::from("/System/Volumes/Data"), 1_000, 300),
+        ];
+        let picked = select_best_disk_entry(
+            &entries,
+            Some(std::path::Path::new("/Volumes/Work/repo")),
+        )
+        .unwrap();
+        assert_eq!(picked.0, std::path::PathBuf::from("/Volumes/Work"));
+
+        let fallback = select_best_disk_entry(&entries, None).unwrap();
+        assert_eq!(fallback.0, std::path::PathBuf::from("/"));
     }
 }

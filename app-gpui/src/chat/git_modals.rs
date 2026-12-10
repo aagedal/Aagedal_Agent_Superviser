@@ -61,6 +61,7 @@ impl ChatWindow {
     pub(super) fn refresh_git(&mut self, check_pr: bool, cx: &mut Context<Self>) {
         let Some(root) = self.project_root() else {
             self.git_status = None;
+            self.git_pr_snapshot = None;
             self.git_branches.clear();
             cx.notify();
             return;
@@ -88,12 +89,17 @@ impl ChatWindow {
                 if this.git_gen != mine {
                     return;
                 }
+                let same_branch = this
+                    .git_status
+                    .as_ref()
+                    .is_some_and(|prev| prev.branch == st.branch);
                 // Preserve known PR info on the same branch during fast local refreshes.
-                if !should_check_pr
+                if !should_check_pr && same_branch
                     && let Some(prev) = &this.git_status
-                    && prev.branch == st.branch
                 {
                     st.open_pr = prev.open_pr.clone();
+                } else if !same_branch || !st.is_repo {
+                    this.git_pr_snapshot = None;
                 }
                 this.git_branches = branches;
                 this.git_status = if st.is_repo { Some(st) } else { None };
@@ -106,10 +112,14 @@ impl ChatWindow {
                     .ok();
                 if let Some(handle) = tokio_handle {
                     handle.spawn(async move {
-                        let pr = git::current_pr(&root).await;
-                        let _ = pr_tx.send(pr);
+                        let snap = git::pr_snapshot(&root, None).await.ok();
+                        let pr = match &snap {
+                            Some(s) => Some(s.to_info()),
+                            None => git::current_pr(&root).await,
+                        };
+                        let _ = pr_tx.send((pr, snap));
                     });
-                    if let Ok(pr) = pr_rx.await {
+                    if let Ok((pr, snap)) = pr_rx.await {
                         let _ = this.update(cx, |this, cx| {
                             if this.git_gen != mine {
                                 return;
@@ -117,6 +127,7 @@ impl ChatWindow {
                             if let Some(gs) = &mut this.git_status {
                                 gs.open_pr = pr;
                             }
+                            this.git_pr_snapshot = snap;
                             cx.notify();
                         });
                     }
@@ -443,6 +454,225 @@ impl ChatWindow {
             _sub: sub,
         });
         cx.notify();
+    }
+
+    pub(super) fn toggle_git_setup_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if matches!(self.git_panel, Some(GitPanel::Setup { .. })) {
+            self.git_panel = None;
+            self.focus_composer(window, cx);
+            cx.notify();
+            return;
+        }
+        self.git_notice = None;
+        let name_input = cx.new(|cx| InputState::new(window, cx).placeholder("Your name (e.g. Alex Rivera)"));
+        let email_input = cx.new(|cx| InputState::new(window, cx).placeholder("you@example.com"));
+        let name_sub = cx.subscribe_in(
+            &name_input,
+            window,
+            |this, _, event: &InputEvent, window, cx| {
+                if let InputEvent::PressEnter { .. } = event {
+                    this.save_git_identity(window, cx);
+                }
+            },
+        );
+        let email_sub = cx.subscribe_in(
+            &email_input,
+            window,
+            |this, _, event: &InputEvent, window, cx| {
+                if let InputEvent::PressEnter { .. } = event {
+                    this.save_git_identity(window, cx);
+                }
+            },
+        );
+        self.git_panel = Some(GitPanel::Setup {
+            status: None,
+            checking: true,
+            name_input,
+            email_input,
+            _name_sub: name_sub,
+            _email_sub: email_sub,
+        });
+        cx.notify();
+        self.refresh_git_setup_status(window, cx);
+    }
+
+    pub(super) fn refresh_git_setup_status(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(GitPanel::Setup { checking, .. }) = &mut self.git_panel {
+            *checking = true;
+            cx.notify();
+        }
+        let root = self.project_root();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.backend.tokio.spawn(async move {
+            let setup = git::setup_status(root.as_deref()).await;
+            let _ = tx.send(setup);
+        });
+        let win_handle = window.window_handle();
+        cx.spawn(async move |this, cx| {
+            let Ok(setup) = rx.await else {
+                return;
+            };
+            let _ = cx.update_window(win_handle, |_, window, cx| {
+                let _ = this.update(cx, |this, cx| {
+                    if let Some(GitPanel::Setup {
+                        status,
+                        checking,
+                        name_input,
+                        email_input,
+                        ..
+                    }) = &mut this.git_panel
+                    {
+                        if name_input.read(cx).value().trim().is_empty()
+                            && let Some(ref name) = setup.git_user_name
+                        {
+                            name_input.update(cx, |s, cx| s.set_value(name.clone(), window, cx));
+                        }
+                        if email_input.read(cx).value().trim().is_empty()
+                            && let Some(ref email) = setup.git_user_email
+                        {
+                            email_input.update(cx, |s, cx| s.set_value(email.clone(), window, cx));
+                        }
+                        *status = Some(setup.clone());
+                        *checking = false;
+                    }
+                    if let Some(gs) = &mut this.git_status {
+                        gs.gh_available = setup.gh_installed;
+                        gs.gh_authenticated = setup.gh_authenticated;
+                        gs.git_identity_configured = setup.has_identity();
+                    }
+                    cx.notify();
+                });
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn save_git_identity(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.git_busy.is_some() {
+            return;
+        }
+        let (name, email) = match &self.git_panel {
+            Some(GitPanel::Setup {
+                name_input,
+                email_input,
+                ..
+            }) => (
+                name_input.read(cx).value().trim().to_string(),
+                email_input.read(cx).value().trim().to_string(),
+            ),
+            _ => return,
+        };
+        if name.is_empty() || !email.contains('@') {
+            self.git_notice = Some(GitNotice::new(
+                "Enter both your name and a valid email address for Git commits.",
+                None,
+                true,
+            ));
+            cx.notify();
+            return;
+        }
+        self.git_busy = Some("Saving Git identity…".into());
+        self.git_notice = None;
+        cx.notify();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.backend.tokio.spawn(async move {
+            let res = git::set_global_identity(&name, &email)
+                .await
+                .map_err(|e| format!("{e:#}"));
+            let _ = tx.send(res);
+        });
+        let win_handle = window.window_handle();
+        cx.spawn(async move |this, cx| {
+            let Ok(res) = rx.await else {
+                return;
+            };
+            let _ = cx.update_window(win_handle, |_, window, cx| {
+                let _ = this.update(cx, |this, cx| {
+                    this.git_busy = None;
+                    match res {
+                        Ok(()) => {
+                            this.git_notice = Some(GitNotice::new(
+                                "Saved your Git name and email globally (~/.gitconfig).",
+                                None,
+                                false,
+                            ));
+                            this.refresh_git_setup_status(window, cx);
+                            this.refresh_git(false, cx);
+                        }
+                        Err(err) => {
+                            this.git_notice = Some(GitNotice::new(err, None, true));
+                        }
+                    }
+                    cx.notify();
+                });
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn launch_gh_login(&mut self, cx: &mut Context<Self>) {
+        let paths = self.backend.app.paths.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.backend.tokio.spawn(async move {
+            let res = tokio::task::spawn_blocking(move || git::launch_gh_login(&paths))
+                .await
+                .unwrap_or_else(|e| Err(anyhow::anyhow!("login task failed: {e}")))
+                .map_err(|e| format!("{e:#}"));
+            let _ = tx.send(res);
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Err(err)) = rx.await {
+                let _ = this.update(cx, |this, cx| {
+                    this.git_notice = Some(GitNotice::new(
+                        format!("Couldn't open GitHub login in Terminal: {err}"),
+                        None,
+                        true,
+                    ));
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub(super) fn launch_gh_install(&mut self, cx: &mut Context<Self>) {
+        let paths = self.backend.app.paths.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.backend.tokio.spawn(async move {
+            let res = tokio::task::spawn_blocking(move || git::launch_gh_install(&paths))
+                .await
+                .unwrap_or_else(|e| Err(anyhow::anyhow!("install task failed: {e}")))
+                .map_err(|e| format!("{e:#}"));
+            let _ = tx.send(res);
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Err(err)) = rx.await {
+                let _ = this.update(cx, |this, cx| {
+                    this.git_notice = Some(GitNotice::new(
+                        format!("Couldn't start Homebrew install: {err}"),
+                        None,
+                        true,
+                    ));
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub(super) fn launch_git_install(&mut self, cx: &mut Context<Self>) {
+        if let Err(err) = git::launch_git_install() {
+            self.git_notice = Some(GitNotice::new(
+                format!("Couldn't launch Git installer: {err:#}"),
+                None,
+                true,
+            ));
+            cx.notify();
+        }
     }
 
     pub(super) fn submit_publish_github(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1373,6 +1603,153 @@ impl ChatWindow {
             )
     }
 
+    /// Shared branch-switcher popover body (used both in the composer footer and floating info panel).
+    pub(super) fn render_branch_switcher_popover_content(
+        id_prefix: &'static str,
+        branches: &[git::BranchInfo],
+        new_branch_input: Entity<InputState>,
+        entity_branch: Entity<Self>,
+        pop_state: gpui_kit::WeakEntity<gpui_kit::component::popover::PopoverState>,
+        p: crate::theme::Palette,
+    ) -> Div {
+        let ent_create = entity_branch.clone();
+        let ent_refresh = entity_branch.clone();
+        let input_ref = new_branch_input.clone();
+        let input_submit = new_branch_input;
+        let pop_create = pop_state.clone();
+        v_flex()
+            .w(px(280.0))
+            .gap_2()
+            .child(
+                v_flex()
+                    .gap_0p5()
+                    .child(
+                        h_flex()
+                            .justify_between()
+                            .items_center()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                    .text_color(p.text)
+                                    .child("Git branches"),
+                            )
+                            .child(
+                                Button::new(SharedString::from(format!("{id_prefix}-refresh")))
+                                    .ghost()
+                                    .xsmall()
+                                    .label("Refresh")
+                                    .on_click(move |_, _, cx| {
+                                        ent_refresh.update(cx, |this, cx| {
+                                            this.refresh_git(true, cx);
+                                        });
+                                    }),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(p.muted)
+                            .child(
+                                "Separate timelines for edits — switch or create one to keep main untouched.",
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .id(SharedString::from(format!("{id_prefix}-scroll")))
+                    .max_h(px(200.0))
+                    .overflow_y_scroll()
+                    .child(v_flex().gap_0p5().children(branches.iter().enumerate().map(
+                        |(i, br)| {
+                            let bname = br.name.clone();
+                            let is_cur = br.is_current;
+                            let ent = entity_branch.clone();
+                            let pop_pick = pop_state.clone();
+                            h_flex()
+                                .id((SharedString::from(format!("{id_prefix}-item")), i))
+                                .w_full()
+                                .cursor_pointer()
+                                .px_2()
+                                .py_1()
+                                .gap_2()
+                                .items_center()
+                                .justify_between()
+                                .rounded(crate::design::radius::SM)
+                                .when(is_cur, |row| row.bg(p.chip))
+                                .hover(move |row| row.bg(p.hover))
+                                .on_click(move |_, window, cx| {
+                                    if let Some(pop) = pop_pick.upgrade() {
+                                        pop.update(cx, |s, cx| s.dismiss(window, cx));
+                                    }
+                                    if !is_cur {
+                                        ent.update(cx, |this, cx| {
+                                            this.run_checkout_branch(bname.clone(), false, cx);
+                                        });
+                                    }
+                                })
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .text_xs()
+                                        .font_family("Menlo")
+                                        .text_color(if is_cur { p.accent } else { p.text })
+                                        .truncate()
+                                        .child(br.name.clone()),
+                                )
+                                .when(is_cur, |row| {
+                                    row.child(
+                                        Icon::new(IconName::Check)
+                                            .size(px(11.0))
+                                            .text_color(p.accent),
+                                    )
+                                })
+                        },
+                    ))),
+            )
+            .child(
+                v_flex()
+                    .pt_1p5()
+                    .gap_1()
+                    .border_t_1()
+                    .border_color(p.line)
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(p.muted)
+                            .child("Create & switch to new branch"),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_1()
+                            .items_center()
+                            .child(div().flex_1().child(Input::new(&input_ref).small()))
+                            .child(
+                                Button::new(SharedString::from(format!("{id_prefix}-create")))
+                                    .xsmall()
+                                    .primary()
+                                    .label("Create")
+                                    .on_click(move |_, window, cx| {
+                                        let name =
+                                            input_submit.read(cx).value().trim().to_string();
+                                        if !name.is_empty() {
+                                            input_submit.update(cx, |s, cx| {
+                                                s.set_value("", window, cx);
+                                            });
+                                            if let Some(pop) = pop_create.upgrade() {
+                                                pop.update(cx, |s, cx| s.dismiss(window, cx));
+                                            }
+                                            ent_create.update(cx, |this, cx| {
+                                                this.run_checkout_branch(name, true, cx);
+                                            });
+                                        }
+                                    }),
+                            ),
+                    ),
+            )
+    }
+
     pub(super) fn render_git_header_controls(
         &self,
         st: &GitStatus,
@@ -1381,11 +1758,6 @@ impl ChatWindow {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let dirty = st.dirty_count();
-        let branch_label = if st.detached {
-            "detached HEAD".to_string()
-        } else {
-            st.branch.clone().unwrap_or_else(|| "HEAD".into())
-        };
         let git_busy = self.git_busy.is_some();
         let can_commit = dirty > 0 && !git_busy;
         let can_push = st.has_remote && !st.detached && !git_busy;
@@ -1408,202 +1780,18 @@ impl ChatWindow {
         let can_pr = st.has_remote && !st.detached && !git_busy;
         let can_one_click_ship = can_pr
             && st.gh_available
+            && st.gh_authenticated
             && open_pr.is_none()
             && (dirty > 0 || st.ahead > 0 || st.upstream.is_none());
-        let active_wt = self.active_chat_worktree();
-        let branches = self.git_branches.clone();
-        let new_branch_input = self.new_branch_input.clone();
-        let entity_branch = cx.entity().clone();
         let has_diff_stats = st.total_added > 0 || st.total_removed > 0;
         let diff_added = st.total_added;
         let diff_removed = st.total_removed;
-
-        let branch_trigger = GitBranchTrigger {
-            label: format!("⎇ {branch_label}").into(),
-            text_color: p.text,
-            bg_color: p.chip,
-            hover_bg: p.accent.opacity(0.16),
-            border_color: p.line,
-            selected: false,
-        };
 
         h_flex()
             .flex_shrink_0()
             .gap_1p5()
             .items_center()
-            .child(
-                Popover::new("git-branch-switcher-pop")
-                    .anchor(Anchor::BottomRight)
-                    .arrow(true)
-                    .trigger(branch_trigger)
-                    .content(move |_, _, _| {
-                                let ent_create = entity_branch.clone();
-                                let ent_refresh = entity_branch.clone();
-                                let input_ref = new_branch_input.clone();
-                                let input_submit = new_branch_input.clone();
-                                v_flex()
-                                    .w(px(280.0))
-                                    .gap_2()
-                                    .child(
-                                        h_flex()
-                                            .justify_between()
-                                            .items_center()
-                                            .child(
-                                                div()
-                                                    .text_xs()
-                                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                                    .text_color(p.text)
-                                                    .child("Branches"),
-                                            )
-                                            .child(
-                                                Button::new("git-branch-refresh")
-                                                    .ghost()
-                                                    .xsmall()
-                                                    .label("Refresh")
-                                                    .on_click(move |_, _, cx| {
-                                                        ent_refresh.update(cx, |this, cx| {
-                                                            this.refresh_git(true, cx);
-                                                        });
-                                                    }),
-                                            ),
-                                    )
-                                    .child(
-                                        div()
-                                            .id("git-branches-scroll")
-                                            .max_h(px(200.0))
-                                            .overflow_y_scroll()
-                                            .child(
-                                                v_flex()
-                                                    .gap_0p5()
-                                                    .children(branches.iter().enumerate().map(|(i, br)| {
-                                                        let bname = br.name.clone();
-                                                        let is_cur = br.is_current;
-                                                        let ent = entity_branch.clone();
-                                                        h_flex()
-                                                            .id(("git-br-item", i))
-                                                            .w_full()
-                                                            .cursor_pointer()
-                                                            .px_2()
-                                                            .py_1()
-                                                            .gap_2()
-                                                            .items_center()
-                                                            .justify_between()
-                                                            .rounded(px(5.0))
-                                                            .when(is_cur, |row| row.bg(p.chip))
-                                                            .hover(move |row| row.bg(p.chip))
-                                                            .on_click(move |_, _, cx| {
-                                                                if !is_cur {
-                                                                    ent.update(cx, |this, cx| {
-                                                                        this.run_checkout_branch(
-                                                                            bname.clone(),
-                                                                            false,
-                                                                            cx,
-                                                                        );
-                                                                    });
-                                                                }
-                                                            })
-                                                            .child(
-                                                                div()
-                                                                    .flex_1()
-                                                                    .min_w_0()
-                                                                    .text_xs()
-                                                                    .font_family("Menlo")
-                                                                    .text_color(if is_cur {
-                                                                        p.accent
-                                                                    } else {
-                                                                        p.text
-                                                                    })
-                                                                    .truncate()
-                                                                    .child(br.name.clone()),
-                                                            )
-                                                            .when(is_cur, |row| {
-                                                                row.child(
-                                                                    Icon::new(IconName::Check)
-                                                                        .size(px(11.0))
-                                                                        .text_color(p.accent),
-                                                                )
-                                                            })
-                                                    })),
-                                            ),
-                                    )
-                                    .child(
-                                        v_flex()
-                                            .pt_1p5()
-                                            .gap_1()
-                                            .border_t_1()
-                                            .border_color(p.line)
-                                            .child(
-                                                div()
-                                                    .text_size(px(11.0))
-                                                    .text_color(p.muted)
-                                                    .child("Create & switch to new branch"),
-                                            )
-                                            .child(
-                                                h_flex()
-                                                    .gap_1()
-                                                    .items_center()
-                                                    .child(
-                                                        div()
-                                                            .flex_1()
-                                                            .child(Input::new(&input_ref).small()),
-                                                    )
-                                                    .child(
-                                                        Button::new("git-create-branch-btn")
-                                                            .xsmall()
-                                                            .primary()
-                                                            .label("Create")
-                                                            .on_click(move |_, window, cx| {
-                                                                let name = input_submit
-                                                                    .read(cx)
-                                                                    .value()
-                                                                    .trim()
-                                                                    .to_string();
-                                                                if !name.is_empty() {
-                                                                    input_submit.update(
-                                                                        cx,
-                                                                        |s, cx| {
-                                                                            s.set_value(
-                                                                                "", window, cx,
-                                                                            );
-                                                                        },
-                                                                    );
-                                                                    ent_create.update(
-                                                                        cx,
-                                                                        |this, cx| {
-                                                                            this.run_checkout_branch(
-                                                                                name, true, cx,
-                                                                            );
-                                                                        },
-                                                                    );
-                                                                }
-                                                            }),
-                                                    ),
-                                            ),
-                                    )
-                            }),
-                    )
-                    .when_some(active_wt, |row, wt| {
-                        let wt_tip = format!(
-                            "Isolated Git worktree for this chat ({})",
-                            wt.path.display()
-                        );
-                        row.child(
-                            div()
-                                .id("git-bar-wt-badge")
-                                .px_1p5()
-                                .py(px(1.5))
-                                .rounded(px(4.0))
-                                .bg(p.accent.opacity(0.14))
-                                .border_1()
-                                .border_color(p.accent.opacity(0.35))
-                                .text_size(px(10.5))
-                                .font_weight(gpui_kit::FontWeight::MEDIUM)
-                                .text_color(p.accent)
-                                .tooltip(move |w, cx| Tooltip::new(wt_tip.clone()).build(w, cx))
-                                .child("Worktree"),
-                        )
-                    })
-                    .when(dirty > 0, |row| {
+            .when(dirty > 0, |row| {
                         let diff_open = self.show_diff_drawer;
                         let diff_tip = if diff_open {
                             "Hide Diff Review (⌘⇧D)".to_string()
@@ -1714,17 +1902,41 @@ impl ChatWindow {
                     .when_some(self.git_busy.clone(), |row, msg| {
                         row.child(div().text_xs().text_color(p.accent).child(msg))
                     })
-                    .when(!st.has_remote && st.gh_available, |row| {
-                        row.child(
-                            Button::new("git-publish-btn")
-                                .xsmall()
-                                .disabled(git_busy)
-                                .label("Publish")
-                                .tooltip("Create a GitHub repository and push this branch via gh")
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.toggle_publish_panel(window, cx);
-                                })),
-                        )
+                    .when(!st.has_remote, |row| {
+                        let github_ready =
+                            st.gh_available && st.gh_authenticated && st.git_identity_configured;
+                        if github_ready {
+                            row.child(
+                                Button::new("git-publish-btn")
+                                    .xsmall()
+                                    .disabled(git_busy)
+                                    .label("Publish")
+                                    .tooltip("Create a GitHub repository and push this branch via gh")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.toggle_publish_panel(window, cx);
+                                    })),
+                            )
+                        } else {
+                            let setup_tip = if !st.git_identity_configured {
+                                "Set your Git name & email and sign in to GitHub so you can publish repositories"
+                            } else if !st.gh_available {
+                                "Install GitHub CLI (gh) and sign in to publish this repository to GitHub"
+                            } else {
+                                "Sign in to GitHub CLI (gh) to publish this repository and open pull requests"
+                            };
+                            row.child(
+                                Button::new("git-setup-btn")
+                                    .xsmall()
+                                    .ghost()
+                                    .disabled(git_busy)
+                                    .icon(IconName::Wrench)
+                                    .label("Set up Git")
+                                    .tooltip(setup_tip)
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.toggle_git_setup_panel(window, cx);
+                                    })),
+                            )
+                        }
                     })
                     .when(can_one_click_ship, |row| {
                         row.child(
@@ -1898,6 +2110,7 @@ impl ChatWindow {
                     .filter(|f| selected_files.contains(&f.path))
                     .count();
                 let can_push = st.is_some_and(|s| s.has_remote && !s.detached);
+                let missing_identity = st.is_some_and(|s| !s.git_identity_configured);
                 let confirm_path = confirm_discard.clone();
 
                 v_flex()
@@ -1908,6 +2121,34 @@ impl ChatWindow {
                     .bg(p.panel)
                     .border_b_1()
                     .border_color(p.line)
+                    .when(missing_identity, |col| {
+                        col.child(
+                            h_flex()
+                                .px_2p5()
+                                .py_1p5()
+                                .gap_2()
+                                .items_center()
+                                .justify_between()
+                                .rounded(crate::design::radius::SM)
+                                .bg(p.warn.opacity(0.12))
+                                .border_1()
+                                .border_color(p.warn.opacity(0.45))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(p.text)
+                                        .child("Git needs your name & email before saving your first commit."),
+                                )
+                                .child(
+                                    Button::new("git-commit-setup-link")
+                                        .xsmall()
+                                        .label("Set up Git →")
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.toggle_git_setup_panel(window, cx);
+                                        })),
+                                ),
+                        )
+                    })
                     .child(
                         h_flex()
                             .justify_between()
@@ -2133,6 +2374,52 @@ impl ChatWindow {
                 ..
             } => {
                 let is_private = *private;
+                let vis_segment = |id: &'static str,
+                                   icon: IconName,
+                                   label: &'static str,
+                                   active: bool,
+                                   target_private: bool,
+                                   tip: &'static str| {
+                    h_flex()
+                        .id(id)
+                        .h(px(24.0))
+                        .px_2()
+                        .gap_1()
+                        .items_center()
+                        .justify_center()
+                        .rounded(crate::design::radius::SM)
+                        .cursor_pointer()
+                        .bg(if active {
+                            p.accent
+                        } else {
+                            hsla(0.0, 0.0, 0.0, 0.0)
+                        })
+                        .text_color(if active { p.accent_text } else { p.muted })
+                        .when(!active, |el| {
+                            el.hover(move |d| d.bg(p.hover).text_color(p.text))
+                        })
+                        .tooltip(move |w, cx| Tooltip::new(tip).build(w, cx))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if let Some(GitPanel::Publish { private, .. }) = &mut this.git_panel
+                                && *private != target_private
+                            {
+                                *private = target_private;
+                                cx.notify();
+                            }
+                        }))
+                        .child(
+                            Icon::new(icon)
+                                .size(px(11.5))
+                                .flex_shrink_0()
+                                .text_color(if active { p.accent_text } else { p.muted }),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                .child(label),
+                        )
+                };
                 v_flex()
                     .flex_shrink_0()
                     .px_4()
@@ -2145,6 +2432,7 @@ impl ChatWindow {
                         h_flex()
                             .justify_between()
                             .items_center()
+                            .gap_2()
                             .child(
                                 div()
                                     .text_xs()
@@ -2152,18 +2440,31 @@ impl ChatWindow {
                                     .child("Publish local repository to GitHub"),
                             )
                             .child(
-                                Button::new("git-pub-vis-toggle")
-                                    .xsmall()
-                                    .when(is_private, |b| b.primary())
-                                    .label(if is_private { "Private repo" } else { "Public repo" })
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        if let Some(GitPanel::Publish { private, .. }) =
-                                            &mut this.git_panel
-                                        {
-                                            *private = !*private;
-                                            cx.notify();
-                                        }
-                                    })),
+                                h_flex()
+                                    .flex_shrink_0()
+                                    .p(px(2.0))
+                                    .gap(px(2.0))
+                                    .items_center()
+                                    .rounded(crate::design::radius::MD)
+                                    .bg(p.chip)
+                                    .border_1()
+                                    .border_color(p.line.opacity(0.75))
+                                    .child(vis_segment(
+                                        "git-pub-vis-private",
+                                        IconName::Lock,
+                                        "Private",
+                                        is_private,
+                                        true,
+                                        "Only you and invited collaborators can see this GitHub repository",
+                                    ))
+                                    .child(vis_segment(
+                                        "git-pub-vis-public",
+                                        IconName::Globe,
+                                        "Public",
+                                        !is_private,
+                                        false,
+                                        "Anyone on the internet can see this GitHub repository",
+                                    )),
                             ),
                     )
                     .child(Input::new(repo_name_input).small())
@@ -2176,7 +2477,11 @@ impl ChatWindow {
                                 div()
                                     .text_xs()
                                     .text_color(p.muted)
-                                    .child("Runs `gh repo create --source=. --remote=origin --push`."),
+                                    .child(if is_private {
+                                        "Creates a private GitHub repo (`gh repo create --private --source=. --remote=origin --push`)."
+                                    } else {
+                                        "Creates a public GitHub repo (`gh repo create --public --source=. --remote=origin --push`)."
+                                    }),
                             )
                             .child(
                                 h_flex()
@@ -2204,6 +2509,373 @@ impl ChatWindow {
                                     ),
                             ),
                     )
+            }
+            GitPanel::Setup {
+                status,
+                checking,
+                name_input,
+                email_input,
+                ..
+            } => {
+                let is_checking = *checking;
+                let has_remote = st.is_some_and(|s| s.has_remote);
+                let step_badge = |ok: bool, ok_text: String, pending_text: &'static str| {
+                    h_flex()
+                        .flex_shrink_0()
+                        .px_1p5()
+                        .py(px(1.5))
+                        .gap_1()
+                        .items_center()
+                        .rounded(crate::design::radius::SM)
+                        .bg(if ok {
+                            p.good.opacity(0.14)
+                        } else {
+                            p.warn.opacity(0.14)
+                        })
+                        .child(
+                            Icon::new(if ok {
+                                IconName::CircleCheck
+                            } else {
+                                IconName::CircleDot
+                            })
+                            .size(px(11.0))
+                            .text_color(if ok { p.good } else { p.warn }),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.0))
+                                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                .text_color(if ok { p.good } else { p.warn })
+                                .child(if ok { ok_text } else { pending_text.into() }),
+                        )
+                };
+
+                v_flex()
+                    .flex_shrink_0()
+                    .px_4()
+                    .py_3()
+                    .gap_2p5()
+                    .bg(p.panel)
+                    .border_b_1()
+                    .border_color(p.line)
+                    .child(
+                        h_flex()
+                            .justify_between()
+                            .items_start()
+                            .gap_2()
+                            .child(
+                                v_flex()
+                                    .gap_0p5()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                            .text_color(p.text)
+                                            .child("Set up Git & GitHub"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(p.muted)
+                                            .child("Complete these quick steps to save commits, publish repos, and open pull requests."),
+                                    ),
+                            )
+                            .child(
+                                h_flex()
+                                    .flex_shrink_0()
+                                    .gap_1()
+                                    .items_center()
+                                    .child(
+                                        Button::new("git-setup-recheck")
+                                            .ghost()
+                                            .xsmall()
+                                            .icon(IconName::RefreshCw)
+                                            .disabled(is_checking)
+                                            .label(if is_checking {
+                                                "Checking…"
+                                            } else {
+                                                "Check again"
+                                            })
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.refresh_git_setup_status(window, cx);
+                                                this.refresh_git(false, cx);
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("git-setup-close")
+                                            .ghost()
+                                            .xsmall()
+                                            .label("Close")
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.git_panel = None;
+                                                this.focus_composer(window, cx);
+                                                cx.notify();
+                                            })),
+                                    ),
+                            ),
+                    )
+                    .when(status.is_none(), |col| {
+                        col.child(
+                            div()
+                                .text_xs()
+                                .text_color(p.muted)
+                                .child("Checking local Git and GitHub CLI setup…"),
+                        )
+                    })
+                    .when_some(status.as_ref(), |col, setup| {
+                        let id_ok = setup.git_installed && setup.has_identity();
+                        let id_summary = match (&setup.git_user_name, &setup.git_user_email) {
+                            (Some(n), Some(e)) => format!("{n} <{e}>"),
+                            _ => "Ready".into(),
+                        };
+                        let gh_ok = setup.gh_installed;
+                        let auth_ok = setup.gh_installed && setup.gh_authenticated;
+                        let auth_summary = match &setup.gh_username {
+                            Some(u) => format!("Signed in as @{u}"),
+                            None => "Signed in".into(),
+                        };
+                        let all_ready = setup.ready_for_github();
+                        let has_brew = setup.brew_installed;
+
+                        col
+                            // Step 1: Git & Author Identity
+                            .child(
+                                v_flex()
+                                    .p_2p5()
+                                    .gap_1p5()
+                                    .rounded(crate::design::radius::MD)
+                                    .bg(p.bg)
+                                    .border_1()
+                                    .border_color(p.line.opacity(0.85))
+                                    .child(
+                                        h_flex()
+                                            .justify_between()
+                                            .items_center()
+                                            .gap_2()
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                    .text_color(p.text)
+                                                    .child("1. Git & author identity"),
+                                            )
+                                            .child(step_badge(
+                                                id_ok,
+                                                id_summary,
+                                                if setup.git_installed {
+                                                    "Needs name & email"
+                                                } else {
+                                                    "Git not installed"
+                                                },
+                                            )),
+                                    )
+                                    .when(!setup.git_installed, |box_| {
+                                        box_.child(
+                                            h_flex()
+                                                .justify_between()
+                                                .items_center()
+                                                .gap_2()
+                                                .child(
+                                                    div()
+                                                        .flex_1()
+                                                        .text_xs()
+                                                        .text_color(p.muted)
+                                                        .child("Install Apple Command Line Tools to get Git on this Mac."),
+                                                )
+                                                .child(
+                                                    Button::new("git-setup-install-git")
+                                                        .xsmall()
+                                                        .primary()
+                                                        .label("Install Git")
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            this.launch_git_install(cx);
+                                                        })),
+                                                ),
+                                        )
+                                    })
+                                    .when(setup.git_installed && !setup.has_identity(), |box_| {
+                                        box_.child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(p.muted)
+                                                .child("Git stamps every commit with your name and email (saved to ~/.gitconfig)."),
+                                        )
+                                        .child(
+                                            h_flex()
+                                                .gap_1p5()
+                                                .items_center()
+                                                .child(
+                                                    div()
+                                                        .flex_1()
+                                                        .child(Input::new(name_input).small()),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .flex_1()
+                                                        .child(Input::new(email_input).small()),
+                                                )
+                                                .child(
+                                                    Button::new("git-setup-save-id")
+                                                        .small()
+                                                        .primary()
+                                                        .disabled(busy)
+                                                        .label("Save")
+                                                        .on_click(cx.listener(
+                                                            |this, _, window, cx| {
+                                                                this.save_git_identity(window, cx);
+                                                            },
+                                                        )),
+                                                ),
+                                        )
+                                    }),
+                            )
+                            // Step 2: GitHub CLI (gh)
+                            .child(
+                                h_flex()
+                                    .p_2p5()
+                                    .gap_2()
+                                    .items_center()
+                                    .justify_between()
+                                    .rounded(crate::design::radius::MD)
+                                    .bg(p.bg)
+                                    .border_1()
+                                    .border_color(p.line.opacity(0.85))
+                                    .child(
+                                        v_flex()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .gap_0p5()
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                    .text_color(p.text)
+                                                    .child("2. GitHub CLI (gh)"),
+                                            )
+                                            .when(!gh_ok, |t| {
+                                                t.child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(p.muted)
+                                                        .child("Used on the host (outside the sandbox) to publish repos and open PRs."),
+                                                )
+                                            }),
+                                    )
+                                    .child(if gh_ok {
+                                        step_badge(true, "Installed".into(), "").into_any_element()
+                                    } else {
+                                        h_flex()
+                                            .flex_shrink_0()
+                                            .gap_1p5()
+                                            .items_center()
+                                            .when(has_brew, |r| {
+                                                r.child(
+                                                    Button::new("git-setup-install-gh-brew")
+                                                        .xsmall()
+                                                        .primary()
+                                                        .label("Install via Homebrew…")
+                                                        .tooltip("Opens Terminal to run `brew install gh && gh auth login`")
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            this.launch_gh_install(cx);
+                                                        })),
+                                                )
+                                            })
+                                            .child(
+                                                Button::new("git-setup-download-gh")
+                                                    .xsmall()
+                                                    .when(!has_brew, |b| b.primary())
+                                                    .when(has_brew, |b| b.ghost())
+                                                    .label("cli.github.com ↗")
+                                                    .on_click(|_, _, _| {
+                                                        let _ = files::open_url(
+                                                            "https://cli.github.com",
+                                                        );
+                                                    }),
+                                            )
+                                            .into_any_element()
+                                    }),
+                            )
+                            // Step 3: Sign in to GitHub
+                            .child(
+                                h_flex()
+                                    .p_2p5()
+                                    .gap_2()
+                                    .items_center()
+                                    .justify_between()
+                                    .rounded(crate::design::radius::MD)
+                                    .bg(p.bg)
+                                    .border_1()
+                                    .border_color(p.line.opacity(0.85))
+                                    .child(
+                                        v_flex()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .gap_0p5()
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                    .text_color(p.text)
+                                                    .child("3. Sign in to GitHub"),
+                                            )
+                                            .when(!auth_ok, |t| {
+                                                t.child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(p.muted)
+                                                        .child("Opens Terminal for browser sign-in (`gh auth login --web`). Token stays in Keychain."),
+                                                )
+                                            }),
+                                    )
+                                    .child(if auth_ok {
+                                        step_badge(true, auth_summary, "").into_any_element()
+                                    } else {
+                                        Button::new("git-setup-gh-login")
+                                            .xsmall()
+                                            .primary()
+                                            .disabled(!gh_ok)
+                                            .icon(IconName::LogIn)
+                                            .label("Sign in in Terminal…")
+                                            .tooltip(if gh_ok {
+                                                "Opens macOS Terminal to run `gh auth login --web`"
+                                            } else {
+                                                "Install GitHub CLI (step 2) first"
+                                            })
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.launch_gh_login(cx);
+                                            }))
+                                            .into_any_element()
+                                    }),
+                            )
+                            .when(all_ready, |col| {
+                                col.child(
+                                    h_flex()
+                                        .justify_between()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                                .text_color(p.good)
+                                                .child("Git & GitHub are ready to use!"),
+                                        )
+                                        .when(!has_remote, |r| {
+                                            r.child(
+                                                Button::new("git-setup-go-publish")
+                                                    .small()
+                                                    .primary()
+                                                    .label("Publish to GitHub →")
+                                                    .on_click(cx.listener(
+                                                        |this, _, window, cx| {
+                                                            this.toggle_publish_panel(window, cx);
+                                                        },
+                                                    )),
+                                            )
+                                        }),
+                                )
+                            })
+                    })
             }
             GitPanel::Pr {
                 title_input,

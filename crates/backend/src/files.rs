@@ -309,6 +309,37 @@ pub fn open_file_for_chat(
     Ok(())
 }
 
+/// Opens a project folder (or worktree folder) in a supported code editor on macOS,
+/// falling back to the app's configured default editor when `editor` is `None`.
+pub fn open_folder_in_editor(
+    app: &App,
+    folder: &Path,
+    editor: Option<&str>,
+) -> anyhow::Result<()> {
+    if !folder.exists() {
+        anyhow::bail!("folder {} no longer exists", folder.display());
+    }
+    if cfg!(target_os = "macos") {
+        let configured = app.default_editor();
+        let chosen = editor
+            .filter(|e| EDITORS.contains(e) && installed_app(e))
+            .or_else(|| resolve_default_editor(configured.as_deref()))
+            .ok_or_else(|| anyhow::anyhow!("no supported code editor is installed"))?;
+        let child = std::process::Command::new("/usr/bin/open")
+            .args(["-a", chosen])
+            .arg(folder)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .map_err(|e| anyhow::anyhow!("couldn't open {} in {chosen}: {e}", folder.display()))?;
+        reap_child_async(child);
+        Ok(())
+    } else {
+        anyhow::bail!("Opening a folder in a specific code editor is currently supported on macOS.")
+    }
+}
+
 /// Reaps a detached helper process (`open`/`xdg-open`/`explorer`) so it never lingers as a zombie.
 fn reap_child_async(mut child: std::process::Child) {
     std::thread::spawn(move || {
