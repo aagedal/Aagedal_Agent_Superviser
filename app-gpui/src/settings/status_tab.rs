@@ -816,9 +816,14 @@ impl SettingsWindow {
                                         (
                                             if active_calls > 0 { p.accent } else { p.good },
                                             format!(
-                                                "{}k ctx · {} · {act}",
-                                                context / 1024,
-                                                gib(m.memory)
+                                                "{} ctx · {}{} · {act}",
+                                                format_context(*context),
+                                                gib(m.memory),
+                                                if m.kv_in_ram {
+                                                    format!(" + {} KV RAM", gib(m.kv_ram_bytes))
+                                                } else {
+                                                    String::new()
+                                                }
                                             ),
                                         )
                                     }
@@ -1593,7 +1598,7 @@ impl SettingsWindow {
                                     let is_chosen =
                                         selected_specific_id.as_deref() == Some(m.id.as_str());
                                     let mid = m.id.clone();
-                                    let meta = format!("{} · {}k", m.model.quant.label, ctx / 1024);
+                                    let meta = format!("{} · {}", m.model.quant.label, format_context(*ctx));
                                     h_flex()
                                         .id(("startup-specific-model", i))
                                         .w_full()

@@ -569,16 +569,20 @@ impl MainWindow {
                     Some(LoadState::Loading { .. }) => "Loading…".into(),
                     _ => String::new(),
                 };
-                let ctx_k = match state {
-                    Some(LoadState::Running { context }) => context / 1024,
-                    _ => fit.context / 1024,
+                let ctx_label = match state {
+                    Some(LoadState::Running { context }) => {
+                        superviser_core::catalog::format_context(*context)
+                    }
+                    _ => superviser_core::catalog::format_context(fit.context),
                 };
                 let fmt_tag = if m.model.format.is_mlx() {
                     " · MLX"
+                } else if fit.kv_in_ram {
+                    " · KV RAM"
                 } else {
                     ""
                 };
-                let meta = format!("{} · {}k{fmt_tag}", m.model.quant.label, ctx_k);
+                let meta = format!("{} · {ctx_label}{fmt_tag}", m.model.quant.label);
                 Some(ServerModelRow {
                     id: m.id,
                     name: m.model.name,
@@ -602,7 +606,9 @@ impl MainWindow {
             (p.good, format!("{} models running", running.len()).into())
         } else if let Some(m) = running.first() {
             let ctx = match m.state {
-                LoadState::Running { context } => format!(" ({}k)", context / 1024),
+                LoadState::Running { context } => {
+                    format!(" ({})", superviser_core::catalog::format_context(context))
+                }
                 _ => String::new(),
             };
             (p.good, format!("{}{ctx}", m.name).into())

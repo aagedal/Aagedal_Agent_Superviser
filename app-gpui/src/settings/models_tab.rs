@@ -124,11 +124,23 @@ impl SettingsWindow {
                                                 .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                                 .child(format!("Suggested for {}", kind.to_ascii_lowercase())),
                                         )
-                                        .child(div().text_xs().text_color(p.muted).child(format!(
-                                            "{kind} has {} of memory · Up to {} for a model · Only models that fit are shown.",
-                                            whole_gib(hw.total_memory),
-                                            gib(model_hw.model_budget)
-                                        ))),
+                                        .child(div().text_xs().text_color(p.muted).child(
+                                            if let Some(vram) = hw.vram_total {
+                                                format!(
+                                                    "{kind} has {} VRAM + {} RAM · Up to {} in VRAM ({} RAM for offloaded KV/Engram) · Only models that fit are shown.",
+                                                    whole_gib(vram),
+                                                    whole_gib(hw.total_memory),
+                                                    gib(model_hw.model_budget),
+                                                    gib(model_hw.ram_budget),
+                                                )
+                                            } else {
+                                                format!(
+                                                    "{kind} has {} of memory · Up to {} for a model · Only models that fit are shown.",
+                                                    whole_gib(hw.total_memory),
+                                                    gib(model_hw.model_budget)
+                                                )
+                                            },
+                                        )),
                                 )
                                 .child(self.render_suggested_picks_list(
                                     "add-pick",
@@ -297,6 +309,8 @@ impl SettingsWindow {
         };
         let idle_unload = self.backend.app.idle_unload_minutes();
         let kv_policy = self.backend.app.kv_cache_policy();
+        let kv_offload_policy = self.backend.app.kv_offload_policy();
+        let context_target = self.backend.app.context_target();
         let conv_summary = &self.conv_summary;
         let kind = if hw.unified_memory {
             "This Mac"
@@ -305,11 +319,20 @@ impl SettingsWindow {
         };
 
         let header_subtitle = if is_initial_setup {
-            format!(
-                "{kind} has {} of memory · Up to {} for a local model.",
-                whole_gib(hw.total_memory),
-                gib(model_hw.model_budget)
-            )
+            if let Some(vram) = hw.vram_total {
+                format!(
+                    "{kind} has {} VRAM + {} RAM · Up to {} in VRAM.",
+                    whole_gib(vram),
+                    whole_gib(hw.total_memory),
+                    gib(model_hw.model_budget)
+                )
+            } else {
+                format!(
+                    "{kind} has {} of memory · Up to {} for a local model.",
+                    whole_gib(hw.total_memory),
+                    gib(model_hw.model_budget)
+                )
+            }
         } else {
             let mut parts = Vec::new();
             if !installed.is_empty() {
@@ -571,9 +594,18 @@ impl SettingsWindow {
                     let confirming_del = self.confirm_delete_model.as_deref() == Some(m.id.as_str());
 
                     let state_badge = match loaded_entry.map(|l| &l.state) {
-                        Some(LoadState::Running { context }) => {
-                            Some((format!("Running ({}k)", context / 1024), p.good))
-                        }
+                        Some(LoadState::Running { context }) => Some((
+                            format!(
+                                "Running ({}{})",
+                                format_context(*context),
+                                if loaded_entry.is_some_and(|l| l.kv_in_ram) {
+                                    " · KV in RAM"
+                                } else {
+                                    ""
+                                }
+                            ),
+                            p.good,
+                        )),
                         Some(LoadState::Loading { progress, stage }) => {
                             let text = match (stage, progress) {
                                 (Some(st), Some(f)) => format!("{st} ({:.0}%)", f * 100.0),
@@ -1452,8 +1484,126 @@ impl SettingsWindow {
                         )
                         .child(
                             div().text_xs().text_color(p.muted).child(match kv_policy {
-                                KvCachePolicy::Auto => "Uses 8-bit KV cache by default and only steps the Value cache to 4-bit (K=8-bit / V=4-bit) when needed for a GGUF model to reach 64k context. Applies next time a model loads.",
-                                KvCachePolicy::AlwaysQ8 => "Always keeps 8-bit KV cache precision for GGUF models; steps down context length (48k / 32k) instead of compressing the Value cache. Applies next time a model loads.",
+                                KvCachePolicy::Auto => "Uses 8-bit KV cache by default and only steps the Value cache to 4-bit (K=8-bit / V=4-bit) when needed for a GGUF model to reach the target context. Applies next time a model loads.",
+                                KvCachePolicy::AlwaysQ8 => "Always keeps 8-bit KV cache precision for GGUF models; steps down context length instead of compressing the Value cache. Applies next time a model loads.",
+                            }),
+                        ),
+                )
+                // Context window target card
+                .child(
+                    v_flex()
+                        .p_3()
+                        .gap_2()
+                        .rounded(px(10.0))
+                        .bg(p.panel)
+                        .border_1()
+                        .border_color(p.line)
+                        .child(
+                            h_flex()
+                                .justify_between()
+                                .items_center()
+                                .gap_2()
+                                .flex_wrap()
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                        .child("Context window target"),
+                                )
+                                .child(
+                                    h_flex().gap_1().flex_wrap().children(
+                                        [
+                                            ContextTarget::Standard64k,
+                                            ContextTarget::Extended128k,
+                                            ContextTarget::Extended256k,
+                                            ContextTarget::Extended512k,
+                                            ContextTarget::MaxNative,
+                                        ]
+                                        .into_iter()
+                                        .enumerate()
+                                        .map(|(ix, target)| {
+                                            let selected = context_target == target;
+                                            let mut btn = Button::new(("ctx-target", ix))
+                                                .small()
+                                                .label(target.short_label());
+                                            if selected {
+                                                btn = btn.primary();
+                                            }
+                                            btn.on_click(cx.listener(move |this, _, _, cx| {
+                                                if let Err(e) =
+                                                    this.backend.app.set_context_target(target)
+                                                {
+                                                    this.set_notice(format!("{e:#}"), true, cx);
+                                                } else {
+                                                    cx.notify();
+                                                }
+                                            }))
+                                        }),
+                                    ),
+                                ),
+                        )
+                        .child(
+                            div().text_xs().text_color(p.muted).child(
+                                "Caps how large a context window models allocate (always bounded by each model's native limit and available memory). Higher targets like 256k–1M pair well with sparse-attention models like Qwen4 35B-A3B and RAM-offloaded KV cache. Applies next time a model loads.",
+                            ),
+                        ),
+                )
+                // KV cache placement (RAM offload) card
+                .child(
+                    v_flex()
+                        .p_3()
+                        .gap_2()
+                        .rounded(px(10.0))
+                        .bg(p.panel)
+                        .border_1()
+                        .border_color(p.line)
+                        .child(
+                            h_flex()
+                                .justify_between()
+                                .items_center()
+                                .gap_2()
+                                .flex_wrap()
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                        .child("KV cache placement (llama-server)"),
+                                )
+                                .child(
+                                    h_flex().gap_1().children(
+                                        [
+                                            (KvOffloadPolicy::Auto, "Auto (Recommended)"),
+                                            (KvOffloadPolicy::GpuOnly, "GPU only"),
+                                            (KvOffloadPolicy::PreferRam, "Offload to RAM"),
+                                        ]
+                                        .into_iter()
+                                        .enumerate()
+                                        .map(|(ix, (policy, label))| {
+                                            let selected = kv_offload_policy == policy;
+                                            let mut btn = Button::new(("kv-offload-policy", ix))
+                                                .small()
+                                                .label(label);
+                                            if selected {
+                                                btn = btn.primary();
+                                            }
+                                            btn.on_click(cx.listener(move |this, _, _, cx| {
+                                                if let Err(e) =
+                                                    this.backend.app.set_kv_offload_policy(policy)
+                                                {
+                                                    this.set_notice(format!("{e:#}"), true, cx);
+                                                } else {
+                                                    cx.notify();
+                                                }
+                                            }))
+                                        }),
+                                    ),
+                                ),
+                        )
+                        .child(
+                            div().text_xs().text_color(p.muted).child(match kv_offload_policy {
+                                KvOffloadPolicy::Auto => "Keeps KV cache on GPU when the target context fits. On discrete-GPU PCs, automatically offloads KV cache to host DDR RAM (--no-kv-offload) when model weights fit VRAM but context needs host RAM (e.g. 24 GB VRAM + 64 GB DDR5 running Qwen4 up to 1M). Never auto-offloads on Apple Silicon unified memory.",
+                                KvOffloadPolicy::GpuOnly => "Always keeps KV cache in GPU/VRAM and steps down context length instead of offloading to host RAM. Applies next time a model loads.",
+                                KvOffloadPolicy::PreferRam => "Always offloads GGUF KV cache to host system RAM (--no-kv-offload) so more GPU/VRAM stays free for model weights or larger contexts. Not recommended on Apple Silicon unified memory. Applies next time a model loads.",
                             }),
                         ),
                 )
@@ -1652,11 +1802,16 @@ impl SettingsWindow {
                     .when_some(checked, |row, res| match res {
                         Ok((model, Some(fit))) => row.child(
                             div().text_xs().text_color(p.muted).child(format!(
-                                "{} · {} download · {}k context (~{} in memory)",
+                                "{} · {} download · {} context (~{}{})",
                                 model.quant.label,
                                 gib(model.quant.size),
-                                fit.context / 1024,
-                                gib(fit.required)
+                                format_context(fit.context),
+                                gib(fit.required),
+                                if fit.kv_in_ram {
+                                    format!(" GPU + {} KV in RAM", gib(fit.kv_ram_bytes))
+                                } else {
+                                    " in memory".into()
+                                }
                             )),
                         ),
                         Ok((model, None)) => row.child(

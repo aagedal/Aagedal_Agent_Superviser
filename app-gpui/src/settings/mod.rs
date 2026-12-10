@@ -44,7 +44,10 @@ use superviser_backend::{
     AppEvent, AppMode, DownloadEvent, GuardProbeResult, InstalledCompanions, JUDGE_DOWNLOAD,
     JudgeStatus, LoadState,
 };
-use superviser_core::catalog::{Catalog, CatalogModel, Fit, KvCachePolicy, ModelFormat, Role};
+use superviser_core::catalog::{
+    Catalog, CatalogModel, ContextTarget, Fit, KvCachePolicy, KvOffloadPolicy, ModelFormat, Role,
+    format_context,
+};
 use superviser_core::connect::{self, AutoSetupHarness};
 use superviser_core::hub::{SearchFormat, SearchHit};
 use superviser_core::installed::{self, Source};
@@ -2234,18 +2237,27 @@ impl SettingsWindow {
         let desc = model.description.clone();
         let quant = format!("{}, {} download", model.quant.label, gib(model.quant.size));
         let context = fit
-            .map(|f| format!("{}k tokens", f.context / 1024))
+            .map(|f| {
+                if f.kv_in_ram {
+                    format!("{} tokens (KV in RAM)", format_context(f.context))
+                } else {
+                    format!("{} tokens", format_context(f.context))
+                }
+            })
             .unwrap_or_else(|| "Too large for this machine".into());
         let mem = fit
             .map(|f| {
+                let mut parts = vec![format!("about {} GPU", gib(f.required))];
+                if f.kv_in_ram && f.kv_ram_bytes > 0 {
+                    parts.push(format!("{} KV in RAM", gib(f.kv_ram_bytes)));
+                }
                 if model.lazy_bytes > 0 {
-                    format!(
-                        "about {} while running (+ {} Engram on disk / spare RAM)",
-                        gib(f.required),
-                        gib(model.lazy_bytes)
-                    )
-                } else {
+                    parts.push(format!("{} Engram on disk / spare RAM", gib(model.lazy_bytes)));
+                }
+                if parts.len() == 1 {
                     format!("about {} while running", gib(f.required))
+                } else {
+                    parts.join(" + ")
                 }
             })
             .unwrap_or_else(|| "—".into());
@@ -2633,7 +2645,15 @@ impl SettingsWindow {
                 Some(LoadState::Running { context }) => h_flex()
                     .gap_2()
                     .items_center()
-                    .child(Tag::success().small().child(format!("Running ({}k)", context / 1024)))
+                    .child(Tag::success().small().child(format!(
+                        "Running ({}{})",
+                        format_context(*context),
+                        if loaded_entry.is_some_and(|l| l.kv_in_ram) {
+                            " · KV in RAM"
+                        } else {
+                            ""
+                        }
+                    )))
                     .child(
                         Button::new((key_prefix, idx))
                             .small()
