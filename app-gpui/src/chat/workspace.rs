@@ -11,11 +11,16 @@ impl ChatWindow {
         let Some(pid) = self.selected_project.clone() else {
             self.workspace_files.clear();
             self.workspace_files_project = None;
+            self.workspace_files_loaded = false;
             return;
         };
         let Some(main_root) = self.project_root() else {
             return;
         };
+        if self.workspace_files_project.as_deref() != Some(pid.as_str()) {
+            self.workspace_files.clear();
+            self.workspace_files_loaded = false;
+        }
         self.workspace_files_project = Some(pid.clone());
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.backend.tokio.spawn(async move {
@@ -33,6 +38,7 @@ impl ChatWindow {
                     && this.workspace_files_project.as_deref() == Some(pid.as_str())
                 {
                     this.workspace_files = files;
+                    this.workspace_files_loaded = true;
                     cx.notify();
                 }
             });

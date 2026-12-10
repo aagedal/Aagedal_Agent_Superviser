@@ -475,6 +475,14 @@ impl ChatWindow {
             Some(GitPanel::Publish {
                 repo_name_input, ..
             }) => repo_name_input.read(cx).focus_handle(cx).is_focused(window),
+            Some(GitPanel::Setup {
+                name_input,
+                email_input,
+                ..
+            }) => {
+                name_input.read(cx).focus_handle(cx).is_focused(window)
+                    || email_input.read(cx).focus_handle(cx).is_focused(window)
+            }
             Some(GitPanel::PrWatch { .. }) | None => false,
         }
     }

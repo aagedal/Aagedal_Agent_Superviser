@@ -69,6 +69,7 @@ mod context_popovers;
 mod events;
 mod git_modals;
 mod helpers;
+mod info_panel;
 mod input;
 mod messages;
 mod session;
@@ -225,6 +226,7 @@ pub struct ChatWindow {
     workspace_trust_dismissed_project: Option<String>,
     mcp_busy: bool,
     git_status: Option<GitStatus>,
+    git_pr_snapshot: Option<git::PrSnapshot>,
     git_branches: Vec<git::BranchInfo>,
     new_branch_input: Entity<InputState>,
     _new_branch_sub: Subscription,
@@ -252,6 +254,7 @@ pub struct ChatWindow {
     // @file workspace autocomplete
     workspace_files: Vec<String>,
     workspace_files_project: Option<String>,
+    workspace_files_loaded: bool,
     workspace_files_gen: u64,
     at_file_selected: usize,
     at_file_dismissed_token: Option<String>,
@@ -282,6 +285,10 @@ pub struct ChatWindow {
     diff_scroll_handle: ScrollHandle,
     diff_drawer_width: f32,
     diff_resizing: Option<(f32, f32)>,
+    // Floating right-side workspace info panel (shown automatically when window is wide enough)
+    show_info_panel: bool,
+    info_panel_visible_last_frame: std::cell::Cell<bool>,
+    system_metrics: Option<superviser_core::hardware::SystemMetrics>,
     // In-chat transcript find bar (⌘⌥F)
     show_transcript_find: bool,
     transcript_find_input: Entity<InputState>,
@@ -780,6 +787,7 @@ impl ChatWindow {
             workspace_trust_dismissed_project: None,
             mcp_busy: false,
             git_status: None,
+            git_pr_snapshot: None,
             git_branches: Vec::new(),
             new_branch_input,
             _new_branch_sub: new_branch_sub,
@@ -805,6 +813,7 @@ impl ChatWindow {
             expanded_patch_preview: HashSet::new(),
             workspace_files: Vec::new(),
             workspace_files_project: None,
+            workspace_files_loaded: false,
             workspace_files_gen: 0,
             at_file_selected: 0,
             at_file_dismissed_token: None,
@@ -831,6 +840,9 @@ impl ChatWindow {
             diff_scroll_handle: ScrollHandle::new(),
             diff_drawer_width: 380.0,
             diff_resizing: None,
+            show_info_panel: true,
+            info_panel_visible_last_frame: std::cell::Cell::new(false),
+            system_metrics: None,
             show_transcript_find: false,
             transcript_find_input,
             _transcript_find_sub: transcript_find_sub,
@@ -875,12 +887,72 @@ impl ChatWindow {
         self.refresh_web_search();
         self.refresh_project_memory();
         self.probe_subscription_providers(cx);
+        self.start_system_metrics_polling(cx);
         if self.selected_project.is_some() {
             self.refresh_workspace_files(cx);
             self.refresh_isolation_choices(cx);
             self.refresh_sessions(cx);
             self.refresh_git(true, cx);
         }
+    }
+
+    fn start_system_metrics_polling(&mut self, cx: &mut Context<Self>) {
+        let tokio_handle = self.backend.tokio.handle().clone();
+        cx.spawn(async move |this, cx| {
+            let collector = Arc::new(std::sync::Mutex::new(
+                superviser_core::hardware::SystemMetricsCollector::new(),
+            ));
+            let mut first_sample = true;
+            loop {
+                let (should_sample, workspace_path) = match this.update(cx, |this, _| {
+                    let visible = this.info_panel_visible_last_frame.get();
+                    (first_sample || visible, this.project_root())
+                }) {
+                    Ok(val) => val,
+                    Err(_) => break,
+                };
+
+                if should_sample {
+                    let col = collector.clone();
+                    let (tx, rx) = tokio::sync::oneshot::channel();
+                    tokio_handle.spawn(async move {
+                        let res = tokio::task::spawn_blocking(move || {
+                            let mut guard = col.lock().unwrap_or_else(|e| e.into_inner());
+                            guard.sample(workspace_path.as_deref())
+                        })
+                        .await
+                        .ok();
+                        if let Some(metrics) = res {
+                            let _ = tx.send(metrics);
+                        }
+                    });
+                    if let Ok(metrics) = rx.await {
+                        let alive = this
+                            .update(cx, |this, cx| {
+                                this.system_metrics = Some(metrics);
+                                if this.info_panel_visible_last_frame.get() || first_sample {
+                                    cx.notify();
+                                }
+                            })
+                            .is_ok();
+                        if !alive {
+                            break;
+                        }
+                    }
+                    first_sample = false;
+                }
+
+                let (t_tx, t_rx) = tokio::sync::oneshot::channel();
+                tokio_handle.spawn(async move {
+                    tokio::time::sleep(Duration::from_secs(3)).await;
+                    let _ = t_tx.send(());
+                });
+                if t_rx.await.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
     }
 
     pub(super) fn probe_subscription_providers(&mut self, cx: &mut Context<Self>) {
@@ -1476,6 +1548,79 @@ impl ChatWindow {
         .detach();
     }
 
+    /// Quiet centered starter suggestions shown under the composer when the project folder is empty.
+    fn render_empty_project_starters(
+        &self,
+        p: crate::theme::Palette,
+        is_dark: bool,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let chip_bg = if is_dark { p.surface_subtle } else { p.panel };
+        v_flex()
+            .w_full()
+            .pt_3()
+            .gap_2()
+            .items_center()
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(p.muted.opacity(0.85))
+                    .child("Empty folder — pick an idea to get started:"),
+            )
+            .child(
+                h_flex()
+                    .w_full()
+                    .flex_wrap()
+                    .justify_center()
+                    .gap_1p5()
+                    .children(EMPTY_PROJECT_STARTERS.iter().enumerate().map(|(i, item)| {
+                        let prompt = item.prompt;
+                        let hint = item.hint;
+                        h_flex()
+                            .id(("empty-project-starter", i))
+                            .cursor_pointer()
+                            .px_2p5()
+                            .py(px(5.0))
+                            .gap_1p5()
+                            .items_center()
+                            .rounded(crate::design::radius::MD)
+                            .bg(chip_bg)
+                            .border_1()
+                            .border_color(p.line.opacity(0.85))
+                            .hover(move |d| d.bg(p.hover).border_color(p.accent.opacity(0.55)))
+                            .tooltip(move |w, cx| {
+                                build_info_tooltip(
+                                    item.label,
+                                    hint,
+                                    Vec::new(),
+                                    "Click to fill the chat input",
+                                    w,
+                                    cx,
+                                )
+                            })
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.composer.update(cx, |s, cx| {
+                                    s.set_value(prompt, window, cx);
+                                    s.focus(window, cx);
+                                });
+                                cx.notify();
+                            }))
+                            .child(
+                                Icon::new(item.icon)
+                                    .size(px(12.5))
+                                    .flex_shrink_0()
+                                    .text_color(p.muted),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(p.text.opacity(0.9))
+                                    .child(item.label),
+                            )
+                    })),
+            )
+    }
+
     fn render_hero_project_switcher(
         &self,
         pr: &Project,
@@ -1783,52 +1928,79 @@ impl ChatWindow {
         };
         let git_busy = self.git_busy.is_some();
 
-        let branch_pill = show_git.then_some(()).and(git_st).map(|st| {
-            let dirty = st.dirty_count();
-            let has_stats = st.total_added > 0 || st.total_removed > 0;
-            let added = st.total_added;
-            let removed = st.total_removed;
-            let branch_name = st.branch.as_deref().unwrap_or("HEAD").to_string();
-            let is_wt = active_wt.is_some();
-            h_flex()
-                .id(SharedString::from(format!("{id_prefix}-git-branch")))
-                .cursor_pointer()
-                .px_1p5()
-                .py(px(2.0))
-                .rounded(crate::design::radius::SM)
-                .hover(move |d| d.bg(p.hover))
-                .items_center()
-                .gap_1p5()
-                .text_xs()
-                .text_color(if dirty > 0 { p.text } else { p.muted })
-                .tooltip(|w, cx| {
-                    Tooltip::new("Inspect Git diff & changes (⌘⇧D)").build(w, cx)
-                })
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.toggle_diff_drawer(None, cx);
-                }))
-                .child(format!("⎇ {branch_name}"))
-                .when(has_stats, |row| {
-                    row.child(
-                        h_flex()
-                            .gap_1()
-                            .font_family("Menlo")
-                            .text_size(px(11.0))
-                            .child(div().text_color(p.good).child(format!("+{added}")))
-                            .child(div().text_color(p.bad).child(format!("-{removed}"))),
-                    )
-                })
-                .when(is_wt, |row| {
-                    row.child(
-                        div()
-                            .px_1()
-                            .py(px(0.5))
-                            .rounded(crate::design::radius::XS)
-                            .bg(p.accent.opacity(0.11))
-                            .text_size(px(10.0))
-                            .font_weight(gpui_kit::FontWeight::MEDIUM)
-                            .text_color(p.accent)
-                            .child("Worktree"),
+        // Compact diff stats pill shown on empty hero chats when uncommitted changes exist
+        // (active chats already expose diff stats in the header or floating info panel).
+        let hero_diff_pill = show_git
+            .then_some(())
+            .and(git_st)
+            .filter(|st| st.total_added > 0 || st.total_removed > 0)
+            .map(|st| {
+                let added = st.total_added;
+                let removed = st.total_removed;
+                h_flex()
+                    .id(SharedString::from(format!("{id_prefix}-git-diff")))
+                    .cursor_pointer()
+                    .px_1p5()
+                    .py(px(2.0))
+                    .rounded(crate::design::radius::SM)
+                    .hover(move |d| d.bg(p.hover))
+                    .items_center()
+                    .gap_1()
+                    .font_family("Menlo")
+                    .text_size(px(11.0))
+                    .tooltip(|w, cx| {
+                        Tooltip::new("Inspect uncommitted Git changes (⌘⇧D)").build(w, cx)
+                    })
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.toggle_diff_drawer(None, cx);
+                    }))
+                    .child(div().text_color(p.good).child(format!("+{added}")))
+                    .child(div().text_color(p.bad).child(format!("-{removed}")))
+            });
+
+        // Quiet Git branch switcher placed below the composer (T3 Code–style) with a
+        // beginner-friendly tooltip explaining what branches and `main` are.
+        let footer_branch_popover = git_st.map(|st| {
+            let branch_label = if st.detached {
+                "detached HEAD".to_string()
+            } else {
+                st.branch.clone().unwrap_or_else(|| "HEAD".into())
+            };
+            let wt_path = active_wt.as_ref().map(|wt| wt.path.display().to_string());
+            let branches = self.git_branches.clone();
+            let new_branch_input = self.new_branch_input.clone();
+            let entity_branch = cx.entity().clone();
+            let pop_prefix: &'static str = if show_git {
+                "hero-foot-br"
+            } else {
+                "dock-foot-br"
+            };
+            let trigger = FooterBranchTrigger {
+                id: SharedString::from(format!("{id_prefix}-branch-trig")),
+                branch: branch_label.into(),
+                detached: st.detached,
+                worktree_path: wt_path,
+                text_color: if active_wt.is_some() {
+                    p.text.opacity(0.9)
+                } else {
+                    p.muted
+                },
+                accent_color: p.accent,
+                hover_bg: p.hover,
+                selected: false,
+            };
+            Popover::new(SharedString::from(format!("{id_prefix}-branch-pop")))
+                .anchor(Anchor::BottomRight)
+                .arrow(true)
+                .trigger(trigger)
+                .content(move |_, _, cx| {
+                    Self::render_branch_switcher_popover_content(
+                        pop_prefix,
+                        &branches,
+                        new_branch_input.clone(),
+                        entity_branch.clone(),
+                        cx.entity().downgrade(),
+                        p,
                     )
                 })
         });
@@ -2284,7 +2456,7 @@ impl ChatWindow {
                                 }),
                         )
                     })
-                    .when_some(branch_pill, |left, pill| left.child(pill))
+                    .when_some(hero_diff_pill, |left, pill| left.child(pill))
                     .when(show_git && git_st.is_none(), |left| {
                         left.child(
                             h_flex()
@@ -2326,6 +2498,7 @@ impl ChatWindow {
                 h_flex()
                     .items_center()
                     .gap_1p5()
+                    .when_some(footer_branch_popover, |right, pop| right.child(pop))
                     .child(
                         Popover::new(SharedString::from(format!("{id_prefix}-net-pop")))
                             .anchor(Anchor::BottomRight)
@@ -3011,6 +3184,7 @@ impl ChatWindow {
     fn render_composer_dock(
         &self,
         centered: bool,
+        show_tasks_strip: bool,
         can_send: bool,
         slash_query: &Option<String>,
         pending_images_snapshot: &[AttachedImage],
@@ -3121,8 +3295,9 @@ impl ChatWindow {
 
         let mut dock = v_flex().w_full().flex_shrink_0().gap_2();
 
-        // Collapsible shared task checklist above the docked composer.
-        if !centered && !self.tasks.is_empty() {
+        // Collapsible shared task checklist above the docked composer (hidden when Tasks are
+        // displayed in the floating right-side info panel to avoid duplication).
+        if !centered && show_tasks_strip && !self.tasks.is_empty() {
             dock = dock.child(self.render_tasks_strip(p, cx));
         }
 
@@ -4785,7 +4960,33 @@ impl Render for ChatWindow {
             let (bg, fg) = project_badge_colors(&pr.id, is_dark);
             Some((project_monogram(&pr.name), pr.name, bg, fg))
         });
-        // (project_count unused)
+
+        // Compute right-hand drawers & responsive floating workspace info panel fit.
+        let inspected_rec = self
+            .inspected_subagent
+            .as_deref()
+            .and_then(|id| self.subagents.iter().find(|s| s.id == id))
+            .cloned();
+        let full_sub = self.subagent_full_view && inspected_rec.is_some();
+        let viewport_w = window.viewport_size().width.as_f32();
+        let right_drawers_w = if full_sub {
+            viewport_w
+        } else {
+            let sub_w = if inspected_rec.is_some() { 420.0 } else { 0.0 };
+            let diff_w = if self.show_diff_drawer {
+                let (min_w, max_w) = Self::diff_drawer_width_bounds(viewport_w);
+                self.diff_drawer_width.clamp(min_w, max_w)
+            } else {
+                0.0
+            };
+            sub_w + diff_w
+        };
+        let info_panel_fits = proj.is_some()
+            && !full_sub
+            && info_panel::info_panel_fits_width(viewport_w, 288.0, right_drawers_w);
+        let show_floating_info_panel = info_panel_fits && self.show_info_panel;
+        self.info_panel_visible_last_frame
+            .set(show_floating_info_panel);
 
         h_flex()
             .id("chat-window-root")
@@ -5516,8 +5717,9 @@ impl Render for ChatWindow {
                     .shadow(crate::design::shadow::plane(is_dark))
                     // Single unified 44px draggable workspace header (replaces stacked TitleBar + subheader)
                     .child({
-                        let show_git_in_header =
-                            show_header && (!centered_empty || self.git_panel.is_some());
+                        let show_git_in_header = show_header
+                            && !show_floating_info_panel
+                            && (!centered_empty || self.git_panel.is_some());
                         let show_breadcrumb = show_header && !centered_empty;
                         crate::design::window_drag_strip("chat-workspace-header", window, cx)
                             .flex_shrink_0()
@@ -5608,20 +5810,22 @@ impl Render for ChatWindow {
                                                     superviser_core::project::core_folder_warning(
                                                         &folder_path,
                                                     );
-                                                row.child(
-                                                    Button::new("header-open-project-folder")
-                                                        .ghost()
-                                                        .xsmall()
-                                                        .icon(IconName::FolderOpen)
-                                                        .tooltip(format!(
-                                                            "Open {pname} folder in Finder ({ppath})"
-                                                        ))
-                                                        .on_click(move |_, _, _| {
-                                                            open_folder_in_file_manager(
-                                                                &folder_path,
-                                                            );
-                                                        }),
-                                                )
+                                                row.when(!show_floating_info_panel, |row| {
+                                                    row.child(
+                                                        Button::new("header-open-project-folder")
+                                                            .ghost()
+                                                            .xsmall()
+                                                            .icon(IconName::FolderOpen)
+                                                            .tooltip(format!(
+                                                                "Open {pname} folder in Finder ({ppath})"
+                                                            ))
+                                                            .on_click(move |_, _, _| {
+                                                                open_folder_in_file_manager(
+                                                                    &folder_path,
+                                                                );
+                                                            }),
+                                                    )
+                                                })
                                                 .when_some(core_warn, |row, warn| {
                                                     let pid_warn = pid.clone();
                                                     row.child(
@@ -5639,22 +5843,24 @@ impl Render for ChatWindow {
                                                             }),
                                                     )
                                                 })
-                                                .child(
-                                                    Button::new("header-project-settings")
-                                                        .ghost()
-                                                        .xsmall()
-                                                        .icon(IconName::Settings2)
-                                                        .tooltip(format!(
-                                                            "Project settings for {pname} ({ppath})"
-                                                        ))
-                                                        .on_click(move |_, _, cx| {
-                                                            open_project_settings(
-                                                                pid.clone(),
-                                                                None,
-                                                                cx,
-                                                            );
-                                                        }),
-                                                )
+                                                .when(!show_floating_info_panel, |row| {
+                                                    row.child(
+                                                        Button::new("header-project-settings")
+                                                            .ghost()
+                                                            .xsmall()
+                                                            .icon(IconName::Settings2)
+                                                            .tooltip(format!(
+                                                                "Project settings for {pname} ({ppath})"
+                                                            ))
+                                                            .on_click(move |_, _, cx| {
+                                                                open_project_settings(
+                                                                    pid.clone(),
+                                                                    None,
+                                                                    cx,
+                                                                );
+                                                            }),
+                                                    )
+                                                })
                                             },
                                         )
                                     }),
@@ -5692,6 +5898,45 @@ impl Render for ChatWindow {
                                     })
                                     .when_some(toolbar_controls, |row, controls| {
                                         row.child(controls)
+                                    })
+                                    .when(info_panel_fits, |row| {
+                                        let open = self.show_info_panel;
+                                        row.child(
+                                            h_flex()
+                                                .id("header-toggle-info-panel")
+                                                .size(px(26.0))
+                                                .flex_shrink_0()
+                                                .items_center()
+                                                .justify_center()
+                                                .rounded(crate::design::radius::SM)
+                                                .cursor_pointer()
+                                                .when(open, |d| d.bg(p.selected))
+                                                .hover(move |d| d.bg(p.hover))
+                                                .tooltip(move |w, cx| {
+                                                    Tooltip::new(if open {
+                                                        "Hide workspace info panel"
+                                                    } else {
+                                                        "Show workspace info panel"
+                                                    })
+                                                    .build(w, cx)
+                                                })
+                                                .on_mouse_down(MouseButton::Left, |_, window, _| {
+                                                    window.prevent_default();
+                                                })
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.show_info_panel = !this.show_info_panel;
+                                                    cx.notify();
+                                                }))
+                                                .child(
+                                                    Icon::new(IconName::PanelRight)
+                                                        .size(px(14.0))
+                                                        .text_color(if open {
+                                                            p.text
+                                                        } else {
+                                                            p.muted
+                                                        }),
+                                                ),
+                                        )
                                     })
                             })
                     })
@@ -6251,20 +6496,30 @@ impl Render for ChatWindow {
                         )
                     })
                     // Main content area:
-                    // - When a thread is empty & a project is selected: vertically & horizontally
-                    //   centered hero + modern composer card + quiet footer + starters (T3 Code & Unsloth style).
-                    // - When messages exist: readable centered message stream + right-side Split Sub-Agent
-                    //   Inspector / Diff Drawer, OR Level 3 Full Sub-Agent Transcript View.
+                    // - Left flex column: centered empty hero OR message stream + working status
+                    //   + docked bottom composer (OR Level 3 Full Sub-Agent Transcript View).
+                    // - Optional floating right-side workspace info panel when window is wide enough.
+                    // - Optional Split Sub-Agent Inspector / Diff Review Drawer on the far right.
                     .child({
-                        let inspected_rec = self
-                            .inspected_subagent
-                            .as_deref()
-                            .and_then(|id| self.subagents.iter().find(|s| s.id == id))
-                            .cloned();
-                        let full_sub = self.subagent_full_view && inspected_rec.is_some();
                         let empty_composer_dock = centered_empty.then(|| {
                             self.render_composer_dock(
                                 true,
+                                false,
+                                can_send,
+                                &slash_query,
+                                &pending_images_snapshot,
+                                p,
+                                is_dark,
+                                window,
+                                cx,
+                            )
+                        });
+                        let docked_composer_dock = (!centered_empty
+                            && (has_open_chat || proj.is_some()))
+                        .then(|| {
+                            self.render_composer_dock(
+                                false,
+                                !show_floating_info_panel,
                                 can_send,
                                 &slash_query,
                                 &pending_images_snapshot,
@@ -6276,231 +6531,269 @@ impl Render for ChatWindow {
                         });
                         let centered_project = proj.clone();
                         let centered_git = self.git_status.as_ref().filter(|s| s.is_repo).cloned();
+                        let show_empty_project_starters = centered_empty
+                            && self.workspace_files_loaded
+                            && self.workspace_files_project == self.selected_project
+                            && self.workspace_files.is_empty()
+                            && self.composer.read(cx).value().trim().is_empty()
+                            && !self.busy;
+                        let dock_proj = proj.clone();
+                        let dock_git = self.git_status.as_ref().filter(|s| s.is_repo).cloned();
+                        let info_panel_elem = show_floating_info_panel.then(|| {
+                            proj.as_ref().map(|pr| {
+                                self.render_floating_info_panel(pr, p, is_dark, cx)
+                                    .into_any_element()
+                            })
+                        }).flatten();
+                        let show_working_line = self.busy
+                            || self.compacting
+                            || (!self.auto_scroll && !is_empty);
+
                         h_flex()
                             .flex_1()
                             .min_h_0()
                             .min_w_0()
                             .w_full()
-                            .when(!full_sub, |row| {
-                                row.child(
-                                    div()
-                                        .relative()
-                                        .flex_1()
-                                        .min_h_0()
-                                        .min_w_0()
-                                        .h_full()
-                                        .child(if centered_empty {
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .min_h_0()
+                                    .min_w_0()
+                                    .h_full()
+                                    .when(!full_sub, |col| {
+                                        col.child(
                                             div()
-                                                .id("chat-empty-centered")
-                                                .size_full()
-                                                .overflow_y_scroll()
-                                                .child(
-                                                    v_flex()
-                                                        .w_full()
-                                                        .min_h_full()
-                                                        .items_center()
-                                                        .justify_center()
-                                                        .px_6()
-                                                        .pt_6()
-                                                        .pb_10()
+                                                .relative()
+                                                .flex_1()
+                                                .min_h_0()
+                                                .min_w_0()
+                                                .w_full()
+                                                .child(if centered_empty {
+                                                    div()
+                                                        .id("chat-empty-centered")
+                                                        .size_full()
+                                                        .overflow_y_scroll()
                                                         .child(
                                                             v_flex()
                                                                 .w_full()
-                                                                .max_w(px(740.0))
-                                                                .items_center()
-                                                                .gap_4()
-                                                                .when_some(
-                                                                    centered_project,
-                                                                    |hero, pr| {
-                                                                        hero
-                                                                            // Hero title with clickable project switcher
-                                                                            .child(
-                                                                                h_flex()
-                                                                                    .mb_1()
-                                                                                    .flex_wrap()
-                                                                                    .justify_center()
-                                                                                    .items_center()
-                                                                                    .gap_1()
-                                                                                    .child(
-                                                                                        div()
-                                                                                            .text_size(px(26.0))
-                                                                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                                                                            .text_color(p.text)
-                                                                                            .child("What should we build in"),
-                                                                                    )
-                                                                                    .child(
-                                                                                        self.render_hero_project_switcher(
-                                                                                            &pr,
-                                                                                            p,
-                                                                                            is_dark,
-                                                                                            cx,
-                                                                                        ),
-                                                                                    )
-                                                                                    .child(
-                                                                                        div()
-                                                                                            .text_size(px(26.0))
-                                                                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                                                                            .text_color(p.text)
-                                                                                            .child("?"),
-                                                                                    ),
-                                                                            )
-                                                                            // Centered composer card
-                                                                            .when_some(
-                                                                                empty_composer_dock,
-                                                                                |hero, dock| {
-                                                                                    hero.child(dock)
-                                                                                },
-                                                                            )
-                                                                            // Quiet contextual footer bar directly under composer (with direct popovers)
-                                                                            .child(
-                                                                                self.render_project_footer_bar(
-                                                                                    &pr,
-                                                                                    centered_git.as_ref(),
-                                                                                    "hero-foot",
-                                                                                    true,
-                                                                                    p,
-                                                                                    cx,
-                                                                                ),
-                                                                            )
-                                                                    },
-                                                                ),
-                                                        ),
-                                                )
-                                                .into_any_element()
-                                        } else {
-                                            div()
-                                                .id("chat-messages")
-                                                .track_scroll(&self.scroll_handle)
-                                                .size_full()
-                                                .overflow_y_scroll()
-                                                .child(
-                                                    v_flex()
-                                                        .w_full()
-                                                        .when(is_empty, |box_| {
-                                                            box_.min_h_full()
+                                                                .min_h_full()
                                                                 .items_center()
                                                                 .justify_center()
                                                                 .px_6()
-                                                                .py_8()
-                                                                .child(self.render_empty_state(cx))
-                                                        })
-                                                        .when(!is_empty, |box_| {
-                                                            box_.max_w(px(780.0))
-                                                                .mx_auto()
-                                                                .px_6()
-                                                                .pt_5()
-                                                                .pb_6()
-                                                                .gap_4()
-                                                                .children(rendered_blocks)
+                                                                .pt_6()
+                                                                .pb_10()
+                                                                .child(
+                                                                    v_flex()
+                                                                        .w_full()
+                                                                        .max_w(px(740.0))
+                                                                        .items_center()
+                                                                        .gap_4()
+                                                                        .when_some(
+                                                                            centered_project,
+                                                                            |hero, pr| {
+                                                                                hero
+                                                                                    // Hero title with clickable project switcher
+                                                                                    .child(
+                                                                                        h_flex()
+                                                                                            .mb_1()
+                                                                                            .flex_wrap()
+                                                                                            .justify_center()
+                                                                                            .items_center()
+                                                                                            .gap_1()
+                                                                                            .child(
+                                                                                                div()
+                                                                                                    .text_size(px(26.0))
+                                                                                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                                                                    .text_color(p.text)
+                                                                                                    .child("What should we build in"),
+                                                                                            )
+                                                                                            .child(
+                                                                                                self.render_hero_project_switcher(
+                                                                                                    &pr,
+                                                                                                    p,
+                                                                                                    is_dark,
+                                                                                                    cx,
+                                                                                                ),
+                                                                                            )
+                                                                                            .child(
+                                                                                                div()
+                                                                                                    .text_size(px(26.0))
+                                                                                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                                                                    .text_color(p.text)
+                                                                                                    .child("?"),
+                                                                                            ),
+                                                                                    )
+                                                                                    // Centered composer card
+                                                                                    .when_some(
+                                                                                        empty_composer_dock,
+                                                                                        |hero, dock| {
+                                                                                            hero.child(dock)
+                                                                                        },
+                                                                                    )
+                                                                                    // Quiet contextual footer bar directly under composer (with direct popovers)
+                                                                                    .child(
+                                                                                        self.render_project_footer_bar(
+                                                                                            &pr,
+                                                                                            centered_git.as_ref(),
+                                                                                            "hero-foot",
+                                                                                            true,
+                                                                                            p,
+                                                                                            cx,
+                                                                                        ),
+                                                                                    )
+                                                                                    // Starter creation ideas when the project folder is empty
+                                                                                    .when(
+                                                                                        show_empty_project_starters,
+                                                                                        |hero| {
+                                                                                            hero.child(
+                                                                                                self.render_empty_project_starters(
+                                                                                                    p,
+                                                                                                    is_dark,
+                                                                                                    cx,
+                                                                                                ),
+                                                                                            )
+                                                                                        },
+                                                                                    )
+                                                                            },
+                                                                        ),
+                                                                ),
+                                                        )
+                                                        .into_any_element()
+                                                } else {
+                                                    div()
+                                                        .id("chat-messages")
+                                                        .track_scroll(&self.scroll_handle)
+                                                        .size_full()
+                                                        .overflow_y_scroll()
+                                                        .child(
+                                                            v_flex()
+                                                                .w_full()
+                                                                .when(is_empty, |box_| {
+                                                                    box_.min_h_full()
+                                                                        .items_center()
+                                                                        .justify_center()
+                                                                        .px_6()
+                                                                        .py_8()
+                                                                        .child(self.render_empty_state(cx))
+                                                                })
+                                                                .when(!is_empty, |box_| {
+                                                                    box_.max_w(px(780.0))
+                                                                        .mx_auto()
+                                                                        .px_6()
+                                                                        .pt_5()
+                                                                        .pb_6()
+                                                                        .gap_4()
+                                                                        .children(rendered_blocks)
+                                                                }),
+                                                        )
+                                                        .into_any_element()
+                                                })
+                                                .when(!centered_empty, |wrap| {
+                                                    wrap.vertical_scrollbar(&self.scroll_handle)
+                                                }),
+                                        )
+                                    })
+                                    .when(full_sub, |col| {
+                                        col.when_some(inspected_rec.as_ref(), |col, rec| {
+                                            col.child(
+                                                self.render_subagent_inspector(rec, true, p, cx),
+                                            )
+                                        })
+                                    })
+                                    // Working status line (+ Jump to bottom when scrolled up)
+                                    .when(show_working_line, |col| {
+                                        col.child(
+                                            h_flex()
+                                                .flex_shrink_0()
+                                                .w_full()
+                                                .max_w(px(780.0))
+                                                .mx_auto()
+                                                .px_6()
+                                                .py_1()
+                                                .gap_2()
+                                                .items_center()
+                                                .justify_between()
+                                                .child(
+                                                    h_flex()
+                                                        .gap_2()
+                                                        .items_center()
+                                                        .when(self.busy || self.compacting, |row| {
+                                                            row.child(
+                                                                div()
+                                                                    .size(px(8.0))
+                                                                    .rounded_full()
+                                                                    .bg(if waiting_for_user {
+                                                                        p.warn
+                                                                    } else {
+                                                                        p.accent
+                                                                    }),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .text_xs()
+                                                                    .text_color(if waiting_for_user {
+                                                                        p.warn
+                                                                    } else {
+                                                                        p.muted
+                                                                    })
+                                                                    .child(working_text),
+                                                            )
                                                         }),
                                                 )
-                                                .into_any_element()
-                                        })
-                                        .when(!centered_empty, |wrap| {
-                                            wrap.vertical_scrollbar(&self.scroll_handle)
-                                        }),
-                                )
-                            })
-                            .when_some(inspected_rec, |row, rec| {
-                                row.child(self.render_subagent_inspector(&rec, full_sub, p, cx))
+                                                .when(!self.auto_scroll && !is_empty, |row| {
+                                                    row.child(
+                                                        Button::new("jump-bottom")
+                                                            .ghost()
+                                                            .xsmall()
+                                                            .label("↓ Jump to bottom")
+                                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                                this.jump_to_bottom();
+                                                                cx.notify();
+                                                            })),
+                                                    )
+                                                }),
+                                        )
+                                    })
+                                    // Docked bottom composer (when thread has messages or a subagent full-view is active)
+                                    .when_some(docked_composer_dock, |col, dock| {
+                                        col.child(
+                                            div()
+                                                .w_full()
+                                                .flex_shrink_0()
+                                                .px_4()
+                                                .pt_1p5()
+                                                .pb_2p5()
+                                                .child(
+                                                    v_flex()
+                                                        .w_full()
+                                                        .max_w(px(780.0))
+                                                        .mx_auto()
+                                                        .gap_1p5()
+                                                        .child(dock)
+                                                        .when_some(dock_proj, |stack, pr| {
+                                                            stack.child(self.render_project_footer_bar(
+                                                                &pr,
+                                                                dock_git.as_ref(),
+                                                                "dock-foot",
+                                                                false,
+                                                                p,
+                                                                cx,
+                                                            ))
+                                                        }),
+                                                ),
+                                        )
+                                    }),
+                            )
+                            // Floating right-side workspace info panel (shown when window is wide enough)
+                            .when_some(info_panel_elem, |row, panel| row.child(panel))
+                            .when(!full_sub, |row| {
+                                row.when_some(inspected_rec, |row, rec| {
+                                    row.child(self.render_subagent_inspector(&rec, false, p, cx))
+                                })
                             })
                             .when(self.show_diff_drawer && !full_sub, |row| {
                                 row.child(self.render_diff_drawer(p, window, cx))
                             })
-                    })
-                    // Working status line (+ Jump to bottom when scrolled up)
-                    .when(self.busy || self.compacting || (!self.auto_scroll && !is_empty), |col| {
-                        col.child(
-                            h_flex()
-                                .flex_shrink_0()
-                                .w_full()
-                                .max_w(px(780.0))
-                                .mx_auto()
-                                .px_6()
-                                .py_1()
-                                .gap_2()
-                                .items_center()
-                                .justify_between()
-                                .child(
-                                    h_flex()
-                                        .gap_2()
-                                        .items_center()
-                                        .when(self.busy || self.compacting, |row| {
-                                            row.child(
-                                                div()
-                                                    .size(px(8.0))
-                                                    .rounded_full()
-                                                    .bg(if waiting_for_user {
-                                                        p.warn
-                                                    } else {
-                                                        p.accent
-                                                    }),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_xs()
-                                                    .text_color(if waiting_for_user {
-                                                        p.warn
-                                                    } else {
-                                                        p.muted
-                                                    })
-                                                    .child(working_text),
-                                            )
-                                        }),
-                                )
-                                .when(!self.auto_scroll && !is_empty, |row| {
-                                    row.child(
-                                        Button::new("jump-bottom")
-                                            .ghost()
-                                            .xsmall()
-                                            .label("↓ Jump to bottom")
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.jump_to_bottom();
-                                                cx.notify();
-                                            })),
-                                    )
-                                }),
-                        )
-                    })
-                    // Docked bottom composer (when thread has messages or a subagent full-view is active)
-                    .when(!centered_empty && (has_open_chat || proj.is_some()), |col| {
-                        let dock_proj = proj.clone();
-                        let dock_git = self.git_status.as_ref().filter(|s| s.is_repo).cloned();
-                        col.child(
-                            div()
-                                .w_full()
-                                .flex_shrink_0()
-                                .px_4()
-                                .pt_1p5()
-                                .pb_2p5()
-                                .child(
-                                    v_flex()
-                                        .w_full()
-                                        .max_w(px(780.0))
-                                        .mx_auto()
-                                        .gap_1p5()
-                                        .child(self.render_composer_dock(
-                                            false,
-                                            can_send,
-                                            &slash_query,
-                                            &pending_images_snapshot,
-                                            p,
-                                            is_dark,
-                                            window,
-                                            cx,
-                                        ))
-                                        .when_some(dock_proj, |stack, pr| {
-                                            stack.child(self.render_project_footer_bar(
-                                                &pr,
-                                                dock_git.as_ref(),
-                                                "dock-foot",
-                                                false,
-                                                p,
-                                                cx,
-                                            ))
-                                        }),
-                                ),
-                        )
                     }),
             )
             .when(self.show_projects_popout, |root| {
@@ -6519,7 +6812,7 @@ impl Render for ChatWindow {
 }
 
 /// Builds a wrapped, multi-line tooltip card that stays well within the window bounds.
-fn build_info_tooltip(
+pub(super) fn build_info_tooltip(
     title: impl Into<SharedString>,
     body: impl Into<SharedString>,
     points: Vec<(SharedString, SharedString)>,
