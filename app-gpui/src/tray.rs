@@ -116,7 +116,10 @@ fn status_line(status: &ServerStatus) -> String {
         ServerStatus::Stopped => "No model running".into(),
         ServerStatus::Loading { name, .. } => format!("Loading {name}…"),
         ServerStatus::Running { name, context, .. } => {
-            format!("● {name} ({}k context)", context / 1024)
+            format!(
+                "● {name} ({} context)",
+                superviser_core::catalog::format_context(*context)
+            )
         }
         ServerStatus::Failed { error, .. } => {
             format!("Failed: {}", error.chars().take(60).collect::<String>())

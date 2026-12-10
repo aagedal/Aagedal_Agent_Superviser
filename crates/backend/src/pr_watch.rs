@@ -1853,7 +1853,8 @@ async fn resolve_or_autoload_local_model(
         ));
     };
 
-    if let Err(block) = snapshot.can_background_load(fit.required) {
+    let host_ram_needed = app.hardware.host_ram_for(fit.required, fit.kv_ram_bytes);
+    if let Err(block) = snapshot.can_background_load(host_ram_needed) {
         return Err(notify_blocked(
             &format!("Couldn't auto-load {}", candidate.model.name),
             format!(
@@ -1866,10 +1867,10 @@ async fn resolve_or_autoload_local_model(
     }
 
     tracing::info!(
-        "PR #{} watch: auto-loading {} ({:.1} GB needed, {:.1} GB background-available, swap 0 B)",
+        "PR #{} watch: auto-loading {} ({:.1} GB host RAM needed, {:.1} GB background-available, swap 0 B)",
         watch.pr_number,
         candidate.id,
-        fit.required as f64 / (1u64 << 30) as f64,
+        host_ram_needed as f64 / (1u64 << 30) as f64,
         snapshot.background_available() as f64 / (1u64 << 30) as f64,
     );
 

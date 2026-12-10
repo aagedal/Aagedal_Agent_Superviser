@@ -129,11 +129,21 @@ impl AboutWindow {
         let mut lines = vec![
             format!("Agent Superviser v{}", env!("CARGO_PKG_VERSION")),
             format!("Platform: {} / {}", std::env::consts::OS, std::env::consts::ARCH),
-            format!(
-                "Memory: {} total ({} model budget)",
-                whole_gib(hw.total_memory),
-                gib(model_hw.model_budget)
-            ),
+            if let Some(vram) = hw.vram_total {
+                format!(
+                    "Memory: {} VRAM ({} GPU budget) · {} RAM ({} host budget)",
+                    whole_gib(vram),
+                    gib(model_hw.model_budget),
+                    whole_gib(hw.total_memory),
+                    gib(model_hw.ram_budget)
+                )
+            } else {
+                format!(
+                    "Memory: {} total ({} model budget)",
+                    whole_gib(hw.total_memory),
+                    gib(model_hw.model_budget)
+                )
+            },
             format!("llama.cpp: {}", self.runtimes.llama),
         ];
         if let Some(mlx) = &self.runtimes.mlx {
@@ -155,11 +165,19 @@ impl Render for AboutWindow {
         } else {
             std::env::consts::ARCH
         };
-        let hw_summary = format!(
-            "{arch_label} · {} RAM ({} budget)",
-            whole_gib(hw.total_memory),
-            gib(model_hw.model_budget)
-        );
+        let hw_summary = if let Some(vram) = hw.vram_total {
+            format!(
+                "{arch_label} · {} VRAM + {} RAM",
+                whole_gib(vram),
+                whole_gib(hw.total_memory),
+            )
+        } else {
+            format!(
+                "{arch_label} · {} RAM ({} budget)",
+                whole_gib(hw.total_memory),
+                gib(model_hw.model_budget)
+            )
+        };
         let copied = self.copied_info;
 
         let info_row = |label: &'static str, value: String| {

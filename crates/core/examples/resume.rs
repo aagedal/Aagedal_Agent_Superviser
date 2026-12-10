@@ -33,6 +33,7 @@ async fn start(model: &Path, work: &Path, conversations: &Conversations, kv: KvT
         lazy_engram: superviser_core::runtime::LazyEngram::None,
         reasoning_budget: None,
         kv,
+        kv_in_ram: false,
         ubatch_size: None,
         slot_dir: Some(conversations.prepare()?.to_path_buf()),
     })

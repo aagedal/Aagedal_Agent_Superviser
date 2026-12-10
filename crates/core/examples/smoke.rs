@@ -53,6 +53,7 @@ async fn main() -> anyhow::Result<()> {
         sampling: catalog.curated(&installed.model.repo).and_then(|m| m.sampling),
         reasoning_budget: catalog.curated(&installed.model.repo).and_then(|m| m.reasoning_budget),
         kv: superviser_core::catalog::KvType::Q8,
+        kv_in_ram: false,
         ubatch_size: None,
         slot_dir: None,
         speculative: superviser_core::runtime::Speculative::Ngram,

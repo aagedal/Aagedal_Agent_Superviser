@@ -521,12 +521,18 @@ impl ChatWindow {
             .any(|b| matches!(b, ChatBlock::Assistant { .. } | ChatBlock::ToolCall(_)));
         let runtime_profile_line = (self.show_context_popover && self.engine == ChatEngine::Builtin)
             .then(|| superviser_backend::agent::detect_local_runtime_profile(bd.size).summary());
-        let kv_precision_tag: Option<&'static str> = if !self.engine.is_subscription() {
+        let kv_precision_tag: Option<String> = if !self.engine.is_subscription() {
             self.selected_model
                 .as_deref()
                 .and_then(|mid| self.backend.app.find_installed(mid))
                 .and_then(|m| self.backend.app.fit(&m.model))
-                .map(|f| f.kv.short_label())
+                .map(|f| {
+                    if f.kv_in_ram {
+                        format!("{} (RAM)", f.kv.short_label())
+                    } else {
+                        f.kv.short_label().to_string()
+                    }
+                })
         } else {
             None
         };
@@ -778,7 +784,7 @@ impl ChatWindow {
                                                 h_flex()
                                                     .items_center()
                                                     .gap_1()
-                                                    .when_some(kv_precision_tag, |row, tag| {
+                                                    .when_some(kv_precision_tag.clone(), |row, tag| {
                                                         row.child(
                                                             div()
                                                                 .px_1p5()
@@ -1331,11 +1337,17 @@ impl ChatWindow {
                     Some(LoadState::Failed { error }) => Some(error.clone()),
                     _ => None,
                 };
-                let ctx_k = match state {
-                    Some(LoadState::Running { context }) => context / 1024,
-                    _ => fit.context / 1024,
+                let ctx_label = match state {
+                    Some(LoadState::Running { context }) => {
+                        superviser_core::catalog::format_context(*context)
+                    }
+                    _ => superviser_core::catalog::format_context(fit.context),
                 };
-                let meta = format!("{} · {}k", m.model.quant.label, ctx_k);
+                let meta = if fit.kv_in_ram {
+                    format!("{} · {ctx_label} · KV RAM", m.model.quant.label)
+                } else {
+                    format!("{} · {ctx_label}", m.model.quant.label)
+                };
                 let selected = selected_id.as_deref() == Some(m.id.as_str());
                 Some(ModelRow {
                     id: m.id,
