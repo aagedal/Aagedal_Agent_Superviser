@@ -6,14 +6,25 @@ const GIB: u64 = 1 << 30;
 
 /// Memory left for the OS, the harness and a browser when nothing else limits the model.
 const RESERVED: u64 = 4 * GIB;
+/// VRAM headroom kept for the desktop compositor and CUDA/Vulkan runtime context on discrete GPUs
+/// (compute scratch buffers are budgeted separately per model in `catalog::fit`).
+const VRAM_RESERVED: u64 = 512 << 20;
+/// Ignore tiny integrated-GPU carve-outs (< 2 GiB) when probing discrete VRAM.
+const MIN_DISCRETE_VRAM: u64 = 2 * GIB;
+/// Optional environment override for detected discrete GPU VRAM in GiB (e.g. `SUPERVISER_VRAM_GB=24`).
+pub const VRAM_ENV: &str = "SUPERVISER_VRAM_GB";
 
 #[derive(Debug, Clone, Serialize)]
 pub struct Hardware {
     pub total_memory: u64,
-    /// Bytes a loaded model (weights, KV cache and buffers) may take.
+    /// Total discrete GPU VRAM in bytes when detected on a non-unified machine.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vram_total: Option<u64>,
+    /// Bytes a loaded model's GPU-resident parts (weights, compute buffers, and on-GPU KV cache) may take.
     pub model_budget: u64,
-    /// Bytes llama-server may take in all: the loaded model and what it keeps in plain RAM,
-    /// which the GPU limit behind `model_budget` doesn't apply to.
+    /// Bytes llama-server may take in host RAM: on unified memory this includes GPU-wired memory;
+    /// on discrete GPUs it is separate host DDR RAM available for offloaded KV cache, Engram tables,
+    /// and saved conversation prompt caches.
     pub ram_budget: u64,
     /// True on Apple Silicon, where the GPU shares system memory.
     pub unified_memory: bool,
@@ -31,9 +42,11 @@ impl Hardware {
             .unwrap_or(0);
         let unified = cfg!(all(target_os = "macos", target_arch = "aarch64"));
         let wired_limit = if unified { macos_wired_limit() } else { None };
+        let vram_total = if unified { None } else { detect_discrete_vram() };
         Self {
             total_memory: total,
-            model_budget: model_budget(total, unified, wired_limit),
+            vram_total,
+            model_budget: model_budget_with_vram(total, unified, wired_limit, vram_total),
             ram_budget: ram_budget(total, unified),
             unified_memory: unified,
             os: std::env::consts::OS,
@@ -41,19 +54,67 @@ impl Hardware {
         }
     }
 
-    /// The budgets left once `bytes` go to something else running beside the model.
+    /// True when the machine has discrete GPU VRAM distinct from host system RAM.
+    pub fn has_discrete_gpu(&self) -> bool {
+        !self.unified_memory && self.vram_total.is_some()
+    }
+
+    /// Host RAM consumed by a model that occupies `gpu_bytes` on the GPU and `ram_only_bytes`
+    /// exclusively in host RAM (offloaded KV cache, RAM-pinned Engram, prompt cache).
+    /// On discrete GPUs, VRAM allocations do not consume host RAM.
+    pub fn host_ram_for(&self, gpu_bytes: u64, ram_only_bytes: u64) -> u64 {
+        if self.has_discrete_gpu() {
+            ram_only_bytes
+        } else {
+            gpu_bytes.saturating_add(ram_only_bytes)
+        }
+    }
+
+    /// The budgets left once `bytes` of GPU-resident memory go to something else running beside the model
+    /// (such as the safety judge).
     pub fn less(&self, bytes: u64) -> Self {
-        Self { model_budget: self.model_budget.saturating_sub(bytes), ram_budget: self.ram_budget.saturating_sub(bytes), ..self.clone() }
+        let ram_budget = if self.has_discrete_gpu() {
+            self.ram_budget
+        } else {
+            self.ram_budget.saturating_sub(bytes)
+        };
+        Self {
+            model_budget: self.model_budget.saturating_sub(bytes),
+            ram_budget,
+            ..self.clone()
+        }
+    }
+
+    /// Constructs a synthetic discrete-GPU PC profile (useful in tests and sizing examples).
+    pub fn discrete_pc(vram_total: u64, total_memory: u64) -> Self {
+        let vram = (vram_total >= MIN_DISCRETE_VRAM).then_some(vram_total);
+        Self {
+            total_memory,
+            vram_total: vram,
+            model_budget: model_budget_with_vram(total_memory, false, None, vram),
+            ram_budget: ram_budget(total_memory, false),
+            unified_memory: false,
+            os: "linux",
+            arch: "x86_64",
+        }
     }
 }
 
 /// On Apple Silicon, Metal may wire about two thirds of memory up to 36 GB and three quarters
-/// above, unless `iogpu.wired_limit_mb` raises it. Elsewhere the model runs from system RAM
-/// (or spills to it), so we keep a fixed reserve. Discrete-GPU VRAM is not considered yet.
+/// above, unless `iogpu.wired_limit_mb` raises it. On discrete-GPU machines, weights and GPU
+/// buffers are bounded by VRAM (less a small display/runtime reserve); without a detected discrete
+/// GPU, the model runs from system RAM after the OS reserve.
 pub fn model_budget(total: u64, unified: bool, wired_limit: Option<u64>) -> u64 {
+    model_budget_with_vram(total, unified, wired_limit, None)
+}
+
+pub fn model_budget_with_vram(total: u64, unified: bool, wired_limit: Option<u64>, vram_total: Option<u64>) -> u64 {
     let ram = ram_budget(total, unified);
     if !unified {
-        return ram;
+        return match vram_total {
+            Some(vram) => vram.saturating_sub(VRAM_RESERVED),
+            None => ram,
+        };
     }
     let gpu_limit = wired_limit.unwrap_or(if total <= 36 * GIB { total / 3 * 2 } else { total / 4 * 3 });
     gpu_limit.min(ram)
@@ -63,6 +124,102 @@ pub fn model_budget(total: u64, unified: bool, wired_limit: Option<u64>) -> u64 
 pub fn ram_budget(total: u64, unified: bool) -> u64 {
     let after_reserve = total.saturating_sub(RESERVED);
     if unified { after_reserve.max(total / 2) } else { after_reserve }
+}
+
+fn parse_vram_env(raw: &str) -> Option<u64> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let gb: f64 = trimmed.parse().ok()?;
+    if !gb.is_finite() || gb <= 0.0 {
+        return None;
+    }
+    let bytes = (gb * GIB as f64).round() as u64;
+    (bytes >= MIN_DISCRETE_VRAM).then_some(bytes)
+}
+
+/// Parses `nvidia-smi --query-gpu=memory.total --format=csv,noheader,nounits` output (MiB per line)
+/// into total VRAM bytes across GPUs.
+pub fn parse_nvidia_smi_mib(output: &str) -> Option<u64> {
+    let mut total_bytes: u64 = 0;
+    for line in output.lines() {
+        let token = line.split_whitespace().next().unwrap_or("").trim().trim_end_matches(',');
+        let Ok(mib) = token.parse::<u64>() else {
+            continue;
+        };
+        let bytes = mib.saturating_mul(1 << 20);
+        if bytes >= MIN_DISCRETE_VRAM {
+            total_bytes = total_bytes.saturating_add(bytes);
+        }
+    }
+    (total_bytes >= MIN_DISCRETE_VRAM).then_some(total_bytes)
+}
+
+fn detect_discrete_vram() -> Option<u64> {
+    if let Ok(raw) = std::env::var(VRAM_ENV) {
+        return parse_vram_env(&raw);
+    }
+    if let Ok(out) = std::process::Command::new("nvidia-smi")
+        .args(["--query-gpu=memory.total", "--format=csv,noheader,nounits"])
+        .output()
+        && out.status.success()
+        && let Some(vram) = parse_nvidia_smi_mib(&String::from_utf8_lossy(&out.stdout))
+    {
+        return Some(vram);
+    }
+    #[cfg(target_os = "linux")]
+    if let Some(vram) = detect_linux_drm_vram() {
+        return Some(vram);
+    }
+    #[cfg(target_os = "windows")]
+    if let Some(vram) = detect_windows_registry_vram() {
+        return Some(vram);
+    }
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn detect_linux_drm_vram() -> Option<u64> {
+    let mut total_bytes: u64 = 0;
+    let entries = std::fs::read_dir("/sys/class/drm").ok()?;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else { continue };
+        if !name_str.starts_with("card") || name_str.contains('-') {
+            continue;
+        }
+        let vram_path = entry.path().join("device/mem_info_vram_total");
+        let Ok(text) = std::fs::read_to_string(vram_path) else { continue };
+        let Ok(bytes) = text.trim().parse::<u64>() else { continue };
+        if bytes >= MIN_DISCRETE_VRAM {
+            total_bytes = total_bytes.saturating_add(bytes);
+        }
+    }
+    (total_bytes >= MIN_DISCRETE_VRAM).then_some(total_bytes)
+}
+
+#[cfg(target_os = "windows")]
+fn detect_windows_registry_vram() -> Option<u64> {
+    let out = std::process::Command::new("powershell")
+        .args([
+            "-NoProfile",
+            "-Command",
+            "Get-ItemProperty -Path 'HKLM:\\SYSTEM\\ControlSet001\\Control\\Class\\{4d36e968-e325-11ce-bfc1-08002be10318}\\0*' -Name 'HardwareInformation.qwMemorySize' -ErrorAction SilentlyContinue | ForEach-Object { $_.'HardwareInformation.qwMemorySize' }",
+        ])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let mut total_bytes: u64 = 0;
+    for line in String::from_utf8_lossy(&out.stdout).lines() {
+        let Ok(bytes) = line.trim().parse::<u64>() else { continue };
+        if bytes >= MIN_DISCRETE_VRAM {
+            total_bytes = total_bytes.saturating_add(bytes);
+        }
+    }
+    (total_bytes >= MIN_DISCRETE_VRAM).then_some(total_bytes)
 }
 
 fn macos_wired_limit() -> Option<u64> {
@@ -335,10 +492,30 @@ mod tests {
 
     #[test]
     fn less_takes_from_both_budgets() {
-        let hardware = Hardware { total_memory: 16 * GIB, model_budget: 10 * GIB, ram_budget: 12 * GIB, unified_memory: true, os: "macos", arch: "aarch64" };
+        let hardware = Hardware { total_memory: 16 * GIB, vram_total: None, model_budget: 10 * GIB, ram_budget: 12 * GIB, unified_memory: true, os: "macos", arch: "aarch64" };
         let left = hardware.less(5 * GIB);
         assert_eq!((left.model_budget, left.ram_budget, left.total_memory), (5 * GIB, 7 * GIB, 16 * GIB));
         assert_eq!(hardware.less(20 * GIB).model_budget, 0);
+    }
+
+    #[test]
+    fn discrete_gpu_splits_vram_and_host_ram_budgets() {
+        let pc = Hardware::discrete_pc(24 * GIB, 64 * GIB);
+        assert!(pc.has_discrete_gpu());
+        assert_eq!(pc.vram_total, Some(24 * GIB));
+        assert_eq!(pc.model_budget, 24 * GIB - VRAM_RESERVED);
+        assert_eq!(pc.ram_budget, 60 * GIB);
+        // GPU-resident memory does not consume host RAM on discrete GPUs.
+        assert_eq!(pc.host_ram_for(22 * GIB, 13 * GIB), 13 * GIB);
+        let after_judge = pc.less(5 * GIB);
+        assert_eq!(after_judge.model_budget, pc.model_budget - 5 * GIB);
+        assert_eq!(after_judge.ram_budget, 60 * GIB);
+
+        assert_eq!(parse_nvidia_smi_mib("24576\n"), Some(24 * GIB));
+        assert_eq!(parse_nvidia_smi_mib("24576\n24576\n"), Some(48 * GIB));
+        assert_eq!(parse_nvidia_smi_mib("512\n"), None);
+        assert_eq!(parse_vram_env("24"), Some(24 * GIB));
+        assert_eq!(parse_vram_env("0"), None);
     }
 
     #[test]

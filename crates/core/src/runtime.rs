@@ -497,7 +497,9 @@ pub struct ServerConfig {
     /// Thinking tokens before the model is told to answer; `None` is unlimited.
     pub reasoning_budget: Option<u32>,
     pub kv: KvType,
-    /// Optional micro-batch size (`--ubatch-size`) to keep prefill scratch memory lean on ≤ 16 GB Macs.
+    /// When true, keep the KV cache in host system RAM (`--no-kv-offload`) rather than GPU VRAM.
+    pub kv_in_ram: bool,
+    /// Optional micro-batch size (`--ubatch-size`) to keep prefill scratch memory lean when GPU headroom is tight.
     pub ubatch_size: Option<u32>,
     /// Where it may save its conversation and load it back ([`LlamaServer::save_slot`]).
     pub slot_dir: Option<PathBuf>,
@@ -940,6 +942,9 @@ pub fn args(config: &ServerConfig) -> Vec<String> {
             config.kv.llama_v_name().to_string(),
         ]);
     }
+    if config.kv_in_ram {
+        args.push("--no-kv-offload".into());
+    }
     if let Some(dir) = &config.slot_dir {
         args.extend(["--slot-save-path".into(), dir.display().to_string()]);
     }
@@ -969,7 +974,14 @@ pub fn args(config: &ServerConfig) -> Vec<String> {
             ]);
         }
         LazyEngram::KeepInRam => {
-            args.extend(["--lazy-mode".into(), "off".into()]);
+            // Pin the Engram lookup table in host RAM (not GPU VRAM) so it never OOMs discrete
+            // GPUs or eats into Metal's wired memory cap while avoiding lazy SSD page faults.
+            args.extend([
+                "--lazy-mode".into(),
+                "off".into(),
+                "-ot".into(),
+                "per_layer_token_embd=CPU".into(),
+            ]);
         }
     }
     match &config.speculative {
@@ -1361,10 +1373,11 @@ mod tests {
             lazy_engram: LazyEngram::None,
             reasoning_budget: None,
             kv: KvType::F16,
+            kv_in_ram: false,
             ubatch_size: None,
             slot_dir: None,
         };
-        assert!(!args(&config).iter().any(|a| a == "--ubatch-size"));
+        assert!(!args(&config).iter().any(|a| a == "--ubatch-size" || a == "--no-kv-offload"));
         assert!(!args(&config).iter().any(|a| a == "--cache-type-k" || a == "--slot-save-path" || a == "--flash-attn" || a == "--mmproj" || a == "--ple" || a == "--lazy-mode"));
         let with_mmproj = args(&ServerConfig { mmproj_path: Some("/m/mmproj-BF16.gguf".into()), ..config.clone() });
         assert!(with_mmproj.windows(2).any(|w| w == ["--mmproj", "/m/mmproj-BF16.gguf"]));
@@ -1375,7 +1388,11 @@ mod tests {
             assert!(stream_engram.windows(2).any(|w| w == pair), "{pair:?} in {stream_engram:?}");
         }
         let ram_engram = args(&ServerConfig { lazy_engram: LazyEngram::KeepInRam, ..config.clone() });
-        assert!(ram_engram.windows(2).any(|w| w == ["--lazy-mode", "off"]));
+        for pair in [["--lazy-mode", "off"], ["-ot", "per_layer_token_embd=CPU"]] {
+            assert!(ram_engram.windows(2).any(|w| w == pair), "{pair:?} in {ram_engram:?}");
+        }
+        let ram_kv = args(&ServerConfig { kv: KvType::Q8, kv_in_ram: true, ..config.clone() });
+        assert!(ram_kv.iter().any(|a| a == "--no-kv-offload"), "missing --no-kv-offload in {ram_kv:?}");
         assert_eq!(LazyEngram::KeepInRam.downgrade(), Some(LazyEngram::StreamFromDisk));
         assert_eq!(LazyEngram::StreamFromDisk.downgrade(), Some(LazyEngram::None));
         assert_eq!(LazyEngram::None.downgrade(), None);
@@ -1417,6 +1434,7 @@ mod tests {
             lazy_engram: LazyEngram::None,
             reasoning_budget: Some(16384),
             kv: KvType::Q8,
+            kv_in_ram: false,
             ubatch_size: None,
             slot_dir: None,
         };
@@ -1451,6 +1469,7 @@ mod tests {
             lazy_engram: LazyEngram::None,
             reasoning_budget: None,
             kv: KvType::Q8,
+            kv_in_ram: false,
             ubatch_size: None,
             slot_dir: None,
         };
@@ -1722,6 +1741,7 @@ mod tests {
             lazy_engram: LazyEngram::None,
             reasoning_budget: None,
             kv: KvType::F16,
+            kv_in_ram: false,
             ubatch_size: None,
             slot_dir: None,
         };

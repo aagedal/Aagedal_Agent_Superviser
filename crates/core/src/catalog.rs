@@ -12,13 +12,29 @@ use crate::hub::{Hub, QuantGroup};
 use crate::mlx::MlxConfig;
 use crate::quant;
 
-/// Contexts we try, largest first. Our built-in harness uses under 1k tokens for its system
+/// Default contexts we try, largest first. Our built-in harness uses under 1k tokens for its system
 /// prompt and tools, leaving nearly the entire window for code and conversation history, while
 /// external harnesses connected over the local API (like OpenCode) also need at least 32k.
 /// Including an intermediate 48k step avoids dropping straight from 64k to 32k when a model
 /// barely misses 64k on memory-constrained Macs.
 pub const CONTEXTS: &[u64] = &[65_536, 49_152, 32_768];
+/// Extended context tiers up to 1M tokens for machines with ample GPU memory or discrete-GPU
+/// systems offloading KV cache to host DDR RAM.
+pub const EXTENDED_CONTEXTS: &[u64] = &[1_048_576, 524_288, 262_144, 131_072, 65_536, 49_152, 32_768];
 pub const MIN_CONTEXT: u64 = 32_768;
+
+/// Formats a token count cleanly for UI badges and logs (`1_048_576` → `"1M"`, `65_536` → `"64k"`).
+pub fn format_context(tokens: u64) -> String {
+    if tokens >= 1_048_576 && tokens.is_multiple_of(1_048_576) {
+        format!("{}M", tokens / 1_048_576)
+    } else {
+        format!("{}k", tokens / 1024)
+    }
+}
+
+/// Cap on `llama-server --cache-ram` so very large contexts (256k–1M) don't reserve tens of GiB
+/// purely for idle saved-conversation snapshots (matches llama-server's own 8 GiB default cap).
+const MAX_PROMPT_CACHE: u64 = 8 << 30;
 
 /// Assumed KV bytes per token when a header can't be read: a dense 8B model without much
 /// grouped-query sharing, which overestimates most current models.
@@ -206,20 +222,98 @@ impl KvType {
 #[serde(rename_all = "snake_case")]
 pub enum KvCachePolicy {
     /// Recommended: use 8-bit (`q8_0`) by default, and step Value cache down to 4-bit
-    /// (`K=q8_0 / V=q4_0`) only when needed to reach 64k context (or fit at all) on GGUF models.
+    /// (`K=q8_0 / V=q4_0`) only when needed to reach the target context (or fit at all) on GGUF models.
     #[default]
     Auto,
-    /// Never drop below 8-bit (`q8_0`); prefer a shorter context (48k/32k) over 4-bit Values.
+    /// Never drop below 8-bit (`q8_0`); prefer a shorter context over 4-bit Values.
     AlwaysQ8,
 }
 
+/// Where `llama-server` places the KV cache when GPU/VRAM memory is tight.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum KvOffloadPolicy {
+    /// Recommended: keeps KV cache on GPU whenever the target context fits; on discrete-GPU PCs,
+    /// automatically offloads KV cache to host DDR RAM (`--no-kv-offload`) when weights fit VRAM
+    /// but the target context needs host RAM. Never auto-offloads on Apple Silicon unified memory.
+    #[default]
+    Auto,
+    /// Always keep KV cache on GPU/VRAM; step down context length instead of offloading to host RAM.
+    GpuOnly,
+    /// Always offload GGUF KV cache to host RAM (`--no-kv-offload`), freeing GPU/VRAM for weights
+    /// or much larger context windows.
+    PreferRam,
+}
+
+/// Target maximum context window for local models (always capped at each model's native `context_length`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ContextTarget {
+    /// Standard 64k context target (default): fast startup and leaves room for multiple models.
+    #[default]
+    Standard64k,
+    /// Up to 128k tokens.
+    Extended128k,
+    /// Up to 256k tokens.
+    Extended256k,
+    /// Up to 512k tokens.
+    Extended512k,
+    /// Up to the model's native context window (up to 1M tokens).
+    MaxNative,
+}
+
+impl ContextTarget {
+    pub fn max_tokens(self) -> u64 {
+        match self {
+            Self::Standard64k => 65_536,
+            Self::Extended128k => 131_072,
+            Self::Extended256k => 262_144,
+            Self::Extended512k => 524_288,
+            Self::MaxNative => 1_048_576,
+        }
+    }
+
+    pub fn tiers(self) -> &'static [u64] {
+        let max = self.max_tokens();
+        let start = EXTENDED_CONTEXTS
+            .iter()
+            .position(|&c| c <= max)
+            .unwrap_or(EXTENDED_CONTEXTS.len() - 1);
+        &EXTENDED_CONTEXTS[start..]
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::Standard64k => "64k",
+            Self::Extended128k => "128k",
+            Self::Extended256k => "256k",
+            Self::Extended512k => "512k",
+            Self::MaxNative => "Max (1M)",
+        }
+    }
+}
+
+/// Combined sizing knobs used when fitting models to a machine's GPU and host RAM budgets.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FitOptions {
+    pub kv_policy: KvCachePolicy,
+    pub kv_offload: KvOffloadPolicy,
+    pub context_target: ContextTarget,
+}
+
 /// How a model would run here.
-#[derive(Debug, Clone, Copy, Serialize, PartialEq)]
+#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
 pub struct Fit {
     pub context: u64,
-    /// Weights, KV cache at `context` and runtime buffers.
+    /// GPU / VRAM bytes required: resident weights + compute buffers, plus KV cache when `kv_in_ram` is false.
     pub required: u64,
+    /// Host RAM bytes required for the KV cache when `kv_in_ram` is true (`0` when KV stays on GPU).
+    #[serde(default)]
+    pub kv_ram_bytes: u64,
     pub kv: KvType,
+    /// True when the KV cache is offloaded to host RAM (`llama-server --no-kv-offload`).
+    #[serde(default)]
+    pub kv_in_ram: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -276,29 +370,34 @@ impl Catalog {
         self.models.iter().find(|m| m.repo.eq_ignore_ascii_case(repo))
     }
 
-    /// The models that fit `hardware` under [`KvCachePolicy::Auto`]: the recommended one, then the
+    /// The models that fit `hardware` under default [`FitOptions`]: the recommended one, then the
     /// rest largest first. Models that don't fit (or MLX models on non-Apple-Silicon hardware) are
     /// left out.
     pub fn offers(&self, hardware: &Hardware) -> Vec<Offer> {
-        self.offers_with_policy(hardware, KvCachePolicy::Auto)
+        self.offers_with_options(hardware, FitOptions::default())
     }
 
-    /// The models that fit `hardware` under `policy`.
+    /// The models that fit `hardware` under `policy` (with default KV offload and 64k target).
     pub fn offers_with_policy(&self, hardware: &Hardware, policy: KvCachePolicy) -> Vec<Offer> {
+        self.offers_with_options(hardware, FitOptions { kv_policy: policy, ..FitOptions::default() })
+    }
+
+    /// The models that fit `hardware` under `options`.
+    pub fn offers_with_options(&self, hardware: &Hardware, options: FitOptions) -> Vec<Offer> {
         let apple_silicon = hardware.os == "macos" && hardware.arch == "aarch64";
         let mut offers: Vec<Offer> = self
             .models
             .iter()
             .filter(|model| !model.format.is_mlx() || apple_silicon)
             .filter_map(|model| {
-                let fit = model.fit_with_policy(hardware.model_budget, policy)?;
+                let fit = model.fit_for_hardware(hardware, options)?;
                 Some(Offer { model: model.clone(), fit, recommended: false, fast: model.fast() })
             })
             .collect();
         offers.sort_by_key(|offer| std::cmp::Reverse(offer.model.quant.size));
         // A model squeezed down to the smallest context leaves no headroom: suggest the
-        // largest one that gets the full context, if any does.
-        let full = CONTEXTS[0];
+        // largest one that gets the full requested context, if any does.
+        let full = options.context_target.max_tokens();
         let pick = offers.iter().position(|o| o.fit.context >= full || o.model.context_length.is_some_and(|c| c <= o.fit.context));
         if let Some(index) = pick.or((!offers.is_empty()).then_some(0)) {
             let mut offer = offers.remove(index);
@@ -374,22 +473,24 @@ impl CatalogModel {
         self.active_params.is_some_and(|b| b <= FAST_ACTIVE_PARAMS)
     }
 
-    /// How it fits `budget` with the default (8-bit) KV cache.
+    /// How it fits `budget` on GPU with the default (8-bit / auto 8/4-bit) KV cache at up to 64k.
     pub fn fit(&self, budget: u64) -> Option<Fit> {
         self.fit_with_policy(budget, KvCachePolicy::Auto)
     }
 
-    /// Fits this model under `policy`:
-    /// - `AlwaysQ8`: strictly 8-bit KV cache (`q8_0`) across `64k → 48k → 32k`.
-    /// - `Auto`: prefers 8-bit at `64k`; if that barely misses `64k` on a GGUF model, tries
-    ///   asymmetric `K=q8_0 / V=q4_0` at `64k`, then `8-bit` at `48k → 32k`, and finally
-    ///   `K=q8_0 / V=q4_0` at `48k → 32k`. MLX stays on 8-bit since `mlx-lm` uses symmetric KV bits.
+    /// Fits this model on GPU under `policy` at up to 64k context.
     pub fn fit_with_policy(&self, budget: u64, policy: KvCachePolicy) -> Option<Fit> {
-        let q8 = self.fit_with(budget, KvType::Q8);
+        self.fit_on_gpu_with_target(budget, policy, ContextTarget::Standard64k)
+    }
+
+    /// Fits this model on GPU under `policy` and `target`.
+    pub fn fit_on_gpu_with_target(&self, budget: u64, policy: KvCachePolicy, target: ContextTarget) -> Option<Fit> {
+        let tiers = target.tiers();
+        let q8 = self.fit_with_tiers(budget, KvType::Q8, tiers);
         if policy == KvCachePolicy::AlwaysQ8 || self.format.is_mlx() {
             return q8;
         }
-        let target_full = self.context_length.map_or(CONTEXTS[0], |c| CONTEXTS[0].min(c));
+        let target_full = self.context_length.map_or(tiers[0], |c| tiers[0].min(c));
         if let Some(f) = q8
             && f.context >= target_full
         {
@@ -397,7 +498,7 @@ impl CatalogModel {
         }
         // Only step Values down to 4-bit when it unlocks a larger context tier than pure 8-bit
         // (or allows a tight model to fit at all).
-        let q8k4v = self.fit_with(budget, KvType::Q8K4V);
+        let q8k4v = self.fit_with_tiers(budget, KvType::Q8K4V, tiers);
         match (q8, q8k4v) {
             (Some(a), Some(b)) if b.context > a.context => Some(b),
             (Some(a), _) => Some(a),
@@ -406,9 +507,143 @@ impl CatalogModel {
         }
     }
 
+    /// Fits this model on GPU with a specific `kv` type at up to 64k context.
     pub fn fit_with(&self, budget: u64, kv: KvType) -> Option<Fit> {
+        self.fit_with_tiers(budget, kv, CONTEXTS)
+    }
+
+    /// Fits this model on GPU with a specific `kv` type across `tiers`.
+    pub fn fit_with_tiers(&self, budget: u64, kv: KvType, tiers: &[u64]) -> Option<Fit> {
         let resident = self.quant.size.saturating_sub(self.lazy_bytes);
-        fit(resident.saturating_add(kv.bytes(self.kv_fixed_bytes)), self.kv_bytes_per_token, self.context_length, budget, kv)
+        fit_tiers(resident.saturating_add(kv.bytes(self.kv_fixed_bytes)), self.kv_bytes_per_token, self.context_length, budget, kv, tiers)
+    }
+
+    /// Fits this GGUF model with weights + compute scratch in `hardware.model_budget` (GPU/VRAM)
+    /// and its KV cache in `hardware.ram_budget` (host RAM, `llama-server --no-kv-offload`).
+    pub fn fit_kv_in_ram_with(&self, hardware: &Hardware, kv: KvType, target: ContextTarget) -> Option<Fit> {
+        if self.format.is_mlx() {
+            return None;
+        }
+        let resident = self.quant.size.saturating_sub(self.lazy_bytes);
+        let overhead = compute_overhead(resident);
+        let gpu_required = resident.checked_add(overhead)?;
+        if gpu_required > hardware.model_budget {
+            return None;
+        }
+        // On discrete GPUs, weights live in VRAM and don't consume host DDR RAM.
+        // On unified/CPU-only machines, weights and KV share `ram_budget`.
+        let kv_ram_budget = if hardware.has_discrete_gpu() {
+            hardware.ram_budget
+        } else {
+            hardware.ram_budget.checked_sub(gpu_required)?
+        };
+        let max_context = self.context_length.unwrap_or(MIN_CONTEXT);
+        if max_context < MIN_CONTEXT {
+            return None;
+        }
+        let kv_per_tok = kv.bytes(self.kv_bytes_per_token.unwrap_or(FALLBACK_KV_PER_TOKEN));
+        let kv_fixed = kv.bytes(self.kv_fixed_bytes);
+        target.tiers().iter().map(|&c| c.min(max_context)).find_map(|context| {
+            let kv_ram_bytes = kv_fixed.checked_add(kv_per_tok.checked_mul(context)?)?;
+            (kv_ram_bytes <= kv_ram_budget).then_some(Fit {
+                context,
+                required: gpu_required,
+                kv_ram_bytes,
+                kv,
+                kv_in_ram: true,
+            })
+        })
+    }
+
+    /// Fits this GGUF model with KV cache in host RAM under `policy` and `target`.
+    pub fn fit_kv_in_ram(&self, hardware: &Hardware, policy: KvCachePolicy, target: ContextTarget) -> Option<Fit> {
+        let q8 = self.fit_kv_in_ram_with(hardware, KvType::Q8, target);
+        if policy == KvCachePolicy::AlwaysQ8 || self.format.is_mlx() {
+            return q8;
+        }
+        let tiers = target.tiers();
+        let target_full = self.context_length.map_or(tiers[0], |c| tiers[0].min(c));
+        if let Some(f) = q8
+            && f.context >= target_full
+        {
+            return Some(f);
+        }
+        let q8k4v = self.fit_kv_in_ram_with(hardware, KvType::Q8K4V, target);
+        match (q8, q8k4v) {
+            (Some(a), Some(b)) if b.context > a.context => Some(b),
+            (Some(a), _) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        }
+    }
+
+    /// Fits this model to `hardware` (considering both GPU/VRAM and host RAM budgets) under `options`.
+    pub fn fit_for_hardware(&self, hardware: &Hardware, options: FitOptions) -> Option<Fit> {
+        let gpu_fit = self.fit_on_gpu_with_target(hardware.model_budget, options.kv_policy, options.context_target);
+        if self.format.is_mlx() {
+            return gpu_fit;
+        }
+        match options.kv_offload {
+            KvOffloadPolicy::GpuOnly => gpu_fit,
+            KvOffloadPolicy::PreferRam => self
+                .fit_kv_in_ram(hardware, options.kv_policy, options.context_target)
+                .or(gpu_fit),
+            KvOffloadPolicy::Auto => {
+                // Only auto-offload KV cache to host RAM on discrete-GPU machines where host DDR
+                // RAM is separate from GPU VRAM. On Apple Silicon unified memory, CPU KV breaks
+                // Metal Flash Attention without adding physical memory.
+                if !hardware.has_discrete_gpu() {
+                    return gpu_fit;
+                }
+                let tiers = options.context_target.tiers();
+                let target_full = self.context_length.map_or(tiers[0], |c| tiers[0].min(c));
+                if let Some(g) = gpu_fit
+                    && g.context >= target_full
+                {
+                    return Some(g);
+                }
+                let ram_fit = self.fit_kv_in_ram(hardware, options.kv_policy, options.context_target);
+                match (gpu_fit, ram_fit) {
+                    (Some(g), Some(r)) if r.context > g.context => Some(r),
+                    (Some(g), _) => Some(g),
+                    (None, Some(r)) => Some(r),
+                    (None, None) => None,
+                }
+            }
+        }
+    }
+
+    /// Fits this model to `hardware` using a fixed `kv` type (e.g. during `Q8`/`F16` startup fallback).
+    pub fn fit_for_hardware_with_kv(&self, hardware: &Hardware, kv: KvType, options: FitOptions) -> Option<Fit> {
+        let tiers = options.context_target.tiers();
+        let gpu_fit = self.fit_with_tiers(hardware.model_budget, kv, tiers);
+        if self.format.is_mlx() {
+            return gpu_fit;
+        }
+        match options.kv_offload {
+            KvOffloadPolicy::GpuOnly => gpu_fit,
+            KvOffloadPolicy::PreferRam => self
+                .fit_kv_in_ram_with(hardware, kv, options.context_target)
+                .or(gpu_fit),
+            KvOffloadPolicy::Auto => {
+                if !hardware.has_discrete_gpu() {
+                    return gpu_fit;
+                }
+                let target_full = self.context_length.map_or(tiers[0], |c| tiers[0].min(c));
+                if let Some(g) = gpu_fit
+                    && g.context >= target_full
+                {
+                    return Some(g);
+                }
+                let ram_fit = self.fit_kv_in_ram_with(hardware, kv, options.context_target);
+                match (gpu_fit, ram_fit) {
+                    (Some(g), Some(r)) if r.context > g.context => Some(r),
+                    (Some(g), _) => Some(g),
+                    (None, Some(r)) => Some(r),
+                    (None, None) => None,
+                }
+            }
+        }
     }
 
     /// About what a conversation of `tokens` takes saved to disk: its KV cells and the
@@ -423,16 +658,28 @@ impl CatalogModel {
         self.quant.size.saturating_add(JUDGE_BUFFERS)
     }
 
-    /// RAM llama-server may keep saved conversations in: enough for one at full context, so
-    /// the agent's survives a short request in between, but never more than the model leaves
-    /// free of `ram_budget`. With less, a long conversation is read again after one.
+    /// RAM llama-server may keep saved conversations in: enough for one at full context (up to
+    /// [`MAX_PROMPT_CACHE`]), so the agent's survives a short request in between, but never more
+    /// than the model leaves free of `ram_budget`. With less, a long conversation is read again after one.
     pub fn prompt_cache(&self, fit: &Fit, ram_budget: u64) -> u64 {
+        let used = fit.required.saturating_add(fit.kv_ram_bytes);
+        self.prompt_cache_in_spare_ram(fit, ram_budget.saturating_sub(used))
+    }
+
+    /// Like [`Self::prompt_cache`], accounting accurately for discrete GPUs where `fit.required`
+    /// lives in VRAM rather than host RAM.
+    pub fn prompt_cache_for_hardware(&self, fit: &Fit, hardware: &Hardware, spare_ram_before_fit: u64) -> u64 {
+        let fit_host_ram = hardware.host_ram_for(fit.required, fit.kv_ram_bytes);
+        self.prompt_cache_in_spare_ram(fit, spare_ram_before_fit.saturating_sub(fit_host_ram))
+    }
+
+    fn prompt_cache_in_spare_ram(&self, fit: &Fit, spare_ram: u64) -> u64 {
         let per_token = fit.kv.bytes(self.kv_bytes_per_token.unwrap_or(FALLBACK_KV_PER_TOKEN)).saturating_add(SAVED_BYTES_PER_TOKEN);
         let conversation = per_token
             .saturating_mul(fit.context)
             .saturating_add(fit.kv.bytes(self.kv_fixed_bytes))
             .saturating_add(SAVED_EXTRA_BYTES);
-        conversation.min(ram_budget.saturating_sub(fit.required))
+        conversation.min(MAX_PROMPT_CACHE).min(spare_ram)
     }
 
     /// Resolves a repo into a catalog entry: its default 4-bit GGUF quant, or its MLX safetensors
@@ -521,19 +768,33 @@ impl CatalogModel {
     }
 }
 
+/// Compute buffers grow with the model; half a GiB covers the small ones.
+fn compute_overhead(weights: u64) -> u64 {
+    (512u64 << 20).saturating_add(weights / 32)
+}
+
 /// The largest of [`CONTEXTS`] (capped at the model's own) at which the model fits `budget`.
 /// `weights` includes any context-independent cache; `kv_per_token` is the 16-bit size.
 pub fn fit(weights: u64, kv_per_token: Option<u64>, model_context: Option<u64>, budget: u64, kv_type: KvType) -> Option<Fit> {
+    fit_tiers(weights, kv_per_token, model_context, budget, kv_type, CONTEXTS)
+}
+
+pub fn fit_tiers(weights: u64, kv_per_token: Option<u64>, model_context: Option<u64>, budget: u64, kv_type: KvType, tiers: &[u64]) -> Option<Fit> {
     let kv = kv_type.bytes(kv_per_token.unwrap_or(FALLBACK_KV_PER_TOKEN));
-    // Compute buffers grow with the model; half a GiB covers the small ones.
-    let overhead = (512u64 << 20).saturating_add(weights / 32);
+    let overhead = compute_overhead(weights);
     let max_context = model_context.unwrap_or(MIN_CONTEXT);
     if max_context < MIN_CONTEXT {
         return None;
     }
-    CONTEXTS.iter().map(|&c| c.min(max_context)).find_map(|context| {
+    tiers.iter().map(|&c| c.min(max_context)).find_map(|context| {
         let required = weights.checked_add(kv.checked_mul(context)?)?.checked_add(overhead)?;
-        (required <= budget).then_some(Fit { context, required, kv: kv_type })
+        (required <= budget).then_some(Fit {
+            context,
+            required,
+            kv_ram_bytes: 0,
+            kv: kv_type,
+            kv_in_ram: false,
+        })
     })
 }
 
@@ -638,7 +899,7 @@ mod tests {
     #[test]
     fn offers_leave_out_what_does_not_fit() {
         let catalog = Catalog::bundled();
-        let small = Hardware { total_memory: 16 * GIB, model_budget: 10 * GIB, ram_budget: 12 * GIB, unified_memory: true, os: "macos", arch: "aarch64" };
+        let small = Hardware { total_memory: 16 * GIB, vram_total: None, model_budget: 10 * GIB, ram_budget: 12 * GIB, unified_memory: true, os: "macos", arch: "aarch64" };
         let offers = catalog.offers(&small);
         assert!(offers.iter().all(|o| o.fit.required <= small.model_budget));
         assert!(offers.len() < catalog.models.len());
@@ -654,7 +915,7 @@ mod tests {
     fn picks_span_capability_speed_and_memory() {
         let catalog = Catalog::bundled();
         let names = |total: u64| {
-            let hardware = Hardware { total_memory: total, model_budget: hardware::model_budget(total, true, None), ram_budget: hardware::ram_budget(total, true), unified_memory: true, os: "macos", arch: "aarch64" };
+            let hardware = Hardware { total_memory: total, vram_total: None, model_budget: hardware::model_budget(total, true, None), ram_budget: hardware::ram_budget(total, true), unified_memory: true, os: "macos", arch: "aarch64" };
             Catalog::picks(&catalog.offers(&hardware), total).into_iter().map(|p| (p.role, p.offer.model.name, p.offer.model.format)).collect::<Vec<_>>()
         };
         // On 64 GB, Qwen4 35B-A3B is both the most capable and fast (3B active), so no separate Fast slot is needed.
@@ -714,7 +975,7 @@ mod tests {
     fn prompt_cache_holds_one_conversation_and_stays_in_free_memory() {
         let catalog = Catalog::bundled();
         let model = catalog.models.iter().find(|m| m.repo == "unsloth/Qwen3.5-4B-GGUF").unwrap();
-        let fit = Fit { context: 32_768, required: 5 * GIB, kv: KvType::F16 };
+        let fit = Fit { context: 32_768, required: 5 * GIB, kv_ram_bytes: 0, kv: KvType::F16, kv_in_ram: false };
         // 40 KiB per token at 32k context, plus room for a short one.
         assert_eq!(model.prompt_cache(&fit, 60 * GIB), (1280 + 256) << 20);
         // 8-bit: 17 + 8 KiB per token.
@@ -760,6 +1021,82 @@ mod tests {
         let fit = model.fit(budget_36gb).expect("22 GiB resident + 11 GiB lazy Engram fits in 36 GB Mac");
         assert!(fit.context >= 32_768);
         assert!(fit.required <= budget_36gb);
+    }
+
+    #[test]
+    fn discrete_24gb_vram_with_64gb_ram_runs_qwen4_35b_up_to_1m_with_kv_in_ram() {
+        let catalog = Catalog::bundled();
+        let qwen4 = catalog
+            .models
+            .iter()
+            .find(|m| m.repo == "unsloth/Qwen4-35B-A3B-GGUF")
+            .expect("Qwen4 35B-A3B in catalog");
+        let pc = Hardware::discrete_pc(24 * GIB, 64 * GIB);
+
+        // GPU-only cannot fit 22.04 GiB weights + ~1.19 GiB scratch + KV in 23.5 GiB VRAM budget.
+        let gpu_only = qwen4.fit_for_hardware(&pc, FitOptions {
+            kv_offload: KvOffloadPolicy::GpuOnly,
+            ..FitOptions::default()
+        });
+        assert!(gpu_only.is_none());
+
+        // Auto offloads KV to the 64 GB DDR5 RAM pool: 64k by default, and full 1M when MaxNative is selected!
+        let auto_64k = qwen4
+            .fit_for_hardware(&pc, FitOptions::default())
+            .expect("Qwen4 fits 24 GB VRAM + 64 GB RAM at 64k with KV in RAM");
+        assert!(auto_64k.kv_in_ram);
+        assert_eq!(auto_64k.context, 65_536);
+        assert_eq!(auto_64k.kv, KvType::Q8);
+        assert!(auto_64k.required <= pc.model_budget);
+        assert!(auto_64k.kv_ram_bytes > 0 && auto_64k.kv_ram_bytes < GIB);
+
+        let auto_1m = qwen4
+            .fit_for_hardware(&pc, FitOptions {
+                context_target: ContextTarget::MaxNative,
+                ..FitOptions::default()
+            })
+            .expect("Qwen4 fits 24 GB VRAM + 64 GB RAM at 1M with KV in RAM");
+        assert!(auto_1m.kv_in_ram);
+        assert_eq!(auto_1m.context, 1_048_576);
+        assert_eq!(auto_1m.kv, KvType::Q8);
+        assert!(auto_1m.required <= pc.model_budget);
+        // 1M Q8 KV is ~13.28 GiB, leaving >45 GiB of DDR5 for the 10.73 GiB Engram + prompt cache.
+        assert!(auto_1m.kv_ram_bytes > 13 * GIB && auto_1m.kv_ram_bytes < 14 * GIB);
+        assert!(pc.ram_budget.saturating_sub(auto_1m.kv_ram_bytes) > qwen4.lazy_bytes);
+
+        // Smaller models that fit target context in 24 GB VRAM keep KV on GPU (no unnecessary offload).
+        let qwen9b = catalog
+            .models
+            .iter()
+            .find(|m| m.repo == "unsloth/Qwen3.5-9B-GGUF")
+            .expect("Qwen3.5 9B in catalog");
+        let small_fit = qwen9b.fit_for_hardware(&pc, FitOptions::default()).unwrap();
+        assert!(!small_fit.kv_in_ram);
+        assert_eq!(small_fit.kv_ram_bytes, 0);
+        assert_eq!(small_fit.context, 65_536);
+
+        // Apple Silicon unified memory never auto-offloads KV to CPU RAM.
+        let mac64 = Hardware {
+            total_memory: 64 * GIB,
+            vram_total: None,
+            model_budget: hardware::model_budget(64 * GIB, true, None),
+            ram_budget: hardware::ram_budget(64 * GIB, true),
+            unified_memory: true,
+            os: "macos",
+            arch: "aarch64",
+        };
+        let mac_1m = qwen4
+            .fit_for_hardware(&mac64, FitOptions {
+                context_target: ContextTarget::MaxNative,
+                ..FitOptions::default()
+            })
+            .unwrap();
+        assert!(!mac_1m.kv_in_ram);
+        assert_eq!(mac_1m.context, 1_048_576);
+
+        assert_eq!(format_context(1_048_576), "1M");
+        assert_eq!(format_context(524_288), "512k");
+        assert_eq!(format_context(65_536), "64k");
     }
 
     #[test]
