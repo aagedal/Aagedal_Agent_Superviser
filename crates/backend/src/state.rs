@@ -8,7 +8,10 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, bail};
 use serde::{Deserialize, Serialize};
 use superviser_core::awake::Awake;
-use superviser_core::catalog::{self, Catalog, CatalogModel, Fit, KvCachePolicy, KvType, ModelFormat};
+use superviser_core::catalog::{
+    self, Catalog, CatalogModel, ContextTarget, Fit, FitOptions, KvCachePolicy, KvOffloadPolicy,
+    KvType, ModelFormat, format_context,
+};
 use superviser_core::conversations::{self, Conversations};
 use superviser_core::discover::{self, Discovery, Locations};
 use superviser_core::hardware::Hardware;
@@ -340,10 +343,18 @@ pub struct Settings {
     /// knows memory was freed and the model will reload automatically on the next request.
     #[serde(default = "default_true")]
     pub notify_idle_unload: bool,
-    /// KV cache quantization policy (`auto` allows `K=q8_0 / V=q4_0` when needed to reach 64k;
-    /// `always_q8` stays strictly at 8-bit).
+    /// KV cache quantization policy (`auto` allows `K=q8_0 / V=q4_0` when needed to reach the
+    /// target context; `always_q8` stays strictly at 8-bit).
     #[serde(default)]
     pub kv_cache_policy: KvCachePolicy,
+    /// Where `llama-server` places the KV cache when GPU/VRAM is tight (`auto` offloads to host
+    /// DDR RAM on discrete-GPU PCs when needed; `gpu_only` never offloads; `prefer_ram` always
+    /// passes `--no-kv-offload` for GGUF models).
+    #[serde(default)]
+    pub kv_offload_policy: KvOffloadPolicy,
+    /// Target maximum context window (capped at each model's native `context_length`).
+    #[serde(default)]
+    pub context_target: ContextTarget,
     /// Launch Agent Superviser automatically in the menu bar when macOS starts/logs in.
     #[serde(default)]
     pub launch_at_login: bool,
@@ -431,6 +442,8 @@ impl Default for Settings {
             idle_unload_configured: false,
             notify_idle_unload: true,
             kv_cache_policy: KvCachePolicy::Auto,
+            kv_offload_policy: KvOffloadPolicy::Auto,
+            context_target: ContextTarget::Standard64k,
             launch_at_login: false,
             server_startup_model: StartupModelPolicy::OnDemand,
             include_image_paths: true,
@@ -503,6 +516,12 @@ pub struct LoadedModel {
     /// Active speculative decoding mode once running (e.g. `"MTP + n-gram"`, `"n-gram"`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub speculative: Option<String>,
+    /// True when the KV cache is offloaded to host RAM (`llama-server --no-kv-offload`).
+    #[serde(default)]
+    pub kv_in_ram: bool,
+    /// Host RAM bytes occupied by the KV cache when `kv_in_ram` is true.
+    #[serde(default)]
+    pub kv_ram_bytes: u64,
     /// Of system memory, with the conversations it keeps.
     #[serde(skip)]
     ram: u64,
@@ -601,6 +620,7 @@ fn companion_kind_for_path(path: &str) -> CompanionKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum GgufStartupHint {
     KvCache,
+    OutOfMemory,
     Mmproj,
     Ple,
     LazyEngram,
@@ -611,6 +631,7 @@ enum GgufStartupHint {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum GgufRetryAction {
     KvF16,
+    OffloadKvToRam,
     DropMmproj,
     DropPle,
     DowngradeLazyEngram,
@@ -685,12 +706,22 @@ fn classify_gguf_startup_failure(log: &str) -> GgufStartupHint {
     {
         return GgufStartupHint::Speculative;
     }
+    if lower.contains("out of memory")
+        || lower.contains("cuda_error_out_of_memory")
+        || lower.contains("cudamalloc failed")
+        || lower.contains("vk_error_out_of_device_memory")
+        || lower.contains("failed to allocate")
+        || lower.contains("insufficient memory")
+    {
+        return GgufStartupHint::OutOfMemory;
+    }
     GgufStartupHint::Unknown
 }
 
 fn choose_gguf_retry_action(
     hint: GgufStartupHint,
     can_kv_f16: bool,
+    can_offload_kv_to_ram: bool,
     has_mmproj: bool,
     has_ple: bool,
     can_downgrade_engram: bool,
@@ -699,6 +730,9 @@ fn choose_gguf_retry_action(
     // 1. Honor the specific failure diagnostic first without stripping unrelated capabilities.
     match hint {
         GgufStartupHint::KvCache if can_kv_f16 => return GgufRetryAction::KvF16,
+        GgufStartupHint::OutOfMemory if can_offload_kv_to_ram => {
+            return GgufRetryAction::OffloadKvToRam;
+        }
         GgufStartupHint::Mmproj if has_mmproj => return GgufRetryAction::DropMmproj,
         GgufStartupHint::Ple if has_ple => return GgufRetryAction::DropPle,
         GgufStartupHint::LazyEngram if can_downgrade_engram => {
@@ -710,7 +744,7 @@ fn choose_gguf_retry_action(
         _ => {}
     }
     // 2. Fallback order when logs don't pinpoint a cause: try 16-bit KV cache before stripping
-    //    speculative decoding, Engram placement, `--ple`, or `--mmproj`.
+    //    speculative decoding, Engram placement, `--ple`, `--mmproj`, or spilling KV to host RAM.
     if can_kv_f16 {
         GgufRetryAction::KvF16
     } else if can_downgrade_spec {
@@ -721,6 +755,8 @@ fn choose_gguf_retry_action(
         GgufRetryAction::DropPle
     } else if has_mmproj {
         GgufRetryAction::DropMmproj
+    } else if can_offload_kv_to_ram {
+        GgufRetryAction::OffloadKvToRam
     } else {
         GgufRetryAction::GiveUp
     }
@@ -1470,9 +1506,11 @@ impl App {
         let installed = self.installed();
         let model = installed.into_iter().find(|m| m.id == target_id)?;
         if self.force_f16_kv(&model.model) {
-            model
-                .model
-                .fit_with(self.model_hardware().model_budget, KvType::F16)?;
+            model.model.fit_with_tiers(
+                self.model_hardware().model_budget,
+                KvType::F16,
+                self.context_target().tiers(),
+            )?;
         } else {
             self.fit(&model.model)?;
         }
@@ -1498,9 +1536,9 @@ impl App {
         self.catalog.judge.as_ref().is_some_and(|judge| {
             !self
                 .catalog
-                .offers_with_policy(
+                .offers_with_options(
                     &self.hardware.less(judge.judge_required()),
-                    self.kv_cache_policy(),
+                    self.fit_options(),
                 )
                 .is_empty()
         })
@@ -1779,6 +1817,7 @@ impl App {
             reasoning_budget: None,
             // The judge's threshold was set with a 16-bit cache.
             kv: KvType::F16,
+            kv_in_ram: false,
             ubatch_size: None,
             slot_dir: None,
         };
@@ -3065,14 +3104,52 @@ impl App {
         Ok(())
     }
 
-    /// Curated catalog offers sized for this machine under the active KV cache policy.
+    /// User-configured KV cache placement policy (`Auto`, `GpuOnly`, `PreferRam`).
+    pub fn kv_offload_policy(&self) -> KvOffloadPolicy {
+        self.settings.lock().unwrap().kv_offload_policy
+    }
+
+    /// Persists the KV cache placement policy and refreshes offered/available model fits.
+    pub fn set_kv_offload_policy(&self, policy: KvOffloadPolicy) -> anyhow::Result<()> {
+        self.settings.lock().unwrap().kv_offload_policy = policy;
+        self.save_settings()?;
+        self.sync_available_models();
+        self.bus.emit(AppEvent::Discovery);
+        Ok(())
+    }
+
+    /// User-configured target maximum context window (`64k`, `128k`, `256k`, `512k`, `MaxNative`).
+    pub fn context_target(&self) -> ContextTarget {
+        self.settings.lock().unwrap().context_target
+    }
+
+    /// Persists the target maximum context window and refreshes offered/available model fits.
+    pub fn set_context_target(&self, target: ContextTarget) -> anyhow::Result<()> {
+        self.settings.lock().unwrap().context_target = target;
+        self.save_settings()?;
+        self.sync_available_models();
+        self.bus.emit(AppEvent::Discovery);
+        Ok(())
+    }
+
+    /// Combined fit options from the active user settings.
+    pub fn fit_options(&self) -> FitOptions {
+        let s = self.settings.lock().unwrap();
+        FitOptions {
+            kv_policy: s.kv_cache_policy,
+            kv_offload: s.kv_offload_policy,
+            context_target: s.context_target,
+        }
+    }
+
+    /// Curated catalog offers sized for this machine under the active fit options.
     pub fn catalog_offers(&self) -> Vec<catalog::Offer> {
         self.catalog
-            .offers_with_policy(&self.model_hardware(), self.kv_cache_policy())
+            .offers_with_options(&self.model_hardware(), self.fit_options())
     }
 
     pub fn fit(&self, model: &CatalogModel) -> Option<Fit> {
-        model.fit_with_policy(self.model_hardware().model_budget, self.kv_cache_policy())
+        model.fit_for_hardware(&self.model_hardware(), self.fit_options())
     }
 
     /// Every loaded, loading or failed model, most recently used first.
@@ -3427,22 +3504,31 @@ impl App {
             })
     }
 
+    fn remaining_hardware(&self, models: &[LoadedModel], except_id: &str) -> Option<Hardware> {
+        let (used_gpu, used_ram) = Self::used(models, except_id);
+        let (unloading_gpu, unloading_ram) = self.unloading_used(except_id);
+        let hw = self.model_hardware();
+        let model_budget = hw.model_budget.checked_sub(used_gpu.saturating_add(unloading_gpu))?;
+        let ram_budget = hw.ram_budget.checked_sub(used_ram.saturating_add(unloading_ram))?;
+        Some(Hardware { model_budget, ram_budget, ..hw })
+    }
+
     fn fit_beside_with(&self, models: &[LoadedModel], model: &CatalogModel, id: &str, kv: KvType) -> Option<Fit> {
-        let (used, _) = Self::used(models, id);
-        let (unloading_gpu, _) = self.unloading_used(id);
-        let total_used = used.saturating_add(unloading_gpu);
-        model.fit_with(self.model_hardware().model_budget.checked_sub(total_used)?, kv)
+        let rem = self.remaining_hardware(models, id)?;
+        model.fit_for_hardware_with_kv(&rem, kv, self.fit_options())
+    }
+
+    fn fit_beside_kv_in_ram(&self, models: &[LoadedModel], model: &CatalogModel, id: &str, kv: KvType) -> Option<Fit> {
+        let rem = self.remaining_hardware(models, id)?;
+        model.fit_kv_in_ram_with(&rem, kv, self.context_target())
     }
 
     fn fit_beside_policy(&self, models: &[LoadedModel], model: &CatalogModel, id: &str, force_f16: bool) -> Option<Fit> {
-        let (used, _) = Self::used(models, id);
-        let (unloading_gpu, _) = self.unloading_used(id);
-        let total_used = used.saturating_add(unloading_gpu);
-        let remaining = self.model_hardware().model_budget.checked_sub(total_used)?;
+        let rem = self.remaining_hardware(models, id)?;
         if force_f16 {
-            model.fit_with(remaining, KvType::F16)
+            model.fit_with_tiers(rem.model_budget, KvType::F16, self.context_target().tiers())
         } else {
-            model.fit_with_policy(remaining, self.kv_cache_policy())
+            model.fit_for_hardware(&rem, self.fit_options())
         }
     }
 
@@ -3472,11 +3558,18 @@ impl App {
         for pending_id in pending_ids {
             if let Some(pending) = self.find_installed(&pending_id) {
                 let p_fit = if self.force_f16_kv(&pending.model) {
-                    pending.model.fit_with(self.model_hardware().model_budget, KvType::F16)
+                    pending.model.fit_with_tiers(
+                        self.model_hardware().model_budget,
+                        KvType::F16,
+                        self.context_target().tiers(),
+                    )
                 } else {
                     self.fit(&pending.model)
                 };
                 if let Some(p_fit) = p_fit {
+                    let p_ram = self
+                        .model_hardware()
+                        .host_ram_for(p_fit.required, p_fit.kv_ram_bytes);
                     models.push(LoadedModel {
                         id: pending.id,
                         name: pending.model.name,
@@ -3485,7 +3578,9 @@ impl App {
                         state: LoadState::Loading { progress: None, stage: None },
                         memory: p_fit.required,
                         speculative: None,
-                        ram: p_fit.required,
+                        kv_in_ram: p_fit.kv_in_ram,
+                        kv_ram_bytes: p_fit.kv_ram_bytes,
+                        ram: p_ram,
                         load_id: 0,
                     });
                 }
@@ -3510,7 +3605,14 @@ impl App {
             .map(|m| m.name.clone())
             .collect();
         let fits_alone = if force_f16 {
-            model.model.fit_with(self.model_hardware().model_budget, KvType::F16).is_some()
+            model
+                .model
+                .fit_with_tiers(
+                    self.model_hardware().model_budget,
+                    KvType::F16,
+                    self.context_target().tiers(),
+                )
+                .is_some()
         } else {
             self.fit(&model.model).is_some()
         };
@@ -3651,8 +3753,9 @@ impl App {
                 runtime::detect_speculative(&entry, spare_gpu, spec_n_max)
             };
             let model_memory = base_gpu.saturating_add(draft_reserve);
+            let model_host_ram = hw.host_ram_for(model_memory, fit.kv_ram_bytes);
             let (initial_lazy_engram, engram_ram_reserve) = if !is_mlx && effective_engram_bytes > 0 {
-                let spare_ram = hw.ram_budget.saturating_sub(ram_used.saturating_add(model_memory));
+                let spare_ram = hw.ram_budget.saturating_sub(ram_used.saturating_add(model_host_ram));
                 let keep_threshold = effective_engram_bytes
                     .saturating_add(effective_engram_bytes / 10);
                 if spare_ram >= keep_threshold {
@@ -3666,14 +3769,14 @@ impl App {
             let prompt_cache = if is_mlx {
                 0
             } else {
-                model.model.prompt_cache(
+                let extra_ram = hw.host_ram_for(
+                    active_mmproj_bytes.saturating_add(draft_reserve),
+                    engram_ram_reserve,
+                );
+                model.model.prompt_cache_for_hardware(
                     &fit,
-                    hw.ram_budget.saturating_sub(
-                        ram_used
-                            .saturating_add(active_mmproj_bytes)
-                            .saturating_add(draft_reserve)
-                            .saturating_add(engram_ram_reserve),
-                    ),
+                    &hw,
+                    hw.ram_budget.saturating_sub(ram_used.saturating_add(extra_ram)),
                 )
             };
             models.retain(|m| m.id != id);
@@ -3700,7 +3803,9 @@ impl App {
                     state,
                     memory: model_memory,
                     speculative: speculative.label(),
-                    ram: model_memory
+                    kv_in_ram: fit.kv_in_ram,
+                    kv_ram_bytes: fit.kv_ram_bytes,
+                    ram: model_host_ram
                         .saturating_add(engram_ram_reserve)
                         .saturating_add(prompt_cache),
                     load_id,
@@ -3832,10 +3937,12 @@ impl App {
         };
         self.emit_status();
         tracing::info!(
-            "{} ({}): {}k context, {} MiB for saved conversations, speculative: {}",
+            "{} ({}): {} context ({}{}), {} MiB for saved conversations, speculative: {}",
             model.alias,
             model.model.format.label(),
-            fit.context / 1024,
+            format_context(fit.context),
+            fit.kv.short_label(),
+            if fit.kv_in_ram { " KV in RAM" } else { "" },
             prompt_cache >> 20,
             initial_speculative.label().as_deref().unwrap_or("off"),
         );
@@ -4029,8 +4136,16 @@ impl App {
                 }
                 let mut spec_failed = false;
                 let mut spec_downgraded = false;
-                let low_mem_ubatch = (self.hardware.total_memory > 0
+                let mut kv_forced_ram = false;
+                let tight_vram = fit.kv_in_ram
+                    && self
+                        .model_hardware()
+                        .model_budget
+                        .saturating_sub(fit.required)
+                        < 2 * (1u64 << 30);
+                let low_mem_ubatch = ((self.hardware.total_memory > 0
                     && self.hardware.total_memory <= 16 * (1u64 << 30))
+                    || tight_vram)
                     .then_some(256);
                 let mut config = ServerConfig {
                     binary,
@@ -4049,6 +4164,7 @@ impl App {
                     speculative: initial_speculative,
                     lazy_engram: initial_lazy_engram,
                     kv: fit.kv,
+                    kv_in_ram: fit.kv_in_ram,
                     ubatch_size: low_mem_ubatch,
                     slot_dir: slot_dir.clone(),
                 };
@@ -4122,9 +4238,18 @@ impl App {
                         Err(e) if !server.is_running() => {
                             let log_text = std::fs::read_to_string(&log_file).unwrap_or_default();
                             let hint = classify_gguf_startup_failure(&log_text);
+                            let can_offload_kv_to_ram = !config.kv_in_ram
+                                && self.kv_offload_policy() != KvOffloadPolicy::GpuOnly
+                                && self.hardware.has_discrete_gpu()
+                                && {
+                                    let models = self.models.lock().unwrap();
+                                    self.fit_beside_kv_in_ram(&models, &model.model, id, config.kv)
+                                        .is_some()
+                                };
                             let action = choose_gguf_retry_action(
                                 hint,
                                 config.kv != KvType::F16,
+                                can_offload_kv_to_ram,
                                 config.mmproj_path.is_some(),
                                 config.ple_path.is_some(),
                                 config.lazy_engram.downgrade().is_some(),
@@ -4136,15 +4261,19 @@ impl App {
                                     clear_pid_if_owned();
                                     let mut models = self.models.lock().unwrap();
                                     // Step up to the next safer KV precision (`Q8K4V -> Q8 -> F16`).
-                                    let next_fit = match config.kv.safer_fallback() {
-                                        Some(KvType::Q8) => self
-                                            .fit_beside_with(&models, &model.model, id, KvType::Q8)
-                                            .or_else(|| {
-                                                self.fit_beside_with(&models, &model.model, id, KvType::F16)
-                                            }),
-                                        Some(KvType::F16) => {
-                                            self.fit_beside_with(&models, &model.model, id, KvType::F16)
+                                    // If KV was already forced to host RAM after a GPU OOM, keep it in RAM.
+                                    let fit_for_kv = |kv: KvType| {
+                                        if kv_forced_ram {
+                                            self.fit_beside_kv_in_ram(&models, &model.model, id, kv)
+                                        } else {
+                                            self.fit_beside_with(&models, &model.model, id, kv)
                                         }
+                                    };
+                                    let next_fit = match config.kv.safer_fallback() {
+                                        Some(KvType::Q8) => {
+                                            fit_for_kv(KvType::Q8).or_else(|| fit_for_kv(KvType::F16))
+                                        }
+                                        Some(KvType::F16) => fit_for_kv(KvType::F16),
                                         _ => None,
                                     };
                                     let Some(safer) = next_fit else {
@@ -4154,10 +4283,11 @@ impl App {
                                         )));
                                     };
                                     tracing::warn!(
-                                        "{}: {e:#}; loading it again with {} KV cache at {}k context",
+                                        "{}: {e:#}; loading it again with {} KV cache{} at {} context",
                                         model.alias,
                                         safer.kv.short_label(),
-                                        safer.context / 1024
+                                        if safer.kv_in_ram { " in RAM" } else { "" },
+                                        format_context(safer.context)
                                     );
                                     let (gpu_used, ram_used) = Self::used(&models, id);
                                     let (unloading_gpu, unloading_ram) = self.unloading_used(id);
@@ -4201,27 +4331,113 @@ impl App {
                                         .required
                                         .saturating_add(mmproj_reserve)
                                         .saturating_add(draft_reserve);
-                                    prompt_cache = model.model.prompt_cache(
+                                    let model_host_ram = hw.host_ram_for(model_memory, fit.kv_ram_bytes);
+                                    if engram_ram_reserve > 0
+                                        && ram_used
+                                            .saturating_add(model_host_ram)
+                                            .saturating_add(engram_ram_reserve)
+                                            > hw.ram_budget
+                                    {
+                                        tracing::warn!(
+                                            "{}: switching Engram shard to lazy SSD streaming to stay within host RAM budget on {} KV fallback",
+                                            model.alias,
+                                            fit.kv.short_label()
+                                        );
+                                        config.lazy_engram = LazyEngram::StreamFromDisk;
+                                        engram_ram_reserve = 0;
+                                    }
+                                    let extra_ram = hw.host_ram_for(
+                                        mmproj_reserve.saturating_add(draft_reserve),
+                                        engram_ram_reserve,
+                                    );
+                                    prompt_cache = model.model.prompt_cache_for_hardware(
                                         &fit,
-                                        hw.ram_budget.saturating_sub(
-                                            ram_used
-                                                .saturating_add(mmproj_reserve)
-                                                .saturating_add(draft_reserve)
-                                                .saturating_add(engram_ram_reserve),
-                                        ),
+                                        &hw,
+                                        hw.ram_budget.saturating_sub(ram_used.saturating_add(extra_ram)),
                                     );
                                     if let Some(m) = models.iter_mut().find(|m| m.id == id && m.load_id == load_id) {
-                                        (m.memory, m.ram, m.speculative) = (
+                                        (m.memory, m.kv_in_ram, m.kv_ram_bytes, m.ram, m.speculative) = (
                                             model_memory,
-                                            model_memory
+                                            fit.kv_in_ram,
+                                            fit.kv_ram_bytes,
+                                            model_host_ram
                                                 .saturating_add(engram_ram_reserve)
                                                 .saturating_add(prompt_cache),
                                             speculative.label(),
                                         );
                                     }
                                     drop(models);
-                                    (config.kv, config.context, config.prompt_cache, config.speculative) =
-                                        (fit.kv, fit.context, prompt_cache, speculative);
+                                    (config.kv, config.kv_in_ram, config.context, config.prompt_cache, config.speculative) =
+                                        (fit.kv, fit.kv_in_ram, fit.context, prompt_cache, speculative);
+                                    config.port = runtime::free_port()?;
+                                }
+                                GgufRetryAction::OffloadKvToRam => {
+                                    self.loading_pids.lock().unwrap().remove(&load_id);
+                                    clear_pid_if_owned();
+                                    let mut models = self.models.lock().unwrap();
+                                    let Some(ram_fit) =
+                                        self.fit_beside_kv_in_ram(&models, &model.model, id, config.kv)
+                                    else {
+                                        break Err(e.context(format!(
+                                            "{} ran out of GPU memory and its KV cache didn't fit in host RAM",
+                                            model.model.name
+                                        )));
+                                    };
+                                    kv_forced_ram = true;
+                                    tracing::warn!(
+                                        "{}: {e:#}; retrying with KV cache offloaded to host RAM (--no-kv-offload) at {} context",
+                                        model.alias,
+                                        format_context(ram_fit.context)
+                                    );
+                                    let (_, ram_used) = Self::used(&models, id);
+                                    let (_, unloading_ram) = self.unloading_used(id);
+                                    let ram_used = ram_used.saturating_add(unloading_ram);
+                                    let hw = self.model_hardware();
+                                    fit = ram_fit;
+                                    let model_memory = fit
+                                        .required
+                                        .saturating_add(mmproj_reserve)
+                                        .saturating_add(draft_reserve);
+                                    let model_host_ram = hw.host_ram_for(model_memory, fit.kv_ram_bytes);
+                                    if engram_ram_reserve > 0
+                                        && ram_used
+                                            .saturating_add(model_host_ram)
+                                            .saturating_add(engram_ram_reserve)
+                                            > hw.ram_budget
+                                    {
+                                        tracing::warn!(
+                                            "{}: switching Engram shard to lazy SSD streaming to make room for RAM-offloaded KV cache",
+                                            model.alias
+                                        );
+                                        config.lazy_engram = LazyEngram::StreamFromDisk;
+                                        engram_ram_reserve = 0;
+                                    }
+                                    let extra_ram = hw.host_ram_for(
+                                        mmproj_reserve.saturating_add(draft_reserve),
+                                        engram_ram_reserve,
+                                    );
+                                    prompt_cache = model.model.prompt_cache_for_hardware(
+                                        &fit,
+                                        &hw,
+                                        hw.ram_budget.saturating_sub(ram_used.saturating_add(extra_ram)),
+                                    );
+                                    if let Some(m) = models.iter_mut().find(|m| m.id == id && m.load_id == load_id) {
+                                        (m.memory, m.kv_in_ram, m.kv_ram_bytes, m.ram) = (
+                                            model_memory,
+                                            true,
+                                            fit.kv_ram_bytes,
+                                            model_host_ram
+                                                .saturating_add(engram_ram_reserve)
+                                                .saturating_add(prompt_cache),
+                                        );
+                                    }
+                                    drop(models);
+                                    config.kv_in_ram = true;
+                                    config.context = fit.context;
+                                    config.prompt_cache = prompt_cache;
+                                    if config.ubatch_size.is_none() {
+                                        config.ubatch_size = Some(256);
+                                    }
                                     config.port = runtime::free_port()?;
                                 }
                                 GgufRetryAction::DropMmproj => {
@@ -4231,11 +4447,13 @@ impl App {
                                     config.mmproj_path = None;
                                     if mmproj_reserve > 0 {
                                         mmproj_reserve = 0;
+                                        let hw = self.model_hardware();
                                         let mut models = self.models.lock().unwrap();
                                         let base_mem = fit.required.saturating_add(draft_reserve);
+                                        let base_host_ram = hw.host_ram_for(base_mem, fit.kv_ram_bytes);
                                         if let Some(m) = models.iter_mut().find(|m| m.id == id && m.load_id == load_id) {
                                             m.memory = base_mem;
-                                            m.ram = base_mem
+                                            m.ram = base_host_ram
                                                 .saturating_add(engram_ram_reserve)
                                                 .saturating_add(prompt_cache);
                                         }
@@ -4260,18 +4478,20 @@ impl App {
                                                 .required
                                                 .saturating_add(mmproj_reserve)
                                                 .saturating_add(draft_reserve);
-                                            prompt_cache = model.model.prompt_cache(
+                                            let base_host_ram = hw.host_ram_for(base_mem, fit.kv_ram_bytes);
+                                            let extra_ram = hw.host_ram_for(
+                                                mmproj_reserve.saturating_add(draft_reserve),
+                                                0,
+                                            );
+                                            prompt_cache = model.model.prompt_cache_for_hardware(
                                                 &fit,
-                                                hw.ram_budget.saturating_sub(
-                                                    ram_used
-                                                        .saturating_add(mmproj_reserve)
-                                                        .saturating_add(draft_reserve),
-                                                ),
+                                                &hw,
+                                                hw.ram_budget.saturating_sub(ram_used.saturating_add(extra_ram)),
                                             );
                                             config.prompt_cache = prompt_cache;
                                             if let Some(m) = models.iter_mut().find(|m| m.id == id && m.load_id == load_id) {
                                                 m.memory = base_mem;
-                                                m.ram = base_mem.saturating_add(prompt_cache);
+                                                m.ram = base_host_ram.saturating_add(prompt_cache);
                                             }
                                         }
                                     }
@@ -4288,14 +4508,16 @@ impl App {
                                     );
                                     if next_engram != LazyEngram::KeepInRam && engram_ram_reserve > 0 {
                                         engram_ram_reserve = 0;
+                                        let hw = self.model_hardware();
                                         let mut models = self.models.lock().unwrap();
                                         let base_mem = fit
                                             .required
                                             .saturating_add(mmproj_reserve)
                                             .saturating_add(draft_reserve);
+                                        let base_host_ram = hw.host_ram_for(base_mem, fit.kv_ram_bytes);
                                         if let Some(m) = models.iter_mut().find(|m| m.id == id && m.load_id == load_id) {
                                             m.memory = base_mem;
-                                            m.ram = base_mem.saturating_add(prompt_cache);
+                                            m.ram = base_host_ram.saturating_add(prompt_cache);
                                         }
                                     }
                                     config.lazy_engram = next_engram;
@@ -4322,18 +4544,17 @@ impl App {
                                         let ram_used = ram_used.saturating_add(unloading_ram);
                                         let hw = self.model_hardware();
                                         let base_mem = fit.required.saturating_add(mmproj_reserve);
-                                        prompt_cache = model.model.prompt_cache(
+                                        let base_host_ram = hw.host_ram_for(base_mem, fit.kv_ram_bytes);
+                                        let extra_ram = hw.host_ram_for(mmproj_reserve, engram_ram_reserve);
+                                        prompt_cache = model.model.prompt_cache_for_hardware(
                                             &fit,
-                                            hw.ram_budget.saturating_sub(
-                                                ram_used
-                                                    .saturating_add(mmproj_reserve)
-                                                    .saturating_add(engram_ram_reserve),
-                                            ),
+                                            &hw,
+                                            hw.ram_budget.saturating_sub(ram_used.saturating_add(extra_ram)),
                                         );
                                         config.prompt_cache = prompt_cache;
                                         if let Some(m) = models.iter_mut().find(|m| m.id == id && m.load_id == load_id) {
                                             m.memory = base_mem;
-                                            m.ram = base_mem
+                                            m.ram = base_host_ram
                                                 .saturating_add(engram_ram_reserve)
                                                 .saturating_add(prompt_cache);
                                         }
@@ -5602,12 +5823,16 @@ mod tests {
         assert!(!parsed.idle_unload_configured);
         assert!(parsed.notify_idle_unload);
         assert_eq!(parsed.kv_cache_policy, KvCachePolicy::Auto);
+        assert_eq!(parsed.kv_offload_policy, KvOffloadPolicy::Auto);
+        assert_eq!(parsed.context_target, ContextTarget::Standard64k);
 
         let settings = Settings {
             idle_unload_minutes: Some(30),
             idle_unload_configured: true,
             notify_idle_unload: false,
             kv_cache_policy: KvCachePolicy::AlwaysQ8,
+            kv_offload_policy: KvOffloadPolicy::PreferRam,
+            context_target: ContextTarget::MaxNative,
             ..Default::default()
         };
         let json = serde_json::to_string(&settings).unwrap();
@@ -5616,6 +5841,8 @@ mod tests {
         assert!(back.idle_unload_configured);
         assert!(!back.notify_idle_unload);
         assert_eq!(back.kv_cache_policy, KvCachePolicy::AlwaysQ8);
+        assert_eq!(back.kv_offload_policy, KvOffloadPolicy::PreferRam);
+        assert_eq!(back.context_target, ContextTarget::MaxNative);
     }
 
     #[test]
@@ -5727,6 +5954,8 @@ mod tests {
             state,
             memory,
             speculative: None,
+            kv_in_ram: false,
+            kv_ram_bytes: 0,
             ram,
             load_id: 1,
         };
@@ -5761,6 +5990,8 @@ mod tests {
                 state: LoadState::Running { context: 65536 },
                 memory: 1,
                 speculative: None,
+                kv_in_ram: false,
+                kv_ram_bytes: 0,
                 ram: 1,
                 load_id: 1,
             });
@@ -6052,31 +6283,40 @@ mod tests {
             GgufStartupHint::Speculative
         );
 
+        assert_eq!(
+            classify_gguf_startup_failure("ggml_cuda_op_mul_mat: cudaMalloc failed: out of memory"),
+            GgufStartupHint::OutOfMemory
+        );
+
         // KV cache error (and even unknown failure) tries F16 FIRST without stripping Engram/spec/ple/mmproj.
         assert_eq!(
-            choose_gguf_retry_action(GgufStartupHint::KvCache, true, true, true, true, true),
+            choose_gguf_retry_action(GgufStartupHint::KvCache, true, true, true, true, true, true),
             GgufRetryAction::KvF16
         );
         assert_eq!(
-            choose_gguf_retry_action(GgufStartupHint::Unknown, true, true, true, true, true),
+            choose_gguf_retry_action(GgufStartupHint::Unknown, true, true, true, true, true, true),
             GgufRetryAction::KvF16
         );
 
         // Specific log hints target only the offending component.
         assert_eq!(
-            choose_gguf_retry_action(GgufStartupHint::Mmproj, true, true, true, true, true),
+            choose_gguf_retry_action(GgufStartupHint::OutOfMemory, true, true, true, true, true, true),
+            GgufRetryAction::OffloadKvToRam
+        );
+        assert_eq!(
+            choose_gguf_retry_action(GgufStartupHint::Mmproj, true, true, true, true, true, true),
             GgufRetryAction::DropMmproj
         );
         assert_eq!(
-            choose_gguf_retry_action(GgufStartupHint::Ple, true, true, true, true, true),
+            choose_gguf_retry_action(GgufStartupHint::Ple, true, true, true, true, true, true),
             GgufRetryAction::DropPle
         );
         assert_eq!(
-            choose_gguf_retry_action(GgufStartupHint::LazyEngram, true, true, true, true, true),
+            choose_gguf_retry_action(GgufStartupHint::LazyEngram, true, true, true, true, true, true),
             GgufRetryAction::DowngradeLazyEngram
         );
         assert_eq!(
-            choose_gguf_retry_action(GgufStartupHint::Speculative, true, true, true, true, true),
+            choose_gguf_retry_action(GgufStartupHint::Speculative, true, true, true, true, true, true),
             GgufRetryAction::DowngradeSpeculative
         );
     }
@@ -6098,6 +6338,8 @@ mod tests {
                 state: LoadState::Loading { progress: Some(0.1), stage: None },
                 memory: 1,
                 speculative: None,
+                kv_in_ram: false,
+                kv_ram_bytes: 0,
                 ram: 1,
                 load_id: 1,
             });
@@ -6316,6 +6558,8 @@ mod tests {
             name: "Loading Model".into(),
             format: superviser_core::catalog::ModelFormat::Gguf,
             speculative: None,
+            kv_in_ram: false,
+            kv_ram_bytes: 0,
             memory: 8_000_000_000,
             ram: 9_000_000_000,
             state: LoadState::Loading { progress: Some(0.5), stage: Some("Loading weights…".into()) },
