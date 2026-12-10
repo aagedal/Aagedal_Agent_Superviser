@@ -288,7 +288,39 @@ pub struct GitStatus {
     pub total_removed: usize,
     pub has_remote: bool,
     pub gh_available: bool,
+    #[serde(default)]
+    pub gh_authenticated: bool,
+    #[serde(default)]
+    pub git_identity_configured: bool,
     pub open_pr: Option<PullRequestInfo>,
+}
+
+/// Local readiness snapshot for beginner-friendly Git & GitHub CLI setup.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitSetupStatus {
+    pub git_installed: bool,
+    pub git_user_name: Option<String>,
+    pub git_user_email: Option<String>,
+    pub gh_installed: bool,
+    pub gh_authenticated: bool,
+    pub gh_username: Option<String>,
+    pub brew_installed: bool,
+}
+
+impl GitSetupStatus {
+    pub fn has_identity(&self) -> bool {
+        self.git_user_name
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+            && self
+                .git_user_email
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+    }
+
+    pub fn ready_for_github(&self) -> bool {
+        self.git_installed && self.has_identity() && self.gh_installed && self.gh_authenticated
+    }
 }
 
 /// One local branch returned by [`list_branches`].
@@ -1511,7 +1543,248 @@ pub async fn status(root: &Path) -> GitStatus {
         .await
         .is_ok_and(|o| o.status.success() && !String::from_utf8_lossy(&o.stdout).trim().is_empty());
     st.gh_available = find_program("gh");
+    let (user_name, user_email) = read_git_identity(Some(root)).await;
+    st.git_identity_configured = user_name.is_some() && user_email.is_some();
+    st.gh_authenticated = if st.gh_available {
+        check_gh_authenticated(Some(root)).await
+    } else {
+        false
+    };
     st
+}
+
+/// Fast local check for whether `gh` has a stored GitHub token (no network calls; never logs tokens).
+async fn check_gh_authenticated(cwd: Option<&Path>) -> bool {
+    let dir = cwd.map(Path::to_path_buf).unwrap_or_else(std::env::temp_dir);
+    let Ok(out) = run_output("gh", &["auth", "token"], &dir, Duration::from_secs(5)).await else {
+        return false;
+    };
+    out.status.success() && out.stdout.iter().any(|b| !b.is_ascii_whitespace())
+}
+
+/// Reads effective `user.name` and `user.email` from Git config (falling back to global config).
+async fn read_git_identity(cwd: Option<&Path>) -> (Option<String>, Option<String>) {
+    let dir = cwd.map(Path::to_path_buf).unwrap_or_else(std::env::temp_dir);
+    let read_key = |key: &'static str| {
+        let dir = dir.clone();
+        let has_cwd = cwd.is_some();
+        async move {
+            let args: &[&str] = if has_cwd {
+                &["config", "--get", key]
+            } else {
+                &["config", "--global", "--get", key]
+            };
+            let out = run_output("git", args, &dir, Duration::from_secs(5))
+                .await
+                .ok()?;
+            if !out.status.success() {
+                return None;
+            }
+            let val = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            (!val.is_empty()).then_some(val)
+        }
+    };
+    let name = read_key("user.name").await;
+    let email = read_key("user.email").await;
+    (name, email)
+}
+
+/// Extracts the public GitHub username for `github.com` from `gh`'s `hosts.yml` (never touches tokens).
+pub fn parse_gh_hosts_username(contents: &str) -> Option<String> {
+    let mut in_github = false;
+    for raw in contents.lines() {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let indent = raw.len() - raw.trim_start_matches([' ', '\t']).len();
+        if indent == 0 {
+            in_github = trimmed == "github.com:" || trimmed.starts_with("github.com:");
+            continue;
+        }
+        if in_github
+            && let Some(rest) = trimmed.strip_prefix("user:")
+        {
+            let user = rest.trim().trim_matches(['"', '\'']).trim();
+            if !user.is_empty() {
+                return Some(user.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn read_gh_username() -> Option<String> {
+    let home = std::env::var_os("HOME").map(PathBuf::from)?;
+    let cfg_dir = std::env::var_os("GH_CONFIG_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home.join(".config/gh"));
+    let text = std::fs::read_to_string(cfg_dir.join("hosts.yml")).ok()?;
+    parse_gh_hosts_username(&text)
+}
+
+/// Probes local Git installation, global author identity, and GitHub CLI login state.
+pub async fn setup_status(root: Option<&Path>) -> GitSetupStatus {
+    let git_installed = find_program("git");
+    let gh_installed = find_program("gh");
+    let brew_installed = find_program("brew");
+    let (git_user_name, git_user_email) = if git_installed {
+        read_git_identity(root).await
+    } else {
+        (None, None)
+    };
+    let gh_authenticated = if gh_installed {
+        check_gh_authenticated(root).await
+    } else {
+        false
+    };
+    let gh_username = if gh_authenticated {
+        read_gh_username()
+    } else {
+        None
+    };
+    GitSetupStatus {
+        git_installed,
+        git_user_name,
+        git_user_email,
+        gh_installed,
+        gh_authenticated,
+        gh_username,
+        brew_installed,
+    }
+}
+
+/// Saves global `user.name` and `user.email` in `~/.gitconfig` so new users can commit right away.
+pub async fn set_global_identity(name: &str, email: &str) -> anyhow::Result<()> {
+    let name = name.trim();
+    let email = email.trim();
+    if name.is_empty() {
+        bail!("Enter your name first.");
+    }
+    if email.is_empty() || !email.contains('@') {
+        bail!("Enter a valid email address.");
+    }
+    if name.contains(['\n', '\r']) || email.contains(['\n', '\r']) {
+        bail!("Name and email must be single lines.");
+    }
+    let cwd = std::env::temp_dir();
+    let out_name = run_output(
+        "git",
+        &["config", "--global", "user.name", "--", name],
+        &cwd,
+        Duration::from_secs(10),
+    )
+    .await?;
+    if !out_name.status.success() {
+        let stderr = String::from_utf8_lossy(&out_name.stderr).trim().to_string();
+        bail!(
+            "Could not save git user.name: {}",
+            if stderr.is_empty() { "git config failed" } else { &stderr }
+        );
+    }
+    let out_email = run_output(
+        "git",
+        &["config", "--global", "user.email", "--", email],
+        &cwd,
+        Duration::from_secs(10),
+    )
+    .await?;
+    if !out_email.status.success() {
+        let stderr = String::from_utf8_lossy(&out_email.stderr).trim().to_string();
+        bail!(
+            "Could not save git user.email: {}",
+            if stderr.is_empty() { "git config failed" } else { &stderr }
+        );
+    }
+    Ok(())
+}
+
+fn shell_quote_single(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+/// Opens macOS Terminal running an interactive helper script (matching `providers::launch_login`).
+fn launch_terminal_command(
+    paths: &superviser_core::paths::Paths,
+    filename: &str,
+    script_body: &str,
+) -> anyhow::Result<()> {
+    if !cfg!(target_os = "macos") {
+        bail!("Interactive Terminal setup is currently supported on macOS.");
+    }
+    let script = paths.data.join("sandbox").join(filename);
+    superviser_core::paths::write_private(&script, script_body.as_bytes())?;
+    #[cfg(unix)]
+    std::fs::set_permissions(
+        &script,
+        std::os::unix::fs::PermissionsExt::from_mode(0o700),
+    )?;
+    let status = std::process::Command::new("/usr/bin/open")
+        .args(["-a", "Terminal"])
+        .arg(&script)
+        .status()
+        .context("launching macOS Terminal")?;
+    anyhow::ensure!(status.success(), "Terminal didn't open");
+    Ok(())
+}
+
+/// Opens Terminal running `gh auth login --web` so beginners can sign in to GitHub in their browser.
+pub fn launch_gh_login(paths: &superviser_core::paths::Paths) -> anyhow::Result<()> {
+    let gh = resolve_program("gh")
+        .ok_or_else(|| anyhow::anyhow!("GitHub CLI (`gh`) is not installed yet."))?;
+    let gh_q = shell_quote_single(&gh.display().to_string());
+    let body = format!(
+        "#!/bin/bash\n\
+         clear\n\
+         echo \"=== Sign in to GitHub for Agent Superviser ===\"\n\
+         echo\n\
+         echo \"This opens github.com in your browser so you can authorize GitHub CLI (gh).\"\n\
+         echo \"Your credentials stay in your macOS Keychain — never inside the agent sandbox.\"\n\
+         echo\n\
+         {gh_q} auth login --hostname github.com --git-protocol https --web\n\
+         echo\n\
+         echo \"All set! Return to Agent Superviser and click Check again.\"\n\
+         read -r -p \"Press Return to close this window...\" _\n"
+    );
+    launch_terminal_command(paths, "gh-login.command", &body)
+}
+
+/// Opens Terminal to install GitHub CLI via Homebrew (`brew install gh`) and then run `gh auth login`.
+pub fn launch_gh_install(paths: &superviser_core::paths::Paths) -> anyhow::Result<()> {
+    let brew = resolve_program("brew")
+        .ok_or_else(|| anyhow::anyhow!("Homebrew (`brew`) was not found on PATH."))?;
+    let brew_q = shell_quote_single(&brew.display().to_string());
+    let body = format!(
+        "#!/bin/bash\n\
+         clear\n\
+         echo \"=== Install GitHub CLI (gh) ===\"\n\
+         echo\n\
+         {brew_q} install gh && gh auth login --hostname github.com --git-protocol https --web\n\
+         echo\n\
+         echo \"Return to Agent Superviser and click Check again.\"\n\
+         read -r -p \"Press Return to close this window...\" _\n"
+    );
+    launch_terminal_command(paths, "gh-install.command", &body)
+}
+
+/// Triggers Apple's Command Line Tools installer (`xcode-select --install`) on macOS when `git` is missing.
+pub fn launch_git_install() -> anyhow::Result<()> {
+    if cfg!(target_os = "macos") {
+        let mut child = std::process::Command::new("/usr/bin/xcode-select")
+            .arg("--install")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .context("starting xcode-select --install")?;
+        std::thread::spawn(move || {
+            let _ = child.wait();
+        });
+        Ok(())
+    } else {
+        crate::files::open_url("https://git-scm.com/downloads")
+            .map_err(|e| anyhow::anyhow!("opening git-scm.com: {e}"))
+    }
 }
 
 fn parse_numstat(output: &str) -> (usize, usize) {
@@ -4023,5 +4296,39 @@ new file mode 100644
         );
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn parses_gh_hosts_username_and_evaluates_setup_readiness() {
+        let yaml = "\
+github.com:
+    git_protocol: https
+    users:
+        aagedal:
+    user: aagedal
+enterprise.example.com:
+    user: other
+";
+        assert_eq!(parse_gh_hosts_username(yaml).as_deref(), Some("aagedal"));
+        assert_eq!(parse_gh_hosts_username("gitlab.com:\n  user: nope\n"), None);
+
+        let mut setup = GitSetupStatus {
+            git_installed: true,
+            git_user_name: Some("Truls".into()),
+            git_user_email: None,
+            gh_installed: true,
+            gh_authenticated: true,
+            gh_username: Some("aagedal".into()),
+            brew_installed: true,
+        };
+        assert!(!setup.has_identity());
+        assert!(!setup.ready_for_github());
+
+        setup.git_user_email = Some("truls@example.com".into());
+        assert!(setup.has_identity());
+        assert!(setup.ready_for_github());
+
+        setup.gh_authenticated = false;
+        assert!(!setup.ready_for_github());
     }
 }
