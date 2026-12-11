@@ -146,6 +146,21 @@ impl Paths {
         self.data.join("llama.cpp")
     }
 
+    /// App-managed on-demand Splash builds (`<data>/splash/<tag>/splash` + `current`).
+    pub fn managed_splash_dir(&self) -> PathBuf {
+        self.data.join("splash")
+    }
+
+    /// Writable Splash prepared-model data folder (`SPLASH_DATA_DIR`).
+    pub fn splash_data_dir(&self) -> PathBuf {
+        self.data.join("splash-data")
+    }
+
+    /// Persistent Splash SSD prefix cache (`~/Library/Caches/<bundle id>/splash-prefix-cache`).
+    pub fn splash_prefix_cache(&self) -> PathBuf {
+        self.cache.join("splash-prefix-cache")
+    }
+
     /// Persisted weekly runtime auto-update check state (`llama.cpp` + MLX).
     pub fn runtime_updates_state(&self) -> PathBuf {
         self.data.join("runtime-updates.json")

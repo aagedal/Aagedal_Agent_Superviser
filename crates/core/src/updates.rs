@@ -19,6 +19,7 @@ use sha2::{Digest, Sha256};
 use crate::mlx;
 use crate::paths::{self, Paths};
 use crate::runtime;
+use crate::splash;
 
 /// Automatic background update check cadence (7 days).
 pub const WEEKLY_INTERVAL_SECS: u64 = 7 * 24 * 60 * 60;
@@ -37,12 +38,16 @@ pub struct RuntimeUpdateState {
     pub llama_last_checked_secs: u64,
     /// Last successful MLX check timestamp (Unix seconds).
     pub mlx_last_checked_secs: u64,
+    /// Last successful Splash check timestamp (Unix seconds).
+    pub splash_last_checked_secs: u64,
     /// Most recent timestamp (Unix seconds) when a runtime was actually upgraded.
     pub last_updated_secs: Option<u64>,
     /// Last `llama.cpp` release tag installed by the auto-updater (e.g. `"b12870"`).
     pub last_llama_tag: Option<String>,
     /// Last `mlx-lm` version installed by the auto-updater (e.g. `"0.30.4"`).
     pub last_mlx_version: Option<String>,
+    /// Last Splash version installed by the auto-updater (e.g. `"1.8.0"`).
+    pub last_splash_version: Option<String>,
     /// Last non-fatal check error, cleared on a clean check.
     pub last_error: Option<String>,
 }
@@ -73,8 +78,19 @@ impl RuntimeUpdateState {
                 || now_secs.saturating_sub(self.mlx_last_checked_secs) >= WEEKLY_INTERVAL_SECS)
     }
 
+    pub fn splash_due(&self, paths: &Paths, now_secs: u64) -> bool {
+        splash::is_supported_platform()
+            && splash::managed_splash(paths).is_some()
+            && (self.splash_last_checked_secs == 0
+                || now_secs.saturating_sub(self.splash_last_checked_secs) >= WEEKLY_INTERVAL_SECS)
+    }
+
     pub fn any_due(&self, now_secs: u64) -> bool {
         self.llama_due(now_secs) || self.mlx_due(now_secs)
+    }
+
+    pub fn any_due_in(&self, paths: &Paths, now_secs: u64) -> bool {
+        self.llama_due(now_secs) || self.mlx_due(now_secs) || self.splash_due(paths, now_secs)
     }
 }
 
@@ -87,6 +103,8 @@ pub struct RuntimeUpdateOutcome {
     pub llama_updated: Option<String>,
     /// Newly installed `mlx-lm` version if upgraded (e.g. `"0.31.0"`).
     pub mlx_updated: Option<String>,
+    /// Newly installed Splash version if upgraded (e.g. `"1.8.0"`). Only updated when already installed.
+    pub splash_updated: Option<String>,
     /// True if a newer `mlx-lm` was found on PyPI, but upgrade was deferred because an MLX model is loaded.
     pub deferred_mlx_in_use: bool,
     /// Any non-fatal errors encountered while checking or upgrading.
@@ -95,7 +113,7 @@ pub struct RuntimeUpdateOutcome {
 
 impl RuntimeUpdateOutcome {
     pub fn updated_any(&self) -> bool {
-        self.llama_updated.is_some() || self.mlx_updated.is_some()
+        self.llama_updated.is_some() || self.mlx_updated.is_some() || self.splash_updated.is_some()
     }
 }
 
@@ -635,9 +653,12 @@ pub async fn check_and_update_runtimes_with(
     let mut state = RuntimeUpdateState::load(paths);
     let check_llama = force || state.llama_due(now);
     let check_mlx = mlx::is_supported_platform() && (force || state.mlx_due(now));
+    let check_splash = splash::is_supported_platform()
+        && splash::managed_splash(paths).is_some()
+        && (force || state.splash_due(paths, now));
 
     let mut outcome = RuntimeUpdateOutcome::default();
-    if !check_llama && !check_mlx {
+    if !check_llama && !check_mlx && !check_splash {
         return outcome;
     }
     outcome.checked = true;
@@ -683,6 +704,26 @@ pub async fn check_and_update_runtimes_with(
             }
             Err(err) => {
                 let msg = format!("MLX update check failed: {err:#}");
+                tracing::warn!("{msg}");
+                any_error = Some(msg.clone());
+                outcome.errors.push(msg);
+            }
+        }
+    }
+
+    if check_splash {
+        match splash::update_splash_if_installed(paths).await {
+            Ok(updated) => {
+                state.splash_last_checked_secs = now;
+                state.last_checked_secs = now;
+                if let Some(ver) = updated {
+                    state.last_splash_version = Some(ver.clone());
+                    state.last_updated_secs = Some(now);
+                    outcome.splash_updated = Some(ver);
+                }
+            }
+            Err(err) => {
+                let msg = format!("Splash update check failed: {err:#}");
                 tracing::warn!("{msg}");
                 any_error = Some(msg.clone());
                 outcome.errors.push(msg);

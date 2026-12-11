@@ -27,7 +27,6 @@ use gpui_kit::component::Icon;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
-use gpui_kit::component::popover::Popover;
 use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::tag::Tag;
@@ -35,7 +34,7 @@ use gpui_kit::component::theme::{ActiveTheme, ThemeMode};
 use gpui_kit::component::{Disableable, Sizable, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    Anchor, App, AppContext, ClipboardItem, Context, Entity, FocusHandle, Focusable,
+    App, AppContext, ClipboardItem, Context, Entity, FocusHandle, Focusable, Hsla,
     InteractiveElement, IntoElement, KeyDownEvent, ParentElement, Render, ScrollHandle,
     StatefulInteractiveElement, Styled, Subscription, Window, div, hsla, px,
 };
@@ -45,8 +44,8 @@ use superviser_backend::{
     JudgeStatus, LoadState,
 };
 use superviser_core::catalog::{
-    Catalog, CatalogModel, ContextTarget, Fit, KvCachePolicy, KvOffloadPolicy, ModelFormat, Role,
-    format_context,
+    Catalog, CatalogModel, ContextTarget, Fit, KvCachePolicy, KvOffloadPolicy, ModelFormat,
+    ModelGroup, Role, format_context,
 };
 use superviser_core::connect::{self, AutoSetupHarness};
 use superviser_core::hub::{SearchFormat, SearchHit};
@@ -58,6 +57,7 @@ use superviser_core::project::{
 };
 use superviser_core::providers::{self, AuthState as ProviderAuthState, ProviderProbe, SubscriptionProvider};
 use superviser_core::sandbox::{self, Isolation, Network, seatbelt};
+use superviser_core::splash::SplashRuntimeStatus;
 use superviser_core::{opencode, runtime, secrets, updates};
 use superviser_guard::Verdict;
 
@@ -67,12 +67,21 @@ use crate::theme::{gib, palette, whole_gib};
 use crate::windows::{
     AppGlobals, choose_file, choose_folder, close_settings_overlay, open_chat,
     open_chat_subscription, open_folder_in_file_manager, open_logs_folder, open_server_connect,
-    open_setup,
+    open_settings, open_setup,
 };
 use crate::{
     Dismiss, FocusSearch, NextTab, PrevTab, SelectTab1, SelectTab2, SelectTab3, SelectTab4,
     SelectTab5, SelectTab6, ToggleShortcutsHelp,
 };
+
+/// Which top-level full-window view is hosting [`SettingsWindow`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettingsSurface {
+    /// Server operational tabs (`Status` | `Connect`).
+    Server,
+    /// Unified configuration tabs shared by Chat and Server (`Models` | `Projects` | `Knowledge` | `Safety`).
+    Settings,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingsTab {
@@ -85,18 +94,21 @@ pub enum SettingsTab {
 }
 
 impl SettingsTab {
-    pub fn for_mode(mode: AppMode) -> &'static [Self] {
-        match mode {
-            AppMode::Chat => &[
+    pub fn surface(self) -> SettingsSurface {
+        match self {
+            Self::Status | Self::Connect => SettingsSurface::Server,
+            Self::Models | Self::Projects | Self::Knowledge | Self::Safety => {
+                SettingsSurface::Settings
+            }
+        }
+    }
+
+    pub fn for_surface(surface: SettingsSurface) -> &'static [Self] {
+        match surface {
+            SettingsSurface::Server => &[Self::Status, Self::Connect],
+            SettingsSurface::Settings => &[
                 Self::Models,
                 Self::Projects,
-                Self::Knowledge,
-                Self::Safety,
-            ],
-            AppMode::Server => &[
-                Self::Status,
-                Self::Models,
-                Self::Connect,
                 Self::Knowledge,
                 Self::Safety,
             ],
@@ -114,14 +126,14 @@ impl SettingsTab {
         }
     }
 
-    pub fn coerce_for_mode(self, mode: AppMode) -> Self {
-        let tabs = Self::for_mode(mode);
+    pub fn coerce_for_surface(self, surface: SettingsSurface) -> Self {
+        let tabs = Self::for_surface(surface);
         if tabs.contains(&self) {
             self
         } else {
-            match (mode, self) {
-                (AppMode::Server, Self::Projects) => Self::Status,
-                _ => Self::Models,
+            match surface {
+                SettingsSurface::Server => Self::Status,
+                SettingsSurface::Settings => Self::Models,
             }
         }
     }
@@ -244,14 +256,40 @@ fn format_event_time_at(epoch_secs: f64, now_secs: f64) -> String {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ModelsView {
+    Available,
+    Discover,
+    Cloud,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum AvailableSelection {
+    Local(String),
+    Cloud(SubscriptionProvider),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum DiscoverSelection {
+    Catalog(String),
+    HuggingFace(String),
+}
+
 pub struct SettingsWindow {
     backend: Arc<Backend>,
     focus_handle: FocusHandle,
     scroll_handle: ScrollHandle,
+    surface: SettingsSurface,
     active_tab: SettingsTab,
-    models_adding: bool,
-    add_models_source: usize, // 0 = Local (GGUF & MLX), 1 = Cloud & Harnesses
-    show_hf_token: bool,
+    last_server_tab: SettingsTab,
+    last_settings_tab: SettingsTab,
+    models_view: ModelsView,
+    models_selected_available: Option<AvailableSelection>,
+    models_selected_discover: Option<DiscoverSelection>,
+    models_selected_cloud: Option<SubscriptionProvider>,
+    models_show_engine: bool,
+    models_list_scroll: ScrollHandle,
+    models_detail_scroll: ScrollHandle,
     search_input: Entity<InputState>,
     hf_token_input: Entity<InputState>,
     safety_search_input: Entity<InputState>,
@@ -259,12 +297,13 @@ pub struct SettingsWindow {
     expanded_guard_call: Option<(Option<u64>, u64)>,
     searching: bool,
     search_gen: u64,
-    suggested_format: SearchFormat,
     search_format: SearchFormat,
     search_results: Vec<SearchHit>,
     search_error: Option<String>,
     installing_mlx: bool,
     mlx_status: MlxRuntimeStatus,
+    splash_status: SplashRuntimeStatus,
+    selected_group_variants: HashMap<String, ModelFormat>,
     llama_info: Option<runtime::LlamaRuntimeInfo>,
     update_state: updates::RuntimeUpdateState,
     checking_updates: bool,
@@ -274,7 +313,6 @@ pub struct SettingsWindow {
     initial_probes_started: bool,
     checking_hf: HashSet<String>,
     checked_hf: HashMap<String, Result<(CatalogModel, Option<Fit>), String>>,
-    expanded_addons_model: Option<String>,
     loading_addons: HashSet<String>,
     fetched_addons: HashMap<String, Result<superviser_backend::CompanionAddons, String>>,
     installed_companions: HashMap<String, InstalledCompanions>,
@@ -300,7 +338,6 @@ pub struct SettingsWindow {
     connect_info: ConnectInfo,
     provider_probes: HashMap<SubscriptionProvider, ProviderProbe>,
     provider_models: HashMap<SubscriptionProvider, Vec<superviser_backend::AcpModelOption>>,
-    expanded_provider_models: HashSet<SubscriptionProvider>,
     providers_checking: HashSet<SubscriptionProvider>,
     connect_project: Option<String>,
     expanded_guide: Option<&'static str>,
@@ -314,8 +351,6 @@ pub struct SettingsWindow {
     rescanning: bool,
     reveal_key: bool,
     copied_field: Option<&'static str>,
-    show_all_models: bool,
-    show_model_storage_settings: bool,
     show_shortcuts_help: bool,
     global_prompt_input: Entity<TextareaState>,
     knowledge_search_input: Entity<InputState>,
@@ -341,6 +376,7 @@ impl Focusable for SettingsWindow {
 impl SettingsWindow {
     pub fn new(
         backend: Arc<Backend>,
+        initial_surface: SettingsSurface,
         initial_tab: SettingsTab,
         eager_init: bool,
         window: &mut Window,
@@ -348,8 +384,9 @@ impl SettingsWindow {
     ) -> Self {
         let focus_handle = cx.focus_handle();
         focus_handle.focus(window, cx);
-        let search_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("e.g. unsloth coder"));
+        let search_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("Filter models…")
+        });
         let hf_token_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("hf_… (stored in macOS Keychain)")
@@ -365,10 +402,16 @@ impl SettingsWindow {
         let sub = cx.subscribe_in(
             &search_input,
             window,
-            |this, _, event: &InputEvent, _window, cx| {
-                if let InputEvent::PressEnter { .. } = event {
+            |this, _, event: &InputEvent, _window, cx| match event {
+                InputEvent::Change => {
+                    cx.notify();
+                }
+                InputEvent::PressEnter { .. } if this.active_tab == SettingsTab::Models => {
+                    this.models_view = ModelsView::Discover;
+                    this.models_show_engine = false;
                     this.run_hf_search(cx);
                 }
+                _ => {}
             },
         );
         let hf_sub = cx.subscribe_in(
@@ -513,7 +556,6 @@ impl SettingsWindow {
         })
         .detach();
 
-        let mode = backend.app.mode();
         let initial_project_defaults = backend.app.project_defaults();
         let initial_projects_selection = backend
             .app
@@ -523,14 +565,37 @@ impl SettingsWindow {
             .first()
             .map(|p| ProjectsSelection::Project(p.id.clone()))
             .unwrap_or(ProjectsSelection::AllProjects);
+        let initial_models_view = if backend.app.installed().is_empty()
+            && backend.app.enabled_subscription_providers().is_empty()
+        {
+            ModelsView::Discover
+        } else {
+            ModelsView::Available
+        };
+        let active_tab = initial_tab.coerce_for_surface(initial_surface);
+        let last_server_tab = match initial_surface {
+            SettingsSurface::Server => active_tab,
+            SettingsSurface::Settings => SettingsTab::Status,
+        };
+        let last_settings_tab = match initial_surface {
+            SettingsSurface::Settings => active_tab,
+            SettingsSurface::Server => SettingsTab::Models,
+        };
         let mut this = Self {
             backend,
             focus_handle,
             scroll_handle: ScrollHandle::new(),
-            active_tab: initial_tab.coerce_for_mode(mode),
-            models_adding: false,
-            add_models_source: 0,
-            show_hf_token: false,
+            surface: initial_surface,
+            active_tab,
+            last_server_tab,
+            last_settings_tab,
+            models_view: initial_models_view,
+            models_selected_available: None,
+            models_selected_discover: None,
+            models_selected_cloud: None,
+            models_show_engine: false,
+            models_list_scroll: ScrollHandle::new(),
+            models_detail_scroll: ScrollHandle::new(),
             search_input,
             hf_token_input,
             safety_search_input,
@@ -538,7 +603,6 @@ impl SettingsWindow {
             expanded_guard_call: None,
             searching: false,
             search_gen: 0,
-            suggested_format: SearchFormat::All,
             search_format: SearchFormat::All,
             search_results: Vec::new(),
             search_error: None,
@@ -548,6 +612,8 @@ impl SettingsWindow {
             } else {
                 MlxRuntimeStatus::UnsupportedPlatform
             },
+            splash_status: SplashRuntimeStatus::NotInstalled,
+            selected_group_variants: HashMap::new(),
             llama_info: None,
             update_state: updates::RuntimeUpdateState::default(),
             checking_updates: false,
@@ -557,7 +623,6 @@ impl SettingsWindow {
             initial_probes_started: false,
             checking_hf: HashSet::new(),
             checked_hf: HashMap::new(),
-            expanded_addons_model: None,
             loading_addons: HashSet::new(),
             fetched_addons: HashMap::new(),
             installed_companions: HashMap::new(),
@@ -586,7 +651,6 @@ impl SettingsWindow {
                 .map(|&p| (p, ProviderProbe::unknown(p)))
                 .collect(),
             provider_models: HashMap::new(),
-            expanded_provider_models: HashSet::new(),
             providers_checking: HashSet::new(),
             connect_project: None,
             expanded_guide: None,
@@ -600,8 +664,6 @@ impl SettingsWindow {
             rescanning: false,
             reveal_key: false,
             copied_field: None,
-            show_all_models: false,
-            show_model_storage_settings: false,
             show_shortcuts_help: false,
             global_prompt_input,
             knowledge_search_input,
@@ -689,6 +751,7 @@ impl SettingsWindow {
                     .collect();
                 (
                     app.mlx_runtime_status(),
+                    app.splash_runtime_status(),
                     app.llama_runtime_info(),
                     app.runtime_update_state(),
                     app.conversations.summary(),
@@ -705,6 +768,7 @@ impl SettingsWindow {
         cx.spawn(async move |this, cx| {
             if let Ok((
                 mlx_status,
+                splash_status,
                 llama_info,
                 update_state,
                 conv_summary,
@@ -715,6 +779,7 @@ impl SettingsWindow {
             {
                 let _ = this.update(cx, |this, cx| {
                     this.mlx_status = mlx_status;
+                    this.splash_status = splash_status;
                     this.llama_info = llama_info;
                     this.update_state = update_state;
                     this.conv_summary = conv_summary;
@@ -797,9 +862,11 @@ impl SettingsWindow {
     }
 
     pub fn open_subscriptions_tab(&mut self, cx: &mut Context<Self>) {
+        self.surface = SettingsSurface::Settings;
         self.active_tab = SettingsTab::Models;
-        self.models_adding = true;
-        self.add_models_source = 1;
+        self.last_settings_tab = SettingsTab::Models;
+        self.models_view = ModelsView::Cloud;
+        self.models_show_engine = false;
         if !self.ensure_initialized(cx) {
             self.refresh_subscription_providers(cx);
         }
@@ -901,17 +968,13 @@ impl SettingsWindow {
             .set_subscription_provider_enabled(provider, enabled)
         {
             Ok(()) => {
-                if enabled {
-                    self.expanded_provider_models.insert(provider);
-                    if self
+                if enabled
+                    && self
                         .provider_models
                         .get(&provider)
                         .is_none_or(Vec::is_empty)
-                    {
-                        self.refresh_subscription_provider(provider, cx);
-                    }
-                } else {
-                    self.expanded_provider_models.remove(&provider);
+                {
+                    self.refresh_subscription_provider(provider, cx);
                 }
                 let msg = if enabled {
                     format!(
@@ -1077,14 +1140,33 @@ impl SettingsWindow {
         .detach();
     }
 
+    pub fn set_surface(
+        &mut self,
+        surface: SettingsSurface,
+        tab: Option<SettingsTab>,
+        cx: &mut Context<Self>,
+    ) {
+        self.surface = surface;
+        let target = tab
+            .map(|t| t.coerce_for_surface(surface))
+            .unwrap_or_else(|| match surface {
+                SettingsSurface::Server => self.last_server_tab.coerce_for_surface(surface),
+                SettingsSurface::Settings => self.last_settings_tab.coerce_for_surface(surface),
+            });
+        self.set_tab(target, cx);
+    }
+
     pub fn set_tab(&mut self, tab: SettingsTab, cx: &mut Context<Self>) {
-        let mode = self.backend.app.mode();
-        let next = tab.coerce_for_mode(mode);
+        let next = tab.coerce_for_surface(self.surface);
         let switched_to_status = next == SettingsTab::Status && self.active_tab != SettingsTab::Status;
         let switched_to_connect = next == SettingsTab::Connect && self.active_tab != SettingsTab::Connect;
         let switched_to_knowledge =
             next == SettingsTab::Knowledge && self.active_tab != SettingsTab::Knowledge;
         self.active_tab = next;
+        match self.surface {
+            SettingsSurface::Server => self.last_server_tab = next,
+            SettingsSurface::Settings => self.last_settings_tab = next,
+        }
         if switched_to_status || switched_to_connect {
             self.refresh_connect_info(cx);
             self.ensure_live_stats_ticker(cx);
@@ -1102,14 +1184,14 @@ impl SettingsWindow {
     }
 
     fn select_tab_index(&mut self, ix: usize, cx: &mut Context<Self>) {
-        let tabs = SettingsTab::for_mode(self.backend.app.mode());
+        let tabs = SettingsTab::for_surface(self.surface);
         if let Some(&tab) = tabs.get(ix) {
             self.set_tab(tab, cx);
         }
     }
 
     fn cycle_tab(&mut self, delta: isize, cx: &mut Context<Self>) {
-        let tabs = SettingsTab::for_mode(self.backend.app.mode());
+        let tabs = SettingsTab::for_surface(self.surface);
         let cur_ix = tabs
             .iter()
             .position(|&t| t == self.active_tab)
@@ -1120,13 +1202,9 @@ impl SettingsWindow {
     }
 
     pub fn on_mode_changed(&mut self, mode: AppMode, cx: &mut Context<Self>) {
-        self.active_tab = self.active_tab.coerce_for_mode(mode);
         if mode == AppMode::Server {
-            if self.add_models_source == 1 {
-                self.add_models_source = 0;
-            }
-            self.editing_project = None;
-            self.confirm_delete_project = None;
+            self.surface = SettingsSurface::Server;
+            self.active_tab = self.last_server_tab.coerce_for_surface(SettingsSurface::Server);
             if !self.ensure_initialized(cx) {
                 self.refresh_connect_info(cx);
             }
@@ -1141,11 +1219,10 @@ impl SettingsWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.backend.app.mode() != AppMode::Chat {
-            return;
-        }
         self.ensure_initialized(cx);
+        self.surface = SettingsSurface::Settings;
         self.active_tab = SettingsTab::Projects;
+        self.last_settings_tab = SettingsTab::Projects;
         self.confirm_delete_project = None;
         if let Some(proj) = self.backend.app.project(project_id) {
             self.projects_selection = ProjectsSelection::Project(proj.id.clone());
@@ -1670,13 +1747,13 @@ impl SettingsWindow {
         {
             self.focus_handle.focus(window, cx);
             cx.notify();
-        } else if self.active_tab == SettingsTab::Models && self.models_adding {
-            self.models_adding = false;
-            self.scroll_handle
+        } else if self.active_tab == SettingsTab::Models && self.models_show_engine {
+            self.models_show_engine = false;
+            self.models_detail_scroll
                 .set_offset(gpui_kit::point(px(0.0), px(0.0)));
             self.focus_handle.focus(window, cx);
             cx.notify();
-        } else if self.backend.app.mode() == AppMode::Chat {
+        } else if self.surface == SettingsSurface::Settings {
             close_settings_overlay(cx);
         }
     }
@@ -1729,7 +1806,13 @@ impl SettingsWindow {
                 }
                 this.searching = false;
                 match result {
-                    Ok(hits) => this.search_results = hits,
+                    Ok(hits) => {
+                        if let Some(first) = hits.first() {
+                            this.models_selected_discover =
+                                Some(DiscoverSelection::HuggingFace(first.id.clone()));
+                        }
+                        this.search_results = hits;
+                    }
                     Err(e) => {
                         this.search_results.clear();
                         this.search_error = Some(e);
@@ -1800,6 +1883,9 @@ impl SettingsWindow {
                         if let Some(ver) = out.mlx_updated {
                             updated.push(format!("mlx-lm {ver}"));
                         }
+                        if let Some(ver) = out.splash_updated {
+                            updated.push(format!("Splash {ver}"));
+                        }
                         if !updated.is_empty() {
                             this.set_notice(
                                 format!(
@@ -1818,7 +1904,7 @@ impl SettingsWindow {
                         } else if !out.errors.is_empty() {
                             this.set_notice(out.errors.join(" · "), true, cx);
                         } else {
-                            this.set_notice("llama.cpp and MLX runtimes are up to date.", false, cx);
+                            this.set_notice("Local runtimes are up to date.", false, cx);
                         }
                     }
                     Err(_) => {
@@ -1859,15 +1945,8 @@ impl SettingsWindow {
         cx.notify();
     }
 
-    pub(super) fn toggle_model_addons(&mut self, model_id: String, cx: &mut Context<Self>) {
-        if self.expanded_addons_model.as_deref() == Some(model_id.as_str()) {
-            self.expanded_addons_model = None;
-            cx.notify();
-            return;
-        }
-        self.expanded_addons_model = Some(model_id.clone());
-        let already_ok = matches!(self.fetched_addons.get(&model_id), Some(Ok(_)));
-        if !already_ok && self.loading_addons.insert(model_id.clone()) {
+    pub(super) fn fetch_model_addons(&mut self, model_id: String, cx: &mut Context<Self>) {
+        if self.loading_addons.insert(model_id.clone()) {
             self.fetched_addons.remove(&model_id);
             let rx = self.backend.fetch_companion_addons(model_id.clone());
             cx.spawn(async move |this, cx| {
@@ -2224,73 +2303,6 @@ impl SettingsWindow {
         .detach();
     }
 
-    fn info_popover(
-        &self,
-        id: impl Into<gpui_kit::ElementId>,
-        model: &CatalogModel,
-        fit: Option<&Fit>,
-        cx: &App,
-    ) -> impl IntoElement {
-        let is_dark = cx.theme().mode == ThemeMode::Dark;
-        let p = palette(is_dark);
-        let title = model.name.clone();
-        let desc = model.description.clone();
-        let quant = format!("{}, {} download", model.quant.label, gib(model.quant.size));
-        let context = fit
-            .map(|f| {
-                if f.kv_in_ram {
-                    format!("{} tokens (KV in RAM)", format_context(f.context))
-                } else {
-                    format!("{} tokens", format_context(f.context))
-                }
-            })
-            .unwrap_or_else(|| "Too large for this machine".into());
-        let mem = fit
-            .map(|f| {
-                let mut parts = vec![format!("about {} GPU", gib(f.required))];
-                if f.kv_in_ram && f.kv_ram_bytes > 0 {
-                    parts.push(format!("{} KV in RAM", gib(f.kv_ram_bytes)));
-                }
-                if model.lazy_bytes > 0 {
-                    parts.push(format!("{} Engram on disk / spare RAM", gib(model.lazy_bytes)));
-                }
-                if parts.len() == 1 {
-                    format!("about {} while running", gib(f.required))
-                } else {
-                    parts.join(" + ")
-                }
-            })
-            .unwrap_or_else(|| "—".into());
-
-        let id: gpui_kit::ElementId = id.into();
-        let btn_id = gpui_kit::ElementId::Name(format!("info-btn-{id:?}").into());
-        Popover::new(id)
-            .anchor(Anchor::TopRight)
-            .trigger(Button::new(btn_id).small().label("i"))
-            .content(move |_, _, _| {
-                v_flex()
-                    .w(px(300.0))
-                    .gap_2()
-                    .child(
-                        div()
-                            .text_sm()
-                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                            .child(title.clone()),
-                    )
-                    .when(!desc.is_empty(), |box_| {
-                        box_.child(div().text_xs().text_color(p.muted).child(desc.clone()))
-                    })
-                    .child(
-                        v_flex()
-                            .gap_1()
-                            .text_xs()
-                            .child(format!("File: {quant}"))
-                            .child(format!("Context: {context}"))
-                            .child(format!("Memory: {mem}")),
-                    )
-            })
-    }
-
     fn render_notice_overlay(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
         let (msg, is_error) = self.notice.clone()?;
         let is_dark = cx.theme().mode == ThemeMode::Dark;
@@ -2630,9 +2642,11 @@ impl SettingsWindow {
         cx: &mut Context<Self>,
     ) -> gpui_kit::AnyElement {
         let catalog_id = installed::model_id(catalog_model);
-        let local_match = installed
-            .iter()
-            .find(|m| m.id == catalog_id || m.model.repo.eq_ignore_ascii_case(&catalog_model.repo));
+        let local_match = installed.iter().find(|m| {
+            m.id == catalog_id
+                || (m.model.format == catalog_model.format
+                    && m.model.repo.eq_ignore_ascii_case(&catalog_model.repo))
+        });
         let is_downloading = self.downloads.contains_key(&catalog_id);
 
         if let Some(local) = local_match {
@@ -2771,9 +2785,9 @@ impl Render for SettingsWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let is_dark = cx.theme().mode == ThemeMode::Dark;
         let p = palette(is_dark);
-        let mode = self.backend.app.mode();
-        let tabs = SettingsTab::for_mode(mode);
-        let active_tab = self.active_tab.coerce_for_mode(mode);
+        let surface = self.surface;
+        let tabs = SettingsTab::for_surface(surface);
+        let active_tab = self.active_tab.coerce_for_surface(surface);
         let selected_ix = tabs.iter().position(|&t| t == active_tab).unwrap_or(0);
 
         // Keep split Projects master-detail selection & inline editor synchronized.
@@ -2860,6 +2874,10 @@ impl Render for SettingsWindow {
                 this.cycle_tab(1, cx);
             }))
             .on_action(cx.listener(|this, _: &FocusSearch, window, cx| {
+                if this.surface == SettingsSurface::Server {
+                    open_settings(Some(SettingsTab::Models), cx);
+                    return;
+                }
                 match this.active_tab {
                     SettingsTab::Knowledge => {
                         this.knowledge_search_input.update(cx, |s, cx| s.focus(window, cx));
@@ -2869,8 +2887,10 @@ impl Render for SettingsWindow {
                     }
                     _ => {
                         this.active_tab = SettingsTab::Models;
-                        this.models_adding = true;
-                        this.add_models_source = 0;
+                        this.last_settings_tab = SettingsTab::Models;
+                        if this.models_view == ModelsView::Cloud {
+                            this.models_view = ModelsView::Discover;
+                        }
                         this.search_input.update(cx, |s, cx| s.focus(window, cx));
                     }
                 }
@@ -2889,18 +2909,17 @@ impl Render for SettingsWindow {
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
                 this.handle_key_down(ev, window, cx);
             }))
-            // Mode-scoped navigation tabs:
-            // - Server mode sits flush below the `p.bg` TitleBar as one continuous header strip
-            // - Chat Settings sheet uses an elevated `p.panel` header over the `p.bg` sheet body
+            // Unified underline navigation strip flush below the native macOS TitleBar
+            // for both Server (`Status` | `Connect`) and Settings (`Models` | `Projects` | `Knowledge` | `Safety`).
             .child(
                 h_flex()
                     .flex_shrink_0()
-                    .px(if mode == AppMode::Chat { px(20.0) } else { px(16.0) })
-                    .pt(if mode == AppMode::Chat { px(10.0) } else { px(2.0) })
+                    .px_4()
+                    .pt(px(2.0))
                     .items_center()
                     .justify_between()
                     .gap_3()
-                    .bg(if mode == AppMode::Chat { p.panel } else { p.bg })
+                    .bg(p.bg)
                     .border_b_1()
                     .border_color(p.line.opacity(0.75))
                     .child(tab_bar)
@@ -2910,6 +2929,42 @@ impl Render for SettingsWindow {
                             .gap_2()
                             .pb_1()
                             .items_center()
+                            .when(active_tab == SettingsTab::Models, |row| {
+                                let hw = &self.backend.app.hardware;
+                                let model_hw = self.backend.app.model_hardware();
+                                let mem_badge = if let Some(vram) = hw.vram_total {
+                                    format!(
+                                        "{} VRAM · {} RAM",
+                                        whole_gib(vram),
+                                        whole_gib(hw.total_memory)
+                                    )
+                                } else {
+                                    format!(
+                                        "{} · {} budget",
+                                        whole_gib(hw.total_memory),
+                                        gib(model_hw.model_budget)
+                                    )
+                                };
+                                row.child(
+                                    div()
+                                        .id("settings-header-mem-budget")
+                                        .px_2p5()
+                                        .py_1()
+                                        .rounded(px(6.0))
+                                        .bg(p.panel)
+                                        .border_1()
+                                        .border_color(p.line)
+                                        .text_size(px(11.0))
+                                        .text_color(p.muted)
+                                        .tooltip(|w, cx| {
+                                            gpui_kit::component::tooltip::Tooltip::new(
+                                                "Memory budget available for running local models on this Mac",
+                                            )
+                                            .build(w, cx)
+                                        })
+                                        .child(mem_badge),
+                                )
+                            })
                             .when(self.backend.app.needs_setup(), |row| {
                                 row.child(
                                     Button::new("nav-setup")
@@ -2918,27 +2973,71 @@ impl Render for SettingsWindow {
                                         .label("Setup guide")
                                         .on_click(|_, _, cx| open_setup(cx)),
                                 )
-                            })
-                            .when(mode == AppMode::Chat, |row| {
-                                row.child(
-                                    Button::new("close-settings-overlay")
-                                        .small()
-                                        .label("Done")
-                                        .tooltip("Close settings (Esc)")
-                                        .on_click(|_, _, cx| close_settings_overlay(cx)),
-                                )
                             }),
                     ),
             )
             .when_some(self.render_download_bar(cx), |col, bar| col.child(bar))
             .when_some(self.render_loading_bar(cx), |col, bar| col.child(bar))
+            .when_some(self.pending_load.as_ref(), |col, pending| {
+                let mid = pending.model_id.clone();
+                let unload_ids = pending.unload_ids.clone();
+                let names = pending.unload_names.join(" and ");
+                let verb = if pending.unload_ids.len() == 1 {
+                    "uses"
+                } else {
+                    "use"
+                };
+                col.child(
+                    h_flex()
+                        .flex_shrink_0()
+                        .px_4()
+                        .py_2()
+                        .gap_3()
+                        .items_center()
+                        .bg(p.warn.opacity(0.14))
+                        .border_b_1()
+                        .border_color(p.warn)
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_xs()
+                                .child(format!(
+                                    "Loading {} needs the memory {names} {verb}. Unload {names} to make room?",
+                                    pending.model_name
+                                )),
+                        )
+                        .child(
+                            Button::new("confirm-room-load")
+                                .primary()
+                                .small()
+                                .label("Unload & load")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.dispatch_load(
+                                        mid.clone(),
+                                        unload_ids.clone(),
+                                        cx,
+                                    );
+                                })),
+                        )
+                        .child(
+                            Button::new("cancel-room-load")
+                                .small()
+                                .label("Cancel")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.pending_load = None;
+                                    cx.notify();
+                                })),
+                        ),
+                )
+            })
             .when(self.show_shortcuts_help, |col| {
-                let shortcuts_text = match mode {
-                    AppMode::Chat => {
-                        "Shortcuts: ⌘1–4 switch tabs · ⌃Tab / ⌘⇧[ ] cycle tabs · ⌘F search models · ⌘S / ⌘↵ save project · Esc dismiss · Tab / ⇧Tab move focus"
+                let shortcuts_text = match surface {
+                    SettingsSurface::Settings => {
+                        "Shortcuts: ⌘1–4 switch tabs · ⌃Tab / ⌘⇧[ ] cycle tabs · ⌘F search models · ⌘S / ⌘↵ save project · Esc / ⌘, return · Tab / ⇧Tab move focus"
                     }
-                    AppMode::Server => {
-                        "Shortcuts: ⌘1–5 switch tabs · ⌃Tab / ⌘⇧[ ] cycle tabs · ⌘F search models · Esc dismiss · Tab / ⇧Tab move focus"
+                    SettingsSurface::Server => {
+                        "Shortcuts: ⌘1–2 switch tabs · ⌃Tab / ⌘⇧[ ] cycle tabs · ⌘, open Settings · ⌘F search models · Tab / ⇧Tab move focus"
                     }
                 };
                 col.child(
@@ -2974,6 +3073,8 @@ impl Render for SettingsWindow {
                     .w_full()
                     .child(if active_tab == SettingsTab::Projects {
                         self.render_projects_tab(cx).into_any_element()
+                    } else if active_tab == SettingsTab::Models {
+                        self.render_models_tab(cx).into_any_element()
                     } else {
                         div()
                             .id("settings-scroll")
@@ -2983,68 +3084,15 @@ impl Render for SettingsWindow {
                             .child(
                                 v_flex()
                                     .w_full()
+                                    .max_w(px(960.0))
+                                    .mx_auto()
                                     .p_5()
                                     .gap_4()
-                                    .when_some(self.pending_load.as_ref(), |col, pending| {
-                                        let mid = pending.model_id.clone();
-                                        let unload_ids = pending.unload_ids.clone();
-                                        let names = pending.unload_names.join(" and ");
-                                        let verb = if pending.unload_ids.len() == 1 {
-                                            "uses"
-                                        } else {
-                                            "use"
-                                        };
-                                        col.child(
-                                            h_flex()
-                                                .p_3()
-                                                .gap_3()
-                                                .items_center()
-                                                .rounded(px(8.0))
-                                                .bg(p.warn.opacity(0.14))
-                                                .border_1()
-                                                .border_color(p.warn)
-                                                .child(
-                                                    div()
-                                                        .flex_1()
-                                                        .min_w_0()
-                                                        .text_xs()
-                                                        .child(format!(
-                                                            "Loading {} needs the memory {names} {verb}. Unload {names} to make room?",
-                                                            pending.model_name
-                                                        )),
-                                                )
-                                                .child(
-                                                    Button::new("confirm-room-load")
-                                                        .primary()
-                                                        .small()
-                                                        .label("Unload & load")
-                                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                                            this.dispatch_load(
-                                                                mid.clone(),
-                                                                unload_ids.clone(),
-                                                                cx,
-                                                            );
-                                                        })),
-                                                )
-                                                .child(
-                                                    Button::new("cancel-room-load")
-                                                        .small()
-                                                        .label("Cancel")
-                                                        .on_click(cx.listener(|this, _, _, cx| {
-                                                            this.pending_load = None;
-                                                            cx.notify();
-                                                        })),
-                                                ),
-                                        )
-                                    })
                                     .child(match active_tab {
                                         SettingsTab::Status => {
                                             self.render_status_tab(cx).into_any_element()
                                         }
-                                        SettingsTab::Models => {
-                                            self.render_models_tab(cx).into_any_element()
-                                        }
-                                        SettingsTab::Projects => {
+                                        SettingsTab::Models | SettingsTab::Projects => {
                                             unreachable!("handled by split layout branch")
                                         }
                                         SettingsTab::Knowledge => {
@@ -3131,9 +3179,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn settings_tabs_match_active_mode() {
+    fn settings_tabs_match_surface() {
         assert_eq!(
-            SettingsTab::for_mode(AppMode::Chat),
+            SettingsTab::for_surface(SettingsSurface::Settings),
             &[
                 SettingsTab::Models,
                 SettingsTab::Projects,
@@ -3142,39 +3190,39 @@ mod tests {
             ]
         );
         assert_eq!(
-            SettingsTab::for_mode(AppMode::Server),
-            &[
-                SettingsTab::Status,
-                SettingsTab::Models,
-                SettingsTab::Connect,
-                SettingsTab::Knowledge,
-                SettingsTab::Safety,
-            ]
+            SettingsTab::for_surface(SettingsSurface::Server),
+            &[SettingsTab::Status, SettingsTab::Connect]
         );
     }
 
     #[test]
-    fn settings_tab_coercion_across_modes() {
+    fn settings_tab_coercion_across_surfaces() {
         assert_eq!(
-            SettingsTab::Status.coerce_for_mode(AppMode::Chat),
+            SettingsTab::Status.coerce_for_surface(SettingsSurface::Settings),
             SettingsTab::Models
         );
         assert_eq!(
-            SettingsTab::Connect.coerce_for_mode(AppMode::Chat),
+            SettingsTab::Connect.coerce_for_surface(SettingsSurface::Settings),
             SettingsTab::Models
         );
         assert_eq!(
-            SettingsTab::Projects.coerce_for_mode(AppMode::Server),
+            SettingsTab::Projects.coerce_for_surface(SettingsSurface::Server),
             SettingsTab::Status
         );
         assert_eq!(
-            SettingsTab::Safety.coerce_for_mode(AppMode::Chat),
+            SettingsTab::Safety.coerce_for_surface(SettingsSurface::Settings),
             SettingsTab::Safety
         );
         assert_eq!(
-            SettingsTab::Safety.coerce_for_mode(AppMode::Server),
-            SettingsTab::Safety
+            SettingsTab::Safety.coerce_for_surface(SettingsSurface::Server),
+            SettingsTab::Status
         );
+        assert_eq!(SettingsTab::Status.surface(), SettingsSurface::Server);
+        assert_eq!(SettingsTab::Connect.surface(), SettingsSurface::Server);
+        assert_eq!(SettingsTab::Models.surface(), SettingsSurface::Settings);
+        assert_eq!(SettingsTab::Projects.surface(), SettingsSurface::Settings);
+        assert_eq!(SettingsTab::Knowledge.surface(), SettingsSurface::Settings);
+        assert_eq!(SettingsTab::Safety.surface(), SettingsSurface::Settings);
     }
 
     #[test]

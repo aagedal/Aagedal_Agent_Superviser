@@ -238,7 +238,23 @@ pub const MLX_CONCEPT: ConceptGuide = ConceptGuide {
         "Bundled & auto-updated: Agent Superviser bundles a standalone Apple Silicon MLX runtime (`mlx-lm`) and keeps it up to date weekly alongside `llama.cpp`.",
     ],
     tip: Some("Tip: On Apple Silicon Macs, MLX models can be very fast and often support brand-new architectures on release day."),
-    related: &["runtime", "quantization", "gguf", "sparse-attention", "kv-cache"],
+    related: &["runtime", "quantization", "gguf", "splash", "sparse-attention", "kv-cache"],
+};
+
+pub const SPLASH_CONCEPT: ConceptGuide = ConceptGuide {
+    id: "splash",
+    short_name: "Splash",
+    category: ConceptCategory::Models,
+    title: "What is Splash?",
+    badge: "M3+ Speed",
+    summary: "Splash (by Inco AI) is a specialized open-source inference engine built for Apple M3+ Macs that pairs precompiled Metal kernels with DFlash 2 block-diffusion speculative decoding.",
+    details: &[
+        "Built for peak Apple Silicon throughput: Splash uses model-specific Metal kernels, low-bit KV decoding, and always-on DFlash 2 speculative decoding for much faster token generation and multi-request concurrency.",
+        "On-demand download: Splash is not bundled with Agent Superviser. Choosing a Splash variant downloads the verified macOS binary automatically on first use, while `llama.cpp` remains the default.",
+        "Trade-offs vs. GGUF: requires an Apple M3 or newer Mac running macOS 26.4+, only supports selected model families, needs extra disk/RAM for its DFlash 2 draft, and has fewer precision/add-on knobs than `llama.cpp`.",
+    ],
+    tip: Some("Tip: Expand a model card in Settings → Models → Add models to compare GGUF, MLX, and Splash variants side by side."),
+    related: &["runtime", "gguf", "mlx", "dflash", "speculative"],
 };
 
 pub const RUNTIME_CONCEPT: ConceptGuide = ConceptGuide {
@@ -247,14 +263,14 @@ pub const RUNTIME_CONCEPT: ConceptGuide = ConceptGuide {
     category: ConceptCategory::Models,
     title: "What is an inference engine (runtime)?",
     badge: "Runtime",
-    summary: "An inference engine (also called a runtime) is the local software (`llama.cpp` for GGUF, `mlx-lm` for MLX) that loads model weights into memory, runs GPU math for inference, and serves completions over localhost.",
+    summary: "An inference engine (also called a runtime) is the local software (`llama.cpp` for GGUF, `mlx-lm` for MLX, `splash` for Splash) that loads model weights into memory, runs GPU math for inference, and serves completions over localhost.",
     details: &[
-        "Two bundled engines: `llama-server` (from llama.cpp) powers GGUF models; `mlx_lm.server` powers Apple Silicon MLX models. Agent Superviser picks the right one automatically.",
+        "Automatic selection: `llama-server` (from llama.cpp) is the default for GGUF models, `mlx_lm.server` runs MLX models, and `splash` (downloaded on demand) runs Splash models. Picking a model variant chooses the right runtime automatically.",
         "Private behind the guard: engines bind strictly to `127.0.0.1` on a private port with an internal key. Harnesses talk to the safety guard, never directly to the raw model server.",
-        "Weekly auto-updates: both `llama.cpp` and `mlx-lm` update in the background once a week into app storage without interrupting loaded models.",
+        "Weekly auto-updates: `llama.cpp`, `mlx-lm`, and any installed Splash runtime update in the background once a week into app storage without interrupting loaded models.",
     ],
     tip: Some("Tip: Check Settings → Models → On this Mac to see active runtime versions or trigger an immediate update check."),
-    related: &["inference", "gguf", "mlx", "harness", "kv-cache", "speculative"],
+    related: &["inference", "gguf", "mlx", "splash", "harness", "kv-cache", "speculative"],
 };
 
 pub const KV_CACHE_CONCEPT: ConceptGuide = ConceptGuide {
@@ -690,6 +706,7 @@ pub const ALL_CONCEPTS: &[&ConceptGuide] = &[
     &VISION_MMPROJ_CONCEPT,
     &GGUF_CONCEPT,
     &MLX_CONCEPT,
+    &SPLASH_CONCEPT,
     &RUNTIME_CONCEPT,
     &KV_CACHE_CONCEPT,
     &HYBRID_ATTENTION_CONCEPT,
@@ -1386,6 +1403,14 @@ pub fn format_badge(
             p.muted,
             "GGUF · llama.cpp",
             "Portable quantized format supporting saved disk conversations, vision projectors, and lossless speculative decoding (MTP, DSpark, n-gram).",
+        ),
+        ModelFormat::Splash => (
+            "Splash",
+            p.warn.opacity(0.16),
+            p.warn.opacity(0.45),
+            p.warn,
+            "Splash · M3+ Apple Silicon",
+            "Model-specific Metal kernels + DFlash 2 speculative decoding for maximum speed on M3+ Macs (macOS 26.4+). Downloaded on demand on first use.",
         ),
     };
     div()

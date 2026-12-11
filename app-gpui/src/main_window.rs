@@ -1,5 +1,6 @@
 //! Unified single main window combining the native macOS toolbar, integrated Chat view,
-//! Settings overlay (in Chat Mode), and full-window Server view (in Server Mode).
+//! full-window Server view (`Status` | `Connect`), full-window unified Settings view
+//! (`Models` | `Projects` | `Knowledge` | `Safety`), and Learn view.
 
 use std::sync::Arc;
 
@@ -23,7 +24,7 @@ use superviser_guard::Verdict;
 use crate::backend::{Backend, MutexExt};
 use crate::chat::ChatWindow;
 use crate::learn_view::LearnView;
-use crate::settings::{SettingsTab, SettingsWindow};
+use crate::settings::{SettingsSurface, SettingsTab, SettingsWindow};
 use crate::theme::palette;
 use crate::windows::{main_window_title, open_learn, open_settings, switch_mode};
 
@@ -33,12 +34,20 @@ pub const UNIFIED_TOOLBAR_HEIGHT: f32 = 44.0;
 pub enum NavView {
     Chat,
     Server,
+    Settings,
     Learn,
 }
 
-/// Shared Chat / Server / Learn segmented controller rendered at the exact same size
-/// and position across Chat, Server, and Learn views.
-/// Learn displays only its book icon when unselected to save space, revealing "Learn" when active.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SecondaryNav {
+    Settings,
+    Learn,
+}
+
+/// Shared Chat / Server / Settings / Learn segmented controller rendered at the exact same size
+/// and position across every view.
+/// Settings and Learn display only their icons when unselected to save space, revealing their
+/// labels when active.
 pub fn render_mode_switcher(active: NavView, p: crate::theme::Palette) -> impl IntoElement {
     let segment = |id: &'static str,
                    icon: IconName,
@@ -73,6 +82,7 @@ pub fn render_mode_switcher(active: NavView, p: crate::theme::Palette) -> impl I
                 match target {
                     NavView::Chat => switch_mode(AppMode::Chat, false, cx),
                     NavView::Server => switch_mode(AppMode::Server, false, cx),
+                    NavView::Settings => open_settings(None, cx),
                     NavView::Learn => open_learn(cx),
                 }
             })
@@ -116,6 +126,14 @@ pub fn render_mode_switcher(active: NavView, p: crate::theme::Palette) -> impl I
             active == NavView::Server,
             "Server Mode: guarded local API for external harnesses & Chat UIs",
             NavView::Server,
+        ))
+        .child(segment(
+            "toolbar-mode-settings",
+            IconName::Settings,
+            (active == NavView::Settings).then_some("Settings"),
+            active == NavView::Settings,
+            "Settings: models, projects, knowledge & safety (⌘,)",
+            NavView::Settings,
         ))
         .child(segment(
             "toolbar-mode-learn",
@@ -209,8 +227,7 @@ pub struct MainWindow {
     chat: Entity<ChatWindow>,
     settings: Entity<SettingsWindow>,
     learn: Entity<LearnView>,
-    show_learn: bool,
-    settings_overlay_open: bool,
+    secondary_nav: Option<SecondaryNav>,
     show_server_model_popover: bool,
     copied_url: bool,
 }
@@ -219,25 +236,30 @@ impl MainWindow {
     pub fn new(
         backend: Arc<Backend>,
         initial_project: Option<String>,
-        open_settings_overlay: bool,
+        open_settings_view: bool,
         initial_settings_tab: SettingsTab,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         let mode = backend.app.mode();
-        let settings_overlay_open = mode == AppMode::Chat && open_settings_overlay;
+        let initial_surface = if open_settings_view {
+            SettingsSurface::Settings
+        } else if mode == AppMode::Server {
+            SettingsSurface::Server
+        } else {
+            SettingsSurface::Settings
+        };
+        let secondary_nav = open_settings_view.then_some(SecondaryNav::Settings);
 
-        let chat_visible = mode == AppMode::Chat;
-        let settings_visible = mode == AppMode::Server || settings_overlay_open;
+        let chat_visible = mode == AppMode::Chat && secondary_nav.is_none();
+        let settings_visible = mode == AppMode::Server || open_settings_view;
         let chat = cx.new(|cx| {
             ChatWindow::new(backend.clone(), initial_project, chat_visible, window, cx)
         });
-        if settings_overlay_open {
-            chat.update(cx, |view, cx| view.set_settings_overlay_open(true, cx));
-        }
         let settings = cx.new(|cx| {
             SettingsWindow::new(
                 backend.clone(),
+                initial_surface,
                 initial_settings_tab,
                 settings_visible,
                 window,
@@ -246,7 +268,7 @@ impl MainWindow {
         });
         let learn = cx.new(|cx| LearnView::new(window, cx));
 
-        if mode == AppMode::Chat && !settings_overlay_open {
+        if chat_visible {
             chat.update(cx, |view, cx| view.focus_composer(window, cx));
         } else {
             settings.update(cx, |view, cx| view.focus(window, cx));
@@ -314,8 +336,7 @@ impl MainWindow {
                         .update(cx, |this, cx| {
                             if let AppEvent::Mode(mode) = event {
                                 if mode == AppMode::Server {
-                                    this.settings_overlay_open = false;
-                                    this.sync_chat_settings_overlay(cx);
+                                    this.secondary_nav = None;
                                     this.settings.update(cx, |view, cx| {
                                         view.ensure_initialized(cx);
                                     });
@@ -343,8 +364,7 @@ impl MainWindow {
             chat,
             settings,
             learn,
-            show_learn: false,
-            settings_overlay_open,
+            secondary_nav,
             show_server_model_popover: false,
             copied_url: false,
         }
@@ -356,17 +376,9 @@ impl MainWindow {
         cx.notify();
     }
 
-    fn sync_chat_settings_overlay(&self, cx: &mut Context<Self>) {
-        let open = self.settings_overlay_open;
-        self.chat
-            .update(cx, |view, cx| view.set_settings_overlay_open(open, cx));
-    }
-
     pub fn open_learn_view(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.show_learn = true;
-        self.settings_overlay_open = false;
+        self.secondary_nav = Some(SecondaryNav::Learn);
         self.show_server_model_popover = false;
-        self.sync_chat_settings_overlay(cx);
         self.learn.update(cx, |view, cx| view.focus(window, cx));
         cx.notify();
     }
@@ -377,9 +389,8 @@ impl MainWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.show_learn = false;
-        self.settings_overlay_open = false;
-        self.sync_chat_settings_overlay(cx);
+        self.secondary_nav = None;
+        self.show_server_model_popover = false;
         self.chat.update(cx, |view, cx| {
             view.ensure_initialized(cx);
             if let Some(pid) = project_id {
@@ -397,9 +408,8 @@ impl MainWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.show_learn = false;
-        self.settings_overlay_open = false;
-        self.sync_chat_settings_overlay(cx);
+        self.secondary_nav = None;
+        self.show_server_model_popover = false;
         self.chat.update(cx, |view, cx| {
             view.ensure_initialized(cx);
             view.use_subscription(provider, window, cx);
@@ -408,12 +418,8 @@ impl MainWindow {
     }
 
     pub fn open_settings_subscriptions(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.show_learn = false;
-        let mode = self.backend.app.mode();
-        if mode == AppMode::Chat {
-            self.settings_overlay_open = true;
-            self.sync_chat_settings_overlay(cx);
-        }
+        self.secondary_nav = Some(SecondaryNav::Settings);
+        self.show_server_model_popover = false;
         self.settings.update(cx, |view, cx| {
             view.open_subscriptions_tab(cx);
             view.focus(window, cx);
@@ -427,18 +433,22 @@ impl MainWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.show_learn = false;
-        let mode = self.backend.app.mode();
-        if mode == AppMode::Chat {
-            self.settings_overlay_open = true;
-            self.sync_chat_settings_overlay(cx);
+        self.show_server_model_popover = false;
+        let surface = tab
+            .map(SettingsTab::surface)
+            .unwrap_or(SettingsSurface::Settings);
+        match surface {
+            SettingsSurface::Server => {
+                self.secondary_nav = None;
+            }
+            SettingsSurface::Settings => {
+                self.secondary_nav = Some(SecondaryNav::Settings);
+            }
         }
         self.settings.update(cx, |view, cx| {
             let initialized_now = view.ensure_initialized(cx);
-            if let Some(t) = tab {
-                view.set_tab(t, cx);
-            }
-            if !initialized_now {
+            view.set_surface(surface, tab, cx);
+            if surface == SettingsSurface::Settings && !initialized_now {
                 view.refresh_subscription_providers(cx);
             }
             view.focus(window, cx);
@@ -447,37 +457,32 @@ impl MainWindow {
     }
 
     pub fn toggle_settings_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.show_learn = false;
-        if self.backend.app.mode() != AppMode::Chat {
-            self.settings.update(cx, |view, cx| view.focus(window, cx));
-            cx.notify();
-            return;
-        }
-        if self.settings_overlay_open {
+        if self.secondary_nav == Some(SecondaryNav::Settings) {
             self.close_settings_overlay(window, cx);
         } else {
-            self.settings_overlay_open = true;
-            self.sync_chat_settings_overlay(cx);
-            self.settings.update(cx, |view, cx| {
-                if !view.ensure_initialized(cx) {
-                    view.refresh_subscription_providers(cx);
-                }
-                view.focus(window, cx);
-            });
-            cx.notify();
+            self.open_settings_view(None, window, cx);
         }
     }
 
     pub fn close_settings_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.settings_overlay_open {
+        if self.secondary_nav != Some(SecondaryNav::Settings) {
             return;
         }
-        self.settings_overlay_open = false;
-        self.sync_chat_settings_overlay(cx);
-        self.chat.update(cx, |view, cx| {
-            view.ensure_initialized(cx);
-            view.focus_composer(window, cx);
-        });
+        self.secondary_nav = None;
+        match self.backend.app.mode() {
+            AppMode::Chat => {
+                self.chat.update(cx, |view, cx| {
+                    view.ensure_initialized(cx);
+                    view.focus_composer(window, cx);
+                });
+            }
+            AppMode::Server => {
+                self.settings.update(cx, |view, cx| {
+                    view.set_surface(SettingsSurface::Server, None, cx);
+                    view.focus(window, cx);
+                });
+            }
+        }
         cx.notify();
     }
 
@@ -488,11 +493,8 @@ impl MainWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.backend.app.mode() != AppMode::Chat {
-            return;
-        }
-        self.settings_overlay_open = true;
-        self.sync_chat_settings_overlay(cx);
+        self.secondary_nav = Some(SecondaryNav::Settings);
+        self.show_server_model_popover = false;
         self.settings.update(cx, |view, cx| {
             view.open_project_settings(project_id, tab, window, cx);
             view.focus(window, cx);
@@ -508,15 +510,13 @@ impl MainWindow {
         cx: &mut Context<Self>,
     ) {
         window.set_window_title(main_window_title(mode));
-        self.show_learn = false;
-        self.settings_overlay_open = false;
-        self.sync_chat_settings_overlay(cx);
+        self.secondary_nav = None;
         self.show_server_model_popover = false;
         self.copied_url = false;
         self.settings.update(cx, |view, cx| {
             view.on_mode_changed(mode, cx);
-            if let Some(t) = tab {
-                view.set_tab(t, cx);
+            if mode == AppMode::Server {
+                view.set_surface(SettingsSurface::Server, tab, cx);
             }
         });
         match mode {
@@ -1214,6 +1214,24 @@ impl MainWindow {
             .child(render_mode_switcher(NavView::Server, p))
             .child(self.render_server_toolbar_controls(cx))
     }
+
+    fn render_settings_toolbar(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let is_dark = cx.theme().mode == ThemeMode::Dark;
+        let p = palette(is_dark);
+        let left_pad = if window.is_fullscreen() {
+            px(0.0)
+        } else {
+            crate::design::traffic_light_left_padding(window)
+        };
+
+        TitleBar::new()
+            .h(px(UNIFIED_TOOLBAR_HEIGHT))
+            .pl(left_pad)
+            .pr_3()
+            .bg(p.bg)
+            .border_b_0()
+            .child(render_mode_switcher(NavView::Settings, p))
+    }
 }
 
 impl Render for MainWindow {
@@ -1221,12 +1239,11 @@ impl Render for MainWindow {
         let is_dark = cx.theme().mode == ThemeMode::Dark;
         let p = palette(is_dark);
         let mode = self.backend.app.mode();
-        let active_nav = if self.show_learn {
-            NavView::Learn
-        } else if mode == AppMode::Server {
-            NavView::Server
-        } else {
-            NavView::Chat
+        let active_nav = match self.secondary_nav {
+            Some(SecondaryNav::Settings) => NavView::Settings,
+            Some(SecondaryNav::Learn) => NavView::Learn,
+            None if mode == AppMode::Server => NavView::Server,
+            None => NavView::Chat,
         };
 
         v_flex()
@@ -1235,6 +1252,9 @@ impl Render for MainWindow {
             .text_color(p.text)
             .when(active_nav == NavView::Server, |root| {
                 root.child(self.render_server_toolbar(window, cx))
+            })
+            .when(active_nav == NavView::Settings, |root| {
+                root.child(self.render_settings_toolbar(window, cx))
             })
             .child(
                 div()
@@ -1247,7 +1267,7 @@ impl Render for MainWindow {
                             .size_full()
                             .child(self.chat.clone())
                             .into_any_element(),
-                        NavView::Server => div()
+                        NavView::Server | NavView::Settings => div()
                             .size_full()
                             .child(self.settings.clone())
                             .into_any_element(),
@@ -1255,44 +1275,6 @@ impl Render for MainWindow {
                             .size_full()
                             .child(self.learn.clone())
                             .into_any_element(),
-                    })
-                    .when(
-                        active_nav == NavView::Chat && self.settings_overlay_open,
-                        |body| {
-                        body.child(
-                            h_flex()
-                                .id("settings-overlay-backdrop")
-                                .occlude()
-                                .absolute()
-                                .inset_0()
-                                .p_5()
-                                .items_center()
-                                .justify_center()
-                                .bg(hsla(0.0, 0.0, 0.0, if is_dark { 0.56 } else { 0.32 }))
-                                .on_scroll(|_, _, cx| {
-                                    cx.stop_propagation();
-                                })
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.close_settings_overlay(window, cx);
-                                }))
-                                .child(
-                                    v_flex()
-                                        .id("settings-overlay-sheet")
-                                        .occlude()
-                                        .w_full()
-                                        .max_w(px(940.0))
-                                        .h_full()
-                                        .max_h(px(740.0))
-                                        .rounded(crate::design::radius::XL)
-                                        .overflow_hidden()
-                                        .bg(p.bg)
-                                        .shadow(crate::design::shadow::dialog(is_dark))
-                                        .on_click(|_, _, cx| {
-                                            cx.stop_propagation();
-                                        })
-                                        .child(self.settings.clone()),
-                                ),
-                        )
                     }),
             )
     }

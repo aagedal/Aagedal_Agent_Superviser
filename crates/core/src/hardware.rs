@@ -28,6 +28,10 @@ pub struct Hardware {
     pub ram_budget: u64,
     /// True on Apple Silicon, where the GPU shares system memory.
     pub unified_memory: bool,
+    /// True when this Mac satisfies Splash's hardware and OS floor (Apple M3+ and macOS 26.4+),
+    /// or when `SUPERVISER_SPLASH_SERVER` is explicitly set.
+    #[serde(default)]
+    pub splash_supported: bool,
     pub os: &'static str,
     pub arch: &'static str,
 }
@@ -49,6 +53,7 @@ impl Hardware {
             model_budget: model_budget_with_vram(total, unified, wired_limit, vram_total),
             ram_budget: ram_budget(total, unified),
             unified_memory: unified,
+            splash_supported: crate::splash::is_supported_platform(),
             os: std::env::consts::OS,
             arch: std::env::consts::ARCH,
         }
@@ -94,6 +99,7 @@ impl Hardware {
             model_budget: model_budget_with_vram(total_memory, false, None, vram),
             ram_budget: ram_budget(total_memory, false),
             unified_memory: false,
+            splash_supported: false,
             os: "linux",
             arch: "x86_64",
         }
@@ -640,7 +646,7 @@ mod tests {
 
     #[test]
     fn less_takes_from_both_budgets() {
-        let hardware = Hardware { total_memory: 16 * GIB, vram_total: None, model_budget: 10 * GIB, ram_budget: 12 * GIB, unified_memory: true, os: "macos", arch: "aarch64" };
+        let hardware = Hardware { total_memory: 16 * GIB, vram_total: None, model_budget: 10 * GIB, ram_budget: 12 * GIB, unified_memory: true, splash_supported: false, os: "macos", arch: "aarch64" };
         let left = hardware.less(5 * GIB);
         assert_eq!((left.model_budget, left.ram_budget, left.total_memory), (5 * GIB, 7 * GIB, 16 * GIB));
         assert_eq!(hardware.less(20 * GIB).model_budget, 0);

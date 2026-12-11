@@ -66,6 +66,7 @@ const MAP_LAYERS: &[(&str, &str, &[&str])] = &[
             "vision-mmproj",
             "gguf",
             "mlx",
+            "splash",
         ],
     ),
     (

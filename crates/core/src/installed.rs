@@ -57,18 +57,34 @@ pub struct InstalledModel {
 }
 
 impl InstalledModel {
-    /// The path the runtime loads: the entry `.gguf` shard for GGUF models, or the model
-    /// directory containing `config.json` + `.safetensors` for MLX models.
+    /// The path the runtime loads: the entry `.gguf` shard for GGUF models, the model
+    /// directory containing `config.json` + `.safetensors` for MLX models, or whichever
+    /// target representation a Splash model wraps.
     pub fn entry_path(&self) -> Option<PathBuf> {
         match self.model.format {
             ModelFormat::Gguf => self.model.quant.entry_file().map(|f| self.dir.join(quant::local_path(&f.path))),
             ModelFormat::Mlx => Some(self.dir.clone()),
+            ModelFormat::Splash => self
+                .model
+                .quant
+                .entry_file()
+                .map(|f| self.dir.join(quant::local_path(&f.path)))
+                .or_else(|| Some(self.dir.clone())),
         }
+    }
+
+    /// Local directory holding the paired DFlash 2 draft weights for a [`ModelFormat::Splash`] model.
+    pub fn splash_draft_dir(&self) -> Option<PathBuf> {
+        self.model.format.is_splash().then(|| self.dir.join("draft"))
     }
 }
 
 pub fn model_id(model: &CatalogModel) -> String {
-    format!("{}:{}", model.repo, model.quant.label)
+    if model.format.is_splash() {
+        format!("{}:{}:splash", model.repo, model.quant.label)
+    } else {
+        format!("{}:{}", model.repo, model.quant.label)
+    }
 }
 
 /// `unsloth/Qwen3.5-9B-GGUF` → `qwen3.5-9b`.
@@ -88,14 +104,14 @@ pub fn alias(repo: &str) -> String {
     if cleaned.is_empty() { "model".into() } else { cleaned }
 }
 
-/// Format-aware alias: appends `-mlx` for MLX models when the name doesn't already carry `mlx`,
-/// preventing alias collisions if both GGUF and MLX copies of a model are loaded side by side.
+/// Format-aware alias: appends `-mlx` for MLX models and `-splash` for Splash models when not
+/// already present, preventing alias collisions if multiple formats of a model are loaded side by side.
 pub fn alias_for(repo: &str, format: ModelFormat) -> String {
     let base = alias(repo);
-    if format.is_mlx() && !base.contains("mlx") {
-        format!("{base}-mlx")
-    } else {
-        base
+    match format {
+        ModelFormat::Mlx if !base.contains("mlx") => format!("{base}-mlx"),
+        ModelFormat::Splash if !base.contains("splash") => format!("{base}-splash"),
+        _ => base,
     }
 }
 
@@ -103,6 +119,13 @@ fn local_file_dest(dir: &Path, model: &CatalogModel, rel_path: &str) -> PathBuf 
     match model.format {
         ModelFormat::Gguf => dir.join(quant::local_path(rel_path)),
         ModelFormat::Mlx => dir.join(rel_path),
+        ModelFormat::Splash => {
+            if rel_path.to_ascii_lowercase().ends_with(".gguf") {
+                dir.join(quant::local_path(rel_path))
+            } else {
+                dir.join(rel_path)
+            }
+        }
     }
 }
 
@@ -113,7 +136,12 @@ fn model_dir(paths: &Paths, model: &CatalogModel) -> anyhow::Result<PathBuf> {
     for part in model.repo.split('/') {
         dir.push(sanitize(part));
     }
-    dir.push(sanitize(&model.quant.label));
+    let quant_folder = if model.format.is_splash() {
+        format!("{}-splash", sanitize(&model.quant.label))
+    } else {
+        sanitize(&model.quant.label)
+    };
+    dir.push(quant_folder);
     anyhow::ensure!(dir.starts_with(&root) && dir != root, "unsafe model directory {}", dir.display());
     Ok(dir)
 }
@@ -132,6 +160,19 @@ pub fn validate_model(model: &CatalogModel) -> anyhow::Result<()> {
             "unsafe file path {}",
             file.path
         );
+    }
+    if let Some(draft) = &model.splash_draft {
+        anyhow::ensure!(!draft.repo.is_empty() && !draft.repo.split('/').any(bad_segment), "unsafe draft repo {}", draft.repo);
+        for file in &draft.files {
+            let p = Path::new(&file.path);
+            anyhow::ensure!(
+                !file.path.is_empty()
+                    && !file.path.contains('\\')
+                    && p.components().all(|c| matches!(c, std::path::Component::Normal(_))),
+                "unsafe draft file path {}",
+                file.path
+            );
+        }
     }
     Ok(())
 }
@@ -225,7 +266,10 @@ pub fn cleanup_stale_partials(paths: &Paths, max_age: std::time::Duration) -> u6
         for entry in entries.flatten() {
             let name = entry.file_name();
             let Some(name_str) = name.to_str() else { continue };
-            if !(name_str.starts_with("llama-update-") || name_str.starts_with("uv-bootstrap-")) {
+            if !(name_str.starts_with("llama-update-")
+                || name_str.starts_with("splash-update-")
+                || name_str.starts_with("uv-bootstrap-"))
+            {
                 continue;
             }
             let Ok(ft) = entry.file_type() else { continue };
@@ -320,8 +364,14 @@ pub async fn install_to(
     if let Some(free) = available_space(&dir) {
         check_space(&model.name, missing_bytes(&dir, model), free)?;
     }
-    let total = model.quant.size;
+    let total = model.total_download_size();
     let mut finished = 0u64;
+    // When installing a Splash variant whose base weights already exist in the sibling non-splash
+    // folder (`models/<owner>/<repo>/<quant>/`), hard-link verified files to avoid duplicate disk space.
+    let sibling_base_dir = model.format.is_splash().then(|| {
+        dir.parent()
+            .map(|p| p.join(sanitize(&model.quant.label)))
+    }).flatten();
     for file in &model.quant.files {
         let dest = local_file_dest(&dir, model, &file.path);
         anyhow::ensure!(dest.starts_with(&dir) && !file.path.contains(".."), "unsafe file path {}", file.path);
@@ -329,12 +379,33 @@ pub async fn install_to(
             if let Some(expected) = &file.sha256 {
                 if verify_sha256(&dest, expected, &cancel).await? {
                     finished += file.size;
+                    progress(Progress { done: finished, total });
                     continue;
                 }
                 let _ = tokio::fs::remove_file(&dest).await;
             } else {
                 finished += file.size;
+                progress(Progress { done: finished, total });
                 continue;
+            }
+        }
+        if let Some(sibling_dir) = &sibling_base_dir {
+            let sibling_src = local_file_dest(sibling_dir, model, &file.path);
+            if std::fs::metadata(&sibling_src).is_ok_and(|m| m.len() == file.size) {
+                let verified = match &file.sha256 {
+                    Some(expected) => verify_sha256(&sibling_src, expected, &cancel).await?,
+                    None => true,
+                };
+                if verified {
+                    if let Some(parent) = dest.parent() {
+                        std::fs::create_dir_all(parent)?;
+                    }
+                    if std::fs::hard_link(&sibling_src, &dest).is_ok() {
+                        finished += file.size;
+                        progress(Progress { done: finished, total });
+                        continue;
+                    }
+                }
             }
         }
         hub.download(&model.repo, &model.revision, file, &dest, &cancel, |done| {
@@ -342,6 +413,32 @@ pub async fn install_to(
         })
         .await?;
         finished += file.size;
+    }
+    if let Some(draft) = &model.splash_draft {
+        let draft_dir = dir.join("draft");
+        for file in &draft.files {
+            let dest = draft_dir.join(&file.path);
+            anyhow::ensure!(dest.starts_with(&draft_dir) && !file.path.contains(".."), "unsafe draft file path {}", file.path);
+            if std::fs::metadata(&dest).is_ok_and(|m| m.len() == file.size) {
+                if let Some(expected) = &file.sha256 {
+                    if verify_sha256(&dest, expected, &cancel).await? {
+                        finished += file.size;
+                        progress(Progress { done: finished, total });
+                        continue;
+                    }
+                    let _ = tokio::fs::remove_file(&dest).await;
+                } else {
+                    finished += file.size;
+                    progress(Progress { done: finished, total });
+                    continue;
+                }
+            }
+            hub.download(&draft.repo, &draft.revision, file, &dest, &cancel, |done| {
+                progress(Progress { done: finished + done, total })
+            })
+            .await?;
+            finished += file.size;
+        }
     }
     let installed = InstalledModel {
         id: model_id(model),
@@ -490,7 +587,7 @@ const SPARE_DISK: u64 = 1 << 30;
 /// Bytes of `model` still to download into `dir`: files not there yet, less what earlier
 /// attempts left in `.part` files.
 fn missing_bytes(dir: &Path, model: &CatalogModel) -> u64 {
-    model
+    let primary = model
         .quant
         .files
         .iter()
@@ -501,7 +598,19 @@ fn missing_bytes(dir: &Path, model: &CatalogModel) -> u64 {
                 _ => std::fs::metadata(hub::part_path(&dest)).map_or(0, |m| m.len()),
             };
             acc.saturating_add(file.size.saturating_sub(have))
+        });
+    let draft = model.splash_draft.as_ref().map_or(0u64, |d| {
+        let draft_dir = dir.join("draft");
+        d.files.iter().fold(0u64, |acc, file| {
+            let dest = draft_dir.join(&file.path);
+            let have = match std::fs::metadata(&dest) {
+                Ok(m) if m.len() == file.size => file.size,
+                _ => std::fs::metadata(hub::part_path(&dest)).map_or(0, |m| m.len()),
+            };
+            acc.saturating_add(file.size.saturating_sub(have))
         })
+    });
+    primary.saturating_add(draft)
 }
 
 /// Refuses a download that wouldn't fit, before it starts rather than when the disk is full.
@@ -564,6 +673,24 @@ mod tests {
     fn aliases() {
         assert_eq!(alias("unsloth/Qwen3.5-9B-GGUF"), "qwen3.5-9b");
         assert_eq!(alias("unsloth/gpt-oss-20b-GGUF"), "gpt-oss-20b");
+        assert_eq!(alias_for("unsloth/Qwen4-35B-A3B-GGUF", ModelFormat::Gguf), "qwen4-35b-a3b");
+        assert_eq!(alias_for("unsloth/Qwen4-35B-A3B-GGUF", ModelFormat::Splash), "qwen4-35b-a3b-splash");
+        assert_eq!(alias_for("mlx-community/Qwen3.8-27B-4bit", ModelFormat::Mlx), "qwen3.8-27b-4bit-mlx");
+
+        let catalog = crate::catalog::Catalog::bundled();
+        let gguf = catalog
+            .models
+            .iter()
+            .find(|m| m.name == "Qwen4 35B-A3B" && m.format == ModelFormat::Gguf)
+            .unwrap();
+        let splash = catalog
+            .models
+            .iter()
+            .find(|m| m.name == "Qwen4 35B-A3B" && m.format == ModelFormat::Splash)
+            .unwrap();
+        assert_ne!(model_id(gguf), model_id(splash));
+        let paths = Paths::at("/tmp/superviser-splash-dir-test");
+        assert_ne!(model_dir(&paths, gguf).unwrap(), model_dir(&paths, splash).unwrap());
     }
 
     #[test]

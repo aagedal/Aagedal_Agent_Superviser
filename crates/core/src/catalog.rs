@@ -66,12 +66,13 @@ pub struct Catalog {
 }
 
 /// On-disk weight format and inference runtime for a model.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ModelFormat {
     #[default]
     Gguf,
     Mlx,
+    Splash,
 }
 
 impl ModelFormat {
@@ -79,12 +80,39 @@ impl ModelFormat {
         match self {
             Self::Gguf => "GGUF",
             Self::Mlx => "MLX",
+            Self::Splash => "Splash",
         }
+    }
+
+    pub fn is_gguf(self) -> bool {
+        matches!(self, Self::Gguf)
     }
 
     pub fn is_mlx(self) -> bool {
         matches!(self, Self::Mlx)
     }
+
+    pub fn is_splash(self) -> bool {
+        matches!(self, Self::Splash)
+    }
+
+    /// Canonical display ordering inside a grouped model card (`GGUF` default first, then `MLX`, then `Splash`).
+    pub fn sort_order(self) -> u8 {
+        match self {
+            Self::Gguf => 0,
+            Self::Mlx => 1,
+            Self::Splash => 2,
+        }
+    }
+}
+
+/// Pinned DFlash 2 draft repository paired with a [`ModelFormat::Splash`] catalog entry.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SplashDraft {
+    pub repo: String,
+    pub revision: String,
+    pub files: Vec<crate::hub::RemoteFile>,
+    pub size: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -125,6 +153,9 @@ pub struct CatalogModel {
     /// that llama.cpp streams lazily from SSD when memory is tight instead of pinning in GPU memory.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub lazy_bytes: u64,
+    /// Pinned DFlash 2 draft weights paired with a [`ModelFormat::Splash`] entry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub splash_draft: Option<SplashDraft>,
     pub quant: QuantGroup,
 }
 
@@ -358,16 +389,94 @@ const LIGHT_MAX: u64 = 16 << 30;
 /// Models reading at most this many billion parameters per token count as fast.
 const FAST_ACTIVE_PARAMS: f32 = 12.0;
 
+/// One logical model family (e.g. `"Qwen4 35B-A3B"`) grouping all fitting runtime variants
+/// (`GGUF`, `MLX`, `Splash`) under a single UI card so the user picks a model + trade-off profile
+/// instead of managing runtime settings separately.
+#[derive(Debug, Clone)]
+pub struct ModelGroup {
+    pub name: String,
+    pub description: String,
+    pub capability: Option<u8>,
+    pub active_params: Option<f32>,
+    pub fast: bool,
+    pub recommended: bool,
+    /// Fitting variants in canonical order: `GGUF` (default), `MLX`, `Splash`.
+    pub variants: Vec<Offer>,
+}
+
+impl ModelGroup {
+    /// Default variant for this group (`GGUF` if present, otherwise the first available variant).
+    pub fn default_variant(&self) -> &Offer {
+        self.variants
+            .iter()
+            .find(|v| v.model.format == ModelFormat::Gguf)
+            .unwrap_or(&self.variants[0])
+    }
+}
+
 impl Catalog {
     pub fn bundled() -> Self {
         serde_json::from_str(BUNDLED).expect("bundled catalog is valid")
+    }
+
+    /// Groups fitting offers by logical model name (`Qwen4 35B-A3B`, etc.), sorting each group's
+    /// variants in canonical order (`GGUF`, `MLX`, `Splash`).
+    pub fn group_offers(offers: &[Offer]) -> Vec<ModelGroup> {
+        let mut groups: Vec<ModelGroup> = Vec::new();
+        let mut index_by_key: std::collections::HashMap<String, usize> =
+            std::collections::HashMap::new();
+        for offer in offers {
+            let key = offer.model.name.to_ascii_lowercase();
+            if let Some(&idx) = index_by_key.get(&key) {
+                let g = &mut groups[idx];
+                g.recommended |= offer.recommended;
+                if g.capability.is_none() {
+                    g.capability = offer.model.capability;
+                }
+                if g.active_params.is_none() {
+                    g.active_params = offer.model.active_params;
+                }
+                g.fast |= offer.fast;
+                if offer.model.format == ModelFormat::Gguf && !offer.model.description.is_empty() {
+                    g.description = offer.model.description.clone();
+                }
+                g.variants.push(offer.clone());
+            } else {
+                let idx = groups.len();
+                index_by_key.insert(key, idx);
+                groups.push(ModelGroup {
+                    name: offer.model.name.clone(),
+                    description: offer.model.description.clone(),
+                    capability: offer.model.capability,
+                    active_params: offer.model.active_params,
+                    fast: offer.fast,
+                    recommended: offer.recommended,
+                    variants: vec![offer.clone()],
+                });
+            }
+        }
+        for group in &mut groups {
+            group.variants.sort_by_key(|v| v.model.format.sort_order());
+        }
+        groups
     }
 
     /// The curated entry for `repo`, in any quant, for how to run it (sampling, reasoning
     /// budget). Looked up here rather than in a model's manifest, so models installed earlier or
     /// found in other apps get current values.
     pub fn curated(&self, repo: &str) -> Option<&CatalogModel> {
-        self.models.iter().find(|m| m.repo.eq_ignore_ascii_case(repo))
+        self.models
+            .iter()
+            .find(|m| m.repo.eq_ignore_ascii_case(repo) && !m.format.is_splash())
+            .or_else(|| self.models.iter().find(|m| m.repo.eq_ignore_ascii_case(repo)))
+    }
+
+    /// Format-specific curated lookup (`(repo, format)`), falling back to [`Self::curated`].
+    pub fn curated_for(&self, repo: &str, format: ModelFormat) -> Option<&CatalogModel> {
+        self.models
+            .iter()
+            .find(|m| m.repo.eq_ignore_ascii_case(repo) && m.format == format)
+            .or_else(|| self.curated(repo))
     }
 
     /// The models that fit `hardware` under default [`FitOptions`]: the recommended one, then the
@@ -388,7 +497,11 @@ impl Catalog {
         let mut offers: Vec<Offer> = self
             .models
             .iter()
-            .filter(|model| !model.format.is_mlx() || apple_silicon)
+            .filter(|model| match model.format {
+                ModelFormat::Gguf => true,
+                ModelFormat::Mlx => apple_silicon,
+                ModelFormat::Splash => apple_silicon && hardware.splash_supported,
+            })
             .filter_map(|model| {
                 let fit = model.fit_for_hardware(hardware, options)?;
                 Some(Offer { model: model.clone(), fit, recommended: false, fast: model.fast() })
@@ -396,9 +509,19 @@ impl Catalog {
             .collect();
         offers.sort_by_key(|offer| std::cmp::Reverse(offer.model.quant.size));
         // A model squeezed down to the smallest context leaves no headroom: suggest the
-        // largest one that gets the full requested context, if any does.
+        // largest one that gets the full requested context, if any does (preferring GGUF as default).
         let full = options.context_target.max_tokens();
-        let pick = offers.iter().position(|o| o.fit.context >= full || o.model.context_length.is_some_and(|c| c <= o.fit.context));
+        let pick = offers
+            .iter()
+            .position(|o| {
+                o.model.format == ModelFormat::Gguf
+                    && (o.fit.context >= full || o.model.context_length.is_some_and(|c| c <= o.fit.context))
+            })
+            .or_else(|| {
+                offers.iter().position(|o| {
+                    o.fit.context >= full || o.model.context_length.is_some_and(|c| c <= o.fit.context)
+                })
+            });
         if let Some(index) = pick.or((!offers.is_empty()).then_some(0)) {
             let mut offer = offers.remove(index);
             offer.recommended = true;
@@ -422,10 +545,10 @@ impl Catalog {
                 })
                 .cloned()
         };
-        let has_gguf = offers.iter().any(|o| !o.model.format.is_mlx());
+        let has_gguf = offers.iter().any(|o| o.model.format == ModelFormat::Gguf);
         let has_mlx = offers.iter().any(|o| o.model.format.is_mlx());
-        let primary_pool: Vec<&Offer> = if has_gguf && has_mlx {
-            offers.iter().filter(|o| !o.model.format.is_mlx()).collect()
+        let primary_pool: Vec<&Offer> = if has_gguf {
+            offers.iter().filter(|o| o.model.format == ModelFormat::Gguf).collect()
         } else {
             offers.iter().collect()
         };
@@ -473,6 +596,16 @@ impl CatalogModel {
         self.active_params.is_some_and(|b| b <= FAST_ACTIVE_PARAMS)
     }
 
+    /// Bytes occupied by a Splash model's paired DFlash 2 draft, or `0` for non-Splash models.
+    pub fn splash_draft_bytes(&self) -> u64 {
+        self.splash_draft.as_ref().map_or(0, |d| d.size)
+    }
+
+    /// Total download size on disk (primary weights + paired Splash DFlash 2 draft if any).
+    pub fn total_download_size(&self) -> u64 {
+        self.quant.size.saturating_add(self.splash_draft_bytes())
+    }
+
     /// How it fits `budget` on GPU with the default (8-bit / auto 8/4-bit) KV cache at up to 64k.
     pub fn fit(&self, budget: u64) -> Option<Fit> {
         self.fit_with_policy(budget, KvCachePolicy::Auto)
@@ -487,7 +620,7 @@ impl CatalogModel {
     pub fn fit_on_gpu_with_target(&self, budget: u64, policy: KvCachePolicy, target: ContextTarget) -> Option<Fit> {
         let tiers = target.tiers();
         let q8 = self.fit_with_tiers(budget, KvType::Q8, tiers);
-        if policy == KvCachePolicy::AlwaysQ8 || self.format.is_mlx() {
+        if policy == KvCachePolicy::AlwaysQ8 || !self.format.is_gguf() {
             return q8;
         }
         let target_full = self.context_length.map_or(tiers[0], |c| tiers[0].min(c));
@@ -514,14 +647,18 @@ impl CatalogModel {
 
     /// Fits this model on GPU with a specific `kv` type across `tiers`.
     pub fn fit_with_tiers(&self, budget: u64, kv: KvType, tiers: &[u64]) -> Option<Fit> {
-        let resident = self.quant.size.saturating_sub(self.lazy_bytes);
+        let resident = self
+            .quant
+            .size
+            .saturating_sub(self.lazy_bytes)
+            .saturating_add(self.splash_draft_bytes());
         fit_tiers(resident.saturating_add(kv.bytes(self.kv_fixed_bytes)), self.kv_bytes_per_token, self.context_length, budget, kv, tiers)
     }
 
     /// Fits this GGUF model with weights + compute scratch in `hardware.model_budget` (GPU/VRAM)
     /// and its KV cache in `hardware.ram_budget` (host RAM, `llama-server --no-kv-offload`).
     pub fn fit_kv_in_ram_with(&self, hardware: &Hardware, kv: KvType, target: ContextTarget) -> Option<Fit> {
-        if self.format.is_mlx() {
+        if !self.format.is_gguf() {
             return None;
         }
         let resident = self.quant.size.saturating_sub(self.lazy_bytes);
@@ -558,7 +695,7 @@ impl CatalogModel {
     /// Fits this GGUF model with KV cache in host RAM under `policy` and `target`.
     pub fn fit_kv_in_ram(&self, hardware: &Hardware, policy: KvCachePolicy, target: ContextTarget) -> Option<Fit> {
         let q8 = self.fit_kv_in_ram_with(hardware, KvType::Q8, target);
-        if policy == KvCachePolicy::AlwaysQ8 || self.format.is_mlx() {
+        if policy == KvCachePolicy::AlwaysQ8 || !self.format.is_gguf() {
             return q8;
         }
         let tiers = target.tiers();
@@ -580,7 +717,7 @@ impl CatalogModel {
     /// Fits this model to `hardware` (considering both GPU/VRAM and host RAM budgets) under `options`.
     pub fn fit_for_hardware(&self, hardware: &Hardware, options: FitOptions) -> Option<Fit> {
         let gpu_fit = self.fit_on_gpu_with_target(hardware.model_budget, options.kv_policy, options.context_target);
-        if self.format.is_mlx() {
+        if !self.format.is_gguf() {
             return gpu_fit;
         }
         match options.kv_offload {
@@ -617,7 +754,7 @@ impl CatalogModel {
     pub fn fit_for_hardware_with_kv(&self, hardware: &Hardware, kv: KvType, options: FitOptions) -> Option<Fit> {
         let tiers = options.context_target.tiers();
         let gpu_fit = self.fit_with_tiers(hardware.model_budget, kv, tiers);
-        if self.format.is_mlx() {
+        if !self.format.is_gguf() {
             return gpu_fit;
         }
         match options.kv_offload {
@@ -726,6 +863,7 @@ impl CatalogModel {
                 reasoning_budget: None,
                 spec_draft_n_max: None,
                 lazy_bytes,
+                splash_draft: None,
                 quant: group,
             });
         }
@@ -763,8 +901,43 @@ impl CatalogModel {
             reasoning_budget: None,
             spec_draft_n_max: None,
             lazy_bytes: 0,
+            splash_draft: None,
             quant: QuantGroup { label: mlx_cfg.quant_label, files: mlx_files, size },
         })
+    }
+
+    /// Resolves a pinned DFlash 2 draft repository for a [`ModelFormat::Splash`] catalog entry.
+    pub async fn resolve_splash_draft(hub: &Hub, draft_repo: &str) -> anyhow::Result<SplashDraft> {
+        let draft_info = hub.model_info(draft_repo).await?;
+        let draft_files = hub.mlx_repo_files(draft_repo, &draft_info.sha).await?;
+        if draft_files.is_empty() {
+            anyhow::bail!("{draft_repo} has no config.json / .safetensors draft files");
+        }
+        let draft_size = draft_files
+            .iter()
+            .fold(0u64, |acc, f| acc.saturating_add(f.size));
+        Ok(SplashDraft {
+            repo: draft_repo.to_string(),
+            revision: draft_info.sha,
+            files: draft_files,
+            size: draft_size,
+        })
+    }
+
+    /// Resolves a Splash catalog entry by pairing a target repo (GGUF or MLX) with its pinned
+    /// DFlash 2 draft repository.
+    pub async fn resolve_splash(
+        hub: &Hub,
+        repo: &str,
+        draft_repo: &str,
+        name: Option<&str>,
+        description: &str,
+    ) -> anyhow::Result<Self> {
+        let mut model = Self::resolve(hub, repo, name, description).await?;
+        let draft = Self::resolve_splash_draft(hub, draft_repo).await?;
+        model.format = ModelFormat::Splash;
+        model.splash_draft = Some(draft);
+        Ok(model)
     }
 }
 
@@ -891,6 +1064,24 @@ mod tests {
                         model.repo
                     );
                 }
+                ModelFormat::Splash => {
+                    assert!(
+                        model.quant.entry_file().is_some()
+                            || model.quant.files.iter().any(|f| f.path.ends_with(".safetensors")),
+                        "{} has no target weights",
+                        model.repo
+                    );
+                    let draft = model
+                        .splash_draft
+                        .as_ref()
+                        .unwrap_or_else(|| panic!("{} is missing splash_draft", model.repo));
+                    assert_eq!(draft.revision.len(), 40, "{} draft is not pinned to a commit", draft.repo);
+                    assert!(
+                        draft.files.iter().any(|f| f.path.ends_with(".safetensors")),
+                        "{} draft has no safetensors weights",
+                        draft.repo
+                    );
+                }
             }
             assert_eq!(model.revision.len(), 40, "{} is not pinned to a commit", model.repo);
         }
@@ -899,23 +1090,24 @@ mod tests {
     #[test]
     fn offers_leave_out_what_does_not_fit() {
         let catalog = Catalog::bundled();
-        let small = Hardware { total_memory: 16 * GIB, vram_total: None, model_budget: 10 * GIB, ram_budget: 12 * GIB, unified_memory: true, os: "macos", arch: "aarch64" };
+        let small = Hardware { total_memory: 16 * GIB, vram_total: None, model_budget: 10 * GIB, ram_budget: 12 * GIB, unified_memory: true, splash_supported: false, os: "macos", arch: "aarch64" };
         let offers = catalog.offers(&small);
         assert!(offers.iter().all(|o| o.fit.required <= small.model_budget));
         assert!(offers.len() < catalog.models.len());
         assert_eq!(offers.iter().filter(|o| o.recommended).count(), usize::from(!offers.is_empty()));
         assert!(offers.first().is_none_or(|o| o.recommended));
+        assert!(offers.iter().all(|o| !o.model.format.is_splash()));
 
-        // Non-Apple-Silicon machines should never be offered MLX models.
-        let intel = Hardware { os: "macos", arch: "x86_64", ..small };
-        assert!(catalog.offers(&intel).iter().all(|o| !o.model.format.is_mlx()));
+        // Non-Apple-Silicon machines should never be offered MLX or Splash models.
+        let intel = Hardware { os: "macos", arch: "x86_64", splash_supported: true, ..small };
+        assert!(catalog.offers(&intel).iter().all(|o| o.model.format == ModelFormat::Gguf));
     }
 
     #[test]
     fn picks_span_capability_speed_and_memory() {
         let catalog = Catalog::bundled();
         let names = |total: u64| {
-            let hardware = Hardware { total_memory: total, vram_total: None, model_budget: hardware::model_budget(total, true, None), ram_budget: hardware::ram_budget(total, true), unified_memory: true, os: "macos", arch: "aarch64" };
+            let hardware = Hardware { total_memory: total, vram_total: None, model_budget: hardware::model_budget(total, true, None), ram_budget: hardware::ram_budget(total, true), unified_memory: true, splash_supported: true, os: "macos", arch: "aarch64" };
             Catalog::picks(&catalog.offers(&hardware), total).into_iter().map(|p| (p.role, p.offer.model.name, p.offer.model.format)).collect::<Vec<_>>()
         };
         // On 64 GB, Qwen4 35B-A3B is both the most capable and fast (3B active), so no separate Fast slot is needed.
@@ -1009,6 +1201,7 @@ mod tests {
             kv_fixed_bytes: 0,
             quant: QuantGroup { label: "UD-Q4_K_M".into(), size: 33 * GIB, files: Vec::new() },
             lazy_bytes: 0,
+            splash_draft: None,
             capability: Some(10),
             active_params: Some(3.0),
             sampling: None,
@@ -1082,6 +1275,7 @@ mod tests {
             model_budget: hardware::model_budget(64 * GIB, true, None),
             ram_budget: hardware::ram_budget(64 * GIB, true),
             unified_memory: true,
+            splash_supported: false,
             os: "macos",
             arch: "aarch64",
         };
@@ -1102,5 +1296,40 @@ mod tests {
     #[test]
     fn names() {
         assert_eq!(display_name("unsloth/Qwen3.5-9B-GGUF"), "Qwen3.5 9B");
+    }
+
+    #[test]
+    fn groups_model_variants_with_gguf_default_and_gates_splash() {
+        let catalog = Catalog::bundled();
+        let mac64_m3 = Hardware {
+            total_memory: 64 * GIB,
+            vram_total: None,
+            model_budget: hardware::model_budget(64 * GIB, true, None),
+            ram_budget: hardware::ram_budget(64 * GIB, true),
+            unified_memory: true,
+            splash_supported: true,
+            os: "macos",
+            arch: "aarch64",
+        };
+        let offers_m3 = catalog.offers(&mac64_m3);
+        let groups_m3 = Catalog::group_offers(&offers_m3);
+        let qwen4 = groups_m3
+            .iter()
+            .find(|g| g.name == "Qwen4 35B-A3B")
+            .expect("Qwen4 35B-A3B group");
+        let formats: Vec<ModelFormat> = qwen4.variants.iter().map(|v| v.model.format).collect();
+        assert_eq!(formats, vec![ModelFormat::Gguf, ModelFormat::Mlx, ModelFormat::Splash]);
+        assert_eq!(qwen4.default_variant().model.format, ModelFormat::Gguf);
+
+        // Pre-M3 / pre-macOS 26.4 Macs never see Splash variants.
+        let mac64_m2 = Hardware { splash_supported: false, ..mac64_m3 };
+        let offers_m2 = catalog.offers(&mac64_m2);
+        let groups_m2 = Catalog::group_offers(&offers_m2);
+        let qwen4_m2 = groups_m2
+            .iter()
+            .find(|g| g.name == "Qwen4 35B-A3B")
+            .expect("Qwen4 35B-A3B group on M2");
+        let formats_m2: Vec<ModelFormat> = qwen4_m2.variants.iter().map(|v| v.model.format).collect();
+        assert_eq!(formats_m2, vec![ModelFormat::Gguf, ModelFormat::Mlx]);
     }
 }

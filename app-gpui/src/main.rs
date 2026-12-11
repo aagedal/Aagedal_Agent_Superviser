@@ -255,7 +255,7 @@ fn main() {
         } else {
             match app.mode() {
                 AppMode::Chat => open_chat(None, cx),
-                AppMode::Server => open_settings(None, cx),
+                AppMode::Server => open_settings(Some(crate::settings::SettingsTab::Status), cx),
             }
         }
     });
