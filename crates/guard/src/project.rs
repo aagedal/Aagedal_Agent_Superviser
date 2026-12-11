@@ -571,26 +571,41 @@ impl ProjectRules {
                     return Some(format!("`{program}` is blocked for project {}", self.name));
                 }
                 let prog_lower = program.to_ascii_lowercase();
-                if matches!(prog_lower.as_str(), "sh" | "bash" | "zsh" | "dash" | "ksh" | "ash")
+                let is_versioned = |prefix: &str| {
+                    prog_lower == prefix
+                        || prog_lower
+                            .strip_prefix(prefix)
+                            .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit() || b == b'.'))
+                };
+                let is_python = is_versioned("python");
+                let is_ruby = is_versioned("ruby");
+                let is_perl = is_versioned("perl");
+                let is_php = is_versioned("php");
+                let is_node = matches!(prog_lower.as_str(), "node" | "nodejs" | "deno" | "bun");
+                let is_interpreter = is_python || is_ruby || is_perl || is_php || is_node;
+                if (matches!(prog_lower.as_str(), "sh" | "bash" | "zsh" | "dash" | "ksh" | "ash") || is_interpreter)
                     && (text.contains('<') || text.contains('|'))
                 {
                     has_pipe_to_shell = true;
                 }
-                if matches!(
-                    prog_lower.as_str(),
-                    "python" | "python3" | "node" | "nodejs" | "ruby" | "perl" | "php"
-                ) {
-                    let inline_short: &[char] = match prog_lower.as_str() {
-                        "python" | "python3" => &['c'],
-                        "node" | "nodejs" => &['e', 'p'],
-                        "ruby" => &['e'],
-                        "perl" => &['e', 'E'],
-                        "php" => &['r'],
-                        _ => &[],
+                if is_interpreter {
+                    let inline_short: &[char] = if is_python {
+                        &['c']
+                    } else if is_node {
+                        &['e', 'p']
+                    } else if is_ruby {
+                        &['e']
+                    } else if is_perl {
+                        &['e', 'E']
+                    } else if is_php {
+                        &['r']
+                    } else {
+                        &[]
                     };
-                    let value_short: &[char] = match prog_lower.as_str() {
-                        "python" | "python3" => &['W', 'X', 'm', 'Q'],
-                        _ => &[],
+                    let value_short: &[char] = if is_python {
+                        &['W', 'X', 'm', 'Q']
+                    } else {
+                        &[]
                     };
                     let argv: Vec<&str> = cmd.argv().into_iter().map(|(w, _)| w).collect();
                     let mut take_inline = false;

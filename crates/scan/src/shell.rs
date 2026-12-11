@@ -19,9 +19,10 @@ pub type Id = usize;
 
 pub const SHELLS: &[&str] = &["sh", "bash", "zsh", "dash", "ksh", "ash"];
 /// Words before the command name that don't name it.
-const KEYWORDS: &[&str] = &["!", "{", "}", "then", "do", "else", "elif", "if", "while", "until", "time"];
+const KEYWORDS: &[&str] = &["!", "{", "}", "then", "do", "else", "elif", "if", "while", "until"];
 /// Wrappers that run the next word, and their options that take a value.
 const WRAPPERS: &[(&str, &[&str])] = &[
+    ("time", &["-f", "--format", "-o", "--output"]),
     (
         "sudo",
         &[
