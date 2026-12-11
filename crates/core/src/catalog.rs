@@ -19,8 +19,11 @@ use crate::quant;
 /// barely misses 64k on memory-constrained Macs.
 pub const CONTEXTS: &[u64] = &[65_536, 49_152, 32_768];
 /// Extended context tiers up to 1M tokens for machines with ample GPU memory or discrete-GPU
-/// systems offloading KV cache to host DDR RAM.
-pub const EXTENDED_CONTEXTS: &[u64] = &[1_048_576, 524_288, 262_144, 131_072, 65_536, 49_152, 32_768];
+/// systems offloading KV cache to host DDR RAM. Includes intermediate steps (96k, 192k, 384k)
+/// so adjusting "Reserve for other apps" steps context down smoothly instead of halving sharply.
+pub const EXTENDED_CONTEXTS: &[u64] = &[
+    1_048_576, 524_288, 393_216, 262_144, 196_608, 131_072, 98_304, 65_536, 49_152, 32_768,
+];
 pub const MIN_CONTEXT: u64 = 32_768;
 
 /// Formats a token count cleanly for UI badges and logs (`1_048_576` → `"1M"`, `65_536` → `"64k"`).
@@ -280,8 +283,7 @@ pub enum KvOffloadPolicy {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ContextTarget {
-    /// Standard 64k context target (default): fast startup and leaves room for multiple models.
-    #[default]
+    /// Standard 64k cap.
     Standard64k,
     /// Up to 128k tokens.
     Extended128k,
@@ -289,7 +291,8 @@ pub enum ContextTarget {
     Extended256k,
     /// Up to 512k tokens.
     Extended512k,
-    /// Up to the model's native context window (up to 1M tokens).
+    /// Automatically uses the largest context that fits the memory budget, up to the model's native limit (default).
+    #[default]
     MaxNative,
 }
 
@@ -319,7 +322,7 @@ impl ContextTarget {
             Self::Extended128k => "128k",
             Self::Extended256k => "256k",
             Self::Extended512k => "512k",
-            Self::MaxNative => "Max (1M)",
+            Self::MaxNative => "Auto (Max)",
         }
     }
 }
@@ -557,24 +560,35 @@ impl Catalog {
         let unpicked = |picks: &[Pick], o: &Offer| picks.iter().all(|p| p.offer.model.repo != o.model.repo);
 
         let Some(top) = best(&mut primary_pool.iter().copied()) else { return picks };
+        // Measure each model's base 64k footprint when classifying Light/Basic roles so a small
+        // model that expanded its KV cache to 256k/1M under Auto (Max) still counts as light.
+        let base_footprint = |o: &Offer| {
+            o.model
+                .fit_with_policy(o.fit.required, KvCachePolicy::Auto)
+                .map_or(o.fit.required, |f| f.required)
+                .min(o.fit.required)
+        };
         let top_fast = top.fast;
-        let top_required = top.fit.required;
+        let top_footprint = base_footprint(&top);
         picks.push(Pick { role: Role::MostCapable, offer: top });
         if !top_fast
             && let Some(offer) = best(&mut primary_pool.iter().copied().filter(|o| o.fast && unpicked(&picks, o)))
         {
             picks.push(Pick { role: Role::Fast, offer });
         }
-        let light = |o: &&Offer| o.fit.required <= (total_memory / LIGHT_SHARE).min(LIGHT_MAX) && o.fit.required < top_required;
+        let light = |o: &&Offer| {
+            let fp = base_footprint(o);
+            fp <= (total_memory / LIGHT_SHARE).min(LIGHT_MAX) && fp < top_footprint
+        };
         if let Some(offer) = best(&mut primary_pool.iter().copied().filter(light).filter(|o| unpicked(&picks, o))) {
             picks.push(Pick { role: Role::Light, offer });
         }
-        let smallest_picked = picks.iter().map(|p| p.offer.fit.required).min().unwrap_or(u64::MAX);
+        let smallest_picked = picks.iter().map(|p| base_footprint(&p.offer)).min().unwrap_or(u64::MAX);
         if let Some(offer) = primary_pool
             .iter()
             .copied()
-            .filter(|o| unpicked(&picks, o) && o.fit.required < smallest_picked)
-            .min_by_key(|o| o.fit.required)
+            .filter(|o| unpicked(&picks, o) && base_footprint(o) < smallest_picked)
+            .min_by_key(|o| base_footprint(o))
         {
             picks.push(Pick { role: Role::Basic, offer: offer.clone() });
         }
@@ -1233,9 +1247,15 @@ mod tests {
         });
         assert!(gpu_only.is_none());
 
-        // Auto offloads KV to the 64 GB DDR5 RAM pool: 64k by default, and full 1M when MaxNative is selected!
+        // Auto offloads KV to the 64 GB DDR5 RAM pool: 64k when capped, and full 1M by default (MaxNative).
         let auto_64k = qwen4
-            .fit_for_hardware(&pc, FitOptions::default())
+            .fit_for_hardware(
+                &pc,
+                FitOptions {
+                    context_target: ContextTarget::Standard64k,
+                    ..FitOptions::default()
+                },
+            )
             .expect("Qwen4 fits 24 GB VRAM + 64 GB RAM at 64k with KV in RAM");
         assert!(auto_64k.kv_in_ram);
         assert_eq!(auto_64k.context, 65_536);
@@ -1244,11 +1264,8 @@ mod tests {
         assert!(auto_64k.kv_ram_bytes > 0 && auto_64k.kv_ram_bytes < GIB);
 
         let auto_1m = qwen4
-            .fit_for_hardware(&pc, FitOptions {
-                context_target: ContextTarget::MaxNative,
-                ..FitOptions::default()
-            })
-            .expect("Qwen4 fits 24 GB VRAM + 64 GB RAM at 1M with KV in RAM");
+            .fit_for_hardware(&pc, FitOptions::default())
+            .expect("Qwen4 fits 24 GB VRAM + 64 GB RAM at 1M by default with KV in RAM");
         assert!(auto_1m.kv_in_ram);
         assert_eq!(auto_1m.context, 1_048_576);
         assert_eq!(auto_1m.kv, KvType::Q8);
@@ -1266,7 +1283,7 @@ mod tests {
         let small_fit = qwen9b.fit_for_hardware(&pc, FitOptions::default()).unwrap();
         assert!(!small_fit.kv_in_ram);
         assert_eq!(small_fit.kv_ram_bytes, 0);
-        assert_eq!(small_fit.context, 65_536);
+        assert_eq!(small_fit.context, 262_144);
 
         // Apple Silicon unified memory never auto-offloads KV to CPU RAM.
         let mac64 = Hardware {

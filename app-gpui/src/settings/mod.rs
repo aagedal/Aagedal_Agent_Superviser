@@ -27,16 +27,18 @@ use gpui_kit::component::Icon;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
+use gpui_kit::component::popover::Popover;
 use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::tag::Tag;
 use gpui_kit::component::theme::{ActiveTheme, ThemeMode};
-use gpui_kit::component::{Disableable, Sizable, h_flex, v_flex};
+use gpui_kit::component::tooltip::Tooltip;
+use gpui_kit::component::{Disableable, Selectable, Sizable, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    App, AppContext, ClipboardItem, Context, Entity, FocusHandle, Focusable, Hsla,
-    InteractiveElement, IntoElement, KeyDownEvent, ParentElement, Render, ScrollHandle,
-    StatefulInteractiveElement, Styled, Subscription, Window, div, hsla, px,
+    Anchor, App, AppContext, ClipboardItem, Context, Div, Entity, FocusHandle, Focusable, Hsla,
+    InteractiveElement, IntoElement, KeyDownEvent, ParentElement, Render, ScrollHandle, SharedString,
+    Stateful, StatefulInteractiveElement, Styled, Subscription, Window, div, hsla, px,
 };
 use superviser_backend::files;
 use superviser_backend::{
@@ -352,6 +354,8 @@ pub struct SettingsWindow {
     reveal_key: bool,
     copied_field: Option<&'static str>,
     show_shortcuts_help: bool,
+    show_memory_reserve_popover: bool,
+    live_free_memory_bytes: Option<u64>,
     global_prompt_input: Entity<TextareaState>,
     knowledge_search_input: Entity<InputState>,
     knowledge_searching: bool,
@@ -666,6 +670,8 @@ impl SettingsWindow {
             reveal_key: false,
             copied_field: None,
             show_shortcuts_help: false,
+            show_memory_reserve_popover: false,
+            live_free_memory_bytes: None,
             global_prompt_input,
             knowledge_search_input,
             knowledge_searching: false,
@@ -2304,6 +2310,515 @@ impl SettingsWindow {
         .detach();
     }
 
+    fn refresh_live_free_memory(&mut self, cx: &mut Context<Self>) {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.backend.tokio.spawn(async move {
+            let free = tokio::task::spawn_blocking(|| {
+                superviser_core::hardware::SystemMemorySnapshot::detect()
+                    .map(|s| s.reclaimable_free())
+            })
+            .await
+            .ok()
+            .flatten();
+            let _ = tx.send(free);
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(free) = rx.await {
+                let _ = this.update(cx, |this, cx| {
+                    this.live_free_memory_bytes = free;
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn render_memory_reserve_popover(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let is_dark = cx.theme().mode == ThemeMode::Dark;
+        let p = palette(is_dark);
+        let hw = self.backend.app.hardware.clone();
+        let eff_hw = self.backend.app.effective_hardware();
+        let model_hw = self.backend.app.model_hardware();
+        let reserve_gb = self.backend.app.effective_reserved_ram_gb();
+        let custom_reserve = self.backend.app.reserved_ram_gb().is_some();
+        let options = hw.reserve_options();
+        let free_mem = self.live_free_memory_bytes;
+
+        let installed = self.backend.app.installed();
+        let loaded = self.backend.app.models();
+        let running_models: Vec<(String, String, u64, Option<Fit>)> = loaded
+            .iter()
+            .filter_map(|m| {
+                let LoadState::Running { context } = m.state else {
+                    return None;
+                };
+                let inst = installed.iter().find(|i| i.id == m.id);
+                let fit = inst.and_then(|i| self.backend.app.fit(&i.model));
+                Some((m.id.clone(), m.name.clone(), context, fit))
+            })
+            .collect();
+
+        let over_budget_model = running_models
+            .iter()
+            .find(|(_, _, _, fit)| fit.is_none())
+            .cloned();
+        let context_shift_model = running_models
+            .iter()
+            .find_map(|(id, name, running_ctx, fit)| {
+                let f = fit.as_ref()?;
+                (f.context != *running_ctx).then(|| (id.clone(), name.clone(), *running_ctx, f.context))
+            });
+
+        let trigger_label: SharedString = if let Some(vram) = hw.vram_total {
+            format!(
+                "Reserve {} GB · {} VRAM",
+                reserve_gb,
+                whole_gib(vram)
+            )
+            .into()
+        } else {
+            format!("Reserve {} GB · {} AI", reserve_gb, gib(model_hw.model_budget)).into()
+        };
+
+        let dot_color = if over_budget_model.is_some() {
+            p.warn
+        } else if custom_reserve || context_shift_model.is_some() {
+            p.accent
+        } else {
+            p.good
+        };
+
+        let judge_bytes = eff_hw
+            .model_budget
+            .saturating_sub(model_hw.model_budget);
+        let ai_bytes = model_hw.model_budget;
+        let reserved_bytes = hw
+            .total_memory
+            .saturating_sub(ai_bytes.saturating_add(judge_bytes));
+        let total_f = hw.total_memory.max(1) as f32;
+        let ai_share = (ai_bytes as f32 / total_f).clamp(0.0, 1.0);
+        let judge_share = (judge_bytes as f32 / total_f).clamp(0.0, 1.0);
+        let reserved_share = (1.0 - ai_share - judge_share).max(0.0);
+
+        // Live catalog fit count so users immediately see how this knob filters Discover.
+        let fitting_count = Catalog::group_offers(&self.backend.app.catalog_offers()).len();
+        let total_catalog_count = {
+            let names: HashSet<String> = self
+                .backend
+                .app
+                .catalog
+                .models
+                .iter()
+                .filter(|m| match m.format {
+                    ModelFormat::Gguf => true,
+                    ModelFormat::Mlx => mlx::is_supported_platform(),
+                    ModelFormat::Splash => hw.splash_supported,
+                })
+                .map(|m| m.name.to_ascii_lowercase())
+                .collect();
+            names.len()
+        };
+
+        let active_summary = options
+            .iter()
+            .find(|o| o.reserve_gb == reserve_gb)
+            .or_else(|| options.first())
+            .map(|o| o.summary)
+            .unwrap_or("Controls how much memory stays free for other apps.");
+
+        let view = cx.entity().downgrade();
+        let view_open = view.clone();
+        let backend = self.backend.clone();
+
+        Popover::new("settings-memory-reserve-popover")
+            .anchor(Anchor::TopRight)
+            .arrow(true)
+            .open(self.show_memory_reserve_popover)
+            .on_open_change(move |open, _window, cx| {
+                let open = *open;
+                if let Some(v) = view_open.upgrade() {
+                    v.update(cx, |this, cx| {
+                        this.show_memory_reserve_popover = open;
+                        if open {
+                            this.refresh_live_free_memory(cx);
+                        }
+                        cx.notify();
+                    });
+                }
+            })
+            .trigger(MemoryReserveTrigger {
+                label: trigger_label,
+                dot_color,
+                text_color: if over_budget_model.is_some() {
+                    p.warn
+                } else {
+                    p.text
+                },
+                muted_color: p.muted,
+                bg_color: p.panel,
+                border_color: if over_budget_model.is_some() {
+                    p.warn.opacity(0.6)
+                } else if custom_reserve {
+                    p.accent.opacity(0.45)
+                } else {
+                    p.line
+                },
+                hover_bg: p.chip,
+                tooltip: "Reserve RAM for other apps — controls Discover model fit and maximizes context automatically".into(),
+                selected: self.show_memory_reserve_popover,
+            })
+            .content(move |_state, _window, cx| {
+                let pop_state = cx.entity().downgrade();
+                let view_inner = view.clone();
+                let backend_inner = backend.clone();
+                let options_inner = options.clone();
+                let over_budget = over_budget_model.clone();
+                let ctx_shift = context_shift_model.clone();
+                let has_discrete = hw.has_discrete_gpu();
+
+                v_flex()
+                    .w(px(364.0))
+                    .gap_3()
+                    .child(
+                        h_flex()
+                            .justify_between()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                    .text_color(p.text)
+                                    .child("Reserve for other apps"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .text_color(p.muted)
+                                    .child(match free_mem {
+                                        Some(free) => format!(
+                                            "{} total · {} free",
+                                            whole_gib(hw.total_memory),
+                                            gib(free)
+                                        ),
+                                        None => format!("{} total", whole_gib(hw.total_memory)),
+                                    }),
+                            ),
+                    )
+                    // Proportional memory allocation bar
+                    .when(!has_discrete, |col| {
+                        col.child(
+                            v_flex()
+                                .gap_1()
+                                .child(
+                                    h_flex()
+                                        .w_full()
+                                        .h(px(8.0))
+                                        .rounded_full()
+                                        .overflow_hidden()
+                                        .bg(p.chip)
+                                        .gap(px(1.5))
+                                        .when(ai_share > 0.0, |bar| {
+                                            bar.child(
+                                                div()
+                                                    .h_full()
+                                                    .w(gpui_kit::relative(ai_share))
+                                                    .bg(p.accent),
+                                            )
+                                        })
+                                        .when(judge_share > 0.0, |bar| {
+                                            bar.child(
+                                                div()
+                                                    .h_full()
+                                                    .w(gpui_kit::relative(judge_share))
+                                                    .bg(p.warn),
+                                            )
+                                        })
+                                        .when(reserved_share > 0.0, |bar| {
+                                            bar.child(
+                                                div()
+                                                    .h_full()
+                                                    .w(gpui_kit::relative(reserved_share))
+                                                    .bg(p.muted.opacity(0.32)),
+                                            )
+                                        }),
+                                )
+                                .child(
+                                    h_flex()
+                                        .justify_between()
+                                        .text_size(px(10.5))
+                                        .text_color(p.muted)
+                                        .child(
+                                            h_flex()
+                                                .gap_2()
+                                                .items_center()
+                                                .child(
+                                                    h_flex()
+                                                        .gap_1()
+                                                        .items_center()
+                                                        .child(
+                                                            div()
+                                                                .size(px(6.0))
+                                                                .rounded_full()
+                                                                .bg(p.accent),
+                                                        )
+                                                        .child(format!("{} AI", gib(ai_bytes))),
+                                                )
+                                                .when(judge_bytes > 0, |row| {
+                                                    row.child(
+                                                        h_flex()
+                                                            .gap_1()
+                                                            .items_center()
+                                                            .child(
+                                                                div()
+                                                                    .size(px(6.0))
+                                                                    .rounded_full()
+                                                                    .bg(p.warn),
+                                                            )
+                                                            .child(format!(
+                                                                "{} Judge",
+                                                                gib(judge_bytes)
+                                                            )),
+                                                    )
+                                                }),
+                                        )
+                                        .child(format!("{} reserved", gib(reserved_bytes))),
+                                ),
+                        )
+                    })
+                    // Stepped notched preset selector
+                    .when(!options_inner.is_empty(), |col| {
+                        col.child(
+                            h_flex().w_full().gap_1().children(
+                                options_inner.iter().enumerate().map(|(ix, opt)| {
+                                    let is_selected = if opt.is_system_min {
+                                        !custom_reserve || reserve_gb <= opt.reserve_gb
+                                    } else {
+                                        reserve_gb == opt.reserve_gb
+                                    };
+                                    let target_val = (!opt.is_system_min).then_some(opt.reserve_gb);
+                                    let tip = if has_discrete {
+                                        format!(
+                                            "{} — reserves {} GB host RAM ({} for KV offload & cache)",
+                                            opt.summary,
+                                            opt.reserve_gb,
+                                            gib(opt.ram_budget)
+                                        )
+                                    } else {
+                                        let effective_ai =
+                                            opt.ai_budget.saturating_sub(judge_bytes);
+                                        format!(
+                                            "{} — reserves {} GB ({} AI budget)",
+                                            opt.summary,
+                                            opt.reserve_gb,
+                                            gib(effective_ai)
+                                        )
+                                    };
+                                    let b = backend_inner.clone();
+                                    let v = view_inner.clone();
+                                    let label = opt.label;
+                                    let gb_label = format!("{} GB", opt.reserve_gb);
+                                    let hover_bg = p.chip;
+
+                                    v_flex()
+                                        .id(("mem-reserve-step", ix))
+                                        .flex_1()
+                                        .px_2()
+                                        .py_1p5()
+                                        .gap_0p5()
+                                        .items_center()
+                                        .rounded(px(7.0))
+                                        .cursor_pointer()
+                                        .bg(if is_selected {
+                                            p.accent
+                                        } else {
+                                            p.surface_subtle
+                                        })
+                                        .border_1()
+                                        .border_color(if is_selected {
+                                            p.accent
+                                        } else {
+                                            p.line
+                                        })
+                                        .when(!is_selected, |el| el.hover(move |s| s.bg(hover_bg)))
+                                        .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
+                                        .on_click(move |_, _, cx| {
+                                            let res = b.app.set_reserved_ram_gb(target_val);
+                                            if let Some(view) = v.upgrade() {
+                                                view.update(cx, |this, cx| {
+                                                    if let Err(e) = res {
+                                                        this.set_notice(
+                                                            format!("{e:#}"),
+                                                            true,
+                                                            cx,
+                                                        );
+                                                    } else {
+                                                        cx.notify();
+                                                    }
+                                                });
+                                            }
+                                        })
+                                        .child(
+                                            div()
+                                                .text_size(px(11.0))
+                                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                .text_color(if is_selected {
+                                                    p.accent_text
+                                                } else {
+                                                    p.text
+                                                })
+                                                .child(label),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(10.0))
+                                                .text_color(if is_selected {
+                                                    p.accent_text.opacity(0.85)
+                                                } else {
+                                                    p.muted
+                                                })
+                                                .child(gb_label),
+                                        )
+                                }),
+                            ),
+                        )
+                    })
+                    // Active preset explanation + live Discover impact
+                    .child(
+                        v_flex()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(p.muted)
+                                    .child(active_summary),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .text_color(p.muted)
+                                    .child(format!(
+                                        "Models auto-maximize context within the remaining budget · {fitting_count} of {total_catalog_count} catalog models fit."
+                                    )),
+                            ),
+                    )
+                    // Warning when a running model exceeds the chosen reserve
+                    .when_some(over_budget, |col, (mid, mname, _, _)| {
+                        let v_unload = view_inner.clone();
+                        let v_browse = view_inner.clone();
+                        let pop_browse = pop_state.clone();
+                        let mid_u = mid.clone();
+                        col.child(
+                            v_flex()
+                                .p_2p5()
+                                .gap_2()
+                                .rounded(px(8.0))
+                                .bg(p.warn.opacity(0.12))
+                                .border_1()
+                                .border_color(p.warn.opacity(0.45))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(p.text)
+                                        .child(format!(
+                                            "{mname} exceeds the {} AI budget. Switch to a smaller model or lower the reserve.",
+                                            gib(ai_bytes)
+                                        )),
+                                )
+                                .child(
+                                    h_flex()
+                                        .gap_1p5()
+                                        .child(
+                                            Button::new("mem-pop-unload-over")
+                                                .small()
+                                                .label("Unload")
+                                                .on_click(move |_, _, cx| {
+                                                    if let Some(v) = v_unload.upgrade() {
+                                                        v.update(cx, |this, cx| {
+                                                            this.dispatch_unload(
+                                                                Some(mid_u.clone()),
+                                                                cx,
+                                                            );
+                                                        });
+                                                    }
+                                                }),
+                                        )
+                                        .child(
+                                            Button::new("mem-pop-browse-smaller")
+                                                .primary()
+                                                .small()
+                                                .label("Browse smaller models")
+                                                .on_click(move |_, window, cx| {
+                                                    if let Some(pop) = pop_browse.upgrade() {
+                                                        pop.update(cx, |s, cx| {
+                                                            s.dismiss(window, cx)
+                                                        });
+                                                    }
+                                                    if let Some(v) = v_browse.upgrade() {
+                                                        v.update(cx, |this, cx| {
+                                                            this.show_memory_reserve_popover = false;
+                                                            this.models_view = ModelsView::Discover;
+                                                            cx.notify();
+                                                        });
+                                                    }
+                                                }),
+                                        ),
+                                ),
+                        )
+                    })
+                    // Offer one-click reload when a running model can use a larger/smaller context
+                    .when_some(ctx_shift, |col, (mid, mname, cur_ctx, next_ctx)| {
+                        let v_reload = view_inner.clone();
+                        let pop_reload = pop_state.clone();
+                        let mid_r = mid.clone();
+                        let cur_lbl = format_context(cur_ctx);
+                        let next_lbl = format_context(next_ctx);
+                        col.child(
+                            h_flex()
+                                .p_2p5()
+                                .gap_2()
+                                .items_center()
+                                .justify_between()
+                                .rounded(px(8.0))
+                                .bg(p.accent.opacity(0.10))
+                                .border_1()
+                                .border_color(p.accent.opacity(0.35))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .text_xs()
+                                        .text_color(p.text)
+                                        .child(format!(
+                                            "{mname} is running at {cur_lbl} — reload at {next_lbl}."
+                                        )),
+                                )
+                                .child(
+                                    Button::new("mem-pop-reload-ctx")
+                                        .primary()
+                                        .xsmall()
+                                        .label(format!("Reload ({next_lbl})"))
+                                        .on_click(move |_, window, cx| {
+                                            if let Some(pop) = pop_reload.upgrade() {
+                                                pop.update(cx, |s, cx| s.dismiss(window, cx));
+                                            }
+                                            if let Some(v) = v_reload.upgrade() {
+                                                v.update(cx, |this, cx| {
+                                                    this.show_memory_reserve_popover = false;
+                                                    this.dispatch_load(
+                                                        mid_r.clone(),
+                                                        vec![mid_r.clone()],
+                                                        cx,
+                                                    );
+                                                });
+                                            }
+                                        }),
+                                ),
+                        )
+                    })
+            })
+    }
+
     fn render_notice_overlay(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
         let (msg, is_error) = self.notice.clone()?;
         let is_dark = cx.theme().mode == ThemeMode::Dark;
@@ -2931,40 +3446,7 @@ impl Render for SettingsWindow {
                             .pb_1()
                             .items_center()
                             .when(active_tab == SettingsTab::Models, |row| {
-                                let hw = &self.backend.app.hardware;
-                                let model_hw = self.backend.app.model_hardware();
-                                let mem_badge = if let Some(vram) = hw.vram_total {
-                                    format!(
-                                        "{} VRAM · {} RAM",
-                                        whole_gib(vram),
-                                        whole_gib(hw.total_memory)
-                                    )
-                                } else {
-                                    format!(
-                                        "{} · {} budget",
-                                        whole_gib(hw.total_memory),
-                                        gib(model_hw.model_budget)
-                                    )
-                                };
-                                row.child(
-                                    div()
-                                        .id("settings-header-mem-budget")
-                                        .px_2p5()
-                                        .py_1()
-                                        .rounded(px(6.0))
-                                        .bg(p.panel)
-                                        .border_1()
-                                        .border_color(p.line)
-                                        .text_size(px(11.0))
-                                        .text_color(p.muted)
-                                        .tooltip(|w, cx| {
-                                            gpui_kit::component::tooltip::Tooltip::new(
-                                                "Memory budget available for running local models on this Mac",
-                                            )
-                                            .build(w, cx)
-                                        })
-                                        .child(mem_badge),
-                                )
+                                row.child(self.render_memory_reserve_popover(cx))
                             })
                             .when(self.backend.app.needs_setup(), |row| {
                                 row.child(
@@ -3113,6 +3595,71 @@ impl Render for SettingsWindow {
             .when_some(self.render_notice_overlay(cx), |root, overlay| {
                 root.child(overlay)
             })
+    }
+}
+
+struct MemoryReserveTrigger {
+    label: SharedString,
+    dot_color: Hsla,
+    text_color: Hsla,
+    muted_color: Hsla,
+    bg_color: Hsla,
+    border_color: Hsla,
+    hover_bg: Hsla,
+    tooltip: SharedString,
+    selected: bool,
+}
+
+impl Selectable for MemoryReserveTrigger {
+    fn selected(mut self, selected: bool) -> Self {
+        self.selected = selected;
+        self
+    }
+
+    fn is_selected(&self) -> bool {
+        self.selected
+    }
+}
+
+impl IntoElement for MemoryReserveTrigger {
+    type Element = Stateful<Div>;
+
+    fn into_element(self) -> Self::Element {
+        let hover_bg = self.hover_bg;
+        let tip = self.tooltip;
+        div()
+            .id("settings-header-mem-budget")
+            .px_2p5()
+            .py_1()
+            .flex()
+            .items_center()
+            .gap_1p5()
+            .rounded(px(6.0))
+            .cursor_pointer()
+            .bg(if self.selected { hover_bg } else { self.bg_color })
+            .border_1()
+            .border_color(self.border_color)
+            .hover(move |d| d.bg(hover_bg))
+            .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
+            .child(
+                div()
+                    .size(px(6.5))
+                    .flex_shrink_0()
+                    .rounded_full()
+                    .bg(self.dot_color),
+            )
+            .child(
+                div()
+                    .text_size(px(11.0))
+                    .font_weight(gpui_kit::FontWeight::MEDIUM)
+                    .text_color(self.text_color)
+                    .child(self.label),
+            )
+            .child(
+                Icon::new(IconName::ChevronDown)
+                    .size(px(11.0))
+                    .text_color(self.muted_color),
+            )
     }
 }
 

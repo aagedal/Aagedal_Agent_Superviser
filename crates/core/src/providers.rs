@@ -1626,11 +1626,30 @@ pub fn parse_antigravity_models_output(stdout: &str) -> Vec<DiscoveredModel> {
     out
 }
 
-/// Parses `opencode models opencode-go` stdout (`opencode-go/<model-id>`).
+fn strip_ansi_escapes(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' && chars.peek() == Some(&'[') {
+            chars.next();
+            for next in chars.by_ref() {
+                if ('@'..='~').contains(&next) {
+                    break;
+                }
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// Parses `opencode models` stdout and extracts `opencode-go/<model-id>` entries.
 pub fn parse_opencode_go_models_output(stdout: &str) -> Vec<DiscoveredModel> {
     let mut out = Vec::new();
     for line in stdout.lines() {
-        let token = line.split_whitespace().next().unwrap_or("").trim();
+        let cleaned = strip_ansi_escapes(line);
+        let token = cleaned.split_whitespace().next().unwrap_or("").trim();
         let Some(model_slug) = token
             .strip_prefix("opencode-go/")
             .filter(|s| !s.is_empty())
@@ -1648,6 +1667,41 @@ pub fn parse_opencode_go_models_output(stdout: &str) -> Vec<DiscoveredModel> {
         });
     }
     out
+}
+
+/// Invocations tried in order to list `opencode-go/*` models across OpenCode 2.x and 1.x.
+///
+/// OpenCode 2.x rejects a positional provider argument (`opencode models opencode-go` fails with
+/// `Unexpected positional argument`), so we run `opencode models` first with
+/// `OPENCODE_CONFIG_CONTENT` enabling `opencode-go`, fall back to `--standalone` (in case a
+/// background service ignored the env override), and finally fall back to the 1.x positional arg.
+const OPENCODE_GO_MODELS_CONFIG: &str = r#"{"enabled_providers":["opencode-go"]}"#;
+
+fn probe_opencode_go_models_with_binary(bin: &Path) -> Vec<DiscoveredModel> {
+    const ATTEMPTS: &[(&[&str], bool)] = &[
+        (&["models"], true),
+        (&["models", "--standalone"], true),
+        (&["models", "opencode-go"], false),
+    ];
+    for &(args, with_config) in ATTEMPTS {
+        let mut cmd = Command::new(bin);
+        cmd.args(args);
+        sanitize_command_env(SubscriptionProvider::OpenCodeGo, &mut cmd);
+        if with_config {
+            cmd.env("OPENCODE_CONFIG_CONTENT", OPENCODE_GO_MODELS_CONFIG);
+        }
+        let Some(out) = run_with_timeout(cmd, PROBE_TIMEOUT) else {
+            continue;
+        };
+        if !out.status.success() {
+            continue;
+        }
+        let models = parse_opencode_go_models_output(&String::from_utf8_lossy(&out.stdout));
+        if !models.is_empty() {
+            return models;
+        }
+    }
+    Vec::new()
 }
 
 /// Best-effort CLI model discovery for providers that expose a fast `models` subcommand.
@@ -1668,18 +1722,7 @@ pub fn probe_cli_models(provider: SubscriptionProvider) -> Vec<DiscoveredModel> 
             }
             parse_antigravity_models_output(&String::from_utf8_lossy(&out.stdout))
         }
-        SubscriptionProvider::OpenCodeGo => {
-            let mut cmd = Command::new(bin);
-            cmd.args(["models", "opencode-go"]);
-            sanitize_command_env(provider, &mut cmd);
-            let Some(out) = run_with_timeout(cmd, PROBE_TIMEOUT) else {
-                return Vec::new();
-            };
-            if !out.status.success() {
-                return Vec::new();
-            }
-            parse_opencode_go_models_output(&String::from_utf8_lossy(&out.stdout))
-        }
+        SubscriptionProvider::OpenCodeGo => probe_opencode_go_models_with_binary(&bin),
         SubscriptionProvider::Claude | SubscriptionProvider::Codex => Vec::new(),
     }
 }
@@ -1831,12 +1874,45 @@ mod tests {
         assert_eq!(agy[0].name, "Gemini 4 Neon (High)");
 
         let oc = parse_opencode_go_models_output(
-            "opencode-go/kimi-k2.5\nopencode-go/glm-5  context=128k\nanthropic/claude-sonnet\n",
+            "\x1b[32mopencode-go/kimi-k2.5\x1b[0m\nopencode-go/glm-5  context=128k\nanthropic/claude-sonnet\n",
         );
         assert_eq!(oc.len(), 2);
         assert_eq!(oc[0].id, "opencode-go/kimi-k2.5");
         assert_eq!(oc[0].name, "kimi-k2.5");
         assert_eq!(oc[1].id, "opencode-go/glm-5");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn probes_opencode_go_models_without_positional_arg_for_v2_cli() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("superviser-oc-probe-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let fake = dir.join("opencode");
+        // Mimics OpenCode 2.x: rejects `opencode models opencode-go`, succeeds on `opencode models`.
+        std::fs::write(
+            &fake,
+            "#!/bin/sh\n\
+             if [ \"$1\" = \"models\" ] && [ \"$#\" -eq 1 ]; then\n\
+               printf 'opencode/big-pickle\\nopencode-go/glm-5.4\\nopencode-go/kimi-k3\\n'\n\
+               exit 0\n\
+             fi\n\
+             echo 'Unexpected positional argument' >&2\n\
+             exit 1\n",
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&fake).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&fake, perms).unwrap();
+
+        let models = probe_opencode_go_models_with_binary(&fake);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert_eq!(models.len(), 2);
+        assert_eq!(models[0].id, "opencode-go/glm-5.4");
+        assert_eq!(models[1].id, "opencode-go/kimi-k3");
     }
 
     #[test]

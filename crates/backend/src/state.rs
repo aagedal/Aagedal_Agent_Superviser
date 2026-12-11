@@ -312,6 +312,14 @@ pub struct Settings {
     /// Target maximum context window (capped at each model's native `context_length`).
     #[serde(default)]
     pub context_target: ContextTarget,
+    /// Whether the user explicitly chose a context cap (so existing settings files saved before
+    /// the auto-max default migrate cleanly to `MaxNative`).
+    #[serde(default)]
+    pub context_target_configured: bool,
+    /// Optional host RAM reserve (in whole GiB) kept free for the OS and other applications.
+    /// `None` uses the system minimum reserve (e.g. macOS wired limit / OS floor).
+    #[serde(default)]
+    pub reserved_ram_gb: Option<u32>,
     /// Launch Agent Superviser automatically in the menu bar when macOS starts/logs in.
     #[serde(default)]
     pub launch_at_login: bool,
@@ -409,7 +417,9 @@ impl Default for Settings {
             notify_idle_unload: true,
             kv_cache_policy: KvCachePolicy::Auto,
             kv_offload_policy: KvOffloadPolicy::Auto,
-            context_target: ContextTarget::Standard64k,
+            context_target: ContextTarget::MaxNative,
+            context_target_configured: false,
+            reserved_ram_gb: None,
             launch_at_login: false,
             server_startup_model: StartupModelPolicy::OnDemand,
             include_image_paths: true,
@@ -1629,23 +1639,28 @@ impl App {
         s.judge || s.projects.iter().any(|p| p.judge == ProjectJudge::On)
     }
 
-    /// The memory budgets chat models get: what the judge leaves when it is on.
+    /// Host hardware budgets after applying the user's "Reserve for other apps" setting.
+    pub fn effective_hardware(&self) -> Hardware {
+        let reserve = self.settings.lock().unwrap().reserved_ram_gb;
+        self.hardware.with_reserved_ram(reserve)
+    }
+
+    /// The memory budgets chat models get: after "Reserve for other apps" and the judge when on.
     pub fn model_hardware(&self) -> Hardware {
+        let base = self.effective_hardware();
         match &self.catalog.judge {
-            Some(judge) if self.judge_wanted() => self.hardware.less(judge.judge_required()),
-            _ => self.hardware.clone(),
+            Some(judge) if self.judge_wanted() => base.less(judge.judge_required()),
+            _ => base,
         }
     }
 
     /// Whether the judge fits beside at least one curated model at its smallest context.
     pub fn judge_fits(&self) -> bool {
+        let base = self.effective_hardware();
         self.catalog.judge.as_ref().is_some_and(|judge| {
             !self
                 .catalog
-                .offers_with_options(
-                    &self.hardware.less(judge.judge_required()),
-                    self.fit_options(),
-                )
+                .offers_with_options(&base.less(judge.judge_required()), self.fit_options())
                 .is_empty()
         })
     }
@@ -1686,7 +1701,7 @@ impl App {
         let next_fail_closed = fail_closed.unwrap_or(cur_fail_closed);
         if next_enabled && !cur_enabled {
             let (used, _) = Self::used(&self.models.lock().unwrap(), "");
-            if used + judge.judge_required() > self.hardware.model_budget {
+            if used + judge.judge_required() > self.effective_hardware().model_budget {
                 bail!(
                     "{} needs {:.1} GB beside the loaded models, which isn't free. Unload a model, turn the judge on, and load it again: it will get the context that fits.",
                     judge.name,
@@ -3297,14 +3312,44 @@ impl App {
         Ok(())
     }
 
-    /// User-configured target maximum context window (`64k`, `128k`, `256k`, `512k`, `MaxNative`).
+    /// User-configured host RAM reserve override in whole GiB (`None` = system minimum).
+    pub fn reserved_ram_gb(&self) -> Option<u32> {
+        self.settings.lock().unwrap().reserved_ram_gb
+    }
+
+    /// Effective host RAM reserve in whole GiB (explicit setting or system minimum).
+    pub fn effective_reserved_ram_gb(&self) -> u32 {
+        self.reserved_ram_gb()
+            .unwrap_or_else(|| self.hardware.min_reserve_gb())
+    }
+
+    /// Persists the "Reserve for other apps" memory reserve and refreshes offered/available fits.
+    pub fn set_reserved_ram_gb(&self, reserve_gb: Option<u32>) -> anyhow::Result<()> {
+        let normalized = reserve_gb.filter(|&gb| gb > self.hardware.min_reserve_gb());
+        self.settings.lock().unwrap().reserved_ram_gb = normalized;
+        self.save_settings()?;
+        self.sync_available_models();
+        self.bus.emit(AppEvent::Discovery);
+        Ok(())
+    }
+
+    /// User-configured target maximum context window (`Auto (Max)` by default).
     pub fn context_target(&self) -> ContextTarget {
-        self.settings.lock().unwrap().context_target
+        let s = self.settings.lock().unwrap();
+        if s.context_target_configured {
+            s.context_target
+        } else {
+            ContextTarget::MaxNative
+        }
     }
 
     /// Persists the target maximum context window and refreshes offered/available model fits.
     pub fn set_context_target(&self, target: ContextTarget) -> anyhow::Result<()> {
-        self.settings.lock().unwrap().context_target = target;
+        {
+            let mut s = self.settings.lock().unwrap();
+            s.context_target = target;
+            s.context_target_configured = true;
+        }
         self.save_settings()?;
         self.sync_available_models();
         self.bus.emit(AppEvent::Discovery);
@@ -3317,7 +3362,11 @@ impl App {
         FitOptions {
             kv_policy: s.kv_cache_policy,
             kv_offload: s.kv_offload_policy,
-            context_target: s.context_target,
+            context_target: if s.context_target_configured {
+                s.context_target
+            } else {
+                ContextTarget::MaxNative
+            },
         }
     }
 
@@ -6195,7 +6244,9 @@ mod tests {
         assert!(parsed.notify_idle_unload);
         assert_eq!(parsed.kv_cache_policy, KvCachePolicy::Auto);
         assert_eq!(parsed.kv_offload_policy, KvOffloadPolicy::Auto);
-        assert_eq!(parsed.context_target, ContextTarget::Standard64k);
+        assert_eq!(parsed.context_target, ContextTarget::MaxNative);
+        assert!(!parsed.context_target_configured);
+        assert_eq!(parsed.reserved_ram_gb, None);
 
         let settings = Settings {
             idle_unload_minutes: Some(30),
@@ -6203,7 +6254,9 @@ mod tests {
             notify_idle_unload: false,
             kv_cache_policy: KvCachePolicy::AlwaysQ8,
             kv_offload_policy: KvOffloadPolicy::PreferRam,
-            context_target: ContextTarget::MaxNative,
+            context_target: ContextTarget::Extended128k,
+            context_target_configured: true,
+            reserved_ram_gb: Some(24),
             ..Default::default()
         };
         let json = serde_json::to_string(&settings).unwrap();
@@ -6213,7 +6266,9 @@ mod tests {
         assert!(!back.notify_idle_unload);
         assert_eq!(back.kv_cache_policy, KvCachePolicy::AlwaysQ8);
         assert_eq!(back.kv_offload_policy, KvOffloadPolicy::PreferRam);
-        assert_eq!(back.context_target, ContextTarget::MaxNative);
+        assert_eq!(back.context_target, ContextTarget::Extended128k);
+        assert!(back.context_target_configured);
+        assert_eq!(back.reserved_ram_gb, Some(24));
     }
 
     #[test]
