@@ -23,6 +23,7 @@ use superviser_core::project::{Project, ProjectJudge};
 use superviser_core::providers::SubscriptionProvider;
 use superviser_core::runtime::{self, DEFAULT_SPEC_DRAFT_N_MAX, LazyEngram, LlamaRuntimeInfo, LlamaServer, ModelServer, ServerConfig, Speculative};
 use superviser_core::sandbox::{self, Isolation, Network};
+use superviser_core::splash::{self, SplashRuntimeStatus, SplashServer, SplashServerConfig};
 use superviser_core::updates::{self, RuntimeUpdateOutcome, RuntimeUpdateState};
 use superviser_core::{opencode, secrets};
 use superviser_guard::journal::Journal;
@@ -568,10 +569,10 @@ impl Running {
         }
         match &self.server {
             ModelServer::Mlx(_) => Some(format!(
-                "{} is running on text-only mlx-lm, which does not support image attachments yet. Remove the image or switch to a GGUF model with a vision projector (mmproj).",
+                "{} is running on text-only mlx-lm, which does not support image attachments yet. Remove the image or switch to a GGUF or Splash model with a vision projector (mmproj).",
                 self.model.name
             )),
-            ModelServer::Llama(_) => Some(format!(
+            ModelServer::Llama(_) | ModelServer::Splash(_) => Some(format!(
                 "{} is loaded without a vision projector (mmproj). Open Settings → Models → On this Mac → Add-ons to download its vision projector, then reload the model.",
                 self.model.name
             )),
@@ -1105,9 +1106,36 @@ impl App {
         mlx::runtime_status(&self.paths)
     }
 
+    /// Status of the optional on-demand Apple Silicon Splash runtime (`incoai/splash`).
+    pub fn splash_runtime_status(&self) -> SplashRuntimeStatus {
+        splash::runtime_status(&self.paths)
+    }
+
     /// Active `llama-server` binary, build tag, and source (env override, auto-updated, bundled, or PATH).
     pub fn llama_runtime_info(&self) -> Option<LlamaRuntimeInfo> {
         runtime::resolve_llama_server(Some(&self.paths))
+    }
+
+    /// Whether any Splash model server is currently loaded or starting.
+    pub fn has_running_splash_server(&self) -> bool {
+        self.models
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|m| m.format.is_splash() && !matches!(m.state, LoadState::Failed { .. }))
+    }
+
+    /// Removes the app-managed Splash runtime when no Splash model is currently loaded.
+    pub fn remove_splash_runtime(&self) -> anyhow::Result<bool> {
+        anyhow::ensure!(
+            !self.has_running_splash_server(),
+            "Unload any running Splash model before removing the Splash runtime."
+        );
+        let removed = splash::remove_managed_runtime(&self.paths)?;
+        if removed {
+            self.bus.emit(AppEvent::Discovery);
+        }
+        Ok(removed)
     }
 
     /// Persisted weekly runtime auto-update timestamps and versions.
@@ -2329,7 +2357,9 @@ impl App {
             return InstalledCompanions::default();
         };
         let mmproj = runtime::find_companion_mmproj(&entry);
-        let engram = if model.model.lazy_bytes > 0 || is_qwen4_model(&model.model) {
+        let engram = if model.model.format.is_gguf()
+            && (model.model.lazy_bytes > 0 || is_qwen4_model(&model.model))
+        {
             runtime::find_companion_engram(&entry)
         } else {
             None
@@ -2338,12 +2368,15 @@ impl App {
     }
 
     /// Queries Hugging Face for optional `mmproj` vision projectors and standalone `--ple` Engram
-    /// precision upgrades published alongside an installed GGUF model.
+    /// precision upgrades published alongside an installed GGUF or Splash model.
     pub async fn fetch_companion_addons(&self, id: &str) -> anyhow::Result<CompanionAddons> {
         let model = self
             .find_installed(id)
             .with_context(|| format!("{id} is not installed"))?;
-        anyhow::ensure!(!model.model.format.is_mlx(), "Add-on companion files apply to GGUF models only.");
+        anyhow::ensure!(
+            !model.model.format.is_mlx(),
+            "Add-on companion files apply to GGUF and Splash models only."
+        );
         anyhow::ensure!(!model.model.repo.is_empty(), "{} has no Hugging Face repository", model.model.name);
         let hub = Self::hub();
         let revision = if model.model.revision.is_empty() {
@@ -2352,6 +2385,7 @@ impl App {
             model.model.revision.clone()
         };
         let (mmprojs, engrams) = hub.companion_addons(&model.model.repo, &revision).await?;
+        let engrams = if model.model.format.is_gguf() { engrams } else { Vec::new() };
         Ok(CompanionAddons { mmprojs, engrams })
     }
 
@@ -2523,7 +2557,7 @@ impl App {
             name: name.clone(),
             needs,
             done: 0,
-            total: model.quant.size,
+            total: model.total_download_size(),
             finished: false,
             error: None,
         };
@@ -2546,6 +2580,23 @@ impl App {
                     }
                     Err(e) => {
                         tracing::debug!("background MLX runtime setup deferred until load: {e:#}");
+                    }
+                }
+            });
+        }
+        // Proactively download Splash on demand in the background when the user picks a Splash model.
+        if model.format.is_splash()
+            && splash::is_supported_platform()
+            && splash::resolve_splash(Some(&app.paths)).is_none()
+        {
+            let warmup_app = self.clone();
+            tokio::spawn(async move {
+                match splash::install_managed_runtime_with_progress(&warmup_app.paths, |_, _| {}).await {
+                    Ok(_) => {
+                        warmup_app.bus.emit(AppEvent::Discovery);
+                    }
+                    Err(e) => {
+                        tracing::debug!("background Splash runtime download deferred until load: {e:#}");
                     }
                 }
             });
@@ -3293,7 +3344,7 @@ impl App {
     /// that have been idle past `idle_unload_minutes`.
     pub async fn check_health_and_idle(&self) {
         // 1. Crash watchdog for running model servers.
-        let mut crashed: Vec<(String, String, bool)> = Vec::new();
+        let mut crashed: Vec<(String, String, ModelFormat)> = Vec::new();
         {
             let mut running = self.running.lock().await;
             let dead_ids: Vec<String> = running
@@ -3305,18 +3356,22 @@ impl App {
                     self.remember_pid(&Self::model_file_key(&id), None);
                     self.last_activity.lock().unwrap().remove(&id);
                     self.active_calls.lock().unwrap().remove(&id);
-                    crashed.push((id, dead.model.name, dead.model.format.is_mlx()));
+                    crashed.push((id, dead.model.name, dead.model.format));
                 }
             }
         }
         if !crashed.is_empty() {
             {
                 let mut models = self.models.lock().unwrap();
-                for (id, name, is_mlx) in &crashed {
+                for (id, name, format) in &crashed {
                     tracing::warn!("watchdog: model server for {name} ({id}) exited unexpectedly");
+                    let prefix = match format {
+                        ModelFormat::Gguf => "llama-server",
+                        ModelFormat::Mlx => "mlx-server",
+                        ModelFormat::Splash => "splash-server",
+                    };
                     let log_file = self.paths.logs().join(format!(
-                        "{}-{}.log",
-                        if *is_mlx { "mlx-server" } else { "llama-server" },
+                        "{prefix}-{}.log",
                         Self::model_file_key(id)
                     ));
                     if let Some(m) = models.iter_mut().find(|m| m.id == *id) {
@@ -3463,7 +3518,7 @@ impl App {
                         let _running_guard = RunningFlagGuard(running_bg);
                         let now = updates::now_unix_secs();
                         let state = RuntimeUpdateState::load(&app_bg.paths);
-                        let backoff = if state.any_due(now) {
+                        let backoff = if state.any_due_in(&app_bg.paths, now) {
                             let outcome = app_bg.check_runtime_updates(false).await;
                             if !outcome.errors.is_empty() {
                                 // Offline or transient error: retry in 6 hours.
@@ -3653,8 +3708,10 @@ impl App {
         }
         let model = self.find_installed(id).with_context(|| format!("{id} is not installed"))?;
         let is_mlx = model.model.format.is_mlx();
+        let is_splash = model.model.format.is_splash();
+        let is_gguf = model.model.format.is_gguf();
         let entry = model.entry_path().context("model has no entry path")?;
-        let llama_binary = if !is_mlx {
+        let llama_binary = if is_gguf {
             Some(
                 runtime::find_llama_server_in(&self.paths)
                     .context("llama-server was not found (install llama.cpp, or set SUPERVISER_LLAMA_SERVER)")?,
@@ -3670,11 +3727,20 @@ impl App {
         } else {
             None
         };
+        let existing_splash_runtime = if is_splash {
+            if !splash::is_supported_platform() {
+                bail!("Splash models require an Apple M3 or newer Mac running macOS 26.4 or later.");
+            }
+            splash::resolve_splash(Some(&self.paths))
+        } else {
+            None
+        };
         let needs_mlx_setup = is_mlx && existing_mlx_runtime.is_none();
+        let needs_splash_setup = is_splash && existing_splash_runtime.is_none();
         secrets::upstream_api_key(&self.paths)?;
         let load_id = self.next_load_id.fetch_add(1, Ordering::Relaxed);
         let file_key = Self::model_file_key(id);
-        let curated = self.catalog.curated(&model.model.repo);
+        let curated = self.catalog.curated_for(&model.model.repo, model.model.format);
         let spec_n_max = curated.and_then(|m| m.spec_draft_n_max).unwrap_or(DEFAULT_SPEC_DRAFT_N_MAX);
         let mmproj_path = if is_mlx {
             None
@@ -3685,7 +3751,7 @@ impl App {
             .as_deref()
             .and_then(|p| std::fs::metadata(p).ok())
             .map_or(0, |m| m.len());
-        let companion_engram = if !is_mlx && (model.model.lazy_bytes > 0 || is_qwen4_model(&model.model)) {
+        let companion_engram = if is_gguf && (model.model.lazy_bytes > 0 || is_qwen4_model(&model.model)) {
             runtime::find_companion_engram(&entry)
         } else {
             None
@@ -3747,14 +3813,14 @@ impl App {
             };
             let base_gpu = fit.required.saturating_add(active_mmproj_bytes);
             let spare_gpu = hw.model_budget.saturating_sub(gpu_used.saturating_add(base_gpu));
-            let (speculative, draft_reserve) = if is_mlx {
+            let (speculative, draft_reserve) = if !is_gguf {
                 (Speculative::None, 0)
             } else {
                 runtime::detect_speculative(&entry, spare_gpu, spec_n_max)
             };
             let model_memory = base_gpu.saturating_add(draft_reserve);
             let model_host_ram = hw.host_ram_for(model_memory, fit.kv_ram_bytes);
-            let (initial_lazy_engram, engram_ram_reserve) = if !is_mlx && effective_engram_bytes > 0 {
+            let (initial_lazy_engram, engram_ram_reserve) = if is_gguf && effective_engram_bytes > 0 {
                 let spare_ram = hw.ram_budget.saturating_sub(ram_used.saturating_add(model_host_ram));
                 let keep_threshold = effective_engram_bytes
                     .saturating_add(effective_engram_bytes / 10);
@@ -3766,7 +3832,7 @@ impl App {
             } else {
                 (LazyEngram::None, 0)
             };
-            let prompt_cache = if is_mlx {
+            let prompt_cache = if !is_gguf {
                 0
             } else {
                 let extra_ram = hw.host_ram_for(
@@ -3781,12 +3847,16 @@ impl App {
             };
             models.retain(|m| m.id != id);
             let state = LoadState::Loading {
-                progress: Some(if needs_mlx_setup { 0.04 } else { 0.03 }),
+                progress: Some(if needs_mlx_setup || needs_splash_setup { 0.04 } else { 0.03 }),
                 stage: Some(
                     if needs_mlx_setup {
                         "Setting up MLX runtime (first time only)…"
+                    } else if needs_splash_setup {
+                        "Downloading Splash runtime (first time only)…"
                     } else if is_mlx {
                         "Starting MLX server…"
+                    } else if is_splash {
+                        "Starting Splash server…"
                     } else {
                         "Starting llama-server…"
                     }
@@ -3802,7 +3872,11 @@ impl App {
                     format: model.model.format,
                     state,
                     memory: model_memory,
-                    speculative: speculative.label(),
+                    speculative: if is_splash {
+                        Some("DFlash 2".into())
+                    } else {
+                        speculative.label()
+                    },
                     kv_in_ram: fit.kv_in_ram,
                     kv_ram_bytes: fit.kv_ram_bytes,
                     ram: model_host_ram
@@ -3948,9 +4022,16 @@ impl App {
         );
         let log_file = self.paths.logs().join(format!(
             "{}-{file_key}.log",
-            if is_mlx { "mlx-server" } else { "llama-server" }
+            if is_mlx {
+                "mlx-server"
+            } else if is_splash {
+                "splash-server"
+            } else {
+                "llama-server"
+            }
         ));
-        let save_conversations = !is_mlx && self.settings.lock().unwrap().save_conversations;
+        let save_conversations_pref = self.settings.lock().unwrap().save_conversations;
+        let save_conversations = is_gguf && save_conversations_pref;
         let slot_dir = match save_conversations.then(|| self.conversations.prepare()) {
             Some(Ok(dir)) => Some(dir.to_path_buf()),
             Some(Err(e)) => {
@@ -4111,6 +4192,128 @@ impl App {
                             server.stop().await;
                             break Err(e.context(format!("see {}", log_file.display())));
                         }
+                    }
+                }
+            } else if is_splash {
+                let (splash_rt, auto_installed) = match existing_splash_runtime {
+                    Some(rt) => (rt, false),
+                    None => {
+                        let rt = splash::install_managed_runtime_with_progress(&self.paths, |frac, stage| {
+                            let mapped = (frac * 0.45).clamp(0.02, 0.45);
+                            if let Some(m) = self
+                                .models
+                                .lock()
+                                .unwrap()
+                                .iter_mut()
+                                .find(|m| m.id == id && m.load_id == load_id)
+                            {
+                                m.state = LoadState::Loading {
+                                    progress: Some(mapped),
+                                    stage: Some(stage.to_string()),
+                                };
+                            }
+                            self.bus.emit(AppEvent::LoadProgress {
+                                model: id.to_string(),
+                                name: model.model.name.clone(),
+                                progress: mapped,
+                                stage: stage.to_string(),
+                            });
+                        })
+                        .await?;
+                        self.bus.emit(AppEvent::Discovery);
+                        (rt, true)
+                    }
+                };
+                if !still_active() {
+                    bail!("{} was unloaded while it loaded", model.model.name);
+                }
+                let draft_dir = model
+                    .splash_draft_dir()
+                    .filter(|d| d.is_dir())
+                    .context("Splash model is missing its local DFlash 2 draft directory; re-download the model")?;
+                let cache_dir = save_conversations_pref
+                    .then(|| self.paths.splash_prefix_cache().join(&file_key));
+                let hw_budget = self.model_hardware().model_budget;
+                let max_memory = fit.required.max(hw_budget / 2).min(hw_budget);
+                let ephemeral_key = secrets::EphemeralKeyFile::create(&self.paths)?;
+                let config = SplashServerConfig {
+                    binary: splash_rt.path,
+                    model_repo: model.model.repo.clone(),
+                    model_dir: entry.clone(),
+                    draft_dir,
+                    mmproj_path: mmproj_path.clone(),
+                    alias: model.alias.clone(),
+                    context: fit.context,
+                    max_memory,
+                    port: runtime::free_port()?,
+                    api_key_file: ephemeral_key.path().to_path_buf(),
+                    log_file: log_file.clone(),
+                    data_dir: self.paths.splash_data_dir(),
+                    cache_dir,
+                    sampling: curated.and_then(|m| m.sampling),
+                    reasoning_budget: curated.and_then(|m| m.reasoning_budget),
+                    kv: fit.kv,
+                };
+                let mut server = SplashServer::start(config.clone())
+                    .await?
+                    .with_ephemeral_key_file(ephemeral_key);
+                if let Some(pid) = server.pid() {
+                    self.loading_pids.lock().unwrap().insert(load_id, pid);
+                    self.remember_pid_port(&file_key, pid, Some(config.port));
+                }
+                if !still_active() {
+                    self.loading_pids.lock().unwrap().remove(&load_id);
+                    clear_pid_if_owned();
+                    server.stop().await;
+                    bail!("{} was unloaded while it loaded", model.model.name);
+                }
+                match server
+                    .wait_ready_with_progress(LOAD_TIMEOUT, |p| {
+                        let fraction = if auto_installed {
+                            (0.46 + p.fraction * 0.53).min(0.99)
+                        } else {
+                            p.fraction
+                        };
+                        if let Some(m) = self
+                            .models
+                            .lock()
+                            .unwrap()
+                            .iter_mut()
+                            .find(|m| m.id == id && m.load_id == load_id)
+                        {
+                            m.state = LoadState::Loading {
+                                progress: Some(fraction),
+                                stage: Some(p.stage.clone()),
+                            };
+                        }
+                        self.bus.emit(AppEvent::LoadProgress {
+                            model: id.to_string(),
+                            name: model.model.name.clone(),
+                            progress: fraction,
+                            stage: p.stage,
+                        });
+                    })
+                    .await
+                {
+                    Ok(()) => {
+                        let vision_enabled = config.mmproj_path.is_some()
+                            || !config
+                                .model_dir
+                                .extension()
+                                .is_some_and(|e| e.eq_ignore_ascii_case("gguf"));
+                        anyhow::Ok((ModelServer::Splash(server), vision_enabled))
+                    }
+                    Err(_) if !still_active() => {
+                        self.loading_pids.lock().unwrap().remove(&load_id);
+                        clear_pid_if_owned();
+                        server.stop().await;
+                        Err(anyhow::anyhow!("{} was unloaded while it loaded", model.model.name))
+                    }
+                    Err(e) => {
+                        self.loading_pids.lock().unwrap().remove(&load_id);
+                        clear_pid_if_owned();
+                        server.stop().await;
+                        Err(e.context(format!("see {}", log_file.display())))
                     }
                 }
             } else {

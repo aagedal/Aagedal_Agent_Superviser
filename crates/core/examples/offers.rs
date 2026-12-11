@@ -8,7 +8,7 @@ fn main() {
     let catalog = Catalog::bundled();
     for total_gb in [8, 16, 24, 32, 36, 48, 64, 96, 128] {
         let total = total_gb * GIB;
-        let hardware = Hardware { total_memory: total, vram_total: None, model_budget: model_budget(total, true, None), ram_budget: ram_budget(total, true), unified_memory: true, os: "macos", arch: "aarch64" };
+        let hardware = Hardware { total_memory: total, vram_total: None, model_budget: model_budget(total, true, None), ram_budget: ram_budget(total, true), unified_memory: true, splash_supported: true, os: "macos", arch: "aarch64" };
         let offers = catalog.offers(&hardware);
         let names: Vec<String> = offers
             .iter()

@@ -4,7 +4,7 @@
 //! and ratings still come from `sources.json`) and only new ones are fetched.
 
 use serde::Deserialize;
-use superviser_core::catalog::{Catalog, CatalogModel, Sampling};
+use superviser_core::catalog::{Catalog, CatalogModel, ModelFormat, Sampling};
 use superviser_core::hub::Hub;
 
 #[derive(Deserialize)]
@@ -24,6 +24,7 @@ struct Source {
     sampling: Option<Sampling>,
     reasoning_budget: Option<u32>,
     spec_draft_n_max: Option<u32>,
+    splash_draft_repo: Option<String>,
 }
 
 #[tokio::main]
@@ -44,11 +45,44 @@ async fn main() -> anyhow::Result<()> {
         std::fs::write(root.join("curated.json"), serde_json::to_string_pretty(&catalog)? + "\n")?;
         return Ok(());
     }
-    let mut models = Vec::new();
+    let mut models: Vec<CatalogModel> = Vec::new();
     for source in sources.models {
-        let mut model = match pinned.models.iter().find(|m| new_only && m.repo == source.repo) {
+        let is_splash = source.splash_draft_repo.is_some();
+        let mut model = match pinned.models.iter().find(|m| {
+            new_only
+                && m.repo == source.repo
+                && (m.format == ModelFormat::Splash) == is_splash
+        }) {
             Some(model) => model.clone(),
-            None => CatalogModel::resolve(&hub, &source.repo, source.name.as_deref(), &source.description).await?,
+            None => match source.splash_draft_repo.as_deref() {
+                Some(draft_repo) => {
+                    if let Some(base) = models.iter().find(|m| m.repo == source.repo && !m.format.is_splash()) {
+                        let mut m = base.clone();
+                        let draft = CatalogModel::resolve_splash_draft(&hub, draft_repo).await?;
+                        m.format = ModelFormat::Splash;
+                        m.splash_draft = Some(draft);
+                        m
+                    } else {
+                        CatalogModel::resolve_splash(
+                            &hub,
+                            &source.repo,
+                            draft_repo,
+                            source.name.as_deref(),
+                            &source.description,
+                        )
+                        .await?
+                    }
+                }
+                None => {
+                    CatalogModel::resolve(
+                        &hub,
+                        &source.repo,
+                        source.name.as_deref(),
+                        &source.description,
+                    )
+                    .await?
+                }
+            },
         };
         if let Some(name) = &source.name {
             model.name = name.clone();

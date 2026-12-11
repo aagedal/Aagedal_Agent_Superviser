@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "generated": "2026-12-04",
+  "generated": "2026-12-10",
   "models": [
     {
       "repo": "unsloth/Qwen3.5-4B-GGUF",
@@ -990,6 +990,209 @@
           }
         ],
         "size": 44855911780
+      }
+    },
+    {
+      "repo": "unsloth/Qwen4-35B-A3B-GGUF",
+      "revision": "85a51187d937d87d799be9a10fa30732ee31432c",
+      "name": "Qwen4 35B-A3B",
+      "description": "Splash-accelerated Qwen4 35B-A3B with DFlash 2 speculative decoding and custom Metal kernels (M3+ / macOS 26.4+).",
+      "format": "splash",
+      "capability": 10,
+      "active_params": 3.0,
+      "arch": "qwen4exp",
+      "context_length": 1048576,
+      "kv_bytes_per_token": 25600,
+      "kv_fixed_bytes": 0,
+      "sampling": {
+        "temperature": 1.0,
+        "top_p": 0.95,
+        "top_k": 20,
+        "min_p": 0.0,
+        "presence_penalty": 0.0,
+        "repeat_penalty": 1.0
+      },
+      "lazy_bytes": 11520258240,
+      "splash_draft": {
+        "repo": "incoai/Qwen4-35B-A3B-DFlash2",
+        "revision": "c5a9152602aa9af9165e518f1df3aa09688217fe",
+        "files": [
+          {
+            "path": "config.json",
+            "size": 2072,
+            "sha256": null
+          },
+          {
+            "path": "model.safetensors",
+            "size": 790326328,
+            "sha256": "9b707b7f542bedc150929ccaa303f1d9a86214d9ea8dabdb24f09189373881a1"
+          }
+        ],
+        "size": 790328400
+      },
+      "quant": {
+        "label": "UD-Q4_K_M",
+        "files": [
+          {
+            "path": "UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf",
+            "size": 23664328800,
+            "sha256": "e726deb276e49404c7f4c9f9b095755f658504fc7a2debd81c23f50be45f7d76"
+          },
+          {
+            "path": "UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00002-of-00002.gguf",
+            "size": 11520258240,
+            "sha256": "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4"
+          }
+        ],
+        "size": 35184587040
+      }
+    },
+    {
+      "repo": "unsloth/Qwen3.8-27B-GGUF",
+      "revision": "4af51b3542f775b0a8e4b310bfb3f17e01c306c9",
+      "name": "Qwen3.8 27B",
+      "description": "Splash-accelerated Qwen3.8 27B with DFlash 2 speculative decoding and custom Metal kernels (M3+ / macOS 26.4+).",
+      "format": "splash",
+      "capability": 9,
+      "active_params": 27.0,
+      "arch": "qwen35",
+      "context_length": 262144,
+      "kv_bytes_per_token": 65536,
+      "kv_fixed_bytes": 0,
+      "sampling": {
+        "temperature": 1.0,
+        "top_p": 0.95,
+        "top_k": 20,
+        "min_p": 0.0,
+        "presence_penalty": 0.0,
+        "repeat_penalty": 1.0
+      },
+      "splash_draft": {
+        "repo": "incoai/Qwen3.8-27B-DFlash2",
+        "revision": "015e795645c74b1a0eeef3b570031fb62e769bc5",
+        "files": [
+          {
+            "path": "config.json",
+            "size": 1239,
+            "sha256": null
+          },
+          {
+            "path": "model.safetensors",
+            "size": 3848817896,
+            "sha256": "67fc76d68dc5a9415511a4f394ef744d67510cd20e93b37cc2cc7d28e4bab65c"
+          }
+        ],
+        "size": 3848819135
+      },
+      "quant": {
+        "label": "UD-Q4_K_M",
+        "files": [
+          {
+            "path": "Qwen3.8-27B-UD-Q4_K_M.gguf",
+            "size": 16564259744,
+            "sha256": "1bce504dfecd84153666928a41d8a66706f0158d3a317bc5196b72819d7dc529"
+          }
+        ],
+        "size": 16564259744
+      }
+    },
+    {
+      "repo": "unsloth/Qwen3.6-35B-A3B-GGUF",
+      "revision": "a483e9e6cbd595906af30beda3187c2663a1118c",
+      "name": "Qwen3.6 35B-A3B",
+      "description": "Splash-accelerated Qwen3.6 35B-A3B with DFlash 2 speculative decoding and custom Metal kernels (M3+ / macOS 26.4+).",
+      "format": "splash",
+      "capability": 8,
+      "active_params": 3.0,
+      "arch": "qwen35moe",
+      "context_length": 262144,
+      "kv_bytes_per_token": 20480,
+      "kv_fixed_bytes": 0,
+      "sampling": {
+        "temperature": 0.6,
+        "top_p": 0.95,
+        "top_k": 20,
+        "min_p": 0.0,
+        "presence_penalty": 0.0,
+        "repeat_penalty": 1.0
+      },
+      "splash_draft": {
+        "repo": "incoai/Qwen3.6-35B-A3B-DFlash2",
+        "revision": "51ef7b6923ad6c14cb1bb41c37a9041446496ab6",
+        "files": [
+          {
+            "path": "config.json",
+            "size": 1291,
+            "sha256": null
+          },
+          {
+            "path": "model.safetensors",
+            "size": 1052513456,
+            "sha256": "d1f16c0ff85afbe6166fabfae998af3ec16fa11da87da4391b5e0e0a7c796a4d"
+          }
+        ],
+        "size": 1052514747
+      },
+      "quant": {
+        "label": "UD-Q4_K_M",
+        "files": [
+          {
+            "path": "Qwen3.6-35B-A3B-UD-Q4_K_M.gguf",
+            "size": 22134528992,
+            "sha256": "ac0e2c1189e055faa36eff361580e79c5bd6f8e76bffb4ce547f167d53e31a61"
+          }
+        ],
+        "size": 22134528992
+      }
+    },
+    {
+      "repo": "unsloth/Inkling-2-Mini-GGUF",
+      "revision": "45fd08764f2b0bf16b03a5483a80e5c7aaec8772",
+      "name": "Inkling 2 Mini",
+      "description": "Splash-accelerated Inkling 2 Mini with DFlash 2 speculative decoding and custom Metal kernels (M3+ / macOS 26.4+).",
+      "format": "splash",
+      "capability": 8,
+      "active_params": 5.4,
+      "arch": "inkling2_loop",
+      "context_length": 1048576,
+      "kv_bytes_per_token": 32768,
+      "kv_fixed_bytes": 251658240,
+      "sampling": {
+        "temperature": 1.0,
+        "top_p": 1.0,
+        "top_k": 0,
+        "min_p": 0.0,
+        "presence_penalty": 0.0,
+        "repeat_penalty": 1.0
+      },
+      "reasoning_budget": 16384,
+      "splash_draft": {
+        "repo": "incoai/Inkling-2-Mini-DFlash2",
+        "revision": "4f9088ea66c21f2b99ed657d1941c306b03e84d2",
+        "files": [
+          {
+            "path": "config.json",
+            "size": 1311,
+            "sha256": null
+          },
+          {
+            "path": "model.safetensors",
+            "size": 989975616,
+            "sha256": "217980ab00d116693fa5946df7bbfd967caf5fac1f529afd541fbd470ddb54ee"
+          }
+        ],
+        "size": 989976927
+      },
+      "quant": {
+        "label": "UD-Q4_K_M",
+        "files": [
+          {
+            "path": "Mainline_Support/Inkling-2-Mini-UD-Q4_K_M.gguf_file",
+            "size": 16610544608,
+            "sha256": "78fcedcf93c5d1bfe83e225513b71392bb52259be0eaa5f8899c856a2e5834ae"
+          }
+        ],
+        "size": 16610544608
       }
     }
   ],
