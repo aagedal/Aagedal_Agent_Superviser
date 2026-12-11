@@ -78,6 +78,11 @@ jobs:
           rustup update stable
           rustup target add "$TARGET"
 
+      - name: Run workspace lints and tests
+        run: |
+          cargo clippy --locked --workspace --all-targets -- -D warnings
+          cargo test --locked --workspace
+
       - name: Import the signing certificate
         env:
           APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
@@ -105,11 +110,6 @@ jobs:
           security list-keychains -d user -s "$keychain" "${existing_keychains[@]}"
           security find-identity -v -p codesigning "$keychain"
 
-      - name: Run workspace lints and tests
-        run: |
-          cargo clippy --workspace --all-targets -- -D warnings
-          cargo test --workspace
-
       - name: Build, sign, notarize, and package DMG
         env:
           APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
@@ -117,6 +117,14 @@ jobs:
           APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         run: ./scripts/release-gpui-macos.sh --target "$TARGET"
+
+      - name: Clean up signing keychain
+        if: always()
+        run: |
+          keychain="$RUNNER_TEMP/signing.keychain-db"
+          if [ -f "$keychain" ]; then
+            security delete-keychain "$keychain" 2>/dev/null || rm -f "$keychain"
+          fi
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

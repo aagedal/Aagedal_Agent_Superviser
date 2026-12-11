@@ -89,7 +89,7 @@ with tempfile.TemporaryDirectory(prefix="superviser-kiwix-") as tmp:
     archive = os.path.join(tmp, url.rsplit("/", 1)[-1])
     print(f"Downloading {url}...")
     subprocess.run(
-        ["curl", "--fail", "--location", "--silent", "--show-error", "--output", archive, url],
+        ["curl", "--proto", "=https", "--tlsv1.2", "--fail", "--location", "--silent", "--show-error", "--output", archive, url],
         check=True,
     )
 

@@ -133,7 +133,7 @@ if [ "$NO_NOTARIZE" -eq 0 ]; then
     TEMP_NOTARY_PW="$(openssl rand -base64 24)"
     TEMP_NOTARY_PROFILE="superviser-notary-$$"
     if security create-keychain -p "$TEMP_NOTARY_PW" "$TEMP_NOTARY_KEYCHAIN" >/dev/null 2>&1 \
-      && security set-keychain-settings -lut 3600 "$TEMP_NOTARY_KEYCHAIN" >/dev/null 2>&1 \
+      && security set-keychain-settings -lut 21600 "$TEMP_NOTARY_KEYCHAIN" >/dev/null 2>&1 \
       && security unlock-keychain -p "$TEMP_NOTARY_PW" "$TEMP_NOTARY_KEYCHAIN" >/dev/null 2>&1 \
       && xcrun notarytool store-credentials "$TEMP_NOTARY_PROFILE" \
         --apple-id "$APPLE_ID" \
@@ -288,11 +288,13 @@ fi
 (
   cd "$DIST_DIR"
   NEW_SUM="$(shasum -a 256 "$DMG_NAME")"
-  TMP_SUMS="$(mktemp)"
+  TMP_SUMS="$(mktemp "$DIST_DIR/.SHA256SUMS.XXXXXX")"
+  trap 'rm -f "$TMP_SUMS"' EXIT
   if [ -f SHA256SUMS.txt ]; then
-    grep -vF "  $DMG_NAME" SHA256SUMS.txt > "$TMP_SUMS" || true
+    awk -v f="$DMG_NAME" '$2 != f' SHA256SUMS.txt > "$TMP_SUMS"
   fi
   printf '%s\n' "$NEW_SUM" >> "$TMP_SUMS"
+  chmod 644 "$TMP_SUMS"
   mv "$TMP_SUMS" SHA256SUMS.txt
 )
 echo "Release artifacts ready:"

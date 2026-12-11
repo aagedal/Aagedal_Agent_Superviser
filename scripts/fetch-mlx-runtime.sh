@@ -115,7 +115,7 @@ mkdir -p "$STAGE"
 # Fetch pinned standalone arm64 uv and verify its SHA-256 digest before extraction.
 echo "Downloading pinned standalone uv ${UV_VERSION} ($UV_URL_ARM64)..."
 UV_ARCHIVE="$TMP_DIR/$UV_ARCHIVE_NAME"
-curl --fail --location --silent --show-error --output "$UV_ARCHIVE" "$UV_URL_ARM64"
+curl --proto '=https' --tlsv1.2 --fail --location --silent --show-error --output "$UV_ARCHIVE" "$UV_URL_ARM64"
 ACTUAL_UV_SHA="$(shasum -a 256 "$UV_ARCHIVE" | awk '{print tolower($1)}')"
 if [ "$ACTUAL_UV_SHA" != "$EXPECTED_UV_SHA" ]; then
   echo "SHA-256 mismatch for uv ${UV_VERSION}: expected $EXPECTED_UV_SHA, got $ACTUAL_UV_SHA" >&2
