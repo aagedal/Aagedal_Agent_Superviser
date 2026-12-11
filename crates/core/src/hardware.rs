@@ -90,6 +90,145 @@ impl Hardware {
         }
     }
 
+    /// Returns a copy of `self` with at least `reserve_gb` GiB of host RAM kept free for the OS
+    /// and other applications. Passing `None` preserves the system-default budget.
+    pub fn with_reserved_ram(&self, reserve_gb: Option<u32>) -> Self {
+        let Some(gb) = reserve_gb else {
+            return self.clone();
+        };
+        let reserve_bytes = (gb as u64).saturating_mul(GIB);
+        let allowed_ram = self.total_memory.saturating_sub(reserve_bytes);
+        let ram_budget = self.ram_budget.min(allowed_ram);
+        let model_budget = if self.has_discrete_gpu() {
+            self.model_budget
+        } else {
+            self.model_budget.min(allowed_ram)
+        };
+        Self {
+            model_budget,
+            ram_budget,
+            ..self.clone()
+        }
+    }
+
+    /// Minimum whole-GiB host RAM reserve enforced by the OS (wired limit / OS floor).
+    pub fn min_reserve_gb(&self) -> u32 {
+        let total_gb = (self.total_memory as f64 / GIB as f64).round() as u32;
+        if total_gb == 0 {
+            return 0;
+        }
+        let os_floor = if total_gb <= 16 { 4 } else { 6 };
+        let unwired_bytes = if self.has_discrete_gpu() {
+            self.total_memory.saturating_sub(self.ram_budget)
+        } else {
+            self.total_memory.saturating_sub(self.model_budget)
+        };
+        let unwired_gb = (unwired_bytes as f64 / GIB as f64).round() as u32;
+        unwired_gb.max(os_floor).min(total_gb.saturating_sub(2).max(1))
+    }
+
+    /// Stepped "Reserve for other apps" presets tailored to this machine's RAM and GPU budget.
+    ///
+    /// Ordered from lowest reserve (maximum AI memory & context) to highest reserve (heavy
+    /// multitasking). Every step produces a strictly smaller AI/RAM budget so there are no
+    /// duplicate or no-op notches.
+    pub fn reserve_options(&self) -> Vec<ReserveOption> {
+        let total_gb = (self.total_memory as f64 / GIB as f64).round() as u32;
+        if total_gb < 4 {
+            return Vec::new();
+        }
+        let min_gb = self.min_reserve_gb();
+        let min_ai_gb = match total_gb {
+            0..=8 => 4,
+            9..=16 => 6,
+            17..=32 => 8,
+            33..=48 => 12,
+            49..=64 => 16,
+            65..=96 => 24,
+            _ => (total_gb / 4).max(32),
+        };
+        let max_gb = total_gb.saturating_sub(min_ai_gb).max(min_gb);
+        let snap: u32 = if total_gb <= 24 {
+            2
+        } else if total_gb <= 96 {
+            4
+        } else {
+            8
+        };
+        let snap_val = |v: u32| -> u32 {
+            let rounded = ((v + snap / 2) / snap) * snap;
+            rounded.clamp(min_gb, max_gb)
+        };
+
+        let span = max_gb.saturating_sub(min_gb);
+        let mut raw_steps = vec![min_gb];
+        if span >= snap * 3 {
+            raw_steps.push(snap_val(min_gb + span / 4));
+            raw_steps.push(snap_val(min_gb + span / 2));
+            raw_steps.push(max_gb);
+        } else if span >= snap * 2 {
+            raw_steps.push(snap_val(min_gb + span / 2));
+            raw_steps.push(max_gb);
+        } else if span >= 2 {
+            raw_steps.push(max_gb);
+        }
+
+        // Deduplicate while ensuring every step after index 0 actually shrinks the budget.
+        let mut choices: Vec<(u32, bool, Hardware)> = Vec::new();
+        for (i, gb) in raw_steps.into_iter().enumerate() {
+            let is_min = i == 0;
+            let hw = if is_min {
+                self.clone()
+            } else {
+                self.with_reserved_ram(Some(gb))
+            };
+            let dominates_prev = choices.last().is_some_and(|(prev_gb, _, prev_hw)| {
+                let same_budget = if self.has_discrete_gpu() {
+                    hw.ram_budget >= prev_hw.ram_budget
+                } else {
+                    hw.model_budget >= prev_hw.model_budget
+                };
+                gb <= *prev_gb || same_budget
+            });
+            if !dominates_prev {
+                choices.push((gb, is_min, hw));
+            }
+        }
+
+        let copy: &[(&str, &str)] = match choices.len() {
+            0 => &[],
+            1 => &[("Max AI", "Maximum memory for local models & context")],
+            2 => &[
+                ("Max AI", "Challenging tasks · No multitasking — maximizes model size & context"),
+                ("Balanced", "Everyday work · Balance AI and other apps"),
+            ],
+            3 => &[
+                ("Max AI", "Challenging tasks · No multitasking — maximizes model size & context"),
+                ("Balanced", "Everyday work · Balance AI and other apps"),
+                ("Multitask", "Simple tasks · Heavy multitasking — keeps generous RAM free"),
+            ],
+            _ => &[
+                ("Max AI", "Challenging tasks · No multitasking — maximizes model size & context"),
+                ("Focused", "Advanced tasks · Some multitasking — long context with light apps"),
+                ("Balanced", "Everyday work · Balance AI and other apps"),
+                ("Multitask", "Simple tasks · Heavy multitasking — keeps generous RAM free"),
+            ],
+        };
+
+        choices
+            .into_iter()
+            .zip(copy.iter())
+            .map(|((reserve_gb, is_system_min, hw), &(label, summary))| ReserveOption {
+                reserve_gb,
+                label,
+                summary,
+                ai_budget: hw.model_budget,
+                ram_budget: hw.ram_budget,
+                is_system_min,
+            })
+            .collect()
+    }
+
     /// Constructs a synthetic discrete-GPU PC profile (useful in tests and sizing examples).
     pub fn discrete_pc(vram_total: u64, total_memory: u64) -> Self {
         let vram = (vram_total >= MIN_DISCRETE_VRAM).then_some(vram_total);
@@ -104,6 +243,23 @@ impl Hardware {
             arch: "x86_64",
         }
     }
+}
+
+/// One stepped "Reserve for other apps" preset tailored to a machine's RAM and GPU budget.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReserveOption {
+    /// Whole GiB reserved for the OS and other applications.
+    pub reserve_gb: u32,
+    /// Compact label for the stepped selector (`Max AI`, `Focused`, `Balanced`, `Multitask`).
+    pub label: &'static str,
+    /// Plain-English multitasking description for tooltips and subtitles.
+    pub summary: &'static str,
+    /// Resulting GPU/model memory budget in bytes.
+    pub ai_budget: u64,
+    /// Resulting host RAM budget in bytes.
+    pub ram_budget: u64,
+    /// True when this step corresponds to the system's minimum reserve (`reserved_ram_gb = None`).
+    pub is_system_min: bool,
 }
 
 /// On Apple Silicon, Metal may wire about two thirds of memory up to 36 GB and three quarters
@@ -771,5 +927,56 @@ Pages occupied by compressor:                 205050.
 
         let fallback = select_best_disk_entry(&entries, None).unwrap();
         assert_eq!(fallback.0, std::path::PathBuf::from("/"));
+    }
+
+    #[test]
+    fn reserve_options_are_monotonic_and_respect_wired_limit() {
+        // 64 GB Mac with default 48 GB wired limit (16 GB minimum reserve).
+        let mac64 = Hardware {
+            total_memory: 64 * GIB,
+            vram_total: None,
+            model_budget: model_budget(64 * GIB, true, None),
+            ram_budget: ram_budget(64 * GIB, true),
+            unified_memory: true,
+            splash_supported: false,
+            os: "macos",
+            arch: "aarch64",
+        };
+        let opts = mac64.reserve_options();
+        assert_eq!(opts.len(), 4);
+        assert_eq!(opts[0].reserve_gb, 16);
+        assert!(opts[0].is_system_min);
+        assert_eq!(opts[0].ai_budget, 48 * GIB);
+        for pair in opts.windows(2) {
+            assert!(pair[0].reserve_gb < pair[1].reserve_gb);
+            assert!(pair[0].ai_budget > pair[1].ai_budget);
+        }
+
+        // Applying a 32 GB reserve trims unified model_budget to 32 GB.
+        let reserved = mac64.with_reserved_ram(Some(32));
+        assert_eq!(reserved.model_budget, 32 * GIB);
+        assert_eq!(reserved.ram_budget, 32 * GIB);
+        // None leaves hardware unchanged.
+        assert_eq!(mac64.with_reserved_ram(None).model_budget, mac64.model_budget);
+
+        // 64 GB Mac with raised wired limit (58 GB) starts at 6 GB reserve.
+        let mac64_raised = Hardware {
+            model_budget: model_budget(64 * GIB, true, Some(58 * GIB)),
+            ..mac64.clone()
+        };
+        let raised_opts = mac64_raised.reserve_options();
+        assert_eq!(raised_opts[0].reserve_gb, 6);
+        assert_eq!(raised_opts[0].ai_budget, 58 * GIB);
+
+        // Discrete-GPU PC trims host RAM budget without shrinking dedicated VRAM.
+        let pc = Hardware::discrete_pc(24 * GIB, 64 * GIB);
+        let pc_reserved = pc.with_reserved_ram(Some(32));
+        assert_eq!(pc_reserved.model_budget, pc.model_budget);
+        assert_eq!(pc_reserved.ram_budget, 32 * GIB);
+        let pc_opts = pc.reserve_options();
+        assert_eq!(pc_opts.len(), 4);
+        for pair in pc_opts.windows(2) {
+            assert!(pair[0].ram_budget > pair[1].ram_budget);
+        }
     }
 }

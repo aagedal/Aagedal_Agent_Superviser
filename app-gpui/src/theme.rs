@@ -28,8 +28,11 @@ pub struct Palette {
     pub accent: Hsla,
     pub accent_text: Hsla,
     pub good: Hsla,
+    pub good_text: Hsla,
     pub warn: Hsla,
+    pub warn_text: Hsla,
     pub bad: Hsla,
+    pub bad_text: Hsla,
     pub green_1: Hsla,
     pub on_green_1: Hsla,
     pub green_2: Hsla,
@@ -56,8 +59,11 @@ pub fn palette(is_dark: bool) -> Palette {
             accent: rgb(0x46b376).into(),
             accent_text: rgb(0x06150c).into(),
             good: rgb(0x5cc98a).into(),
+            good_text: rgb(0x06150c).into(),
             warn: rgb(0xe0a83a).into(),
+            warn_text: rgb(0x1c1202).into(),
             bad: rgb(0xf07167).into(),
+            bad_text: rgb(0x1f0706).into(),
             green_1: rgb(0x24402e).into(),
             on_green_1: rgb(0xc9f0d6).into(),
             green_2: rgb(0x2f7a4b).into(),
@@ -82,8 +88,11 @@ pub fn palette(is_dark: bool) -> Palette {
             accent: rgb(0x1d7a46).into(),
             accent_text: rgb(0xffffff).into(),
             good: rgb(0x1d7a46).into(),
+            good_text: rgb(0xffffff).into(),
             warn: rgb(0x9a6400).into(),
+            warn_text: rgb(0xffffff).into(),
             bad: rgb(0xb3261e).into(),
+            bad_text: rgb(0xffffff).into(),
             green_1: rgb(0xd4f0dd).into(),
             on_green_1: rgb(0x14532d).into(),
             green_2: rgb(0x8fd5a6).into(),
@@ -133,8 +142,22 @@ pub fn apply_theme(window: Option<&mut Window>, cx: &mut App) {
     theme.secondary_hover = p.chip;
     theme.secondary_active = p.line;
     theme.success = p.good;
+    theme.success_foreground = p.good_text;
+    theme.success_hover = p.good.opacity(0.88);
+    theme.success_active = p.good.opacity(0.78);
     theme.warning = p.warn;
+    theme.warning_foreground = p.warn_text;
+    theme.warning_hover = p.warn.opacity(0.88);
+    theme.warning_active = p.warn.opacity(0.78);
     theme.danger = p.bad;
+    theme.danger_foreground = p.bad_text;
+    theme.danger_hover = p.bad.opacity(0.88);
+    theme.danger_active = p.bad.opacity(0.78);
+    theme.info_foreground = if is_dark {
+        rgb(0x041a1f).into()
+    } else {
+        rgb(0xffffff).into()
+    };
     theme.ring = p.accent;
 }
 
@@ -144,4 +167,50 @@ pub fn gib(bytes: u64) -> String {
 
 pub fn whole_gib(bytes: u64) -> String {
     format!("{} GB", (bytes as f64 / (1024.0 * 1024.0 * 1024.0)).round() as u64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn relative_luminance(c: Hsla) -> f32 {
+        let rgba = c.to_rgb();
+        let linear = |v: f32| {
+            if v <= 0.03928 {
+                v / 12.92
+            } else {
+                ((v + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * linear(rgba.r) + 0.7152 * linear(rgba.g) + 0.0722 * linear(rgba.b)
+    }
+
+    fn contrast_ratio(a: Hsla, b: Hsla) -> f32 {
+        let la = relative_luminance(a);
+        let lb = relative_luminance(b);
+        let (hi, lo) = if la >= lb { (la, lb) } else { (lb, la) };
+        (hi + 0.05) / (lo + 0.05)
+    }
+
+    #[test]
+    fn semantic_tag_pairs_meet_wcag_aa_contrast() {
+        for is_dark in [false, true] {
+            let p = palette(is_dark);
+            for (name, bg, fg) in [
+                ("accent", p.accent, p.accent_text),
+                ("good", p.good, p.good_text),
+                ("warn", p.warn, p.warn_text),
+                ("bad", p.bad, p.bad_text),
+                ("green_1", p.green_1, p.on_green_1),
+                ("green_2", p.green_2, p.on_green_2),
+                ("green_3", p.green_3, p.on_green_3),
+            ] {
+                let ratio = contrast_ratio(bg, fg);
+                assert!(
+                    ratio >= 4.5,
+                    "{name} (is_dark={is_dark}) contrast {ratio:.2} < 4.5"
+                );
+            }
+        }
+    }
 }

@@ -702,6 +702,16 @@ impl SettingsWindow {
             Some(LoadState::Failed { .. }) => Some(p.bad),
             None => None,
         };
+        let running_context = match loaded_entry.map(|l| &l.state) {
+            Some(LoadState::Running { context }) => Some(*context),
+            _ => None,
+        };
+        let reload_context = running_context.and_then(|cur| {
+            let next = fit.as_ref()?.context;
+            (next != cur).then_some(next)
+        });
+        let model_hw = self.backend.app.model_hardware();
+        let reserve_gb = self.backend.app.effective_reserved_ram_gb();
         let (status_text, status_color) = match loaded_entry.map(|l| &l.state) {
             Some(LoadState::Running { context }) => (
                 format!(
@@ -726,7 +736,14 @@ impl SettingsWindow {
             }
             Some(LoadState::Failed { error }) => (format!("Failed: {error}"), p.bad),
             None if fits => ("On this Mac · Ready to load".into(), p.muted),
-            None => ("Too large for this machine's memory".into(), p.warn),
+            None => (
+                format!(
+                    "Exceeds {} AI budget ({} GB reserved for other apps)",
+                    gib(model_hw.model_budget),
+                    reserve_gb
+                ),
+                p.warn,
+            ),
         };
 
         let catalog_group = all_groups
@@ -897,6 +914,26 @@ impl SettingsWindow {
                                         })),
                                 )
                             })
+                            .when_some(reload_context, |row, next_ctx| {
+                                let mid_r = mid.clone();
+                                let next_lbl = format_context(next_ctx);
+                                row.child(
+                                    Button::new("detail-local-reload-ctx")
+                                        .primary()
+                                        .small()
+                                        .label(format!("Reload ({next_lbl})"))
+                                        .tooltip(format!(
+                                            "Reload this model at {next_lbl} context to match your current memory reserve"
+                                        ))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.dispatch_load(
+                                                mid_r.clone(),
+                                                vec![mid_r.clone()],
+                                                cx,
+                                            );
+                                        })),
+                                )
+                            })
                             .child(if is_loaded {
                                 let mid_u = mid.clone();
                                 Button::new("detail-local-unload")
@@ -919,6 +956,41 @@ impl SettingsWindow {
                             }),
                     ),
             )
+            // Inline guidance when model exceeds current Reserve for other apps budget
+            .when(!fits, |col| {
+                col.child(
+                    h_flex()
+                        .px_3()
+                        .py_2()
+                        .gap_2()
+                        .items_center()
+                        .justify_between()
+                        .rounded(px(8.0))
+                        .bg(p.warn.opacity(0.12))
+                        .border_1()
+                        .border_color(p.warn.opacity(0.4))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_xs()
+                                .text_color(p.text)
+                                .child(format!(
+                                    "Lower \"Reserve for other apps\" (currently {reserve_gb} GB) or switch to a smaller model that fits within {}.",
+                                    gib(model_hw.model_budget)
+                                )),
+                        )
+                        .child(
+                            Button::new("detail-local-browse-smaller")
+                                .small()
+                                .label("Browse smaller models")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.models_view = ModelsView::Discover;
+                                    cx.notify();
+                                })),
+                        ),
+                )
+            })
             // Inline delete confirmation
             .when(confirming_del, |col| {
                 let mid_d = mid.clone();
@@ -3134,7 +3206,95 @@ impl SettingsWindow {
                         )
                     }),
             )
-            // Context window target card
+            // Reserve for other apps card
+            .child({
+                let hw = &self.backend.app.hardware;
+                let model_hw = self.backend.app.model_hardware();
+                let eff_hw = self.backend.app.effective_hardware();
+                let judge_bytes = eff_hw
+                    .model_budget
+                    .saturating_sub(model_hw.model_budget);
+                let reserve_gb = self.backend.app.effective_reserved_ram_gb();
+                let custom_reserve = self.backend.app.reserved_ram_gb().is_some();
+                let options = hw.reserve_options();
+                let has_discrete = hw.has_discrete_gpu();
+                let active_summary = options
+                    .iter()
+                    .find(|o| o.reserve_gb == reserve_gb)
+                    .or_else(|| options.first())
+                    .map(|o| o.summary)
+                    .unwrap_or(
+                        "Controls how much memory stays free for other apps and maximizes context automatically.",
+                    );
+
+                v_flex()
+                    .p_3()
+                    .gap_2()
+                    .rounded(px(10.0))
+                    .bg(p.panel)
+                    .border_1()
+                    .border_color(p.line)
+                    .child(
+                        h_flex()
+                            .justify_between()
+                            .items_center()
+                            .gap_2()
+                            .flex_wrap()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                    .child("Reserve for other apps"),
+                            )
+                            .child(
+                                h_flex().gap_1().flex_wrap().children(
+                                    options.into_iter().enumerate().map(|(ix, opt)| {
+                                        let selected = if opt.is_system_min {
+                                            !custom_reserve || reserve_gb <= opt.reserve_gb
+                                        } else {
+                                            reserve_gb == opt.reserve_gb
+                                        };
+                                        let target_val =
+                                            (!opt.is_system_min).then_some(opt.reserve_gb);
+                                        let tip = if has_discrete {
+                                            format!(
+                                                "{} ({} host RAM for KV offload & cache)",
+                                                opt.summary,
+                                                gib(opt.ram_budget)
+                                            )
+                                        } else {
+                                            format!(
+                                                "{} ({} AI budget)",
+                                                opt.summary,
+                                                gib(opt.ai_budget.saturating_sub(judge_bytes))
+                                            )
+                                        };
+                                        let mut btn = Button::new(("engine-mem-reserve", ix))
+                                            .small()
+                                            .label(format!("{} · {} GB", opt.label, opt.reserve_gb))
+                                            .tooltip(tip);
+                                        if selected {
+                                            btn = btn.primary();
+                                        }
+                                        btn.on_click(cx.listener(move |this, _, _, cx| {
+                                            if let Err(e) =
+                                                this.backend.app.set_reserved_ram_gb(target_val)
+                                            {
+                                                this.set_notice(format!("{e:#}"), true, cx);
+                                            } else {
+                                                cx.notify();
+                                            }
+                                        }))
+                                    }),
+                                ),
+                            ),
+                    )
+                    .child(div().text_xs().text_color(p.muted).child(format!(
+                        "{active_summary} Affects Discover model fit and automatically maximizes each model's context within the remaining {} AI budget.",
+                        gib(model_hw.model_budget)
+                    )))
+            })
+            // Context window limit card
             .child(
                 v_flex()
                     .p_3()
@@ -3153,16 +3313,16 @@ impl SettingsWindow {
                                 div()
                                     .text_sm()
                                     .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                    .child("Context window target"),
+                                    .child("Context window limit"),
                             )
                             .child(
                                 h_flex().gap_1().flex_wrap().children(
                                     [
+                                        ContextTarget::MaxNative,
                                         ContextTarget::Standard64k,
                                         ContextTarget::Extended128k,
                                         ContextTarget::Extended256k,
                                         ContextTarget::Extended512k,
-                                        ContextTarget::MaxNative,
                                     ]
                                     .into_iter()
                                     .enumerate()
@@ -3188,7 +3348,7 @@ impl SettingsWindow {
                             ),
                     )
                     .child(div().text_xs().text_color(p.muted).child(
-                        "Caps allocated context window (bounded by each model's native limit and available memory). Applies on next load.",
+                        "Auto (Max) automatically uses the largest context that fits your AI memory budget up to each model's native limit. Choose a lower cap only if you want faster startup or room for multiple models.",
                     )),
             )
             // KV cache precision card
@@ -3716,7 +3876,6 @@ impl SettingsWindow {
                 .unwrap_or_else(|| id.to_string())
         });
 
-        let classes = provider_model_classes(provider);
         let (_, accent_fg) = provider_brand_colors(provider, is_dark);
 
         v_flex()
@@ -3929,88 +4088,6 @@ impl SettingsWindow {
                                 })),
                         )
                     }),
-            )
-            // Model classes guide
-            .child(
-                v_flex()
-                    .p_3p5()
-                    .gap_2p5()
-                    .rounded(px(10.0))
-                    .bg(p.panel)
-                    .border_1()
-                    .border_color(p.line)
-                    .child(
-                        v_flex()
-                            .gap_0p5()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                    .text_color(p.text)
-                                    .child("Model classes"),
-                            )
-                            .child(
-                                div().text_size(px(11.0)).text_color(p.muted).child(
-                                    "How each tier in this subscription trades depth, speed, and quota.",
-                                ),
-                            ),
-                    )
-                    .children(classes.iter().map(|cls| {
-                        v_flex()
-                            .p_2p5()
-                            .gap_1()
-                            .rounded(px(8.0))
-                            .bg(p.surface_subtle)
-                            .border_1()
-                            .border_color(if cls.is_default {
-                                accent_fg.opacity(0.35)
-                            } else {
-                                p.line.opacity(0.7)
-                            })
-                            .child(
-                                h_flex()
-                                    .gap_2()
-                                    .items_center()
-                                    .justify_between()
-                                    .child(
-                                        h_flex()
-                                            .gap_1p5()
-                                            .items_center()
-                                            .child(
-                                                div()
-                                                    .text_xs()
-                                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                                    .text_color(p.text)
-                                                    .child(cls.name),
-                                            )
-                                            .child(
-                                                div()
-                                                    .px_1p5()
-                                                    .py_0p5()
-                                                    .rounded(px(4.0))
-                                                    .bg(if cls.is_default {
-                                                        accent_fg.opacity(0.16)
-                                                    } else {
-                                                        p.chip
-                                                    })
-                                                    .text_size(px(10.0))
-                                                    .font_weight(gpui_kit::FontWeight::MEDIUM)
-                                                    .text_color(if cls.is_default {
-                                                        accent_fg
-                                                    } else {
-                                                        p.muted
-                                                    })
-                                                    .child(cls.badge),
-                                            ),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(p.muted)
-                                    .child(cls.summary),
-                            )
-                    })),
             )
             // Live discovered models for Chat picker
             .child(
@@ -4494,13 +4571,6 @@ fn spec_row(label: &'static str, value: &str, p: crate::theme::Palette) -> impl 
         )
 }
 
-struct CloudModelClass {
-    name: &'static str,
-    badge: &'static str,
-    summary: &'static str,
-    is_default: bool,
-}
-
 fn provider_monogram(provider: SubscriptionProvider) -> &'static str {
     match provider {
         SubscriptionProvider::Claude => "Cl",
@@ -4603,103 +4673,6 @@ fn render_provider_avatar_lg(
                     .border_color(p.bg),
             )
         })
-}
-
-fn provider_model_classes(provider: SubscriptionProvider) -> &'static [CloudModelClass] {
-    match provider {
-        SubscriptionProvider::Claude => &[
-            CloudModelClass {
-                name: "Latest",
-                badge: "Recommended default",
-                summary: "Tracks Claude Code's current recommended release automatically without locking you to a dated version number.",
-                is_default: true,
-            },
-            CloudModelClass {
-                name: "Opus",
-                badge: "Deepest reasoning",
-                summary: "Best for complex architecture, hard debugging, and long multi-file refactors. Consumes subscription quota fastest.",
-                is_default: false,
-            },
-            CloudModelClass {
-                name: "Sonnet",
-                badge: "Balanced everyday",
-                summary: "Strong all-round coding, review, and writing with fast responses and much lighter quota usage than Opus.",
-                is_default: false,
-            },
-            CloudModelClass {
-                name: "Haiku",
-                badge: "Fastest & lightest",
-                summary: "Near-instant replies for quick questions, small targeted edits, and high-frequency iterations.",
-                is_default: false,
-            },
-        ],
-        SubscriptionProvider::Codex => &[
-            CloudModelClass {
-                name: "Latest",
-                badge: "Recommended default",
-                summary: "Tracks Codex's current recommended coding model automatically as OpenAI ships updates.",
-                is_default: true,
-            },
-            CloudModelClass {
-                name: "Codex / Frontier",
-                badge: "Max coding accuracy",
-                summary: "Deep agentic reasoning for large multi-file changes, unfamiliar codebases, and difficult bug hunts.",
-                is_default: false,
-            },
-            CloudModelClass {
-                name: "Mini / Fast",
-                badge: "Rapid iteration",
-                summary: "Lower latency and lighter quota footprint for quick edits, test fixes, and everyday questions.",
-                is_default: false,
-            },
-        ],
-        SubscriptionProvider::Antigravity => &[
-            CloudModelClass {
-                name: "Latest",
-                badge: "Recommended default",
-                summary: "Tracks Antigravity's current recommended model automatically without pinning a specific release.",
-                is_default: true,
-            },
-            CloudModelClass {
-                name: "Pro / Frontier",
-                badge: "Deep reasoning",
-                summary: "Highest reasoning depth for complex engineering plans, multi-file refactors, and tricky root-cause analysis.",
-                is_default: false,
-            },
-            CloudModelClass {
-                name: "Flash",
-                badge: "Fast all-rounder",
-                summary: "Responsive everyday coding and editing with strong tool use and generous quota headroom.",
-                is_default: false,
-            },
-            CloudModelClass {
-                name: "Flash-Lite",
-                badge: "Ultra-fast",
-                summary: "Lowest-latency class for lightweight questions, formatting, and quick small edits.",
-                is_default: false,
-            },
-        ],
-        SubscriptionProvider::OpenCodeGo => &[
-            CloudModelClass {
-                name: "Latest",
-                badge: "Recommended default",
-                summary: "Uses your OpenCode Go subscription's current default coding model automatically.",
-                is_default: true,
-            },
-            CloudModelClass {
-                name: "Frontier open-weight",
-                badge: "Complex coding",
-                summary: "High-capability coding models in the OpenCode Go catalog (such as Kimi, GLM, and Qwen flagship tiers) for multi-step agent tasks.",
-                is_default: false,
-            },
-            CloudModelClass {
-                name: "Fast / compact",
-                badge: "Quick turns",
-                summary: "Faster, lighter models in your OpenCode Go catalog for rapid iteration and routine edits.",
-                is_default: false,
-            },
-        ],
-    }
 }
 
 fn infer_cloud_model_hint(
@@ -5007,13 +4980,9 @@ mod tests {
     }
 
     #[test]
-    fn every_cloud_provider_has_brand_monogram_and_latest_default_class() {
+    fn every_cloud_provider_has_brand_monogram_and_model_hints() {
         for &provider in SubscriptionProvider::ALL {
             assert_eq!(provider_monogram(provider).len(), 2);
-            let classes = provider_model_classes(provider);
-            assert!(classes.len() >= 3);
-            assert!(classes[0].is_default);
-            assert_eq!(classes[0].name, "Latest");
         }
         assert!(
             infer_cloud_model_hint(SubscriptionProvider::Claude, "claude-opus", "Claude Opus")
