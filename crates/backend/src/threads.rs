@@ -223,18 +223,21 @@ fn truncate_chars(text: &str, max: usize) -> String {
     }
 }
 
+type ThreadKey = (String, String);
+type ReferencedThreadMap = HashMap<ThreadKey, HashSet<ThreadKey>>;
+
 /// Shared runtime coordinator for thread references, read permissions, ACP transcript mirroring,
 /// and inter-thread loop protection.
 #[derive(Default)]
 pub struct ThreadCoordinator {
     /// `(viewer_project, viewer_session) -> set of (target_project, target_session)` explicitly
     /// dragged/referenced by the user (automatic read permission).
-    referenced: Mutex<HashMap<(String, String), HashSet<(String, String)>>>,
+    referenced: Mutex<ReferencedThreadMap>,
     /// Lightweight host-side transcript mirror for ACP sessions so cross-harness `thread_read`
     /// works even when transcripts live inside Claude / Codex / Antigravity.
-    acp_mirror: Mutex<HashMap<(String, String), MirroredThread>>,
+    acp_mirror: Mutex<HashMap<ThreadKey, MirroredThread>>,
     /// Recent inter-thread message timestamps per target `(project_id, session_id)` for loop prevention.
-    hop_history: Mutex<HashMap<(String, String), Vec<Instant>>>,
+    hop_history: Mutex<HashMap<ThreadKey, Vec<Instant>>>,
 }
 
 impl ThreadCoordinator {
@@ -560,14 +563,13 @@ pub fn thread_tool_needs_approval(
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .unwrap_or("");
-            if !target_tid.is_empty()
-                && app
-                    .threads
-                    .is_read_granted(caller_project_id, caller_session_id, target_project, target_tid)
-            {
-                return false;
-            }
-            true
+            target_tid.is_empty()
+                || !app.threads.is_read_granted(
+                    caller_project_id,
+                    caller_session_id,
+                    target_project,
+                    target_tid,
+                )
         }
         TOOL_THREAD_MESSAGE => {
             if cross_project {
