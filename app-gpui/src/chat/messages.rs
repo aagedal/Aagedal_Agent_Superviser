@@ -2644,6 +2644,20 @@ impl ChatWindow {
 
         let row_grp: SharedString = format!("session-row-{idx}").into();
         let show_row_actions = active || is_focused || confirming_del;
+        let harness_key_for_drag = match s.engine {
+            ChatEngine::Builtin => "builtin".to_string(),
+            ChatEngine::OpenCode => "opencode".to_string(),
+            ChatEngine::Subscription(pr) => pr.id().to_string(),
+        };
+        let drag_ref = ReferencedThread {
+            project_id: s.project_id.clone(),
+            project_name: s.project_name.clone(),
+            session_id: s.id.clone(),
+            title: s.title.clone(),
+            harness: harness_key_for_drag,
+            worktree_branch: s.worktree_branch.clone(),
+        };
+        let click_ref = drag_ref.clone();
         let card = v_flex()
             .id(("session-row", idx))
             .group(row_grp.clone())
@@ -2653,6 +2667,11 @@ impl ChatWindow {
             .flex_1()
             .min_w_0()
             .cursor_pointer()
+            .on_drag(drag_ref, |drag, _, _, cx| {
+                cx.new(|_| DraggedThreadChip {
+                    thread: drag.clone(),
+                })
+            })
             .px_2p5()
             .py_1p5()
             .gap_0p5()
@@ -3001,6 +3020,19 @@ impl ChatWindow {
                             .items_center()
                             .when(!show_row_actions, |el| {
                                 el.opacity(0.0).group_hover(row_grp, |s| s.opacity(1.0))
+                            })
+                            .when(!active, |row| {
+                                row.child(
+                                    Button::new(("session-ref", idx))
+                                        .ghost()
+                                        .xsmall()
+                                        .icon(IconName::Link2)
+                                        .tooltip("Reference thread in current chat (or drag into chat)")
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.attach_referenced_thread(click_ref.clone(), cx);
+                                        })),
+                                )
                             })
                             .child(
                                 Button::new(("session-arch", idx))

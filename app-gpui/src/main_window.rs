@@ -631,6 +631,7 @@ impl MainWindow {
                 ReasoningLevel::Low => Some("· Low".into()),
                 ReasoningLevel::Medium => Some("· Med".into()),
                 ReasoningLevel::High => Some("· High".into()),
+                ReasoningLevel::Max => Some("· Max".into()),
             }
         } else {
             None
@@ -943,6 +944,7 @@ impl MainWindow {
                                                 ReasoningLevel::Low => "Low",
                                                 ReasoningLevel::Medium => "Med",
                                                 ReasoningLevel::High => "High",
+                                                ReasoningLevel::Max => "Max",
                                             };
                                             Button::new(("server-pop-think", i))
                                                 .flex_1()

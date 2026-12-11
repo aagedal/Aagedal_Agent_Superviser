@@ -3,6 +3,57 @@
 use super::*;
 
 impl ChatWindow {
+    /// Returns `true` when `WorktreeMode::Auto` should isolate a new draft thread into its own
+    /// linked worktree (because the main checkout is currently busy in another thread, or has
+    /// uncommitted edits while other non-archived threads exist in this project).
+    pub(super) fn draft_will_auto_create_worktree(&self, project_id: &str) -> bool {
+        if self.plan_mode {
+            return false;
+        }
+        if self.backend.app.is_main_checkout_occupied(project_id) {
+            return true;
+        }
+        let main_dirty = self
+            .git_status
+            .as_ref()
+            .is_some_and(|st| st.is_repo && !st.dirty_files.is_empty());
+        if main_dirty {
+            let has_other_main_thread = self.sessions.iter().any(|s| {
+                s.project_id == project_id
+                    && s.worktree_branch.is_none()
+                    && !self.is_archived(&s.project_id, &s.id)
+            });
+            if has_other_main_thread {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Attaches a sidebar thread reference chip to the composer (via drag-and-drop or click).
+    pub(super) fn attach_referenced_thread(
+        &mut self,
+        thread: ReferencedThread,
+        cx: &mut Context<Self>,
+    ) {
+        if self.active_session.as_deref() == Some(thread.session_id.as_str())
+            && self.selected_project.as_deref() == Some(thread.project_id.as_str())
+        {
+            self.attach_notice = Some("That thread is already the active chat.".into());
+            cx.notify();
+            return;
+        }
+        if !self
+            .pending_referenced_threads
+            .iter()
+            .any(|t| t.project_id == thread.project_id && t.session_id == thread.session_id)
+        {
+            self.pending_referenced_threads.push(thread);
+            self.attach_notice = None;
+            cx.notify();
+        }
+    }
+
     fn reset_for_project_switch(&mut self, project_id: String, cx: &mut Context<Self>) {
         self.selected_project = Some(project_id);
         self.post_edit_check_override = None;
@@ -13,7 +64,7 @@ impl ChatWindow {
         self.git_notice = None;
         self.git_status = None;
         self.git_branches.clear();
-        self.draft_use_worktree = false;
+        self.draft_worktree_mode = WorktreeMode::Auto;
         self.diff_gen += 1;
         self.show_diff_drawer = false;
         self.diff_report = None;
@@ -234,6 +285,9 @@ impl ChatWindow {
                                 let model_name = app
                                     .chat_model(&pid, &id)
                                     .and_then(|mid| installed_names.get(&mid).cloned());
+                                let worktree_branch = app
+                                    .chat_worktree(&pid, &id)
+                                    .map(|wt| wt.branch);
                                 sessions.push(SessionMeta {
                                     id,
                                     engine: ChatEngine::OpenCode,
@@ -243,7 +297,7 @@ impl ChatWindow {
                                     title,
                                     updated_at,
                                     model_name,
-                                    worktree_branch: None,
+                                    worktree_branch,
                                     parent_id: None,
                                     forked_at: None,
                                     message_count: 0,
@@ -308,6 +362,9 @@ impl ChatWindow {
                                     .chat_model(&pid, &id)
                                     .filter(|m| !m.is_empty())
                                     .or_else(|| Some(provider.label().into()));
+                                let worktree_branch = app
+                                    .chat_worktree(&pid, &id)
+                                    .map(|wt| wt.branch);
                                 added_any = true;
                                 sessions.push(SessionMeta {
                                     id,
@@ -318,7 +375,7 @@ impl ChatWindow {
                                     title,
                                     updated_at,
                                     model_name,
-                                    worktree_branch: None,
+                                    worktree_branch,
                                     parent_id: None,
                                     forked_at: None,
                                     message_count: 0,
@@ -513,7 +570,7 @@ impl ChatWindow {
         self.empty_chat_entered_at = Instant::now();
         self.empty_hint_phase = 0;
         self.draft_open = false;
-        self.draft_use_worktree = false;
+        self.draft_worktree_mode = WorktreeMode::Auto;
         self.active_parent_id = None;
         if self.selected_project.is_some() {
             self.refresh_git(true, cx);
@@ -1386,9 +1443,9 @@ impl ChatWindow {
             return;
         };
         let model_id = if let Some(provider) = self.engine.subscription() {
-            self.provider_selected_model
-                .get(&provider)
-                .cloned()
+            self.resolved_cloud_model(provider)
+                .map(|r| r.raw_model_id)
+                .or_else(|| self.provider_selected_model.get(&provider).cloned())
                 .unwrap_or_default()
         } else {
             let Some(mid) = self.selected_model.clone() else {
@@ -1545,9 +1602,21 @@ impl ChatWindow {
         let start_session = self.active_session.clone();
         let start_session_for_cb = start_session.clone();
         let handoff_prefix = self.pending_handoff.take();
+        let referenced_threads = std::mem::take(&mut self.pending_referenced_threads);
+        if let Some(ref sid) = start_session {
+            for r in &referenced_threads {
+                self.backend.app.threads.grant_read(
+                    &pid,
+                    sid,
+                    &r.project_id,
+                    &r.session_id,
+                );
+            }
+        }
+        let prompt_with_refs = format_referenced_threads_prompt(&referenced_threads, &prompt_text);
         let effective_prompt = match &handoff_prefix {
-            Some(prefix) => format!("{prefix}{prompt_text}"),
-            None => prompt_text.clone(),
+            Some(prefix) => format!("{prefix}{prompt_with_refs}"),
+            None => prompt_with_refs,
         };
 
         // Optimistic user bubble keyed by a unique synthetic id so rollback never relies on a stale Vec index.
@@ -1582,8 +1651,21 @@ impl ChatWindow {
         let engine = self.engine;
         let pid_task = pid.clone();
         let mut turn_options = self.current_turn_options();
-        let use_worktree =
-            engine == ChatEngine::Builtin && start_session.is_none() && self.draft_use_worktree;
+        let acp_reasoning_opt = engine
+            .subscription()
+            .and_then(|provider| self.resolved_cloud_model(provider))
+            .and_then(|r| r.acp_reasoning_option);
+        let worktree_mode = self.draft_worktree_mode;
+        let draft_auto_wt = start_session.is_none() && self.draft_will_auto_create_worktree(&pid);
+        let use_worktree = start_session.is_none()
+            && match worktree_mode {
+                WorktreeMode::NewWorktree => true,
+                WorktreeMode::Main => false,
+                WorktreeMode::Auto => draft_auto_wt,
+            };
+        let auto_wt_eligible = start_session.is_none()
+            && worktree_mode == WorktreeMode::Auto
+            && !turn_options.plan_mode;
         let wt_prompt_hint = display_text.clone();
         let send_cancelled_task = send_cancelled.clone();
         let (tx, rx) = tokio::sync::oneshot::channel();
@@ -1648,12 +1730,41 @@ impl ChatWindow {
                 }
 
                 // 3. Dispatch to OpenCode ACP, Subscription ACP, or Built-in agent.
+                let should_use_wt = use_worktree
+                    || (auto_wt_eligible && app.is_main_checkout_occupied(&pid_task));
                 let target_session = match engine {
                     ChatEngine::Subscription(provider) => {
                         let proj = app
                             .project(&pid_task)
                             .ok_or_else(|| "that project no longer exists".to_string())?;
-                        let eng = app
+                        let mut created_wt: Option<ChatWorktree> = None;
+                        if should_use_wt {
+                            let git_st = git::status(proj.main()).await;
+                            if git_st.is_repo {
+                                let created = git::create_worktree(
+                                    proj.main(),
+                                    &app.paths.worktrees_dir(),
+                                    &proj.name,
+                                    &wt_prompt_hint,
+                                    None,
+                                )
+                                .await
+                                .map_err(|e| format!("Could not create Git worktree: {e:#}"))?;
+                                created_wt = Some(ChatWorktree {
+                                    path: created.path,
+                                    branch: created.branch,
+                                    base_branch: created.base_branch,
+                                });
+                            }
+                        }
+                        let cleanup_wt = |wt: Option<ChatWorktree>,
+                                          main_root: PathBuf,
+                                          wt_dir: PathBuf| async move {
+                            if let Some(wt) = wt {
+                                let _ = git::remove_worktree(&main_root, &wt_dir, &wt.path, true).await;
+                            }
+                        };
+                        let eng = match app
                             .engines
                             .get_for(
                                 &app,
@@ -1661,30 +1772,57 @@ impl ChatWindow {
                                 AcpBackend::from_subscription_provider(provider),
                             )
                             .await
-                            .map_err(|e| format!("{e:#}"))?;
+                        {
+                            Ok(e) => e,
+                            Err(e) => {
+                                cleanup_wt(created_wt, proj.main().to_path_buf(), app.paths.worktrees_dir()).await;
+                                return Err(format!("{e:#}"));
+                            }
+                        };
                         if is_cancelled() {
+                            cleanup_wt(created_wt, proj.main().to_path_buf(), app.paths.worktrees_dir()).await;
                             return Err("Stopped.".into());
                         }
                         let sid = match start_session {
                             Some(s) => s,
-                            None => eng.new_session().await.map_err(|e| format!("{e:#}"))?,
+                            None => match eng
+                                .new_session_in(created_wt.as_ref().map(|w| w.path.as_path()))
+                                .await
+                            {
+                                Ok(s) => s,
+                                Err(e) => {
+                                    cleanup_wt(created_wt, proj.main().to_path_buf(), app.paths.worktrees_dir()).await;
+                                    return Err(format!("{e:#}"));
+                                }
+                            },
                         };
+                        if let Some(ref wt) = created_wt {
+                            let _ = app.set_chat_worktree(&pid_task, &sid, Some(wt.clone()));
+                        }
                         if is_cancelled() {
+                            let _ = app.set_chat_worktree(&pid_task, &sid, None);
+                            cleanup_wt(created_wt, proj.main().to_path_buf(), app.paths.worktrees_dir()).await;
                             return Err("Stopped.".into());
                         }
                         let include_paths = app.settings.lock_or_recover().include_image_paths;
                         let path_note = include_paths
                             .then(|| attachments::format_image_paths_note(&raw_images, Some(&proj)))
                             .flatten();
-                        eng.prompt(
+                        if let Err(e) = eng.prompt_with_reasoning(
                             app.bus.clone(),
                             &sid,
                             &effective_prompt,
                             &raw_images,
                             path_note,
                             &model_id,
-                        )
-                        .map_err(|e| format!("{e:#}"))?;
+                            acp_reasoning_opt.clone(),
+                        ) {
+                            if created_wt.is_some() {
+                                let _ = app.set_chat_worktree(&pid_task, &sid, None);
+                                cleanup_wt(created_wt, proj.main().to_path_buf(), app.paths.worktrees_dir()).await;
+                            }
+                            return Err(format!("{e:#}"));
+                        }
                         sid
                     }
                     ChatEngine::OpenCode => {
@@ -1699,18 +1837,53 @@ impl ChatWindow {
                         let proj = app
                             .project(&pid_task)
                             .ok_or_else(|| "that project no longer exists".to_string())?;
+                        let mut created_wt: Option<ChatWorktree> = None;
+                        if should_use_wt && proj.isolation == Isolation::MacosSandbox {
+                            let git_st = git::status(proj.main()).await;
+                            if git_st.is_repo {
+                                let created = git::create_worktree(
+                                    proj.main(),
+                                    &app.paths.worktrees_dir(),
+                                    &proj.name,
+                                    &wt_prompt_hint,
+                                    None,
+                                )
+                                .await
+                                .map_err(|e| format!("Could not create Git worktree: {e:#}"))?;
+                                created_wt = Some(ChatWorktree {
+                                    path: created.path,
+                                    branch: created.branch,
+                                    base_branch: created.base_branch,
+                                });
+                            }
+                        }
                         let eng = app
                             .engines
                             .get(&app, &proj)
                             .await
                             .map_err(|e| format!("{e:#}"))?;
                         if is_cancelled() {
+                            if let Some(wt) = created_wt {
+                                let _ = git::remove_worktree(
+                                    proj.main(),
+                                    &app.paths.worktrees_dir(),
+                                    &wt.path,
+                                    true,
+                                )
+                                .await;
+                            }
                             return Err("Stopped.".into());
                         }
                         let sid = match start_session {
                             Some(s) => s,
-                            None => eng.new_session().await.map_err(|e| format!("{e:#}"))?,
+                            None => eng
+                                .new_session_in(created_wt.as_ref().map(|w| w.path.as_path()))
+                                .await
+                                .map_err(|e| format!("{e:#}"))?,
                         };
+                        if let Some(ref wt) = created_wt {
+                            let _ = app.set_chat_worktree(&pid_task, &sid, Some(wt.clone()));
+                        }
                         if is_cancelled() {
                             return Err("Stopped.".into());
                         }
@@ -1734,27 +1907,30 @@ impl ChatWindow {
                             return Err("Stopped.".into());
                         }
                         let mut created_wt_cleanup: Option<(PathBuf, PathBuf)> = None;
-                        if use_worktree {
+                        if should_use_wt {
                             let proj = app
                                 .project(&pid_task)
                                 .ok_or_else(|| "that project no longer exists".to_string())?;
                             if proj.isolation == Isolation::MacosSandbox {
-                                let created = git::create_worktree(
-                                    proj.main(),
-                                    &app.paths.worktrees_dir(),
-                                    &proj.name,
-                                    &wt_prompt_hint,
-                                    None,
-                                )
-                                .await
-                                .map_err(|e| format!("Could not create Git worktree: {e:#}"))?;
-                                created_wt_cleanup =
-                                    Some((proj.main().to_path_buf(), created.path.clone()));
-                                turn_options.worktree = Some(ChatWorktree {
-                                    path: created.path,
-                                    branch: created.branch,
-                                    base_branch: created.base_branch,
-                                });
+                                let git_st = git::status(proj.main()).await;
+                                if git_st.is_repo {
+                                    let created = git::create_worktree(
+                                        proj.main(),
+                                        &app.paths.worktrees_dir(),
+                                        &proj.name,
+                                        &wt_prompt_hint,
+                                        None,
+                                    )
+                                    .await
+                                    .map_err(|e| format!("Could not create Git worktree: {e:#}"))?;
+                                    created_wt_cleanup =
+                                        Some((proj.main().to_path_buf(), created.path.clone()));
+                                    turn_options.worktree = Some(ChatWorktree {
+                                        path: created.path,
+                                        branch: created.branch,
+                                        base_branch: created.base_branch,
+                                    });
+                                }
                             }
                         }
                         if is_cancelled() {
@@ -1796,6 +1972,14 @@ impl ChatWindow {
                 };
                 if !model_id.is_empty() {
                     let _ = app.set_chat_model(&pid_task, &target_session, Some(model_id));
+                }
+                for r in &referenced_threads {
+                    app.threads.grant_read(
+                        &pid_task,
+                        &target_session,
+                        &r.project_id,
+                        &r.session_id,
+                    );
                 }
                 Ok(target_session)
             }
@@ -1930,8 +2114,8 @@ impl ChatWindow {
                         }
                         this.active_session = Some(target_session.clone());
                         this.draft_open = false;
-                        this.draft_use_worktree = false;
-                        if use_worktree {
+                        this.draft_worktree_mode = WorktreeMode::Auto;
+                        if use_worktree || auto_wt_eligible {
                             this.refresh_git(true, cx);
                             this.refresh_workspace_files(cx);
                         }

@@ -87,7 +87,7 @@ fn to_entropy_reasoning(level: ReasoningLevel) -> ReasoningEffort {
         ReasoningLevel::Off => ReasoningEffort::Off,
         ReasoningLevel::Low => ReasoningEffort::Low,
         ReasoningLevel::Medium => ReasoningEffort::Medium,
-        ReasoningLevel::High => ReasoningEffort::High,
+        ReasoningLevel::High | ReasoningLevel::Max => ReasoningEffort::High,
     }
 }
 
@@ -514,6 +514,17 @@ impl Chats {
 
     pub fn any_busy(&self) -> bool {
         !self.active_turns.lock().unwrap().is_empty()
+    }
+
+    /// Returns the IDs of all built-in chats currently running an active turn in `project_id`.
+    pub fn busy_sessions_for_project(&self, project_id: &str) -> Vec<String> {
+        self.active_turns
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, pid)| pid.as_str() == project_id)
+            .map(|(cid, _)| cid.clone())
+            .collect()
     }
 
     pub fn busy_since(&self, chat: &str) -> Option<Instant> {
@@ -2002,6 +2013,19 @@ async fn run_project_turn(
         None
     };
 
+    // Host-side inter-thread reading, messaging, and creation tools.
+    let thread_provider = Arc::new(crate::threads::ThreadToolProvider::new(
+        app,
+        crate::threads::ThreadToolContext {
+            project_id: project.id.clone(),
+            session_id: chat.id.clone(),
+            harness: "builtin".into(),
+            model_id: app.chat_model(&project.id, &chat.id),
+            from_mcp: false,
+        },
+    ));
+    extra_tools.push(thread_provider.clone() as Arc<dyn ToolProvider>);
+
     // Host-side GitHub PR watching, CI log inspection, and gated push/merge tools:
     // exposed with zero idle cost only when the project allows `"pr"`, `gh` is installed,
     // and the working directory belongs to a Git repository.
@@ -2029,6 +2053,19 @@ async fn run_project_turn(
         None
     };
 
+    // Host-side inter-thread reading, messaging, and creation tools.
+    let thread_provider = Arc::new(crate::threads::ThreadToolProvider::new(
+        app,
+        crate::threads::ThreadToolContext {
+            project_id: project.id.clone(),
+            session_id: chat.id.clone(),
+            harness: "builtin".into(),
+            model_id: app.chat_model(&project.id, &chat.id),
+            from_mcp: false,
+        },
+    ));
+    extra_tools.push(thread_provider.clone() as Arc<dyn ToolProvider>);
+
     let mut system_prompt = entropy::prompt::build(&prompt_cfg);
     system_prompt.push_str(
         "\n\n## Visuals\n\
@@ -2042,6 +2079,7 @@ async fn run_project_turn(
     if let Some(pp) = &pr_provider {
         system_prompt.push_str(&pp.prompt_guidance());
     }
+    system_prompt.push_str(&thread_provider.prompt_guidance());
     let global_custom_prompt = app.custom_system_prompt();
     append_custom_system_prompts(
         &mut system_prompt,

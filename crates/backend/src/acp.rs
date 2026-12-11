@@ -207,9 +207,13 @@ pub struct Engine {
     session_models: Mutex<HashMap<String, String>>,
     /// Most recent user prompt text per session (for scanner & decision judge context).
     session_tasks: Mutex<HashMap<String, String>>,
+    /// Per-session working directory override when a thread runs in a linked Git worktree.
+    session_cwds: Mutex<HashMap<String, String>>,
     /// Available models advertised by this ACP server (populated from `session/new`, `session/load`,
     /// or `config_option_update`).
     available_models: Mutex<(Vec<AcpModelOption>, Option<String>)>,
+    /// Selectable reasoning/thinking `configOptions` entry advertised by this ACP server, if any.
+    reasoning_config: Mutex<Option<superviser_core::model_families::AcpReasoningConfig>>,
     /// True when the ACP server advertised `agentCapabilities.mcpCapabilities.http == true`.
     mcp_http_supported: AtomicBool,
     /// First-class sub-agent tracker shared with the app.
@@ -296,6 +300,32 @@ impl Engines {
             }
         }
         (Vec::new(), None)
+    }
+
+    /// Cached reasoning `configOptions` entry discovered from any running engine for `backend`.
+    pub fn cached_reasoning_config(
+        &self,
+        backend: AcpBackend,
+        project: Option<&str>,
+    ) -> Option<superviser_core::model_families::AcpReasoningConfig> {
+        let state = self.state.lock().unwrap();
+        let running = &state.running;
+        if let Some(pid) = project
+            && let Some(eng) = running.get(&(backend, pid.to_string()))
+            && eng.alive.load(Ordering::SeqCst)
+            && let Some(cfg) = eng.reasoning_config()
+        {
+            return Some(cfg);
+        }
+        for ((b, _), eng) in running.iter() {
+            if *b == backend
+                && eng.alive.load(Ordering::SeqCst)
+                && let Some(cfg) = eng.reasoning_config()
+            {
+                return Some(cfg);
+            }
+        }
+        None
     }
 
     /// The OpenCode ACP engine for `project`, started (or restarted when settings changed) as needed.
@@ -1034,7 +1064,9 @@ impl Engine {
             quiet: Mutex::new(HashSet::new()),
             session_models: Mutex::new(HashMap::new()),
             session_tasks: Mutex::new(HashMap::new()),
+            session_cwds: Mutex::new(HashMap::new()),
             available_models: Mutex::new((Vec::new(), None)),
+            reasoning_config: Mutex::new(None),
             mcp_http_supported: AtomicBool::new(false),
             subagents: app.subagents.clone(),
             cwd,
@@ -1150,9 +1182,14 @@ impl Engine {
         self.available_models.lock().unwrap().clone()
     }
 
+    pub fn reasoning_config(&self) -> Option<superviser_core::model_families::AcpReasoningConfig> {
+        self.reasoning_config.lock().unwrap().clone()
+    }
+
     fn record_models(&self, bus: Option<&EventBus>, value: &Value) {
         let (models, current) = extract_models_from_response(value);
-        if models.is_empty() && current.is_none() {
+        let reasoning = extract_reasoning_from_response(value);
+        if models.is_empty() && current.is_none() && reasoning.is_none() {
             return;
         }
         let mut slot = self.available_models.lock().unwrap();
@@ -1162,15 +1199,28 @@ impl Engine {
             models
         };
         let next_current = current.or_else(|| slot.1.clone());
-        let changed = slot.0 != next_models || slot.1 != next_current;
+        let mut changed = slot.0 != next_models || slot.1 != next_current;
         *slot = (next_models.clone(), next_current.clone());
         drop(slot);
+
+        let next_reasoning = {
+            let mut rslot = self.reasoning_config.lock().unwrap();
+            if let Some(rcfg) = reasoning
+                && rslot.as_ref() != Some(&rcfg)
+            {
+                *rslot = Some(rcfg);
+                changed = true;
+            }
+            rslot.clone()
+        };
+
         if changed && let Some(bus) = bus {
             bus.emit(AppEvent::Acp(AcpEvent::ModelsUpdated {
                 backend: self.backend,
                 project: self.project.clone(),
                 models: next_models,
                 current: next_current,
+                reasoning_config: next_reasoning,
             }));
         }
     }
@@ -1354,6 +1404,19 @@ impl Engine {
                 if update["sessionUpdate"].as_str() == Some("config_option_update") {
                     self.record_models(Some(bus), update);
                 }
+                if update["sessionUpdate"].as_str() == Some("agent_message_chunk")
+                    && let Some(chunk) = update["content"]["text"].as_str()
+                    && !chunk.is_empty()
+                    && let Some(app) = self.app.as_ref().and_then(Weak::upgrade)
+                {
+                    app.threads.record_acp_turn(
+                        &self.project,
+                        session,
+                        self.backend.key(),
+                        "assistant",
+                        chunk,
+                    );
+                }
                 if self.quiet.lock().unwrap().contains(session) {
                     return;
                 }
@@ -1506,11 +1569,27 @@ impl Engine {
         let options = &params["options"];
         let tool_call_id = tool_call["toolCallId"].as_str().unwrap_or("").to_string();
 
-        let Some(project) = app.project(&self.project) else {
+        let Some(mut project) = app.project(&self.project) else {
             // Fail closed if the project was deleted mid-turn.
             self.send_permission_reject(id, options).await;
             return;
         };
+        // If this ACP session runs inside a linked Git worktree, grant writable containment to
+        // the worktree folder and downgrade the main checkout to read-only (matching Seatbelt).
+        if let Some(wt) = app.chat_worktree(&self.project, &session)
+            && wt.path.is_dir()
+        {
+            if let Some(main_folder) = project.folders.first_mut() {
+                main_folder.writable = false;
+            }
+            project.folders.insert(
+                0,
+                Folder {
+                    path: wt.path,
+                    writable: true,
+                },
+            );
+        }
 
         let fallback_model = self
             .backend
@@ -1584,13 +1663,29 @@ impl Engine {
             Approvals::Everything => ApprovalPolicy::Everything,
             Approvals::Never => ApprovalPolicy::Never,
         };
-        let decision = evaluate_external_permission(
-            &project,
-            &normalized.canonical_name,
-            &normalized.args_json,
-            approval_rules,
-            policy,
-        );
+        let decision = if let Some(thread_tool) = strip_superviser_threads_prefix(&normalized.canonical_name) {
+            let parsed_args: Value = serde_json::from_str(&normalized.args_json).unwrap_or_else(|_| json!({}));
+            if crate::threads::thread_tool_needs_approval(
+                app,
+                &self.project,
+                &session,
+                thread_tool,
+                &parsed_args,
+                policy,
+            ) {
+                ApprovalDecision::Ask
+            } else {
+                ApprovalDecision::Allow
+            }
+        } else {
+            evaluate_external_permission(
+                &project,
+                &normalized.canonical_name,
+                &normalized.args_json,
+                approval_rules,
+                policy,
+            )
+        };
         match decision {
             ApprovalDecision::Deny { reason } => {
                 let notice = format!(
@@ -1740,13 +1835,64 @@ impl Engine {
                 ]
             }));
         }
+        if let Some(url) = app.threads_mcp_url(
+            &project.id,
+            Some(self.backend.key()),
+            session,
+            self.vm.is_some(),
+        ) {
+            servers.push(json!({
+                "type": "http",
+                "name": "superviser-threads",
+                "url": url,
+                "headers": [
+                    { "name": "Authorization", "value": format!("Bearer {api_key}") }
+                ]
+            }));
+        }
         servers
+    }
+
+    fn effective_cwd_for_session(&self, session: Option<&str>) -> String {
+        if let Some(sid) = session {
+            if let Some(cwd) = self.session_cwds.lock().unwrap().get(sid).cloned() {
+                return cwd;
+            }
+            if let Some(app) = self.app.as_ref().and_then(Weak::upgrade)
+                && let Some(wt) = app.chat_worktree(&self.project, sid)
+                && wt.path.is_dir()
+            {
+                let wt_str = wt.path.display().to_string();
+                self.session_cwds
+                    .lock()
+                    .unwrap()
+                    .insert(sid.to_string(), wt_str.clone());
+                return wt_str;
+            }
+        }
+        self.cwd.clone()
     }
 
     /// A new session in the project's folders; returns its id.
     pub async fn new_session(&self) -> anyhow::Result<String> {
+        self.new_session_in(None).await
+    }
+
+    /// A new session optionally rooted in a linked Git worktree `cwd_override`; returns its id.
+    pub async fn new_session_in(&self, cwd_override: Option<&Path>) -> anyhow::Result<String> {
         let mcp_servers = self.builtin_mcp_servers(None);
-        let params = json!({ "cwd": self.cwd, "mcpServers": mcp_servers, "additionalDirectories": self.folders });
+        let (cwd, mut additional_dirs) = match cwd_override {
+            Some(wt_path) => {
+                let mut dirs = self.folders.clone();
+                if !dirs.iter().any(|d| d == &self.cwd) {
+                    dirs.push(self.cwd.clone());
+                }
+                (wt_path.display().to_string(), dirs)
+            }
+            None => (self.cwd.clone(), self.folders.clone()),
+        };
+        additional_dirs.retain(|d| d != &cwd);
+        let params = json!({ "cwd": cwd, "mcpServers": mcp_servers, "additionalDirectories": additional_dirs });
         let result = self.request("session/new", params, Some(REQUEST_TIMEOUT)).await?;
         let bus = self.app.as_ref().and_then(Weak::upgrade).map(|a| a.bus.clone());
         self.record_models(bus.as_ref(), &result);
@@ -1754,6 +1900,9 @@ impl Engine {
             .as_str()
             .map(str::to_string)
             .with_context(|| format!("{} didn't name the session", self.backend.label()))?;
+        if cwd_override.is_some() {
+            self.session_cwds.lock().unwrap().insert(session.clone(), cwd);
+        }
         self.open.lock().unwrap().insert(session.clone());
         Ok(session)
     }
@@ -1761,7 +1910,8 @@ impl Engine {
     /// Opens a saved session; the server replays it as updates.
     pub async fn load_session(&self, session: &str) -> anyhow::Result<()> {
         let mcp_servers = self.builtin_mcp_servers(Some(session));
-        let params = json!({ "sessionId": session, "cwd": self.cwd, "mcpServers": mcp_servers });
+        let cwd = self.effective_cwd_for_session(Some(session));
+        let params = json!({ "sessionId": session, "cwd": cwd, "mcpServers": mcp_servers });
         let result = self.request("session/load", params, Some(REQUEST_TIMEOUT)).await?;
         let bus = self.app.as_ref().and_then(Weak::upgrade).map(|a| a.bus.clone());
         self.record_models(bus.as_ref(), &result);
@@ -1790,7 +1940,8 @@ impl Engine {
             session: session.to_string(),
         };
         let mcp_servers = self.builtin_mcp_servers(Some(session));
-        let params = json!({ "sessionId": session, "cwd": self.cwd, "mcpServers": mcp_servers });
+        let cwd = self.effective_cwd_for_session(Some(session));
+        let params = json!({ "sessionId": session, "cwd": cwd, "mcpServers": mcp_servers });
         let result = self.request("session/load", params, Some(REQUEST_TIMEOUT)).await?;
         drop(_quiet_guard);
         let bus = self.app.as_ref().and_then(Weak::upgrade).map(|a| a.bus.clone());
@@ -1805,6 +1956,7 @@ impl Engine {
         self.session_gens.lock().unwrap_or_else(|e| e.into_inner()).remove(session);
         self.session_models.lock().unwrap_or_else(|e| e.into_inner()).remove(session);
         self.session_tasks.lock().unwrap_or_else(|e| e.into_inner()).remove(session);
+        self.session_cwds.lock().unwrap_or_else(|e| e.into_inner()).remove(session);
         self.asks.lock().unwrap_or_else(|e| e.into_inner()).retain(|_, ask| ask.1 != session);
         Ok(())
     }
@@ -1828,6 +1980,22 @@ impl Engine {
         images: &[crate::attachments::ImageAttachment],
         image_paths_note: Option<String>,
         model: &str,
+    ) -> anyhow::Result<()> {
+        self.prompt_with_reasoning(bus, session, text, images, image_paths_note, model, None)
+    }
+
+    /// Sends the user's message to the ACP session, optionally applying a reasoning `configOptions`
+    /// override (`(config_id, value)`) alongside model selection.
+    #[allow(clippy::too_many_arguments)]
+    pub fn prompt_with_reasoning(
+        self: &Arc<Self>,
+        bus: EventBus,
+        session: &str,
+        text: &str,
+        images: &[crate::attachments::ImageAttachment],
+        image_paths_note: Option<String>,
+        model: &str,
+        reasoning_option: Option<(String, String)>,
     ) -> anyhow::Result<()> {
         if images.len() > crate::attachments::MAX_IMAGES_PER_MESSAGE {
             bail!("Too many images (max {}).", crate::attachments::MAX_IMAGES_PER_MESSAGE);
@@ -1877,6 +2045,10 @@ impl Engine {
                 let start = entry.ceil_char_boundary(cut);
                 *entry = entry[start..].to_string();
             }
+        }
+        if let Some(app) = self.app.as_ref().and_then(Weak::upgrade) {
+            app.threads
+                .record_acp_turn(&self.project, session, self.backend.key(), "user", text);
         }
         let (session, text, images, model_value) = match self.backend {
             AcpBackend::OpenCode => (
@@ -1951,6 +2123,22 @@ impl Engine {
                         } else {
                             tracing::warn!("choosing {model_val} for {session}: {e:#}");
                         }
+                    }
+                }
+                if let Some((config_id, config_val)) = reasoning_option {
+                    let choose_reasoning = json!({
+                        "sessionId": session,
+                        "configId": config_id,
+                        "value": config_val,
+                    });
+                    if let Err(e) = engine
+                        .request("session/set_config_option", choose_reasoning, Some(REQUEST_TIMEOUT))
+                        .await
+                    {
+                        tracing::debug!(
+                            "{} reasoning option ({config_id}={config_val}) skipped: {e:#}",
+                            engine.backend.label()
+                        );
                     }
                 }
                 if !engine.is_session_turn_current(&session, turn_gen) {
@@ -3049,6 +3237,30 @@ fn is_superviser_knowledge_tool(tool_name: &str) -> bool {
         || is_prefixed_superviser_knowledge_tool(tool_name)
 }
 
+fn strip_superviser_threads_prefix(tool_name: &str) -> Option<&str> {
+    let trimmed = tool_name.trim();
+    const PREFIXES: &[&str] = &[
+        "mcp__superviser-threads__",
+        "mcp__superviser_threads__",
+        "superviser-threads__",
+        "superviser_threads__",
+        "superviser-threads_",
+        "superviser_threads_",
+        "superviser-threads:",
+        "superviser_threads:",
+        "superviser-threads/",
+        "superviser_threads/",
+        "superviser-threads.",
+        "superviser_threads.",
+    ];
+    for prefix in PREFIXES {
+        if let Some(rest) = trimmed.strip_prefix(prefix) {
+            return Some(rest);
+        }
+    }
+    None
+}
+
 fn strip_superviser_pr_prefix(tool_name: &str) -> Option<&str> {
     let trimmed = tool_name.trim();
     const PREFIXES: &[&str] = &[
@@ -3239,6 +3451,75 @@ fn push_model_choice(out: &mut Vec<AcpModelOption>, item: &Value) {
             name,
             description,
         });
+    }
+}
+
+/// Extracts a selectable reasoning/thinking `configOptions` entry from an ACP `session/new`,
+/// `session/load`, or `config_option_update` payload, if advertised by the harness.
+pub(crate) fn extract_reasoning_from_response(
+    value: &Value,
+) -> Option<superviser_core::model_families::AcpReasoningConfig> {
+    let opts = value.get("configOptions").and_then(Value::as_array)?;
+    for opt in opts {
+        let id = opt["id"].as_str().unwrap_or("");
+        let cat = opt["category"].as_str().unwrap_or("");
+        let lower_id = id.to_ascii_lowercase();
+        let lower_cat = cat.to_ascii_lowercase();
+        let is_reasoning = matches!(
+            lower_id.as_str(),
+            "thought_level"
+                | "reasoning"
+                | "reasoning_effort"
+                | "effort"
+                | "thinking"
+                | "thinking_level"
+                | "thinking_effort"
+        ) || matches!(
+            lower_cat.as_str(),
+            "thought_level" | "reasoning" | "thinking" | "effort"
+        );
+        if !is_reasoning || id.is_empty() {
+            continue;
+        }
+        let mut choices: Vec<(String, String)> = Vec::new();
+        if let Some(arr) = opt.get("options").and_then(Value::as_array) {
+            for item in arr {
+                if let Some(group_items) = item.get("options").and_then(Value::as_array) {
+                    for sub in group_items {
+                        push_reasoning_choice(&mut choices, sub);
+                    }
+                } else {
+                    push_reasoning_choice(&mut choices, item);
+                }
+            }
+        }
+        if choices.is_empty() {
+            continue;
+        }
+        let current = opt["currentValue"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        return Some(superviser_core::model_families::AcpReasoningConfig {
+            config_id: id.to_string(),
+            choices,
+            current,
+        });
+    }
+    None
+}
+
+fn push_reasoning_choice(out: &mut Vec<(String, String)>, item: &Value) {
+    let Some(val) = item["value"]
+        .as_str()
+        .or_else(|| item["id"].as_str())
+        .filter(|s| !s.is_empty())
+    else {
+        return;
+    };
+    let name = item["name"].as_str().unwrap_or(val).to_string();
+    if !out.iter().any(|(v, _)| v == val) {
+        out.push((val.to_string(), name));
     }
 }
 
@@ -3707,6 +3988,48 @@ mod tests {
     }
 
     #[test]
+    fn extracts_reasoning_config_and_strips_superviser_threads_prefix() {
+        let payload = json!({
+            "configOptions": [
+                {
+                    "id": "model",
+                    "category": "model",
+                    "currentValue": "claude-opus-4-6",
+                    "options": [{ "value": "claude-opus-4-6", "name": "Claude Opus 4.6" }]
+                },
+                {
+                    "id": "reasoning_effort",
+                    "category": "thought_level",
+                    "currentValue": "high",
+                    "options": [
+                        { "value": "low", "name": "Low" },
+                        { "value": "medium", "name": "Medium" },
+                        { "value": "high", "name": "High" },
+                        { "value": "max", "name": "Max" }
+                    ]
+                }
+            ]
+        });
+        let rcfg = extract_reasoning_from_response(&payload).expect("reasoning config");
+        assert_eq!(rcfg.config_id, "reasoning_effort");
+        assert_eq!(rcfg.current.as_deref(), Some("high"));
+        assert_eq!(rcfg.choices.len(), 4);
+        assert_eq!(
+            rcfg.default_level(),
+            Some(superviser_core::model_families::ReasoningLevel::High)
+        );
+        assert_eq!(
+            strip_superviser_threads_prefix("mcp__superviser-threads__thread_read"),
+            Some("thread_read")
+        );
+        assert_eq!(
+            strip_superviser_threads_prefix("superviser-threads_thread_create"),
+            Some("thread_create")
+        );
+        assert_eq!(strip_superviser_threads_prefix("evil__thread_create"), None);
+    }
+
+    #[test]
     fn prefers_allow_once_and_reject_once_permission_options() {
         let opts = json!([
             { "optionId": "always", "kind": "allow_always" },
@@ -3742,7 +4065,9 @@ mod tests {
             quiet: Mutex::new(HashSet::new()),
             session_models: Mutex::new(HashMap::new()),
             session_tasks: Mutex::new(HashMap::new()),
+            session_cwds: Mutex::new(HashMap::new()),
             available_models: Mutex::new((Vec::new(), None)),
+            reasoning_config: Mutex::new(None),
             mcp_http_supported: AtomicBool::new(false),
             subagents: Arc::new(SubagentTracker::default()),
             alive: AtomicBool::new(true),

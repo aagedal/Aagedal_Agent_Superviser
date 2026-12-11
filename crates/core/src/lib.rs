@@ -15,6 +15,7 @@ pub mod hub;
 pub mod installed;
 pub mod knowledge;
 pub mod mlx;
+pub mod model_families;
 pub mod opencode;
 pub mod paths;
 pub mod project;

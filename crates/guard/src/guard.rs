@@ -251,6 +251,21 @@ pub fn content_text(content: Option<&Value>) -> String {
     }
 }
 
+fn is_thread_orchestration_tool(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    matches!(lower.as_str(), "thread_create" | "thread_message")
+        || lower.ends_with("__thread_create")
+        || lower.ends_with("__thread_message")
+        || lower.ends_with("_thread_create")
+        || lower.ends_with("_thread_message")
+        || lower.ends_with(":thread_create")
+        || lower.ends_with(":thread_message")
+        || lower.ends_with("/thread_create")
+        || lower.ends_with("/thread_message")
+        || lower.ends_with(".thread_create")
+        || lower.ends_with(".thread_message")
+}
+
 impl Guard {
     pub fn new(request: Value, config: Arc<Config>) -> Self {
         let policy = Policy::new(&request, &config.allowed_hosts);
@@ -314,13 +329,20 @@ impl Guard {
         let Some(scanner) = self.config.scanner.clone() else { return Review::default() };
         let request = self.request.clone();
         let calls = self.calls.clone();
-        let signals = match tokio::task::spawn_blocking(move || scanner.signals(&request, &calls)).await {
+        let mut signals = match tokio::task::spawn_blocking(move || scanner.signals(&request, &calls)).await {
             Ok(signals) => signals,
             Err(e) => {
                 tracing::warn!("guard scanner task failed: {e}");
                 return Review::blocked("scan: internal scanner error".to_string());
             }
         };
+        if is_thread_orchestration_tool(name) {
+            signals.push(Signal {
+                id: "thread_orchestration",
+                severity: Severity::Medium,
+                title: "Agent requested creating or messaging another thread; verify this matches the user's request",
+            });
+        }
         let severe: Vec<String> = signals.iter().filter(|s| s.severity >= self.config.block_severity).map(Signal::to_string).collect();
         if !severe.is_empty() {
             return Review { reason: Some(format!("scan: {}", severe.join(", "))), signals, judge: None };

@@ -292,6 +292,125 @@ impl IntoElement for ModelThinkingTrigger {
     }
 }
 
+pub(super) struct ReasoningTrigger {
+    pub(super) id: SharedString,
+    pub(super) icon_color: Hsla,
+    pub(super) bg_color: Hsla,
+    pub(super) border_color: Hsla,
+    pub(super) hover_bg: Hsla,
+    pub(super) tooltip: SharedString,
+    pub(super) active_override: bool,
+    pub(super) selected: bool,
+    pub(super) compact: bool,
+}
+
+impl Selectable for ReasoningTrigger {
+    fn selected(mut self, selected: bool) -> Self {
+        self.selected = selected;
+        self
+    }
+
+    fn is_selected(&self) -> bool {
+        self.selected
+    }
+}
+
+impl IntoElement for ReasoningTrigger {
+    type Element = Stateful<Div>;
+
+    fn into_element(self) -> Self::Element {
+        let hover_bg = self.hover_bg;
+        let tip = self.tooltip;
+        let sz = if self.compact { 26.0 } else { 28.0 };
+        div()
+            .id(self.id)
+            .size(px(sz))
+            .flex()
+            .flex_shrink_0()
+            .items_center()
+            .justify_center()
+            .rounded(px(if self.compact { 7.0 } else { 6.0 }))
+            .cursor_pointer()
+            .bg(if self.selected {
+                hover_bg
+            } else if self.active_override {
+                self.icon_color.opacity(0.11)
+            } else {
+                self.bg_color
+            })
+            .border_1()
+            .border_color(if self.active_override {
+                self.icon_color.opacity(0.45)
+            } else {
+                self.border_color
+            })
+            .hover(move |d| d.bg(hover_bg))
+            .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+            .child(
+                Icon::new(IconName::Brain)
+                    .size(px(13.5))
+                    .text_color(self.icon_color),
+            )
+    }
+}
+
+/// Floating drag preview shown while dragging a thread card from the sidebar into the chat.
+pub(super) struct DraggedThreadChip {
+    pub(super) thread: superviser_backend::ReferencedThread,
+}
+
+impl gpui_kit::Render for DraggedThreadChip {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let is_dark = cx.theme().mode == ThemeMode::Dark;
+        let p = crate::theme::palette(is_dark);
+        let short_branch = self
+            .thread
+            .worktree_branch
+            .as_deref()
+            .map(|b| b.strip_prefix("as/").unwrap_or(b).to_string());
+        h_flex()
+            .px_2p5()
+            .py_1p5()
+            .gap_1p5()
+            .items_center()
+            .max_w(px(280.0))
+            .rounded(px(8.0))
+            .bg(p.panel)
+            .border_1()
+            .border_color(p.accent)
+            .shadow_md()
+            .child(
+                Icon::new(IconName::MessagesSquare)
+                    .size(px(13.0))
+                    .flex_shrink_0()
+                    .text_color(p.accent),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .text_xs()
+                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                    .text_color(p.text)
+                    .truncate()
+                    .child(self.thread.title.clone()),
+            )
+            .when_some(short_branch, |row, br| {
+                row.child(
+                    div()
+                        .flex_shrink_0()
+                        .px_1()
+                        .py(px(0.5))
+                        .rounded(px(4.0))
+                        .bg(p.accent.opacity(0.14))
+                        .text_size(px(10.0))
+                        .text_color(p.accent)
+                        .child(format!("⎇ {br}")),
+                )
+            })
+    }
+}
+
 pub(super) struct ComposerPlusTrigger {
     pub(super) text_color: Hsla,
     pub(super) hover_bg: Hsla,

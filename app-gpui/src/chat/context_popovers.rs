@@ -145,6 +145,176 @@ impl ChatWindow {
         }
     }
 
+    pub(super) fn provider_acp_reasoning_config(
+        &self,
+        provider: SubscriptionProvider,
+    ) -> Option<AcpReasoningConfig> {
+        self.provider_reasoning_config.get(&provider).cloned().or_else(|| {
+            self.backend.app.engines.cached_reasoning_config(
+                AcpBackend::from_subscription_provider(provider),
+                self.selected_project.as_deref(),
+            )
+        })
+    }
+
+    pub(super) fn cloud_model_families(
+        &self,
+        provider: SubscriptionProvider,
+    ) -> Vec<CloudModelFamily> {
+        let raw_list = self
+            .provider_models
+            .get(&provider)
+            .cloned()
+            .unwrap_or_default();
+        let visible_raw: Vec<RawCloudModel> = raw_list
+            .into_iter()
+            .filter(|m| !self.backend.app.is_subscription_model_hidden(provider, &m.id))
+            .map(|m| RawCloudModel {
+                id: m.id,
+                name: m.name,
+                description: m.description,
+            })
+            .collect();
+        let acp_rcfg = self.provider_acp_reasoning_config(provider);
+        group_cloud_models(provider, &visible_raw, acp_rcfg.as_ref())
+    }
+
+    pub(super) fn resolved_cloud_model(
+        &self,
+        provider: SubscriptionProvider,
+    ) -> Option<ResolvedCloudModel> {
+        let families = self.cloud_model_families(provider);
+        if families.is_empty() {
+            return None;
+        }
+        let sel = self.backend.app.subscription_model_selection(provider);
+        let legacy_raw = self
+            .provider_selected_model
+            .get(&provider)
+            .cloned()
+            .or_else(|| self.backend.app.subscription_model(provider));
+        let acp_rcfg = self.provider_acp_reasoning_config(provider);
+        // Determine target family ID first so we can look up its saved reasoning level.
+        let family_id_for_reasoning = sel
+            .as_ref()
+            .map(|s| s.family_id.clone())
+            .or_else(|| {
+                legacy_raw.as_deref().and_then(|rid| {
+                    superviser_backend::selection_from_legacy_raw_id(&families, rid)
+                        .map(|s| s.family_id)
+                })
+            })
+            .unwrap_or_else(|| families[0].family_id.clone());
+        let saved_reasoning = self
+            .backend
+            .app
+            .subscription_reasoning(provider, &family_id_for_reasoning);
+        let user_reasoning = (saved_reasoning != ReasoningLevel::Default).then_some(saved_reasoning);
+        resolve_cloud_model(
+            provider,
+            &families,
+            sel.as_ref(),
+            legacy_raw.as_deref(),
+            user_reasoning,
+            acp_rcfg.as_ref(),
+        )
+    }
+
+    pub(super) fn select_subscription_family(
+        &mut self,
+        provider: SubscriptionProvider,
+        family_id: String,
+        pinned_version: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let families = self.cloud_model_families(provider);
+        let fam = families.iter().find(|f| f.family_id == family_id);
+        let pinned_raw = pinned_version.as_deref().and_then(|vk| {
+            fam.and_then(|f| f.version_by_key(vk))
+                .map(|v| v.default_raw_id.clone())
+        });
+        let selection = match pinned_version {
+            Some(vk) => CloudModelSelection::pinned(family_id.clone(), vk, pinned_raw),
+            None => CloudModelSelection::latest(family_id.clone()),
+        };
+        let acp_rcfg = self.provider_acp_reasoning_config(provider);
+        let saved_r = self.backend.app.subscription_reasoning(provider, &family_id);
+        let user_r = (saved_r != ReasoningLevel::Default).then_some(saved_r);
+        let resolved_raw = resolve_cloud_model(
+            provider,
+            &families,
+            Some(&selection),
+            None,
+            user_r,
+            acp_rcfg.as_ref(),
+        )
+        .map(|r| r.raw_model_id)
+        .unwrap_or_else(|| family_id.clone());
+
+        if let Err(e) = self.backend.app.set_subscription_model_selection(
+            provider,
+            Some(selection),
+            Some(resolved_raw.clone()),
+        ) {
+            tracing::warn!("saving subscription family selection: {e:#}");
+        }
+        if self
+            .stale_pin_warning
+            .as_ref()
+            .is_some_and(|w| w.provider == provider)
+        {
+            self.stale_pin_warning = None;
+        }
+        self.select_subscription_model(provider, resolved_raw, cx);
+    }
+
+    pub(super) fn set_cloud_reasoning_level(
+        &mut self,
+        provider: SubscriptionProvider,
+        family_id: String,
+        level: ReasoningLevel,
+        cx: &mut Context<Self>,
+    ) {
+        if let Err(e) = self
+            .backend
+            .app
+            .set_subscription_reasoning(provider, &family_id, level)
+        {
+            tracing::warn!("saving cloud reasoning level for {family_id}: {e:#}");
+        }
+        // Re-resolve raw model ID in case this provider encodes effort in the model ID (e.g. Antigravity).
+        if let Some(resolved) = self.resolved_cloud_model(provider) {
+            self.provider_selected_model
+                .insert(provider, resolved.raw_model_id.clone());
+            let _ = self
+                .backend
+                .app
+                .set_subscription_model(provider, Some(resolved.raw_model_id));
+        }
+        cx.notify();
+    }
+
+    pub(super) fn check_stale_pin_for_provider(&mut self, provider: SubscriptionProvider) {
+        if let Some(resolved) = self.resolved_cloud_model(provider) {
+            if let Some(warn) = resolved.stale_pin {
+                self.stale_pin_warning = Some(warn);
+            } else if self
+                .stale_pin_warning
+                .as_ref()
+                .is_some_and(|w| w.provider == provider)
+            {
+                self.stale_pin_warning = None;
+            }
+        }
+    }
+
+    pub(super) fn auto_upgrade_stale_pin(&mut self, cx: &mut Context<Self>) {
+        let Some(warn) = self.stale_pin_warning.take() else {
+            return;
+        };
+        self.select_subscription_family(warn.provider, warn.suggested_family_id, None, cx);
+    }
+
     pub(super) fn default_model(backend: &Backend) -> Option<String> {
         let fit_ids: Vec<String> = backend
             .app
@@ -1297,8 +1467,12 @@ impl ChatWindow {
                     .collect()
             })
             .unwrap_or_default();
-        let sub_selected = active_sub
-            .and_then(|pr| self.provider_selected_model.get(&pr).cloned());
+        let sub_families: Vec<CloudModelFamily> = active_sub
+            .map(|pr| self.cloud_model_families(pr))
+            .unwrap_or_default();
+        let resolved_sub = active_sub.and_then(|pr| self.resolved_cloud_model(pr));
+        let sub_selection = active_sub.and_then(|pr| self.backend.app.subscription_model_selection(pr));
+        let expanded_family = self.expanded_family_versions.clone();
         let now_unix = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_secs() as i64);
@@ -1365,16 +1539,27 @@ impl ChatWindow {
 
         let active_row = rows.iter().find(|r| r.selected);
         let trigger_label: SharedString = if let Some(provider) = active_sub {
-            let model_name = sub_selected.as_deref().and_then(|id| {
-                sub_models
-                    .iter()
-                    .find(|m| m.id == id)
-                    .map(|m| m.name.as_str())
-                    .or(Some(id))
-            });
-            match model_name {
-                Some(name) if !name.is_empty() => format!("{} · {name}", provider.label()).into(),
-                _ => provider.label().into(),
+            match resolved_sub.as_ref() {
+                Some(res) if res.is_pinned && res.version_label != "Default" => {
+                    format!("{} · {} {}", provider.label(), res.family_label, res.version_label).into()
+                }
+                Some(res) => format!("{} · {}", provider.label(), res.family_label).into(),
+                None => {
+                    let fallback = self
+                        .provider_selected_model
+                        .get(&provider)
+                        .and_then(|id| {
+                            sub_models
+                                .iter()
+                                .find(|m| &m.id == id)
+                                .map(|m| m.name.as_str())
+                                .or(Some(id.as_str()))
+                        });
+                    match fallback {
+                        Some(name) if !name.is_empty() => format!("{} · {name}", provider.label()).into(),
+                        _ => provider.label().into(),
+                    }
+                }
             }
         } else {
             match active_row {
@@ -1411,23 +1596,13 @@ impl ChatWindow {
                 _ => p.muted.opacity(0.45),
             }
         };
-        let current_reasoning = selected_id
-            .as_deref()
-            .map(|id| self.backend.app.model_reasoning(id))
-            .unwrap_or_default();
         let thinking_suffix: Option<SharedString> = if is_subscription {
             active_sub_usage
                 .as_ref()
                 .and_then(ProviderUsageLimits::compact_toolbar_summary)
                 .map(|summary| format!("· {summary}").into())
         } else {
-            match current_reasoning {
-                ReasoningLevel::Default => None,
-                ReasoningLevel::Off => Some("· Off".into()),
-                ReasoningLevel::Low => Some("· Low".into()),
-                ReasoningLevel::Medium => Some("· Med".into()),
-                ReasoningLevel::High => Some("· High".into()),
-            }
+            None
         };
         let trigger_tooltip: SharedString = if is_subscription {
             match active_sub_usage
@@ -1438,10 +1613,9 @@ impl ChatWindow {
                 None => "Harness, model & usage limits (⌘⇧M)".into(),
             }
         } else {
-            "Harness, model & thinking settings (⌘⇧M)".into()
+            "Harness & model selector (⌘⇧M)".into()
         };
-        let active_name_for_pop = active_row.map(|r| r.name.clone());
-        let has_selected = selected_id.is_some();
+        let _ = (&active_row, &selected_id);
 
         let view = cx.entity().downgrade();
         let view_for_open = view.clone();
@@ -1461,7 +1635,10 @@ impl ChatWindow {
                         this.show_model_popover = open;
                         if open {
                             this.show_context_popover = false;
+                            this.show_reasoning_popover = false;
                             this.refresh_enabled_provider_usage(false, cx);
+                        } else {
+                            this.expanded_family_versions = None;
                         }
                         cx.notify();
                     });
@@ -1485,7 +1662,6 @@ impl ChatWindow {
                 let view_harness = view.clone();
                 let view_models = view.clone();
                 let view_sub = view.clone();
-                let view_think = view.clone();
                 let max_pop_h =
                     px((window.viewport_size().height.as_f32() - 100.0).clamp(240.0, 620.0));
                 div()
@@ -1911,70 +2087,252 @@ impl ChatWindow {
                                 } else {
                                     v_flex()
                                         .id("pop-sub-model-list")
-                                        .max_h(px(210.0))
+                                        .max_h(px(260.0))
                                         .overflow_y_scroll()
-                                        .gap_0p5()
-                                        .children(sub_models.iter().enumerate().map(|(i, m)| {
-                                            let mid = m.id.clone();
-                                            let selected = sub_selected.as_deref() == Some(m.id.as_str());
+                                        .gap_1()
+                                        .children(sub_families.iter().enumerate().map(|(i, fam)| {
+                                            let fid = fam.family_id.clone();
+                                            let fid_ver_btn = fam.family_id.clone();
+                                            let selected = resolved_sub
+                                                .as_ref()
+                                                .is_some_and(|r| r.family_id == fam.family_id);
+                                            let pinned_ver_key: Option<String> = if selected {
+                                                sub_selection
+                                                    .as_ref()
+                                                    .filter(|s| s.family_id == fam.family_id)
+                                                    .and_then(|s| s.pinned_version.clone())
+                                            } else {
+                                                None
+                                            };
+                                            let latest_label = fam
+                                                .latest_version()
+                                                .map(|v| v.version_label.clone())
+                                                .unwrap_or_else(|| "Latest".into());
+                                            let version_subtitle = if let Some(ref pk) = pinned_ver_key {
+                                                format!("Pinned · {pk}")
+                                            } else if latest_label != "Default" {
+                                                format!("Latest · {latest_label}")
+                                            } else {
+                                                "Latest".into()
+                                            };
+                                            let has_multiple_versions = fam.versions.len() > 1;
+                                            let is_expanded = expanded_family
+                                                .as_ref()
+                                                .is_some_and(|(ep, ef)| *ep == provider && ef == &fam.family_id);
                                             let view_pick = view_sub.clone();
+                                            let view_exp = view_sub.clone();
                                             let pop_pick = pop_state.clone();
-                                            h_flex()
-                                                .id(("pop-sub-model-row", i))
-                                                .cursor_pointer()
-                                                .px_2()
-                                                .py_1p5()
-                                                .gap_2()
-                                                .items_center()
-                                                .rounded(px(6.0))
-                                                .when(selected, |d| d.bg(p.chip))
-                                                .hover(|d| d.bg(p.chip))
-                                                .on_click(move |_, window, cx| {
-                                                    if let Some(v) = view_pick.upgrade() {
-                                                        v.update(cx, |this, cx| {
-                                                            this.select_subscription_model(
-                                                                provider,
-                                                                mid.clone(),
-                                                                cx,
-                                                            );
-                                                            this.show_model_popover = false;
-                                                        });
-                                                    }
-                                                    if let Some(pop) = pop_pick.upgrade() {
-                                                        pop.update(cx, |s, cx| s.dismiss(window, cx));
-                                                    }
-                                                })
+                                            let versions_list = fam.versions.clone();
+                                            let view_ver = view_sub.clone();
+                                            let pop_ver = pop_state.clone();
+                                            let fid_latest = fam.family_id.clone();
+                                            let pinned_for_list = pinned_ver_key.clone();
+                                            let latest_lbl_for_list = latest_label.clone();
+
+                                            v_flex()
+                                                .w_full()
+                                                .gap_0p5()
                                                 .child(
-                                                    v_flex()
-                                                        .flex_1()
-                                                        .min_w_0()
+                                                    h_flex()
+                                                        .id(("pop-sub-model-row", i))
+                                                        .cursor_pointer()
+                                                        .px_2()
+                                                        .py_1p5()
+                                                        .gap_2()
+                                                        .items_center()
+                                                        .rounded(px(6.0))
+                                                        .when(selected, |d| d.bg(p.chip))
+                                                        .hover(|d| d.bg(p.chip))
+                                                        .on_click(move |_, window, cx| {
+                                                            if let Some(v) = view_pick.upgrade() {
+                                                                v.update(cx, |this, cx| {
+                                                                    this.select_subscription_family(
+                                                                        provider,
+                                                                        fid.clone(),
+                                                                        None,
+                                                                        cx,
+                                                                    );
+                                                                    this.show_model_popover = false;
+                                                                    this.expanded_family_versions = None;
+                                                                });
+                                                            }
+                                                            if let Some(pop) = pop_pick.upgrade() {
+                                                                pop.update(cx, |s, cx| s.dismiss(window, cx));
+                                                            }
+                                                        })
                                                         .child(
-                                                            div()
-                                                                .text_xs()
-                                                                .font_weight(if selected {
-                                                                    gpui_kit::FontWeight::SEMIBOLD
-                                                                } else {
-                                                                    gpui_kit::FontWeight::MEDIUM
-                                                                })
-                                                                .text_color(p.text)
-                                                                .truncate()
-                                                                .child(m.name.clone()),
+                                                            v_flex()
+                                                                .flex_1()
+                                                                .min_w_0()
+                                                                .child(
+                                                                    div()
+                                                                        .text_xs()
+                                                                        .font_weight(if selected {
+                                                                            gpui_kit::FontWeight::SEMIBOLD
+                                                                        } else {
+                                                                            gpui_kit::FontWeight::MEDIUM
+                                                                        })
+                                                                        .text_color(p.text)
+                                                                        .truncate()
+                                                                        .child(fam.label.clone()),
+                                                                )
+                                                                .child(
+                                                                    div()
+                                                                        .text_size(px(10.0))
+                                                                        .text_color(if pinned_ver_key.is_some() {
+                                                                            p.warn
+                                                                        } else {
+                                                                            p.muted
+                                                                        })
+                                                                        .truncate()
+                                                                        .child(version_subtitle),
+                                                                ),
                                                         )
-                                                        .when_some(m.description.clone(), |c, desc| {
-                                                            c.child(
-                                                                div()
-                                                                    .text_size(px(10.0))
-                                                                    .text_color(p.muted)
-                                                                    .truncate()
-                                                                    .child(desc),
+                                                        .when(has_multiple_versions || pinned_ver_key.is_some(), |row| {
+                                                            let ver_btn_lbl = if let Some(ref pk) = pinned_ver_key {
+                                                                format!("Pin {pk}")
+                                                            } else {
+                                                                "Version".into()
+                                                            };
+                                                            row.child(
+                                                                Button::new(("pop-sub-ver-toggle", i))
+                                                                    .ghost()
+                                                                    .xsmall()
+                                                                    .label(ver_btn_lbl)
+                                                                    .tooltip("Pin a specific version or follow Latest automatically")
+                                                                    .on_click(move |_, _, cx| {
+                                                                        cx.stop_propagation();
+                                                                        if let Some(v) = view_exp.upgrade() {
+                                                                            v.update(cx, |this, cx| {
+                                                                                let key = (provider, fid_ver_btn.clone());
+                                                                                if this.expanded_family_versions.as_ref() == Some(&key) {
+                                                                                    this.expanded_family_versions = None;
+                                                                                } else {
+                                                                                    this.expanded_family_versions = Some(key);
+                                                                                }
+                                                                                cx.notify();
+                                                                            });
+                                                                        }
+                                                                    }),
+                                                            )
+                                                        })
+                                                        .when(selected, |d| {
+                                                            d.child(
+                                                                Icon::new(IconName::Check)
+                                                                    .size(px(13.0))
+                                                                    .text_color(p.accent),
                                                             )
                                                         }),
                                                 )
-                                                .when(selected, |d| {
-                                                    d.child(
-                                                        Icon::new(IconName::Check)
-                                                            .size(px(13.0))
-                                                            .text_color(p.accent),
+                                                .when(is_expanded, |col| {
+                                                    let view_lat = view_ver.clone();
+                                                    let pop_lat = pop_ver.clone();
+                                                    let fid_l = fid_latest.clone();
+                                                    let is_latest_active = selected && pinned_for_list.is_none();
+                                                    col.child(
+                                                        v_flex()
+                                                            .ml_3()
+                                                            .pl_2()
+                                                            .py_1()
+                                                            .gap_0p5()
+                                                            .border_l_1()
+                                                            .border_color(p.line)
+                                                            .child(
+                                                                h_flex()
+                                                                    .id(("pop-sub-ver-latest", i))
+                                                                    .cursor_pointer()
+                                                                    .px_2()
+                                                                    .py_1()
+                                                                    .rounded(px(5.0))
+                                                                    .justify_between()
+                                                                    .items_center()
+                                                                    .when(is_latest_active, |d| d.bg(p.accent.opacity(0.12)))
+                                                                    .hover(|d| d.bg(p.chip))
+                                                                    .on_click(move |_, window, cx| {
+                                                                        if let Some(v) = view_lat.upgrade() {
+                                                                            v.update(cx, |this, cx| {
+                                                                                this.select_subscription_family(
+                                                                                    provider,
+                                                                                    fid_l.clone(),
+                                                                                    None,
+                                                                                    cx,
+                                                                                );
+                                                                                this.show_model_popover = false;
+                                                                                this.expanded_family_versions = None;
+                                                                            });
+                                                                        }
+                                                                        if let Some(pop) = pop_lat.upgrade() {
+                                                                            pop.update(cx, |s, cx| s.dismiss(window, cx));
+                                                                        }
+                                                                    })
+                                                                    .child(
+                                                                        div()
+                                                                            .text_size(px(11.0))
+                                                                            .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                                                            .text_color(p.text)
+                                                                            .child(if latest_lbl_for_list != "Default" {
+                                                                                format!("Latest ({latest_lbl_for_list})")
+                                                                            } else {
+                                                                                "Latest (auto)".into()
+                                                                            }),
+                                                                    )
+                                                                    .when(is_latest_active, |r| {
+                                                                        r.child(
+                                                                            Icon::new(IconName::Check)
+                                                                                .size(px(11.0))
+                                                                                .text_color(p.accent),
+                                                                        )
+                                                                    }),
+                                                            )
+                                                            .children(versions_list.into_iter().enumerate().map(|(vi, ver)| {
+                                                                let view_p = view_ver.clone();
+                                                                let pop_p = pop_ver.clone();
+                                                                let fid_p = fid_latest.clone();
+                                                                let vkey = ver.version_key.clone();
+                                                                let vlbl = ver.version_label.clone();
+                                                                let is_pin_active = selected
+                                                                    && pinned_for_list.as_deref() == Some(vkey.as_str());
+                                                                h_flex()
+                                                                    .id(("pop-sub-ver-item", i * 100 + vi))
+                                                                    .cursor_pointer()
+                                                                    .px_2()
+                                                                    .py_1()
+                                                                    .rounded(px(5.0))
+                                                                    .justify_between()
+                                                                    .items_center()
+                                                                    .when(is_pin_active, |d| d.bg(p.warn.opacity(0.14)))
+                                                                    .hover(|d| d.bg(p.chip))
+                                                                    .on_click(move |_, window, cx| {
+                                                                        if let Some(v) = view_p.upgrade() {
+                                                                            v.update(cx, |this, cx| {
+                                                                                this.select_subscription_family(
+                                                                                    provider,
+                                                                                    fid_p.clone(),
+                                                                                    Some(vkey.clone()),
+                                                                                    cx,
+                                                                                );
+                                                                                this.show_model_popover = false;
+                                                                                this.expanded_family_versions = None;
+                                                                            });
+                                                                        }
+                                                                        if let Some(pop) = pop_p.upgrade() {
+                                                                            pop.update(cx, |s, cx| s.dismiss(window, cx));
+                                                                        }
+                                                                    })
+                                                                    .child(
+                                                                        div()
+                                                                            .text_size(px(11.0))
+                                                                            .text_color(p.muted)
+                                                                            .child(format!("Pin {vlbl}")),
+                                                                    )
+                                                                    .when(is_pin_active, |r| {
+                                                                        r.child(
+                                                                            Icon::new(IconName::Check)
+                                                                                .size(px(11.0))
+                                                                                .text_color(p.warn),
+                                                                        )
+                                                                    })
+                                                            })),
                                                     )
                                                 })
                                         }))
@@ -2175,77 +2533,260 @@ impl ChatWindow {
                                     .into_any_element()
                             }),
                         )
-                    })
-                    // Section 2: Thinking / Reasoning level (local models)
-                    .when(!is_subscription && has_selected, |col| {
-                        let heading_sub = active_name_for_pop.clone();
-                        col.child(
-                            v_flex()
-                                .pt_2()
-                                .gap_1p5()
-                                .border_t_1()
-                                .border_color(p.line)
-                                .child(
-                                    h_flex()
-                                        .justify_between()
-                                        .items_center()
-                                        .gap_2()
-                                        .child(
-                                            div()
-                                                .text_xs()
-                                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                                .text_color(p.muted)
-                                                .child("THINKING"),
-                                        )
-                                        .when_some(heading_sub, |row, name| {
-                                            row.child(
-                                                div()
-                                                    .text_size(px(10.0))
-                                                    .text_color(p.muted)
-                                                    .truncate()
-                                                    .child(name),
-                                            )
-                                        }),
-                                )
-                                .child(
-                                    h_flex()
-                                        .w_full()
-                                        .gap_1()
-                                        .children(ReasoningLevel::ALL.iter().enumerate().map(
-                                            |(i, &level)| {
-                                                let active = level == current_reasoning;
-                                                let lbl = match level {
-                                                    ReasoningLevel::Default => "Auto",
-                                                    ReasoningLevel::Off => "Off",
-                                                    ReasoningLevel::Low => "Low",
-                                                    ReasoningLevel::Medium => "Med",
-                                                    ReasoningLevel::High => "High",
-                                                };
-                                                let view_r = view_think.clone();
-                                                Button::new(("pop-think-level", i))
-                                                    .flex_1()
-                                                    .xsmall()
-                                                    .when(active, |b| b.primary())
-                                                    .label(lbl)
-                                                    .on_click(move |_, _window, cx| {
-                                                        if let Some(v) = view_r.upgrade() {
-                                                            v.update(cx, |this, cx| {
-                                                                this.set_reasoning_level(level, cx);
-                                                            });
-                                                        }
-                                                    })
-                                            },
-                                        )),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(10.0))
-                                        .text_color(p.muted)
-                                        .child("Saved per model. Controls how deeply the model reasons before replying."),
-                                ),
-                        )
                     }),
                 )
+            })
+    }
+
+    /// Dedicated brain-icon reasoning selector rendered beside the model picker for both local
+    /// and cloud subscription models.
+    pub(super) fn render_reasoning_popover(
+        &self,
+        in_composer: bool,
+        p: crate::theme::Palette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let active_sub = self.engine.subscription();
+        let resolved_sub = active_sub.and_then(|pr| self.resolved_cloud_model(pr));
+        let selected_local_id = self.selected_model.clone();
+
+        let (model_label, current_saved, effective_lvl, default_lvl, supported_levels, can_configure): (
+            String,
+            ReasoningLevel,
+            ReasoningLevel,
+            ReasoningLevel,
+            Vec<ReasoningLevel>,
+            bool,
+        ) = if let Some(provider) = active_sub {
+            if let Some(res) = resolved_sub.as_ref() {
+                let saved = self
+                    .backend
+                    .app
+                    .subscription_reasoning(provider, &res.family_id);
+                let supported = res.supported_reasoning.clone();
+                let configurable = !supported.is_empty();
+                (
+                    format!("{} · {}", provider.label(), res.family_label),
+                    saved,
+                    res.effective_reasoning,
+                    res.default_reasoning,
+                    supported,
+                    configurable,
+                )
+            } else {
+                (
+                    provider.label().to_string(),
+                    ReasoningLevel::Default,
+                    ReasoningLevel::High,
+                    ReasoningLevel::High,
+                    Vec::new(),
+                    false,
+                )
+            }
+        } else if let Some(mid) = selected_local_id.as_deref() {
+            let saved = self.backend.app.model_reasoning(mid);
+            let name = self.model_name(mid);
+            let effective = if saved == ReasoningLevel::Default {
+                ReasoningLevel::High
+            } else {
+                saved
+            };
+            (
+                name,
+                saved,
+                effective,
+                ReasoningLevel::High,
+                vec![
+                    ReasoningLevel::Off,
+                    ReasoningLevel::Low,
+                    ReasoningLevel::Medium,
+                    ReasoningLevel::High,
+                ],
+                true,
+            )
+        } else {
+            (
+                "No model selected".into(),
+                ReasoningLevel::Default,
+                ReasoningLevel::High,
+                ReasoningLevel::High,
+                Vec::new(),
+                false,
+            )
+        };
+
+        let active_override = can_configure && current_saved != ReasoningLevel::Default;
+        let icon_color = if !can_configure {
+            p.muted.opacity(0.45)
+        } else if active_override {
+            p.accent
+        } else {
+            p.muted
+        };
+        let tooltip: SharedString = if !can_configure {
+            if active_sub.is_some() {
+                format!("Reasoning: {} (managed by provider or available once connected)", effective_lvl.label()).into()
+            } else {
+                "Reasoning level (select a model first)".into()
+            }
+        } else if current_saved == ReasoningLevel::Default {
+            format!("Reasoning: Auto ({} default) — click to adjust", default_lvl.label()).into()
+        } else {
+            format!("Reasoning: {} — click to adjust", current_saved.label()).into()
+        };
+
+        let view = cx.entity().downgrade();
+        let view_open = view.clone();
+        let cloud_target: Option<(SubscriptionProvider, String)> = active_sub
+            .zip(resolved_sub.as_ref().map(|r| r.family_id.clone()));
+
+        let pop_id: SharedString = if in_composer {
+            "composer-reasoning-popover".into()
+        } else {
+            "header-reasoning-popover".into()
+        };
+        let trig_id: SharedString = if in_composer {
+            "composer-reasoning-trigger".into()
+        } else {
+            "header-reasoning-trigger".into()
+        };
+
+        Popover::new(pop_id)
+            .anchor(if in_composer {
+                Anchor::BottomRight
+            } else {
+                Anchor::TopRight
+            })
+            .arrow(true)
+            .open(self.show_reasoning_popover)
+            .on_open_change(move |open, _window, cx| {
+                let open = *open;
+                if let Some(v) = view_open.upgrade() {
+                    v.update(cx, |this, cx| {
+                        this.show_reasoning_popover = open;
+                        if open {
+                            this.show_model_popover = false;
+                            this.show_context_popover = false;
+                        }
+                        cx.notify();
+                    });
+                }
+            })
+            .trigger(ReasoningTrigger {
+                id: trig_id,
+                icon_color,
+                bg_color: if in_composer { p.panel.opacity(0.0) } else { p.bg },
+                border_color: if in_composer { p.line.opacity(0.7) } else { p.line },
+                hover_bg: p.chip,
+                tooltip,
+                active_override,
+                selected: self.show_reasoning_popover,
+                compact: in_composer,
+            })
+            .content(move |_state, _window, cx| {
+                let pop_state = cx.entity().downgrade();
+                let view_pick = view.clone();
+                let mut options: Vec<ReasoningLevel> = Vec::with_capacity(supported_levels.len() + 1);
+                if can_configure {
+                    options.push(ReasoningLevel::Default);
+                    options.extend(supported_levels.iter().copied());
+                }
+                v_flex()
+                    .w(px(280.0))
+                    .gap_2()
+                    .child(
+                        h_flex()
+                            .justify_between()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                h_flex()
+                                    .gap_1p5()
+                                    .items_center()
+                                    .child(
+                                        Icon::new(IconName::Brain)
+                                            .size(px(13.0))
+                                            .text_color(p.accent),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                            .text_color(p.text)
+                                            .child("Reasoning"),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(10.0))
+                                    .text_color(p.muted)
+                                    .truncate()
+                                    .child(model_label.clone()),
+                            ),
+                    )
+                    .child(if !can_configure {
+                        div()
+                            .px_2()
+                            .py_1p5()
+                            .rounded(px(6.0))
+                            .bg(p.chip)
+                            .text_xs()
+                            .text_color(p.muted)
+                            .child(
+                                "This model uses its provider's built-in reasoning depth (or exposes options once a session starts).",
+                            )
+                            .into_any_element()
+                    } else {
+                        h_flex()
+                            .w_full()
+                            .gap_1()
+                            .children(options.into_iter().enumerate().map(|(i, level)| {
+                                let active = level == current_saved;
+                                let lbl = level.compact_label();
+                                let v_click = view_pick.clone();
+                                let p_click = pop_state.clone();
+                                let cloud_t = cloud_target.clone();
+                                Button::new(("pop-brain-level", i))
+                                    .flex_1()
+                                    .xsmall()
+                                    .when(active, |b| b.primary())
+                                    .label(lbl)
+                                    .on_click(move |_, window, cx| {
+                                        if let Some(v) = v_click.upgrade() {
+                                            v.update(cx, |this, cx| {
+                                                if let Some((pr, ref fid)) = cloud_t {
+                                                    this.set_cloud_reasoning_level(
+                                                        pr,
+                                                        fid.clone(),
+                                                        level,
+                                                        cx,
+                                                    );
+                                                } else {
+                                                    this.set_reasoning_level(level, cx);
+                                                }
+                                                this.show_reasoning_popover = false;
+                                            });
+                                        }
+                                        if let Some(pop) = p_click.upgrade() {
+                                            pop.update(cx, |s, cx| s.dismiss(window, cx));
+                                        }
+                                    })
+                            }))
+                            .into_any_element()
+                    })
+                    .child(
+                        div()
+                            .text_size(px(10.0))
+                            .text_color(p.muted)
+                            .child(if can_configure {
+                                format!(
+                                    "Auto uses this model's recommended default ({}). Saved per model.",
+                                    default_lvl.label()
+                                )
+                            } else {
+                                format!("Default fallback: {}.", default_lvl.label())
+                            }),
+                    )
             })
     }
 
@@ -2282,7 +2823,7 @@ impl ChatWindow {
             self.git_notice = None;
             self.git_status = None;
             self.git_branches.clear();
-            self.draft_use_worktree = false;
+            self.draft_worktree_mode = WorktreeMode::Auto;
             self.diff_gen += 1;
             self.show_diff_drawer = false;
             self.diff_report = None;
