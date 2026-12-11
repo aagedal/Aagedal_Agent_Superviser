@@ -63,6 +63,7 @@ impl ChatWindow {
         self.git_panel = None;
         self.git_notice = None;
         self.git_status = None;
+        self.git_pr_snapshot = None;
         self.git_branches.clear();
         self.draft_worktree_mode = WorktreeMode::Auto;
         self.diff_gen += 1;
@@ -1106,6 +1107,7 @@ impl ChatWindow {
         self.acp_bg_updates.remove(&acp_cleanup_key);
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.backend.tokio.spawn(async move {
+            let worktrees_dir = app.paths.worktrees_dir();
             let res: Result<(), String> = match engine {
                 ChatEngine::OpenCode | ChatEngine::Subscription(_) => async {
                     let backend = engine.acp_backend().unwrap_or(AcpBackend::OpenCode);
@@ -1129,22 +1131,20 @@ impl ChatWindow {
                 .await,
                 ChatEngine::Builtin => {
                     app.chats.stop_and_delete(&chat_id);
-                    let worktrees_dir = app.paths.worktrees_dir();
-                    let delete_res = tokio::task::spawn_blocking(move || {
+                    tokio::task::spawn_blocking(move || {
                         Chat::delete_in(&app.paths.data, &pid, &chat_id)
                             .and_then(|_| app.forget_chat(&pid, &chat_id))
                             .map_err(|e| format!("{e:#}"))
                     })
                     .await
-                    .unwrap_or_else(|e| Err(format!("Chat delete task failed: {e}")));
-                    if delete_res.is_ok()
-                        && let (Some(wt), Some(main_root)) = (wt_to_remove, main_root_for_wt)
-                    {
-                        let _ = git::remove_worktree(&main_root, &worktrees_dir, &wt.path, true).await;
-                    }
-                    delete_res
+                    .unwrap_or_else(|e| Err(format!("Chat delete task failed: {e}")))
                 }
             };
+            if res.is_ok()
+                && let (Some(wt), Some(main_root)) = (wt_to_remove, main_root_for_wt)
+            {
+                let _ = git::remove_worktree(&main_root, &worktrees_dir, &wt.path, true).await;
+            }
             let _ = tx.send(res);
         });
         let origin_gen = self.chat_gen;
@@ -1857,11 +1857,21 @@ impl ChatWindow {
                                 });
                             }
                         }
-                        let eng = app
-                            .engines
-                            .get(&app, &proj)
-                            .await
-                            .map_err(|e| format!("{e:#}"))?;
+                        let eng = match app.engines.get(&app, &proj).await {
+                            Ok(e) => e,
+                            Err(e) => {
+                                if let Some(wt) = created_wt {
+                                    let _ = git::remove_worktree(
+                                        proj.main(),
+                                        &app.paths.worktrees_dir(),
+                                        &wt.path,
+                                        true,
+                                    )
+                                    .await;
+                                }
+                                return Err(format!("{e:#}"));
+                            }
+                        };
                         if is_cancelled() {
                             if let Some(wt) = created_wt {
                                 let _ = git::remove_worktree(
@@ -1876,30 +1886,65 @@ impl ChatWindow {
                         }
                         let sid = match start_session {
                             Some(s) => s,
-                            None => eng
+                            None => match eng
                                 .new_session_in(created_wt.as_ref().map(|w| w.path.as_path()))
                                 .await
-                                .map_err(|e| format!("{e:#}"))?,
+                            {
+                                Ok(s) => s,
+                                Err(e) => {
+                                    if let Some(wt) = created_wt {
+                                        let _ = git::remove_worktree(
+                                            proj.main(),
+                                            &app.paths.worktrees_dir(),
+                                            &wt.path,
+                                            true,
+                                        )
+                                        .await;
+                                    }
+                                    return Err(format!("{e:#}"));
+                                }
+                            },
                         };
                         if let Some(ref wt) = created_wt {
                             let _ = app.set_chat_worktree(&pid_task, &sid, Some(wt.clone()));
                         }
                         if is_cancelled() {
+                            if let Some(wt) = created_wt {
+                                let _ = app.set_chat_worktree(&pid_task, &sid, None);
+                                let _ = git::remove_worktree(
+                                    proj.main(),
+                                    &app.paths.worktrees_dir(),
+                                    &wt.path,
+                                    true,
+                                )
+                                .await;
+                            }
                             return Err("Stopped.".into());
                         }
                         let include_paths = app.settings.lock_or_recover().include_image_paths;
                         let path_note = include_paths
                             .then(|| attachments::format_image_paths_note(&raw_images, Some(&proj)))
                             .flatten();
-                        eng.prompt(
+                        if let Err(e) = eng.prompt(
                             app.bus.clone(),
                             &sid,
                             &effective_prompt,
                             &raw_images,
                             path_note,
                             &installed_model.alias,
-                        )
-                        .map_err(|e| format!("{e:#}"))?;
+                        ) {
+                            if let Some(wt) = created_wt {
+                                let _ = app.set_chat_worktree(&pid_task, &sid, None);
+                                let _ = git::remove_worktree(
+                                    proj.main(),
+                                    &app.paths.worktrees_dir(),
+                                    &wt.path,
+                                    true,
+                                )
+                                .await;
+                            }
+                            return Err(format!("{e:#}"));
+                        }
                         sid
                     }
                     ChatEngine::Builtin => {
@@ -2148,14 +2193,16 @@ impl ChatWindow {
                         cx.notify();
                     }
                     Err(err) => {
+                        // Always drop this send's optimistic user bubble even if a newer send
+                        // superseded it, so the ghost bubble cannot steal a later message's `msg_index`.
+                        this.blocks.retain(|b| {
+                            !matches!(b, ChatBlock::User { key: Some(k), .. } if k == &optimistic_key)
+                        });
                         if cancelled {
                             if !superseded {
                                 if handoff_prefix.is_some() && this.pending_handoff.is_none() {
                                     this.pending_handoff = handoff_prefix;
                                 }
-                                this.blocks.retain(|b| {
-                                    !matches!(b, ChatBlock::User { key: Some(k), .. } if k == &optimistic_key)
-                                });
                                 if this.composer.read(cx).value().trim().is_empty()
                                     && !display_text.is_empty()
                                 {
@@ -2177,10 +2224,13 @@ impl ChatWindow {
                                     this.handle_app_event(ev, window, cx);
                                 }
                                 cx.notify();
+                            } else {
+                                cx.notify();
                             }
                             return;
                         }
                         if superseded {
+                            cx.notify();
                             return;
                         }
                         if let Some(provider) = this.engine.subscription()

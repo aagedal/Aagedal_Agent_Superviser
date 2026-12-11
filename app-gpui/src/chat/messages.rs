@@ -1954,7 +1954,12 @@ impl ChatWindow {
             } => {
                 let block_id = *id;
                 let has_text = !text.trim().is_empty();
-                let is_live = key == "live-text" || key == "current";
+                let is_trailing_streaming = self.busy
+                    && matches!(
+                        self.blocks.last(),
+                        Some(ChatBlock::Assistant { id: last_id, .. }) if *last_id == block_id
+                    );
+                let is_live = key == "live-text" || key == "current" || is_trailing_streaming;
                 let show_actions = has_text && !is_live;
                 let copied = self.copied_block == Some(block_id);
                 let copy_text = text.clone();
