@@ -5692,6 +5692,15 @@ impl App {
         self.knowledge.citations.delete_chat(project, chat);
         self.subagents.delete_session(project, chat);
         self.threads.forget_thread(project, chat);
+        let safe_proj = !project.is_empty()
+            && project.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'));
+        let safe_chat = !chat.is_empty()
+            && chat.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'));
+        if safe_proj && safe_chat {
+            let _ = std::fs::remove_file(
+                self.paths.data.join("sandbox").join(format!("chat-{project}-{chat}.sb")),
+            );
+        }
         self.set_chat_model(project, chat, None)?;
         self.set_chat_worktree(project, chat, None)?;
         self.set_chat_archived(project, chat, false)
@@ -5885,6 +5894,7 @@ impl App {
     }
 
     pub fn delete_project(&self, id: &str) -> anyhow::Result<()> {
+        let _guard = self.project_update_lock.lock().unwrap_or_else(|e| e.into_inner());
         let project_root = self.project(id).map(|p| p.main().to_path_buf());
         self.engines.stop(id);
         self.chats.stop_project(id);
@@ -5892,6 +5902,7 @@ impl App {
         entropy::Chat::delete_all_in(&self.paths.data, id);
         self.checkpoints.delete_project(project_root.as_deref(), id);
         self.subagents.delete_project(id);
+        self.threads.forget_project(id);
         self.knowledge.citations.delete_project(id);
         self.pr_watcher.remove_project(id);
         let sandbox_dir = self.paths.data.join("sandbox");
@@ -5900,6 +5911,16 @@ impl App {
         if safe_id {
             for stem in [format!("chat-{id}.sb"), format!("acp-{id}.sb"), format!("{id}.sb")] {
                 let _ = std::fs::remove_file(sandbox_dir.join(stem));
+            }
+            let wt_prefix = format!("chat-{id}-");
+            if let Ok(entries) = std::fs::read_dir(&sandbox_dir) {
+                for entry in entries.flatten() {
+                    let name = entry.file_name();
+                    let name = name.to_string_lossy();
+                    if name.starts_with(&wt_prefix) && name.ends_with(".sb") {
+                        let _ = std::fs::remove_file(entry.path());
+                    }
+                }
             }
         }
         {

@@ -480,12 +480,14 @@ impl KnowledgeManager {
             bail!("No offline knowledge libraries are installed or enabled.");
         }
 
-        if let Some(existing) = slot.as_mut() {
-            if existing.is_running() && existing.zim_files() == active_zims.as_slice() {
-                return Ok(existing.client());
-            }
+        if let Some(existing) = slot.as_mut()
+            && existing.is_running()
+            && existing.zim_files() == active_zims.as_slice()
+        {
+            return Ok(existing.client());
+        }
+        if let Some(mut existing) = slot.take() {
             existing.stop().await;
-            *slot = None;
             // Re-snapshot generation and active ZIMs together after stopping the old
             // server so any concurrent store mutation during `stop().await` is observed.
             start_gen = self.server_gen.load(Ordering::SeqCst);

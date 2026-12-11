@@ -804,6 +804,7 @@ impl PrWatcher {
         self.persist_locked(&map);
         drop(map);
         for rec in removed {
+            self.clear_error_notified(&rec.id);
             self.bus.emit(AppEvent::PrWatch(PrWatchEvent::Removed {
                 watch_id: rec.id,
                 project_id: rec.project_id,
@@ -1969,7 +1970,20 @@ async fn dispatch_prompt_to_thread(
                 PrFixTarget::CurrentThread if !watch.session_id.is_empty() => {
                     watch.session_id.clone()
                 }
-                _ => engine.new_session().await?,
+                _ => {
+                    let inherited_wt = if !watch.session_id.is_empty() {
+                        app.chat_worktree(&watch.project_id, &watch.session_id)
+                    } else {
+                        None
+                    };
+                    let sid = engine
+                        .new_session_in(inherited_wt.as_ref().map(|w| w.path.as_path()))
+                        .await?;
+                    if let Some(wt) = inherited_wt {
+                        let _ = app.set_chat_worktree(&watch.project_id, &sid, Some(wt));
+                    }
+                    sid
+                }
             };
             engine.prompt(app.bus.clone(), &session_id, prompt, &[], None, &prompt_model)?;
             if !stored_model.is_empty() {
@@ -2267,6 +2281,23 @@ pub async fn execute_pr_tool(
                 Err(e) => return (format!("Could not resolve PR to watch: {e:#}"), true),
             };
             let existing = app.pr_watcher.for_pr(&ctx.project_id, snap.number);
+            let transferring_owner = existing.as_ref().is_some_and(|w| {
+                !w.session_id.is_empty()
+                    && (ctx.session_id.is_empty() || w.session_id != ctx.session_id)
+            });
+            if transferring_owner
+                && existing.as_ref().is_some_and(|w| {
+                    w.policy.auto_push_fixes || w.policy.on_ci_pass == PrSuccessAction::AutoMerge
+                })
+            {
+                return (
+                    format!(
+                        "Refusing to transfer ownership of PR #{} watch with unattended auto-push/auto-merge enabled from another session.",
+                        snap.number
+                    ),
+                    true,
+                );
+            }
             let (default_fix_target, default_merge_method, default_max_attempts) = {
                 let s = app.settings.lock().unwrap_or_else(|e| e.into_inner());
                 (
@@ -2284,6 +2315,7 @@ pub async fn execute_pr_tool(
                     ..PrWatchPolicy::default()
                 }
             });
+            let privileged_existing = policy.on_ci_pass == PrSuccessAction::AutoMerge || policy.auto_push_fixes;
 
             if let Some(v) = args.get("on_ci_failure").and_then(Value::as_str)
                 && let Some(parsed) = PrFailureAction::parse_str(v)
@@ -2313,19 +2345,25 @@ pub async fn execute_pr_tool(
                     policy.on_ci_pass = parsed;
                 }
             }
-            if let Some(v) = args.get("merge_method").and_then(Value::as_str)
+            if !privileged_existing
+                && let Some(v) = args.get("merge_method").and_then(Value::as_str)
                 && let Some(parsed) = PrMergeMethod::parse_str(v)
             {
                 policy.merge_method = parsed;
             }
-            if let Some(v) = args.get("watch_reviews").and_then(Value::as_bool) {
+            if let Some(v) = args.get("watch_reviews").and_then(Value::as_bool)
+                && (!privileged_existing || v)
+            {
                 policy.watch_reviews = v;
             }
-            if let Some(v) = args.get("watch_conflicts").and_then(Value::as_bool) {
+            if let Some(v) = args.get("watch_conflicts").and_then(Value::as_bool)
+                && (!privileged_existing || v)
+            {
                 policy.watch_conflicts = v;
             }
             if let Some(v) = args.get("max_fix_attempts").and_then(Value::as_u64) {
-                policy.max_fix_attempts = (v as u32).clamp(1, MAX_FIX_ATTEMPTS_LIMIT);
+                policy.max_fix_attempts =
+                    u32::try_from(v).unwrap_or(u32::MAX).clamp(1, MAX_FIX_ATTEMPTS_LIMIT);
             }
 
             let record = app.pr_watcher.upsert_watch(StartWatchRequest {
@@ -2388,6 +2426,17 @@ pub async fn execute_pr_tool(
             };
             let st = git::status(&ctx.root).await;
             let current_branch = st.branch.as_deref().unwrap_or("");
+            if let Some(upstream) = st.upstream.as_deref() {
+                let upstream_branch = upstream.split_once('/').map_or(upstream, |(_, b)| b);
+                if matches!(upstream_branch, "main" | "master") {
+                    return (
+                        format!(
+                            "Refusing `pr_push_fix`: branch `{current_branch}` tracks protected upstream `{upstream}`."
+                        ),
+                        true,
+                    );
+                }
+            }
             let session_watch = if !ctx.session_id.is_empty() {
                 app.pr_watcher
                     .active_for_session(&ctx.project_id, &ctx.session_id)
@@ -2404,6 +2453,19 @@ pub async fn execute_pr_tool(
                         app.pr_watcher.for_branch(&ctx.project_id, current_branch)
                     }
                 });
+            if let Some(upstream) = st.upstream.as_deref()
+                && let Some(ref w) = matching_watch
+            {
+                let upstream_branch = upstream.split_once('/').map_or(upstream, |(_, b)| b);
+                if !w.base_ref.is_empty() && upstream_branch == w.base_ref {
+                    return (
+                        format!(
+                            "Refusing `pr_push_fix`: branch `{current_branch}` tracks PR base branch `{upstream}`."
+                        ),
+                        true,
+                    );
+                }
+            }
             let approvals_never =
                 project.approvals == superviser_core::project::Approvals::Never;
             if !approvals_never {

@@ -981,6 +981,7 @@ pub fn send_with_options(
     let reasoning_effort = to_entropy_reasoning(app.model_reasoning(&loaded_model.id));
     app.touch(&loaded_model.id);
 
+    let created_new_with_worktree = chat.is_none() && options.worktree.is_some();
     let store = ChatStore::in_data_dir(&app.paths.data);
     // Acquire the turn lock BEFORE loading from disk so a concurrent finishing turn or
     // compaction cannot save between `store.load()` and `begin_turn()` and get overwritten.
@@ -1028,6 +1029,9 @@ pub fn send_with_options(
 
     chat.messages.push(message.clone());
     if let Err(e) = store.save(&mut chat) {
+        if created_new_with_worktree {
+            let _ = app.set_chat_worktree(&project.id, &chat.id, None);
+        }
         app.chats.clear_approvals_for_chat(&chat.id);
         app.chats.active_turns.lock().unwrap().remove(&chat.id);
         session.end_turn(&chat.id);
@@ -2040,19 +2044,6 @@ async fn run_project_turn(
         None
     };
 
-    // Host-side inter-thread reading, messaging, and creation tools.
-    let thread_provider = Arc::new(crate::threads::ThreadToolProvider::new(
-        app,
-        crate::threads::ThreadToolContext {
-            project_id: project.id.clone(),
-            session_id: chat.id.clone(),
-            harness: "builtin".into(),
-            model_id: app.chat_model(&project.id, &chat.id),
-            from_mcp: false,
-        },
-    ));
-    extra_tools.push(thread_provider.clone() as Arc<dyn ToolProvider>);
-
     // Host-side GitHub PR watching, CI log inspection, and gated push/merge tools:
     // exposed with zero idle cost only when the project allows `"pr"`, `gh` is installed,
     // and the working directory belongs to a Git repository.
@@ -2080,7 +2071,7 @@ async fn run_project_turn(
         None
     };
 
-    // Host-side inter-thread reading, messaging, and creation tools.
+    // Host-side inter-thread reading, messaging, and creation tools (read-only in Plan mode).
     let thread_provider = Arc::new(crate::threads::ThreadToolProvider::new(
         app,
         crate::threads::ThreadToolContext {
@@ -2089,6 +2080,7 @@ async fn run_project_turn(
             harness: "builtin".into(),
             model_id: app.chat_model(&project.id, &chat.id),
             from_mcp: false,
+            read_only: options.plan_mode,
         },
     ));
     extra_tools.push(thread_provider.clone() as Arc<dyn ToolProvider>);

@@ -379,6 +379,28 @@ impl ThreadCoordinator {
         self.acp_mirror.lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
         self.hop_history.lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
     }
+
+    /// Removes all stored state referencing or belonging to a deleted project.
+    pub fn forget_project(&self, project_id: &str) {
+        {
+            let mut refs = self.referenced.lock().unwrap_or_else(|e| e.into_inner());
+            refs.retain(|(p, _), targets| {
+                if p == project_id {
+                    return false;
+                }
+                targets.retain(|(tp, _)| tp != project_id);
+                !targets.is_empty()
+            });
+        }
+        self.acp_mirror
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|(p, _), _| p != project_id);
+        self.hop_history
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|(p, _), _| p != project_id);
+    }
 }
 
 /// Formats dragged/referenced thread chips into a compact structured context block prepended to the user prompt.
@@ -413,6 +435,8 @@ pub struct ThreadToolContext {
     pub harness: String,
     pub model_id: Option<String>,
     pub from_mcp: bool,
+    /// When `true` (e.g. read-only Plan mode), only `thread_list` and `thread_read` are allowed.
+    pub read_only: bool,
 }
 
 /// Shared tool schema definitions for both Entropy [`ThreadToolProvider`] and the ACP MCP server.
@@ -688,10 +712,9 @@ fn exec_thread_read(app: &Arc<App>, ctx: &ThreadToolContext, args: &Value) -> an
         .unwrap_or(12)
         .clamp(1, 30) as usize;
 
-    // Enforce cross-project read boundary: reading another project's thread requires the user
-    // to have explicitly dragged/referenced it into this chat (or approved via ACP prompt).
+    // Enforce cross-project read boundary server-side regardless of transport: reading another
+    // project's thread requires the user to have explicitly dragged/referenced it into this chat.
     if target_project != ctx.project_id
-        && !ctx.from_mcp
         && !app
             .threads
             .is_read_granted(&ctx.project_id, &ctx.session_id, target_project, thread_id)
@@ -806,11 +829,24 @@ async fn exec_thread_message(
         .and_then(Value::as_bool)
         .unwrap_or(true);
 
+    if ctx.read_only {
+        bail!("`thread_message` is not available in read-only Plan mode.");
+    }
     if target_project == ctx.project_id && target_tid == ctx.session_id {
         bail!("Cannot send an inter-thread message to the current thread itself.");
     }
     if app.project(target_project).is_none() {
         bail!("Target project `{target_project}` does not exist.");
+    }
+    if target_project != ctx.project_id
+        && (ctx.from_mcp
+            || app
+                .project(&ctx.project_id)
+                .is_some_and(|p| p.approvals == superviser_core::project::Approvals::Never))
+    {
+        bail!(
+            "Refusing automatic cross-project message to `{target_project}` without explicit host approval; ask the user to confirm or switch to that project."
+        );
     }
 
     app.threads.check_and_record_hop(target_project, target_tid)?;
@@ -825,11 +861,22 @@ async fn exec_thread_message(
     let store = ChatStore::in_data_dir(&app.paths.data);
     if store.load(target_project, target_tid).is_ok() {
         let mut woke = false;
-        if wake_agent && !app.chats.busy(target_tid) {
+        let mut queued = false;
+        if app.chats.busy(target_tid) {
+            // Queue onto the active turn instead of racing with its `store.save()` on disk.
+            if app.chats.follow_up(
+                target_tid,
+                json!({ "role": "user", "content": handoff }),
+            ) {
+                queued = true;
+            } else {
+                bail!("Target thread `{target_tid}` is currently busy and could not accept a queued handoff.");
+            }
+        } else if wake_agent {
             let model_id = app
                 .chat_model(target_project, target_tid)
-                .or_else(|| app.models().into_iter().next().map(|m| m.id))
-                .or_else(|| app.installed().into_iter().next().map(|m| m.id));
+                .filter(|mid| app.loaded(mid).is_some())
+                .or_else(|| app.latest_model().map(|(m, _)| m.id));
             if let Some(mid) = model_id {
                 agent::send_with_options(
                     app.clone(),
@@ -843,8 +890,8 @@ async fn exec_thread_message(
                 woke = true;
             }
         }
-        if !woke {
-            // Append handoff as a persisted user message so the target thread sees it cleanly.
+        if !woke && !queued {
+            // Append handoff as a persisted user message so the idle target thread sees it cleanly.
             let mut chat = store.load(target_project, target_tid)?;
             chat.messages.push(json!({
                 "role": "user",
@@ -863,6 +910,7 @@ async fn exec_thread_message(
         }));
         return Ok(serde_json::to_string_pretty(&json!({
             "delivered": true,
+            "queued": queued,
             "target_thread_id": target_tid,
             "target_project_id": target_project,
             "woke_agent": woke,
@@ -972,19 +1020,22 @@ async fn exec_thread_create(
         .filter(|s| !s.is_empty());
     let use_worktree_opt = args.get("use_worktree").and_then(Value::as_bool);
 
+    if ctx.read_only {
+        bail!("`thread_create` is not available in read-only Plan mode.");
+    }
     let proj = app
         .project(target_project)
         .with_context(|| format!("Target project `{target_project}` does not exist."))?;
 
-    // Guard against silent cross-project sandbox escape when Builtin project runs with auto-approvals.
+    // Guard against silent cross-project sandbox escape over MCP or when approvals are disabled.
     if target_project != ctx.project_id
-        && !ctx.from_mcp
-        && app
-            .project(&ctx.project_id)
-            .is_some_and(|p| p.approvals == superviser_core::project::Approvals::Never)
+        && (ctx.from_mcp
+            || app
+                .project(&ctx.project_id)
+                .is_some_and(|p| p.approvals == superviser_core::project::Approvals::Never))
     {
         bail!(
-            "Refusing automatic cross-project thread creation in `{target_project}` while approvals are disabled; ask the user to confirm or switch to that project."
+            "Refusing automatic cross-project thread creation in `{target_project}` without explicit host approval; ask the user to confirm or switch to that project."
         );
     }
 
@@ -1012,11 +1063,9 @@ async fn exec_thread_create(
         Some(AgentRoleEngine::Local { model_id }) => {
             let mid = model_id
                 .clone()
-                .filter(|s| !s.trim().is_empty())
-                .or_else(|| app.models().into_iter().next().map(|m| m.id))
-                .or_else(|| app.settings.lock().unwrap().last_model.clone())
-                .or_else(|| app.installed().into_iter().next().map(|m| m.id))
-                .context("No local model installed for this role.")?;
+                .filter(|s| !s.trim().is_empty() && app.loaded(s).is_some())
+                .or_else(|| app.latest_model().map(|(m, _)| m.id))
+                .context("No local model is currently loaded for this role.")?;
             DispatchTarget::Builtin { model_id: mid }
         }
         None | Some(AgentRoleEngine::Inherit) => match ctx.harness.as_str() {
@@ -1040,11 +1089,9 @@ async fn exec_thread_create(
                 let mid = ctx
                     .model_id
                     .clone()
-                    .filter(|s| !s.trim().is_empty())
-                    .or_else(|| app.models().into_iter().next().map(|m| m.id))
-                    .or_else(|| app.settings.lock().unwrap().last_model.clone())
-                    .or_else(|| app.installed().into_iter().next().map(|m| m.id))
-                    .context("No local model available to launch a new thread.")?;
+                    .filter(|s| !s.trim().is_empty() && app.loaded(s).is_some())
+                    .or_else(|| app.latest_model().map(|(m, _)| m.id))
+                    .context("No local model is currently loaded to launch a new thread.")?;
                 DispatchTarget::Builtin { model_id: mid }
             }
         },
@@ -1084,14 +1131,16 @@ async fn exec_thread_create(
     }
 
     let wt_branch = created_wt.as_ref().map(|w| w.branch.clone());
-    let (new_sid, harness_key) = match dispatch {
+    let wt_path_for_cleanup = created_wt.as_ref().map(|w| w.path.clone());
+    let worktrees_dir = app.paths.worktrees_dir();
+    let launch_res: anyhow::Result<(String, String)> = match dispatch {
         DispatchTarget::Builtin { model_id } => {
             let turn_opts = TurnOptions {
                 plan_mode: is_plan,
                 worktree: created_wt.clone(),
                 ..TurnOptions::default()
             };
-            let sid = agent::send_with_options(
+            agent::send_with_options(
                 app.clone(),
                 target_project,
                 None,
@@ -1099,9 +1148,11 @@ async fn exec_thread_create(
                 &[],
                 &model_id,
                 turn_opts,
-            )?;
-            let _ = app.set_chat_model(target_project, &sid, Some(model_id));
-            (sid, "builtin".to_string())
+            )
+            .map(|sid| {
+                let _ = app.set_chat_model(target_project, &sid, Some(model_id));
+                (sid, "builtin".to_string())
+            })
         }
         DispatchTarget::Subscription {
             provider,
@@ -1109,26 +1160,41 @@ async fn exec_thread_create(
             reasoning,
         } => {
             let backend = AcpBackend::from_subscription_provider(provider);
-            let eng = app.engines.get_for(app, &proj, backend).await?;
-            let sid = eng
-                .new_session_in(created_wt.as_ref().map(|w| w.path.as_path()))
-                .await?;
-            if let Some(wt) = created_wt {
-                let _ = app.set_chat_worktree(target_project, &sid, Some(wt));
+            async {
+                let eng = app.engines.get_for(app, &proj, backend).await?;
+                let sid = eng
+                    .new_session_in(created_wt.as_ref().map(|w| w.path.as_path()))
+                    .await?;
+                if let Some(wt) = created_wt {
+                    let _ = app.set_chat_worktree(target_project, &sid, Some(wt));
+                }
+                if !model_id.is_empty() {
+                    let _ = app.set_chat_model(target_project, &sid, Some(model_id.clone()));
+                }
+                if let Err(e) = eng.prompt_with_reasoning(
+                    app.bus.clone(),
+                    &sid,
+                    prompt,
+                    &[],
+                    None,
+                    &model_id,
+                    reasoning,
+                ) {
+                    let _ = app.set_chat_worktree(target_project, &sid, None);
+                    return Err(e);
+                }
+                Ok((sid, backend.key().to_string()))
             }
-            if !model_id.is_empty() {
-                let _ = app.set_chat_model(target_project, &sid, Some(model_id.clone()));
+            .await
+        }
+    };
+    let (new_sid, harness_key) = match launch_res {
+        Ok(res) => res,
+        Err(e) => {
+            if let Some(wt_path) = wt_path_for_cleanup {
+                let _ = git::remove_worktree(proj.main(), &worktrees_dir, &wt_path, true).await;
             }
-            eng.prompt_with_reasoning(
-                app.bus.clone(),
-                &sid,
-                prompt,
-                &[],
-                None,
-                &model_id,
-                reasoning,
-            )?;
-            (sid, backend.key().to_string())
+            return Err(e);
         }
     };
 
@@ -1240,6 +1306,13 @@ impl ToolProvider for ThreadToolProvider {
     fn definitions(&self) -> Vec<Value> {
         thread_tool_schemas()
             .into_iter()
+            .filter(|t| {
+                !self.ctx.read_only
+                    || matches!(
+                        t["name"].as_str(),
+                        Some(TOOL_THREAD_LIST | TOOL_THREAD_READ)
+                    )
+            })
             .map(|t| {
                 json!({
                     "type": "function",
@@ -1254,7 +1327,11 @@ impl ToolProvider for ThreadToolProvider {
     }
 
     fn handles(&self, name: &str) -> bool {
-        ALL_THREAD_TOOL_NAMES.contains(&name)
+        if self.ctx.read_only {
+            matches!(name, TOOL_THREAD_LIST | TOOL_THREAD_READ)
+        } else {
+            ALL_THREAD_TOOL_NAMES.contains(&name)
+        }
     }
 
     fn needs_approval(&self, name: &str, policy: ApprovalPolicy) -> bool {
@@ -1398,6 +1475,7 @@ pub async fn handle_threads_mcp_jsonrpc(
                     .then(|| app.chat_model(pid, &session_id))
                     .flatten(),
                 from_mcp: true,
+                read_only: false,
             };
             match execute_thread_tool(app, &ctx, tool_name, &args).await {
                 Ok(text) => (

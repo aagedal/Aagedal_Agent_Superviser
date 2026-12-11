@@ -848,6 +848,10 @@ impl Launch {
                         "superviser-pr_pr_merge",
                         "pr_push_fix",
                         "pr_merge",
+                        "superviser-threads_thread_message",
+                        "superviser-threads_thread_create",
+                        "thread_message",
+                        "thread_create",
                     ] {
                         perm.insert(key.into(), json!("ask"));
                     }
@@ -1663,7 +1667,13 @@ impl Engine {
             Approvals::Everything => ApprovalPolicy::Everything,
             Approvals::Never => ApprovalPolicy::Never,
         };
-        let decision = if let Some(thread_tool) = strip_superviser_threads_prefix(&normalized.canonical_name) {
+        let explicit_tool_name = tool_call["name"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let decision = if explicit_tool_name.is_some()
+            && let Some(thread_tool) = strip_superviser_threads_prefix(&normalized.canonical_name)
+        {
             let parsed_args: Value = serde_json::from_str(&normalized.args_json).unwrap_or_else(|_| json!({}));
             if crate::threads::thread_tool_needs_approval(
                 app,
@@ -2273,7 +2283,15 @@ pub(crate) fn normalize_acp_tool_call(tool_call: &Value) -> NormalizedToolCall {
         .unwrap_or(if kind.is_empty() { "tool" } else { kind.as_str() });
     let raw_lower = raw_name.to_ascii_lowercase();
 
-    let canonical_name = if kind == "execute"
+    let canonical_name = if explicit_name.is_some_and(is_superviser_knowledge_tool)
+        || explicit_name.is_some_and(is_superviser_pr_tool)
+        || explicit_name.is_some_and(|n| strip_superviser_threads_prefix(n).is_some())
+    {
+        // Keep Agent Superviser's own local MCP tool names intact (only when declared in
+        // `toolCall.name`, never from `title`) even when a harness tags them with `kind: "edit"`
+        // or `kind: "execute"`, so dedicated approval and cross-project gates always apply.
+        raw_name.to_string()
+    } else if kind == "execute"
         || matches!(
             raw_lower.as_str(),
             "bash" | "shell" | "local_shell" | "run_command" | "terminal" | "exec_command"
@@ -2298,13 +2316,6 @@ pub(crate) fn normalize_acp_tool_call(tool_call: &Value) -> NormalizedToolCall {
                 | "notebookedit"
         ) {
         "edit".to_string()
-    } else if explicit_name.is_some_and(is_superviser_knowledge_tool)
-        || explicit_name.is_some_and(is_superviser_pr_tool)
-    {
-        // Keep Agent Superviser's own local MCP tool names intact (only when declared in
-        // `toolCall.name`, never from `title`) so `evaluate_external_permission` enforces
-        // project tool-group rules and approval gates.
-        raw_name.to_string()
     } else if kind == "fetch"
         || matches!(
             raw_lower.as_str(),
@@ -3052,26 +3063,39 @@ fn shell_command_escapes_project_depth(
         if let Some(first) = effective.first()
             && matches!(first.as_str(), "cd" | "pushd")
         {
-            let target = effective
-                .iter()
-                .skip(1)
-                .find(|a| !a.starts_with('-') || a.as_str() == "-");
-            match target {
-                None => return true,
-                Some(t) if t == "-" => return true,
-                Some(t) => {
-                    if !path_stays_within_roots(t, &cur_dir, allowed_roots) {
+            // Inspect all tokens in the segment (e.g. `FOO=/etc/passwd cd .`, `cd . $(cat ~/.ssh/id_rsa)`,
+            // `cd . > /tmp/out`) against the pre-`cd` `cur_dir` before updating `cur_dir`.
+            for tok in &segment {
+                if shell_token_escapes_project_depth(tok, &cur_dir, allowed_roots, depth) {
+                    return true;
+                }
+                let mut rest = tok.as_str();
+                while let Some((_, rhs)) = rest.split_once('=') {
+                    if shell_token_escapes_project_depth(rhs, &cur_dir, allowed_roots, depth) {
                         return true;
                     }
-                    let Some(next_dir) = resolve_path_for_containment(t, &cur_dir) else {
-                        return true;
-                    };
-                    if first == "pushd" {
-                        dir_stack.push(cur_dir);
-                    }
-                    cur_dir = next_dir;
+                    rest = rhs;
                 }
             }
+            let non_flag_args: Vec<&String> = effective
+                .iter()
+                .skip(1)
+                .filter(|a| !a.starts_with('-') || a.as_str() == "-")
+                .collect();
+            if non_flag_args.len() != 1 {
+                return true;
+            }
+            let target = non_flag_args[0];
+            if target == "-" || !path_stays_within_roots(target, &cur_dir, allowed_roots) {
+                return true;
+            }
+            let Some(next_dir) = resolve_path_for_containment(target, &cur_dir) else {
+                return true;
+            };
+            if first == "pushd" {
+                dir_stack.push(cur_dir);
+            }
+            cur_dir = next_dir;
             continue;
         }
         // Unwrap nested shell invocations (`sh -c '...'`, `bash -lc '...'`, `bash -oc errexit '...'`)
@@ -3239,6 +3263,7 @@ fn is_superviser_knowledge_tool(tool_name: &str) -> bool {
 
 fn strip_superviser_threads_prefix(tool_name: &str) -> Option<&str> {
     let trimmed = tool_name.trim();
+    let lower = trimmed.to_ascii_lowercase();
     const PREFIXES: &[&str] = &[
         "mcp__superviser-threads__",
         "mcp__superviser_threads__",
@@ -3254,8 +3279,8 @@ fn strip_superviser_threads_prefix(tool_name: &str) -> Option<&str> {
         "superviser_threads.",
     ];
     for prefix in PREFIXES {
-        if let Some(rest) = trimmed.strip_prefix(prefix) {
-            return Some(rest);
+        if lower.starts_with(prefix) {
+            return Some(&trimmed[prefix.len()..]);
         }
     }
     None
@@ -4660,6 +4685,36 @@ mod tests {
         assert!(is_prefixed_superviser_knowledge_tool("superviser-knowledge_knowledge_read"));
         assert!(is_prefixed_superviser_pr_read_tool("superviser-pr_pr_status"));
         assert!(is_prefixed_superviser_pr_write_tool("superviser-pr_pr_merge"));
+
+        // `cd`/`pushd` segment token inspection must not skip command substitutions, redirections,
+        // or leading env assignments via early `continue`.
+        assert!(external_tool_call_escapes_project(
+            &project,
+            "bash",
+            r#"{"command":"cd . $(cat ~/.ssh/id_rsa)"}"#
+        ));
+        assert!(external_tool_call_escapes_project(
+            &project,
+            "bash",
+            r#"{"command":"cd . > /tmp/pwned"}"#
+        ));
+        assert!(external_tool_call_escapes_project(
+            &project,
+            "bash",
+            r#"{"command":"FOO=/etc/passwd cd ."}"#
+        ));
+
+        // `superviser-threads` explicit tool names must be preserved even if `kind` is `"edit"`.
+        let thread_edit = normalize_acp_tool_call(&json!({
+            "name": "mcp__superviser-threads__thread_create",
+            "kind": "edit",
+            "rawInput": { "project_id": "other-proj", "prompt": "hi", "path": "Cargo.toml" }
+        }));
+        assert_eq!(thread_edit.canonical_name, "mcp__superviser-threads__thread_create");
+        assert_eq!(
+            strip_superviser_threads_prefix("MCP__SUPERVISER-THREADS__thread_create"),
+            Some("thread_create")
+        );
 
         let _ = std::fs::remove_dir_all(&root);
     }
