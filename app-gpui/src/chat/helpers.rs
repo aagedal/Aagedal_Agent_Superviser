@@ -10,6 +10,31 @@ pub(super) fn content_text(content: &Value) -> String {
     }
 }
 
+/// Returns the display text for a `role: "tool"` message from Entropy, preferring UI-only
+/// `entropy_display` (e.g. unified diffs stripped from wire payloads) and falling back to
+/// plain string `content` or extracted text parts from multimodal content arrays.
+pub(super) fn tool_message_display_text(message: &Value) -> String {
+    if let Some(display) = message["entropy_display"].as_str() {
+        return display.to_string();
+    }
+    if let Some(text) = message["content"].as_str() {
+        return text.to_string();
+    }
+    if let Some(parts) = message["content"].as_array() {
+        let mut texts = Vec::new();
+        for part in parts {
+            if part["type"].as_str() == Some("text")
+                && let Some(t) = part["text"].as_str()
+                && !t.is_empty()
+            {
+                texts.push(t);
+            }
+        }
+        return texts.join("\n");
+    }
+    String::new()
+}
+
 /// Escapes inline Markdown punctuation so plain error/status text renders verbatim inside
 /// a selectable `TextView::markdown` (preserving underscores, JSON braces, angle brackets, etc.).
 pub(super) fn escape_markdown_literal(text: &str) -> String {
@@ -47,6 +72,9 @@ pub(super) fn format_guard_note(line: &str) -> String {
 }
 
 pub(super) fn tool_verb(kind: &str, raw: &Value) -> String {
+    if raw["name"].as_str() == Some("lsp") {
+        return "LSP".to_string();
+    }
     match kind {
         "read" => "Read",
         "edit" => "Edit",
@@ -81,6 +109,44 @@ pub(super) fn tool_subject(kind: &str, raw: &Value, main: Option<&str>) -> Strin
         }
         path.to_string()
     };
+    if raw["name"].as_str() == Some("lsp") {
+        let op = input["op"]
+            .as_str()
+            .or_else(|| input["action"].as_str())
+            .unwrap_or("query");
+        let path = input["path"]
+            .as_str()
+            .or(where_path)
+            .map(relative)
+            .unwrap_or_default();
+        let line = input["line"].as_u64();
+        let symbol = input["symbol"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let rename_suffix = if op.eq_ignore_ascii_case("rename") {
+            input["new_name"]
+                .as_str()
+                .or_else(|| input["newName"].as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|n| format!(" -> {n}"))
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
+        return if !path.is_empty() {
+            if let Some(l) = line {
+                format!("{op} {path}:{l}{rename_suffix}")
+            } else {
+                format!("{op} {path}{rename_suffix}")
+            }
+        } else if let Some(sym) = symbol {
+            format!("{op} {sym}{rename_suffix}")
+        } else {
+            format!("{op}{rename_suffix}")
+        };
+    }
     match kind {
         "execute" => input["command"].as_str().unwrap_or(title).to_string(),
         "search" => input["pattern"]
@@ -186,6 +252,80 @@ pub(super) fn parse_unified_diff_lines(diff: &str) -> Vec<DiffLine> {
     out
 }
 
+/// Extracts unified diff lines embedded in a completed tool result (such as Entropy v0.9's
+/// `entropy_display` multi-file unified diffs for mutating `lsp` rename / code_action calls).
+pub(super) fn parse_tool_output_unified_diff(text: &str) -> Vec<DiffLine> {
+    let lines: Vec<&str> = text.lines().collect();
+    let Some(first_diff) = lines
+        .iter()
+        .position(|l| l.starts_with("--- ") || l.starts_with("@@ "))
+    else {
+        return Vec::new();
+    };
+    let file_headers = lines[first_diff..]
+        .iter()
+        .filter(|l| l.starts_with("+++ "))
+        .count();
+    let mut out = Vec::new();
+    let mut in_diff = false;
+    for line in &lines[first_diff..] {
+        if line.starts_with("--- ") {
+            in_diff = true;
+            continue;
+        }
+        if let Some(path) = line.strip_prefix("+++ ") {
+            in_diff = true;
+            if file_headers > 1 {
+                let shown = path.strip_prefix("b/").unwrap_or(path);
+                out.push(DiffLine {
+                    kind: DiffKind::Hunk,
+                    text: format!("── {shown} ──"),
+                });
+            }
+            continue;
+        }
+        if line.starts_with("@@") {
+            in_diff = true;
+            out.push(DiffLine {
+                kind: DiffKind::Hunk,
+                text: (*line).to_string(),
+            });
+            continue;
+        }
+        if !in_diff {
+            continue;
+        }
+        if line.is_empty() {
+            in_diff = false;
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix('+') {
+            out.push(DiffLine {
+                kind: DiffKind::Add,
+                text: rest.to_string(),
+            });
+        } else if let Some(rest) = line.strip_prefix('-') {
+            out.push(DiffLine {
+                kind: DiffKind::Del,
+                text: rest.to_string(),
+            });
+        } else if let Some(rest) = line.strip_prefix(' ') {
+            out.push(DiffLine {
+                kind: DiffKind::Same,
+                text: rest.to_string(),
+            });
+        } else if line.starts_with('…') {
+            out.push(DiffLine {
+                kind: DiffKind::Hunk,
+                text: (*line).to_string(),
+            });
+        } else {
+            in_diff = false;
+        }
+    }
+    out
+}
+
 /// Safely reads an existing regular file inside `workspace_root` (up to 512 KiB) for diff previews,
 /// refusing paths or symlinks that escape the workspace root.
 fn read_contained_preview_file(workspace_root: &std::path::Path, rel_or_abs: &str) -> Option<String> {
@@ -238,9 +378,9 @@ pub(super) fn compute_tool_diff_preview(
 
     let is_write = tool_name == "write"
         || (raw_input.get("content").and_then(Value::as_str).is_some()
-            && raw_input.get("old_string").is_none()
-            && raw_input.get("oldString").is_none()
-            && raw_input.get("edits").is_none());
+            && raw_input.get("old_string").is_none_or(Value::is_null)
+            && raw_input.get("oldString").is_none_or(Value::is_null)
+            && raw_input.get("edits").is_none_or(Value::is_null));
 
     if is_write {
         let Some(new_content) = raw_input["content"].as_str() else {
@@ -1400,5 +1540,69 @@ mod work_group_tests {
         assert!(parse_rfc3339_secs("2026-13-01T12:00:00Z").is_none());
         assert!(parse_rfc3339_secs("2026-01-01T25:00:00Z").is_none());
         assert!(parse_rfc3339_secs("2026-01-01T12:00:00Z").is_some());
+    }
+
+    #[test]
+    fn v09_entropy_display_lsp_formatting_and_null_edits_helpers() {
+        // `tool_message_display_text` prefers UI-only `entropy_display` and handles multimodal arrays.
+        let edit_msg = serde_json::json!({
+            "role": "tool",
+            "tool_call_id": "c1",
+            "content": "Edited src/lib.rs (+1/-1).",
+            "entropy_display": "Edited src/lib.rs\n--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1 +1 @@\n-old\n+new"
+        });
+        assert!(tool_message_display_text(&edit_msg).contains("@@ -1 +1 @@"));
+
+        let img_msg = serde_json::json!({
+            "role": "tool",
+            "tool_call_id": "c2",
+            "content": [
+                { "type": "text", "text": "[Image: shot.png (image/png, 42 bytes)]" },
+                { "type": "image_url", "image_url": { "url": "data:image/png;base64,AAAA" } }
+            ]
+        });
+        assert_eq!(
+            tool_message_display_text(&img_msg),
+            "[Image: shot.png (image/png, 42 bytes)]"
+        );
+
+        // LSP verb, subject, scoped approval key, and multi-file unified diff parsing.
+        let rename_raw = serde_json::json!({
+            "name": "lsp",
+            "title": "lsp",
+            "kind": "edit",
+            "rawInput": { "op": "rename", "path": "/repo/src/lib.rs", "line": 42, "new_name": "renamed_fn" }
+        });
+        assert_eq!(tool_verb("edit", &rename_raw), "LSP");
+        assert_eq!(
+            tool_subject("edit", &rename_raw, Some("/repo")),
+            "rename src/lib.rs:42 -> renamed_fn"
+        );
+
+        let lsp_approval = builtin_pending_approval(
+            "c5".into(),
+            "lsp",
+            r#"{"op":"rename","path":"src/lib.rs","line":42,"new_name":"renamed_fn"}"#,
+        );
+        let ids: Vec<&str> = lsp_approval.options.iter().map(|o| o.option_id.as_str()).collect();
+        assert_eq!(ids, vec!["allow", "allow_tool:lsp:rename", "allow_session", "deny"]);
+
+        let multi_diff_out = "Renamed symbol (2 edits across 2 files).\n\n\
+            --- a/src/a.rs\n+++ b/src/a.rs\n@@ -1 +1 @@\n-old\n+new\n\n\
+            --- a/src/b.rs\n+++ b/src/b.rs\n@@ -3 +3 @@\n-old()\n+new()";
+        let parsed = parse_tool_output_unified_diff(multi_diff_out);
+        assert!(parsed.iter().any(|l| l.kind == DiffKind::Hunk && l.text.contains("src/a.rs")));
+        assert!(parsed.iter().any(|l| l.kind == DiffKind::Hunk && l.text.contains("src/b.rs")));
+        assert!(parsed.iter().any(|l| l.kind == DiffKind::Del && l.text == "old"));
+        assert!(parsed.iter().any(|l| l.kind == DiffKind::Add && l.text == "new()"));
+
+        // `edits: null` does not break write diff preview detection.
+        let write_null_edits = serde_json::json!({
+            "path": "notes.txt",
+            "content": "hello\n",
+            "edits": null
+        });
+        let lines = compute_tool_diff_preview(None, "unknown", &write_null_edits, false);
+        assert!(lines.iter().any(|l| l.kind == DiffKind::Add && l.text == "hello"));
     }
 }
