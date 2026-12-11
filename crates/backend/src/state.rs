@@ -199,56 +199,12 @@ impl Drop for ActiveCallGuard {
     }
 }
 
-/// Preferred reasoning depth for a model, injected by the guard on requests that don't specify one.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum ReasoningLevel {
-    /// Keep the model's template default.
-    #[default]
-    Default,
-    /// Disable thinking (`reasoning_effort = "none"`, `enable_thinking = false`).
-    Off,
-    /// Light thinking (`reasoning_effort = "low"`).
-    Low,
-    /// Balanced thinking (`reasoning_effort = "medium"`).
-    Medium,
-    /// Deep thinking (`reasoning_effort = "high"`).
-    High,
-}
-
-impl ReasoningLevel {
-    pub const ALL: &'static [Self] = &[Self::Default, Self::Off, Self::Low, Self::Medium, Self::High];
-
-    pub fn api_value(self) -> Option<&'static str> {
-        match self {
-            Self::Default => None,
-            Self::Off => Some("none"),
-            Self::Low => Some("low"),
-            Self::Medium => Some("medium"),
-            Self::High => Some("high"),
-        }
-    }
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Default => "Default",
-            Self::Off => "Off",
-            Self::Low => "Low",
-            Self::Medium => "Medium",
-            Self::High => "High",
-        }
-    }
-
-    pub fn short_label(self) -> &'static str {
-        match self {
-            Self::Default => "Think: Auto",
-            Self::Off => "Think: Off",
-            Self::Low => "Think: Low",
-            Self::Medium => "Think: Med",
-            Self::High => "Think: High",
-        }
-    }
-}
+pub use superviser_core::model_families::{
+    AcpReasoningConfig, CloudModelFamily, CloudModelSelection, CloudModelVersion, RawCloudModel,
+    ReasoningLevel, ResolvedCloudModel, StalePinWarning, group_cloud_models,
+    is_model_unavailable_error, recommended_default_reasoning, resolve_cloud_model,
+    selection_from_legacy_raw_id,
+};
 
 /// Primary UI mode of Agent Superviser.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -382,15 +338,24 @@ pub struct Settings {
     /// Whether the user has explicitly added or removed any external subscription harness.
     #[serde(default)]
     pub subscription_providers_configured: bool,
-    /// Remembered selected model ID per external subscription harness.
+    /// Remembered selected model ID per external subscription harness (legacy raw ID fallback).
     #[serde(default)]
     pub subscription_models: HashMap<SubscriptionProvider, String>,
+    /// Normalized model family & optional version pin per external subscription harness.
+    #[serde(default)]
+    pub subscription_model_selections: HashMap<SubscriptionProvider, CloudModelSelection>,
+    /// Remembered reasoning level per cloud model family (`"{provider_id}:{family_id}"`).
+    #[serde(default)]
+    pub subscription_reasoning: HashMap<String, ReasoningLevel>,
     /// Model IDs explicitly hidden from the main Chat model picker per external subscription harness.
     #[serde(default)]
     pub hidden_subscription_models: HashMap<SubscriptionProvider, Vec<String>>,
     /// Default isolation, network, approvals, judge, and sandbox folder rules for newly created projects.
     #[serde(default)]
     pub project_defaults: superviser_core::project::ProjectDefaults,
+    /// Optional per-role default agent targets (`Code`, `Review`, `Plan`) for advanced users.
+    #[serde(default)]
+    pub agent_roles: crate::threads::AgentRolesConfig,
     /// Optional global custom instructions appended to the built-in agent's system prompt.
     #[serde(default)]
     pub custom_system_prompt: String,
@@ -454,8 +419,11 @@ impl Default for Settings {
             enabled_subscription_providers: Vec::new(),
             subscription_providers_configured: false,
             subscription_models: HashMap::new(),
+            subscription_model_selections: HashMap::new(),
+            subscription_reasoning: HashMap::new(),
             hidden_subscription_models: HashMap::new(),
             project_defaults: superviser_core::project::ProjectDefaults::default(),
+            agent_roles: crate::threads::AgentRolesConfig::default(),
             custom_system_prompt: String::new(),
             pr_watch_default_fix_target: crate::pr_watch::PrFixTarget::CurrentThread,
             pr_watch_default_merge_method: crate::git::PrMergeMethod::Squash,
@@ -976,6 +944,8 @@ pub struct App {
     pub knowledge: Arc<crate::knowledge::KnowledgeManager>,
     /// Background GitHub PR watcher, CI poller, and auto-fix / auto-merge coordinator.
     pub pr_watcher: Arc<crate::pr_watch::PrWatcher>,
+    /// Host-side inter-thread reference, read-grant, transcript mirror, and thread creation coordinator.
+    pub threads: Arc<crate::threads::ThreadCoordinator>,
     /// The model each chat uses, by `project/chat`: switching a chat's model makes the next
     /// reply read the whole chat again, so each keeps its own.
     chat_models: Mutex<HashMap<String, String>>,
@@ -987,6 +957,30 @@ pub struct App {
     pub conversations: Conversations,
     /// Shared localhost HTTP client (`no_proxy`, no redirects) for internal guard API calls.
     local_http: reqwest::Client,
+}
+
+/// How a new chat thread chooses between the project's main checkout and a linked Git worktree.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorktreeMode {
+    /// Automatically create a linked worktree when the main checkout is occupied by another
+    /// active thread (or has uncommitted changes), otherwise use the main checkout.
+    #[default]
+    Auto,
+    /// Work directly in the project's main checkout on the current branch.
+    Main,
+    /// Always create a fresh linked Git worktree from the latest default branch.
+    NewWorktree,
+}
+
+impl WorktreeMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto worktree",
+            Self::Main => "Main checkout",
+            Self::NewWorktree => "New worktree",
+        }
+    }
 }
 
 /// Persisted linked Git worktree metadata attached to a single chat thread.
@@ -1084,6 +1078,7 @@ impl App {
             checkpoints: Arc::new(crate::checkpoints::CheckpointStore::in_dir(paths.checkpoints_dir())),
             knowledge,
             pr_watcher,
+            threads: Arc::new(crate::threads::ThreadCoordinator::new()),
             chat_models: Mutex::new(load_json_or_backup(&paths.chat_models(), "chat_models.json")),
             archived_chats: Mutex::new(load_json_or_backup(&paths.archived_chats(), "archived_chats.json")),
             chat_worktrees: Mutex::new(load_json_or_backup(&paths.chat_worktrees(), "chat_worktrees.json")),
@@ -1324,10 +1319,93 @@ impl App {
                 }
                 None => {
                     settings.subscription_models.remove(&provider);
+                    settings.subscription_model_selections.remove(&provider);
                 }
             }
         }
         self.save_settings()
+    }
+
+    /// Normalized family/version selection for an external subscription harness.
+    pub fn subscription_model_selection(
+        &self,
+        provider: SubscriptionProvider,
+    ) -> Option<CloudModelSelection> {
+        self.settings
+            .lock()
+            .unwrap()
+            .subscription_model_selections
+            .get(&provider)
+            .cloned()
+    }
+
+    /// Persists a normalized family/version selection for an external subscription harness
+    /// (also syncing the resolved raw model ID when provided).
+    pub fn set_subscription_model_selection(
+        &self,
+        provider: SubscriptionProvider,
+        selection: Option<CloudModelSelection>,
+        resolved_raw_id: Option<String>,
+    ) -> anyhow::Result<()> {
+        {
+            let mut settings = self.settings.lock().unwrap();
+            match selection {
+                Some(sel) => {
+                    settings.subscription_model_selections.insert(provider, sel);
+                    if let Some(raw) = resolved_raw_id.filter(|s| !s.trim().is_empty()) {
+                        settings.subscription_models.insert(provider, raw);
+                    }
+                }
+                None => {
+                    settings.subscription_model_selections.remove(&provider);
+                    settings.subscription_models.remove(&provider);
+                }
+            }
+        }
+        self.save_settings()?;
+        self.bus.emit(AppEvent::Providers);
+        Ok(())
+    }
+
+    fn subscription_reasoning_key(provider: SubscriptionProvider, family_id: &str) -> String {
+        format!("{}:{}", provider.id(), family_id.trim().to_ascii_lowercase())
+    }
+
+    /// Remembered reasoning level for a cloud model family (`ReasoningLevel::Default` means use model default).
+    pub fn subscription_reasoning(
+        &self,
+        provider: SubscriptionProvider,
+        family_id: &str,
+    ) -> ReasoningLevel {
+        let key = Self::subscription_reasoning_key(provider, family_id);
+        self.settings
+            .lock()
+            .unwrap()
+            .subscription_reasoning
+            .get(&key)
+            .copied()
+            .unwrap_or_default()
+    }
+
+    /// Persists a reasoning level override for a cloud model family (`Default` clears the override).
+    pub fn set_subscription_reasoning(
+        &self,
+        provider: SubscriptionProvider,
+        family_id: &str,
+        level: ReasoningLevel,
+    ) -> anyhow::Result<()> {
+        let key = Self::subscription_reasoning_key(provider, family_id);
+        {
+            let mut settings = self.settings.lock().unwrap();
+            if level == ReasoningLevel::Default {
+                settings.subscription_reasoning.remove(&key);
+            } else {
+                settings.subscription_reasoning.insert(key, level);
+            }
+        }
+        self.save_settings()?;
+        self.bus.emit(AppEvent::Reasoning);
+        Ok(())
     }
 
     /// Model IDs hidden from the main Chat model picker for an external subscription harness.
@@ -2024,6 +2102,7 @@ impl App {
         let stats_app = Arc::downgrade(self);
         let mcp_app = Arc::downgrade(self);
         let pr_mcp_app = Arc::downgrade(self);
+        let threads_mcp_app = Arc::downgrade(self);
         let options = ProxyOptions {
             api_key: Some(secrets::local_api_key(&self.paths)?),
             upstream_api_key: Some(secrets::upstream_api_key(&self.paths)?),
@@ -2079,6 +2158,22 @@ impl App {
                         return (503, None);
                     };
                     crate::pr_watch::handle_pr_mcp_jsonrpc(
+                        &app,
+                        project_id.as_deref(),
+                        &path_and_query,
+                        &body,
+                    )
+                    .await
+                })
+            })),
+            // Stateless Streamable HTTP MCP server exposing inter-thread read/message/create tools.
+            on_threads_mcp_request: Some(Arc::new(move |project_id, path_and_query, body| {
+                let threads_mcp_app = threads_mcp_app.clone();
+                Box::pin(async move {
+                    let Some(app) = threads_mcp_app.upgrade() else {
+                        return (503, None);
+                    };
+                    crate::threads::handle_threads_mcp_jsonrpc(
                         &app,
                         project_id.as_deref(),
                         &path_and_query,
@@ -2217,6 +2312,39 @@ impl App {
             url.push_str(&params.join("&"));
         }
         Some(url)
+    }
+
+    /// URL of the guard's built-in stateless Streamable HTTP MCP endpoint for inter-thread
+    /// reading, messaging, and creation (`/projects/<id>/threads/mcp`).
+    pub fn threads_mcp_url(
+        &self,
+        project_id: &str,
+        backend: Option<&str>,
+        session_id: Option<&str>,
+        in_linux_vm: bool,
+    ) -> Option<String> {
+        let base_url = self.pr_mcp_url(project_id, backend, session_id, in_linux_vm)?;
+        Some(base_url.replacen("/pr/mcp", "/threads/mcp", 1))
+    }
+
+    /// Configured default agents for workflow roles (`Code`, `Review`, `Plan`).
+    pub fn agent_roles(&self) -> crate::threads::AgentRolesConfig {
+        self.settings.lock().unwrap().agent_roles.clone()
+    }
+
+    /// Updates the default agent target for one workflow role (`Code`, `Review`, or `Plan`).
+    pub fn set_agent_role(
+        &self,
+        role: crate::threads::AgentRole,
+        target: crate::threads::AgentRoleTarget,
+    ) -> anyhow::Result<()> {
+        {
+            let mut s = self.settings.lock().unwrap();
+            *s.agent_roles.get_mut(role) = target;
+        }
+        self.save_settings()?;
+        self.bus.emit(AppEvent::Providers);
+        Ok(())
     }
 
     /// Updates global PR watch defaults (fix thread target, merge strategy, retry limit).
@@ -5521,6 +5649,24 @@ impl App {
         Ok(())
     }
 
+    /// Returns `true` when at least one currently busy thread (built-in or ACP) in `project_id`
+    /// is running directly in the main project checkout (i.e. without its own linked worktree).
+    pub fn is_main_checkout_occupied(&self, project_id: &str) -> bool {
+        for cid in self.chats.busy_sessions_for_project(project_id) {
+            if self.chat_worktree(project_id, &cid).is_none() {
+                return true;
+            }
+        }
+        for &backend in crate::acp::AcpBackend::ALL {
+            for sid in self.engines.busy_for(backend, project_id).into_keys() {
+                if self.chat_worktree(project_id, &sid).is_none() {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     /// Returns the effective working directory for a chat: its linked worktree folder when one is
     /// attached and still exists on disk, otherwise the project's main folder.
     pub fn effective_chat_root(
@@ -5545,6 +5691,7 @@ impl App {
             .delete_chat(project_root.as_deref(), project, chat);
         self.knowledge.citations.delete_chat(project, chat);
         self.subagents.delete_session(project, chat);
+        self.threads.forget_thread(project, chat);
         self.set_chat_model(project, chat, None)?;
         self.set_chat_worktree(project, chat, None)?;
         self.set_chat_archived(project, chat, false)

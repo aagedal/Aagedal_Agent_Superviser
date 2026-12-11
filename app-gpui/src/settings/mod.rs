@@ -546,7 +546,8 @@ impl SettingsWindow {
                     AppEvent::Acp(_)
                     | AppEvent::Chat(_)
                     | AppEvent::Subagent(_)
-                    | AppEvent::PrWatch(_) => {}
+                    | AppEvent::PrWatch(_)
+                    | AppEvent::Thread(_) => {}
                 })
                 .is_err()
                 {

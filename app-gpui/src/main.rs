@@ -450,7 +450,8 @@ fn main() {
                         | AppEvent::Acp(_)
                         | AppEvent::Chat(_)
                         | AppEvent::Subagent(_)
-                        | AppEvent::PrWatch(_) => false,
+                        | AppEvent::PrWatch(_)
+                        | AppEvent::Thread(_) => false,
                     };
                     if refresh {
                         cx.update(|cx| {

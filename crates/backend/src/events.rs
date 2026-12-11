@@ -30,6 +30,8 @@ pub enum AcpEvent {
         project: String,
         models: Vec<crate::acp::AcpModelOption>,
         current: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reasoning_config: Option<superviser_core::model_families::AcpReasoningConfig>,
     },
     /// Token and prompt-cache usage reported by an ACP harness (e.g. `session/prompt` result).
     Usage {
@@ -122,6 +124,7 @@ pub enum AppEvent {
     Chat(ChatEvent),
     Subagent(Box<SubagentRecord>),
     PrWatch(PrWatchEvent),
+    Thread(crate::threads::ThreadEvent),
 }
 
 /// Lossless fan-out event bus backed by per-subscriber unbounded mpsc channels.

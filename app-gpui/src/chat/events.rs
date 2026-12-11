@@ -147,6 +147,7 @@ impl ChatWindow {
             AppEvent::Chat(ev) => self.handle_chat_event(ev, window, cx),
             AppEvent::Subagent(rec) => self.handle_subagent_event(*rec, cx),
             AppEvent::PrWatch(ev) => self.handle_pr_watch_event(ev, window, cx),
+            AppEvent::Thread(ev) => self.handle_thread_event(ev, cx),
             AppEvent::Download(dl) if dl.finished => {
                 self.sync_selected_model();
                 cx.notify();
@@ -155,6 +156,72 @@ impl ChatWindow {
             | AppEvent::ProxyStats
             | AppEvent::Download(_)
             | AppEvent::Mode(_) => {}
+        }
+    }
+
+    pub(super) fn handle_thread_event(&mut self, event: ThreadEvent, cx: &mut Context<Self>) {
+        let harness_to_engine = |key: &str| -> ChatEngine {
+            match key {
+                "antigravity" => ChatEngine::Subscription(SubscriptionProvider::Antigravity),
+                "claude" => ChatEngine::Subscription(SubscriptionProvider::Claude),
+                "codex" => ChatEngine::Subscription(SubscriptionProvider::Codex),
+                "opencode-go" => ChatEngine::Subscription(SubscriptionProvider::OpenCodeGo),
+                "opencode" => ChatEngine::OpenCode,
+                _ => ChatEngine::Builtin,
+            }
+        };
+        match event {
+            ThreadEvent::Created {
+                project_id,
+                session_id,
+                title,
+                harness,
+                role,
+                worktree_branch,
+                ..
+            } => {
+                self.refresh_sessions(cx);
+                let role_lbl = role
+                    .map(|r| format!(" ({})", r.label()))
+                    .unwrap_or_default();
+                let wt_lbl = worktree_branch
+                    .as_deref()
+                    .map(|b| format!(" on {b}"))
+                    .unwrap_or_default();
+                self.git_notice = Some(GitNotice {
+                    text: format!("Started new thread{role_lbl}: \"{title}\"{wt_lbl}"),
+                    url: None,
+                    is_error: false,
+                    thread_link: Some((project_id, session_id, harness_to_engine(&harness))),
+                });
+                cx.notify();
+            }
+            ThreadEvent::MessageDelivered {
+                target_project_id,
+                target_session_id,
+                target_harness,
+                preview,
+                woke_agent,
+                ..
+            } => {
+                self.refresh_sessions(cx);
+                let action = if woke_agent {
+                    "Messaged & woke thread"
+                } else {
+                    "Posted handoff to thread"
+                };
+                self.git_notice = Some(GitNotice {
+                    text: format!("{action}: {preview}"),
+                    url: None,
+                    is_error: false,
+                    thread_link: Some((
+                        target_project_id,
+                        target_session_id,
+                        harness_to_engine(&target_harness),
+                    )),
+                });
+                cx.notify();
+            }
         }
     }
 
@@ -366,6 +433,7 @@ impl ChatWindow {
                 backend,
                 models,
                 current,
+                reasoning_config,
                 ..
             } => {
                 if let Some(provider) = backend.subscription_provider() {
@@ -373,10 +441,16 @@ impl ChatWindow {
                     if !models.is_empty() {
                         self.provider_models.insert(provider, models);
                     }
+                    if let Some(rcfg) = reasoning_config {
+                        self.provider_reasoning_config.insert(provider, rcfg);
+                    }
                     if !self.provider_selected_model.contains_key(&provider)
                         && let Some(cur) = current
                     {
                         self.provider_selected_model.insert(provider, cur);
+                    }
+                    if self.engine == ChatEngine::Subscription(provider) {
+                        self.check_stale_pin_for_provider(provider);
                     }
                 }
                 cx.notify();
@@ -413,6 +487,41 @@ impl ChatWindow {
                             self.provider_auth_needed.insert(provider, true);
                             self.provider_usage.remove(&provider);
                             self.provider_usage_last_failed.remove(&provider);
+                        } else if is_model_unavailable_error(err) {
+                            let families = self.cloud_model_families(provider);
+                            let sel = self.backend.app.subscription_model_selection(provider);
+                            if let Some(res) = self.resolved_cloud_model(provider) {
+                                let suggested = families
+                                    .iter()
+                                    .find(|f| f.family_id == res.family_id)
+                                    .or_else(|| families.first());
+                                let (sug_fid, sug_lbl, sug_ver) = match suggested {
+                                    Some(f) => (
+                                        f.family_id.clone(),
+                                        f.label.clone(),
+                                        f.latest_version().map(|v| v.version_label.clone()),
+                                    ),
+                                    None => (res.family_id.clone(), res.family_label.clone(), None),
+                                };
+                                let pinned_lbl = sel
+                                    .as_ref()
+                                    .and_then(|s| s.pinned_version.as_ref())
+                                    .map(|v| format!("{} {v}", res.family_label))
+                                    .unwrap_or_else(|| res.raw_model_id.clone());
+                                self.stale_pin_warning = Some(StalePinWarning {
+                                    provider,
+                                    family_id: res.family_id,
+                                    family_label: res.family_label,
+                                    pinned_label: pinned_lbl.clone(),
+                                    suggested_family_id: sug_fid,
+                                    suggested_label: sug_lbl,
+                                    suggested_version_label: sug_ver,
+                                    reason: format!(
+                                        "Model `{pinned_lbl}` didn't respond or is no longer available on {}.",
+                                        provider.label()
+                                    ),
+                                });
+                            }
                         }
                     } else if !busy {
                         self.provider_auth_needed.insert(provider, false);

@@ -38,11 +38,14 @@ use superviser_backend::git::{self, CiSummary, DiffReport, GitStatus, PrCheckSta
 use superviser_backend::skills::{self, Skill, SkillScope};
 use superviser_backend::subagents::{self, SubagentRecord, SubagentState};
 use superviser_backend::{
-    AcpBackend, AcpEvent, AcpModelOption, AppEvent, ApprovalScope, ChatEvent, ChatSearchHit,
-    ChatWorktree, JudgeStatus, LoadState, PrFailureAction, PrFixTarget, PrSuccessAction,
-    PrWatchEvent, PrWatchHarness, PrWatchPolicy, PrWatchRecord, PrWatchStatus, PrWatcher,
-    ReasoningLevel, StartWatchRequest, TaskItem, TaskStatus, TurnMetrics, TurnOptions,
-    WebSearchConfig, WebSearchProviderKind,
+    AcpBackend, AcpEvent, AcpModelOption, AcpReasoningConfig, AppEvent, ApprovalScope,
+    ChatEvent, ChatSearchHit, ChatWorktree, CloudModelFamily, CloudModelSelection, JudgeStatus,
+    LoadState, PrFailureAction, PrFixTarget, PrSuccessAction, PrWatchEvent, PrWatchHarness,
+    PrWatchPolicy, PrWatchRecord, PrWatchStatus, PrWatcher, RawCloudModel, ReasoningLevel,
+    ReferencedThread, ResolvedCloudModel, StalePinWarning, StartWatchRequest, TaskItem, TaskStatus,
+    ThreadEvent, TurnMetrics, TurnOptions, WebSearchConfig, WebSearchProviderKind, WorktreeMode,
+    format_referenced_threads_prompt, group_cloud_models, is_model_unavailable_error,
+    resolve_cloud_model,
 };
 use superviser_core::project::{Approvals, Project, ProjectJudge};
 use superviser_core::providers::{
@@ -95,6 +98,7 @@ pub struct ChatWindow {
     provider_probes: HashMap<SubscriptionProvider, ProviderProbe>,
     provider_probe_gen: HashMap<SubscriptionProvider, u64>,
     provider_models: HashMap<SubscriptionProvider, Vec<AcpModelOption>>,
+    provider_reasoning_config: HashMap<SubscriptionProvider, AcpReasoningConfig>,
     provider_selected_model: HashMap<SubscriptionProvider, String>,
     provider_auth_needed: HashMap<SubscriptionProvider, bool>,
     provider_usage: HashMap<SubscriptionProvider, ProviderUsageLimits>,
@@ -116,6 +120,9 @@ pub struct ChatWindow {
     pending_core_folder_warning: Option<(std::path::PathBuf, String)>,
     _new_project_name_sub: Subscription,
     show_model_popover: bool,
+    show_reasoning_popover: bool,
+    expanded_family_versions: Option<(SubscriptionProvider, String)>,
+    stale_pin_warning: Option<StalePinWarning>,
     show_context_popover: bool,
     show_spec_how_explainer: bool,
     show_kv_cache_explainer: bool,
@@ -165,6 +172,7 @@ pub struct ChatWindow {
     mid_thread_model_warning: Option<MidThreadModelWarning>,
     pending_handoff: Option<String>,
     pending_images: Vec<AttachedImage>,
+    pending_referenced_threads: Vec<ReferencedThread>,
     inspected_image: Option<AttachedImage>,
     attach_notice: Option<String>,
     next_image_id: usize,
@@ -230,7 +238,7 @@ pub struct ChatWindow {
     git_branches: Vec<git::BranchInfo>,
     new_branch_input: Entity<InputState>,
     _new_branch_sub: Subscription,
-    draft_use_worktree: bool,
+    draft_worktree_mode: WorktreeMode,
     show_worktree_explainer: bool,
     git_gen: u64,
     git_panel: Option<GitPanel>,
@@ -667,6 +675,7 @@ impl ChatWindow {
                 .collect(),
             provider_probe_gen: HashMap::new(),
             provider_models: HashMap::new(),
+            provider_reasoning_config: HashMap::new(),
             provider_selected_model,
             provider_auth_needed: HashMap::new(),
             provider_usage: HashMap::new(),
@@ -688,6 +697,9 @@ impl ChatWindow {
             pending_core_folder_warning: None,
             _new_project_name_sub: new_project_name_sub,
             show_model_popover: false,
+            show_reasoning_popover: false,
+            expanded_family_versions: None,
+            stale_pin_warning: None,
             show_context_popover: false,
             show_spec_how_explainer: false,
             show_kv_cache_explainer: false,
@@ -735,6 +747,7 @@ impl ChatWindow {
             mid_thread_model_warning: None,
             pending_handoff: None,
             pending_images: Vec::new(),
+            pending_referenced_threads: Vec::new(),
             inspected_image: None,
             attach_notice: None,
             next_image_id: 1,
@@ -790,7 +803,7 @@ impl ChatWindow {
             git_branches: Vec::new(),
             new_branch_input,
             _new_branch_sub: new_branch_sub,
-            draft_use_worktree: false,
+            draft_worktree_mode: WorktreeMode::Auto,
             show_worktree_explainer: false,
             git_gen: 0,
             git_panel: None,
@@ -1017,6 +1030,9 @@ impl ChatWindow {
                                 .is_none_or(Vec::is_empty)
                         {
                             this.provider_models.insert(provider, cli_models);
+                            if this.engine == ChatEngine::Subscription(provider) {
+                                this.check_stale_pin_for_provider(provider);
+                            }
                         }
                     }
                     // Refresh unified sidebar now that we know which enabled subscription
@@ -1325,6 +1341,7 @@ impl ChatWindow {
                 })
                 .when(!composer_visible, |row| {
                     row.child(self.render_model_thinking_popover(&loaded, false, p, cx))
+                        .child(self.render_reasoning_popover(false, p, cx))
                 })
                 .when(selected_is_running, |row| {
                     let mid = self.selected_model.clone();
@@ -1901,19 +1918,25 @@ impl ChatWindow {
         let can_pick_worktree = show_git
             && git_st.is_some()
             && self.active_session.is_none()
-            && is_builtin
-            && pr.isolation == Isolation::MacosSandbox;
-        let use_worktree = self.draft_use_worktree;
+            && (self.engine.is_subscription() || pr.isolation == Isolation::MacosSandbox);
+        let wt_mode = self.draft_worktree_mode;
+        let auto_will_use_wt = can_pick_worktree && self.draft_will_auto_create_worktree(&pr.id);
+        let effective_wt = match wt_mode {
+            WorktreeMode::NewWorktree => true,
+            WorktreeMode::Main => false,
+            WorktreeMode::Auto => auto_will_use_wt,
+        };
         let entity_wt = cx.entity().clone();
         let wt_trigger = FooterPopoverTrigger {
             id: SharedString::from(format!("{id_prefix}-wt-trig")),
             icon: Some(IconName::GitBranch),
-            label: if use_worktree {
-                "New worktree".into()
-            } else {
-                "Main checkout".into()
+            label: match wt_mode {
+                WorktreeMode::NewWorktree => "New worktree".into(),
+                WorktreeMode::Main => "Main checkout".into(),
+                WorktreeMode::Auto if auto_will_use_wt => "Worktree (auto)".into(),
+                WorktreeMode::Auto => "Auto (main)".into(),
             },
-            text_color: if use_worktree { p.accent } else { p.muted },
+            text_color: if effective_wt { p.accent } else { p.muted },
             hover_bg: p.hover,
             selected: false,
         };
@@ -2269,8 +2292,7 @@ impl ChatWindow {
                                 .content(move |_, window, cx| {
                                     let pop_wt = cx.entity().downgrade();
                                     let show_wt_info = entity_wt.read(cx).show_worktree_explainer;
-                                    let ent_main = entity_wt.clone();
-                                    let ent_wt = entity_wt.clone();
+                                    let ent_pick = entity_wt.clone();
                                     let ent_info = entity_wt.clone();
                                     let max_body_h = px(
                                         (window.viewport_size().height.as_f32() - 210.0)
@@ -2278,14 +2300,23 @@ impl ChatWindow {
                                     );
                                     let choices = [
                                         (
-                                            false,
-                                            "Main checkout",
-                                            "Work directly in your project folder on the current branch.",
+                                            WorktreeMode::Auto,
+                                            if auto_will_use_wt {
+                                                "Auto (will create worktree)"
+                                            } else {
+                                                "Auto (recommended)"
+                                            },
+                                            "Automatically creates a fresh linked worktree from origin/main whenever the main checkout is active or has uncommitted edits; otherwise uses main.",
                                         ),
                                         (
-                                            true,
+                                            WorktreeMode::NewWorktree,
                                             "New worktree",
-                                            "Create an isolated linked Git worktree and branch for this thread so it can run in parallel without touching your main checkout.",
+                                            "Always create an isolated linked Git worktree and branch from the latest origin default branch.",
+                                        ),
+                                        (
+                                            WorktreeMode::Main,
+                                            "Main checkout",
+                                            "Work directly in your project folder on the current branch.",
                                         ),
                                     ];
                                     v_flex()
@@ -2304,7 +2335,7 @@ impl ChatWindow {
                                                     div()
                                                         .text_xs()
                                                         .text_color(p.muted)
-                                                        .child("Choose whether this new chat edits your main checkout or gets its own Git worktree."),
+                                                        .child("New worktrees automatically fetch origin's default branch so you never start from stale code."),
                                                 ),
                                         )
                                         .child(
@@ -2323,12 +2354,8 @@ impl ChatWindow {
                                                         .child(v_flex().gap_1().children(
                                                             choices.into_iter().enumerate().map(
                                                 |(i, (val, title, desc))| {
-                                                    let active = use_worktree == val;
-                                                    let ent = if val {
-                                                        ent_wt.clone()
-                                                    } else {
-                                                        ent_main.clone()
-                                                    };
+                                                    let active = wt_mode == val;
+                                                    let ent = ent_pick.clone();
                                                     let pop_pick = pop_wt.clone();
                                                     h_flex()
                                                         .id(SharedString::from(format!(
@@ -2359,7 +2386,7 @@ impl ChatWindow {
                                                                 });
                                                             }
                                                             ent.update(cx, |this, cx| {
-                                                                this.draft_use_worktree = val;
+                                                                this.draft_worktree_mode = val;
                                                                 cx.notify();
                                                             });
                                                         })
@@ -3374,6 +3401,77 @@ impl ChatWindow {
                         ),
                 )
             })
+            // Referenced threads chips (dragged from sidebar or clicked via Link2)
+            .when(!self.pending_referenced_threads.is_empty(), |card| {
+                let refs = self.pending_referenced_threads.clone();
+                card.child(
+                    h_flex()
+                        .flex_shrink_0()
+                        .w_full()
+                        .flex_wrap()
+                        .px_3p5()
+                        .py_1p5()
+                        .gap_1p5()
+                        .items_center()
+                        .border_b_1()
+                        .border_color(p.line.opacity(0.7))
+                        .child(
+                            div()
+                                .text_size(px(10.0))
+                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                .text_color(p.muted)
+                                .child("REFERENCED"),
+                        )
+                        .children(refs.into_iter().enumerate().map(|(ri, r)| {
+                            let sid_rm = r.session_id.clone();
+                            let pid_rm = r.project_id.clone();
+                            let tip = format!(
+                                "Referenced thread: {} ({}) — agent automatically has permission to read it",
+                                r.title, r.project_name
+                            );
+                            h_flex()
+                                .id(("composer-ref-thread", ri))
+                                .px_2()
+                                .py(px(2.5))
+                                .gap_1()
+                                .items_center()
+                                .max_w(px(260.0))
+                                .rounded(px(6.0))
+                                .bg(p.accent.opacity(0.12))
+                                .border_1()
+                                .border_color(p.accent.opacity(0.35))
+                                .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
+                                .child(
+                                    Icon::new(IconName::MessagesSquare)
+                                        .size(px(11.0))
+                                        .flex_shrink_0()
+                                        .text_color(p.accent),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .text_size(px(11.0))
+                                        .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                        .text_color(p.text)
+                                        .truncate()
+                                        .child(r.title.clone()),
+                                )
+                                .child(
+                                    Button::new(("composer-ref-rm", ri))
+                                        .ghost()
+                                        .xsmall()
+                                        .label("×")
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.pending_referenced_threads.retain(|t| {
+                                                !(t.project_id == pid_rm && t.session_id == sid_rm)
+                                            });
+                                            cx.notify();
+                                        })),
+                                )
+                        })),
+                )
+            })
             // Attached images preview strip & attachment warnings inside top of card
             .when(
                 !pending_images_snapshot.is_empty() || self.attach_notice.is_some(),
@@ -4352,6 +4450,7 @@ impl ChatWindow {
                                 )
                             })
                             .child(self.render_model_thinking_popover(&loaded_models, true, p, cx))
+                            .child(self.render_reasoning_popover(true, p, cx))
                             .child(if self.busy {
                                 if can_steer {
                                     h_flex()
@@ -5046,6 +5145,15 @@ impl Render for ChatWindow {
             })
             .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
                 this.attach_image_paths(paths.paths(), window, cx);
+            }))
+            .drag_over::<ReferencedThread>(move |style, _, _, _| {
+                style
+                    .border_2()
+                    .border_color(drop_accent)
+                    .bg(drop_accent.opacity(0.05))
+            })
+            .on_drop(cx.listener(|this, dragged: &ReferencedThread, _, cx| {
+                this.attach_referenced_thread(dragged.clone(), cx);
             }))
             .on_action(cx.listener(|this, _: &NewChat, window, cx| {
                 this.open_new_chat_modal(window, cx);
@@ -6309,6 +6417,74 @@ impl Render for ChatWindow {
                                                 .label("Cancel")
                                                 .on_click(cx.listener(|this, _, _, cx| {
                                                     this.pending_harness_switch = None;
+                                                    cx.notify();
+                                                })),
+                                        ),
+                                ),
+                        )
+                    })
+                    // Warning banner when a user's pinned cloud model version is unavailable/deprecated
+                    .when_some(self.stale_pin_warning.clone(), |col, warn| {
+                        let upgrade_lbl = match warn.suggested_version_label.as_deref() {
+                            Some(ver) if ver != "Default" => {
+                                format!("Upgrade to {} {ver} (Latest)", warn.suggested_label)
+                            }
+                            _ => format!("Upgrade to {} (Latest)", warn.suggested_label),
+                        };
+                        col.child(
+                            h_flex()
+                                .flex_shrink_0()
+                                .px_4()
+                                .py_2()
+                                .gap_2()
+                                .items_center()
+                                .justify_between()
+                                .bg(p.warn.opacity(0.14))
+                                .border_t_1()
+                                .border_b_1()
+                                .border_color(p.warn.opacity(0.75))
+                                .child(
+                                    h_flex()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .gap_1p5()
+                                        .items_center()
+                                        .child(
+                                            Icon::new(IconName::TriangleAlert)
+                                                .size(px(13.0))
+                                                .flex_shrink_0()
+                                                .text_color(p.warn),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .text_xs()
+                                                .text_color(p.text)
+                                                .child(warn.reason),
+                                        ),
+                                )
+                                .child(
+                                    h_flex()
+                                        .flex_shrink_0()
+                                        .gap_1()
+                                        .items_center()
+                                        .child(
+                                            Button::new("auto-upgrade-stale-pin")
+                                                .primary()
+                                                .xsmall()
+                                                .label(upgrade_lbl)
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.auto_upgrade_stale_pin(cx);
+                                                })),
+                                        )
+                                        .child(
+                                            Button::new("dismiss-stale-pin")
+                                                .ghost()
+                                                .xsmall()
+                                                .label("×")
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.stale_pin_warning = None;
                                                     cx.notify();
                                                 })),
                                         ),

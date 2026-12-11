@@ -2703,7 +2703,7 @@ impl ToolProvider for PrWatchToolProvider {
 }
 
 /// Parses query parameters from `/projects/<id>/pr/mcp?backend=...&session=...`.
-fn parse_mcp_query_params(path_and_query: &str) -> (Option<String>, Option<String>) {
+pub(crate) fn parse_mcp_query_params(path_and_query: &str) -> (Option<String>, Option<String>) {
     let Some((_, query)) = path_and_query.split_once('?') else {
         return (None, None);
     };

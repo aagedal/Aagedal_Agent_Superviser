@@ -70,6 +70,9 @@ pub struct ProxyOptions {
     /// Optional stateless Streamable HTTP MCP handler mounted at `/pr/mcp` and
     /// `/projects/<id>/pr/mcp` (authenticated by `api_key`, never forwarded upstream).
     pub on_pr_mcp_request: Option<PrMcpHook>,
+    /// Optional stateless Streamable HTTP MCP handler mounted at `/threads/mcp` and
+    /// `/projects/<id>/threads/mcp` (authenticated by `api_key`, never forwarded upstream).
+    pub on_threads_mcp_request: Option<PrMcpHook>,
 }
 
 /// See [`ProxyOptions::on_model_call`].
@@ -580,8 +583,16 @@ async fn forward_inner(state: &Arc<AppState>, request: Request) -> Response {
             "offline knowledge MCP endpoint is not enabled",
         );
     }
-    if stripped_path.eq_ignore_ascii_case("/pr/mcp") {
-        if let Some(pr_hook) = &state.options.on_pr_mcp_request {
+    if stripped_path.eq_ignore_ascii_case("/pr/mcp")
+        || stripped_path.eq_ignore_ascii_case("/threads/mcp")
+    {
+        let is_threads = stripped_path.eq_ignore_ascii_case("/threads/mcp");
+        let hook_opt = if is_threads {
+            &state.options.on_threads_mcp_request
+        } else {
+            &state.options.on_pr_mcp_request
+        };
+        if let Some(pr_hook) = hook_opt {
             if parts.method == Method::DELETE {
                 tracker.set_status(StatusCode::NO_CONTENT.as_u16());
                 tracker.finish();
@@ -1223,6 +1234,7 @@ mod tests {
             on_stats_change: None,
             on_mcp_request: None,
             on_pr_mcp_request: None,
+            on_threads_mcp_request: None,
         };
         let server = GuardServer::start(listener, Config::default(), options).await.unwrap();
         server.set_upstream(upstream);
@@ -1546,6 +1558,7 @@ mod tests {
             on_stats_change: None,
             on_mcp_request: None,
             on_pr_mcp_request: None,
+            on_threads_mcp_request: None,
         };
         let server = GuardServer::start(listener, Config::default(), options).await.unwrap();
         server.set_available_models(vec!["qwen3-27b".into(), "gemma-4b".into()]);

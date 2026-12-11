@@ -17,6 +17,7 @@ pub mod pr_watch;
 pub mod skills;
 pub mod state;
 pub mod subagents;
+pub mod threads;
 
 pub use acp::{AcpBackend, AcpModelOption};
 pub use agent::{ApprovalScope, TurnOptions};
@@ -32,11 +33,20 @@ pub use pr_watch::{
     PrWatchPolicy, PrWatchRecord, PrWatchStatus, PrWatchToolProvider, PrWatcher, StartWatchRequest,
 };
 pub use state::{
-    App, AppMode, ChatWorktree, CompanionAddons, DEFAULT_GUARD_PORT, GuardProbeResult, GuardTotals,
+    AcpReasoningConfig, App, AppMode, ChatWorktree, CloudModelFamily, CloudModelSelection,
+    CloudModelVersion, CompanionAddons, DEFAULT_GUARD_PORT, GuardProbeResult, GuardTotals,
     InstalledCompanions, JUDGE_DOWNLOAD, JUDGE_NAME, JudgeStatus, LoadState, LoadedModel,
-    ReasoningLevel, Room, ServerStatus, Settings, StartupModelPolicy,
+    RawCloudModel, ReasoningLevel, ResolvedCloudModel, Room, ServerStatus, Settings,
+    StalePinWarning, StartupModelPolicy, WorktreeMode, group_cloud_models,
+    is_model_unavailable_error, recommended_default_reasoning, resolve_cloud_model,
+    selection_from_legacy_raw_id,
 };
 pub use subagents::{SubagentFollowUp, SubagentRecord, SubagentState, SubagentStep};
+pub use threads::{
+    AgentRole, AgentRoleEngine, AgentRoleTarget, AgentRolesConfig, ReferencedThread,
+    ThreadCoordinator, ThreadEvent, ThreadToolContext, ThreadToolProvider,
+    format_referenced_threads_prompt,
+};
 pub use entropy::{
     Chat, ChatSearchHit, ChatStore, ChatSummary, Compaction, ReconcileReport, RuntimeProfile,
     RuntimeTier, TaskItem, TaskStatus, TurnMetrics, WebSearchConfig, WebSearchProviderKind,

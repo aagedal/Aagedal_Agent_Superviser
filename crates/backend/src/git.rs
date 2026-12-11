@@ -17,6 +17,7 @@ use tokio::process::Command;
 use crate::state::App;
 
 const GIT_TIMEOUT: Duration = Duration::from_secs(60);
+const FETCH_TIMEOUT: Duration = Duration::from_secs(8);
 const GH_TIMEOUT: Duration = Duration::from_secs(30);
 const PR_CHECK_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_DIFF_CHARS: usize = 6_000;
@@ -2216,8 +2217,150 @@ fn short_branch_nonce(hex_len: usize) -> String {
     full[..hex_len.min(full.len())].to_string()
 }
 
+/// Resolves the best base ref for a new linked Git worktree.
+///
+/// - When `explicit_base` is provided (e.g. a follow-up thread continuing a prior branch), uses it directly.
+/// - Otherwise, when an `origin` remote exists and `fetch_origin` is true, performs a fast bounded
+///   `git fetch --no-tags origin <default_branch>` and returns `origin/<default_branch>` so new
+///   threads always start from the latest upstream default branch without mutating local `main`.
+/// - Falls back to local `<default_branch>`, then the current branch, then `HEAD`.
+pub async fn resolve_fresh_worktree_base(
+    main_root: &Path,
+    explicit_base: Option<&str>,
+    fetch_origin: bool,
+) -> anyhow::Result<String> {
+    if let Some(explicit) = explicit_base.map(str::trim).filter(|s| !s.is_empty()) {
+        return if explicit == "HEAD" {
+            Ok("HEAD".into())
+        } else {
+            validate_branch_name(explicit)
+        };
+    }
+
+    let has_origin = run_output(
+        "git",
+        &["remote", "get-url", "origin"],
+        main_root,
+        Duration::from_secs(5),
+    )
+    .await
+    .is_ok_and(|o| o.status.success());
+
+    let mut default_branch: Option<String> = None;
+    if has_origin {
+        // 1. Check `refs/remotes/origin/HEAD`
+        if let Ok(out) = run_output(
+            "git",
+            &["symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"],
+            main_root,
+            Duration::from_secs(5),
+        )
+        .await
+            && out.status.success()
+        {
+            let sym = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if let Some(branch) = sym.strip_prefix("refs/remotes/origin/").filter(|s| !s.is_empty()) {
+                default_branch = Some(branch.to_string());
+            }
+        }
+        // 2. Fallback to probing origin/main or origin/master
+        if default_branch.is_none() {
+            for candidate in ["main", "master"] {
+                let ref_name = format!("refs/remotes/origin/{candidate}");
+                if run_output(
+                    "git",
+                    &["rev-parse", "--verify", "--quiet", &ref_name],
+                    main_root,
+                    Duration::from_secs(5),
+                )
+                .await
+                .is_ok_and(|o| o.status.success())
+                {
+                    default_branch = Some(candidate.to_string());
+                    break;
+                }
+            }
+        }
+    }
+
+    // 3. Fallback to local main/master, or current branch
+    let st = status(main_root).await;
+    if default_branch.is_none() {
+        for candidate in ["main", "master"] {
+            let ref_name = format!("refs/heads/{candidate}");
+            if run_output(
+                "git",
+                &["rev-parse", "--verify", "--quiet", &ref_name],
+                main_root,
+                Duration::from_secs(5),
+            )
+            .await
+            .is_ok_and(|o| o.status.success())
+            {
+                default_branch = Some(candidate.to_string());
+                break;
+            }
+        }
+    }
+
+    if has_origin && let Some(ref def_br) = default_branch {
+        if fetch_origin {
+            // Best-effort bounded fetch; if offline or auth-gated, fall back cleanly.
+            let _ = run_output(
+                "git",
+                &["fetch", "--no-tags", "origin", def_br],
+                main_root,
+                FETCH_TIMEOUT,
+            )
+            .await;
+        }
+        let remote_ref = format!("refs/remotes/origin/{def_br}");
+        if run_output(
+            "git",
+            &["rev-parse", "--verify", "--quiet", &remote_ref],
+            main_root,
+            Duration::from_secs(5),
+        )
+        .await
+        .is_ok_and(|o| o.status.success())
+        {
+            return validate_branch_name(&format!("origin/{def_br}"));
+        }
+    }
+
+    if !has_origin {
+        return match st.branch {
+            Some(br) if !br.trim().is_empty() => validate_branch_name(&br),
+            _ => Ok("HEAD".into()),
+        };
+    }
+
+    if let Some(def_br) = default_branch {
+        let local_ref = format!("refs/heads/{def_br}");
+        if run_output(
+            "git",
+            &["rev-parse", "--verify", "--quiet", &local_ref],
+            main_root,
+            Duration::from_secs(5),
+        )
+        .await
+        .is_ok_and(|o| o.status.success())
+        {
+            return validate_branch_name(&def_br);
+        }
+    }
+
+    match st.branch {
+        Some(br) if !br.trim().is_empty() => validate_branch_name(&br),
+        _ => Ok("HEAD".into()),
+    }
+}
+
 /// Creates a persistent linked Git worktree for a chat thread under
 /// `<worktrees_dir>/<project_slug>/<folder_name>` on a new branch `as/<slug>-<nonce>`.
+///
+/// When `base_ref` is `None`, automatically fetches and bases off `origin/<default_branch>`
+/// if available, falling back to local `<default_branch>` / current branch.
 pub async fn create_worktree(
     main_root: &Path,
     worktrees_dir: &Path,
@@ -2231,17 +2374,7 @@ pub async fn create_worktree(
     if !st.is_repo {
         bail!("Initialize Git in this project first before creating a worktree.");
     }
-    let raw_base_branch = base_ref
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-        .or_else(|| st.branch.clone())
-        .unwrap_or_else(|| "HEAD".into());
-    let base_branch = if raw_base_branch == "HEAD" {
-        raw_base_branch
-    } else {
-        validate_branch_name(&raw_base_branch)?
-    };
+    let base_branch = resolve_fresh_worktree_base(main_root, base_ref, true).await?;
 
     let proj_dir_name = slugify_branch_name(project_slug);
     let slug = slugify_branch_name(branch_hint);
@@ -2258,7 +2391,7 @@ pub async fn create_worktree(
         .context("worktree path is not valid UTF-8")?
         .to_string();
 
-    let mut args = vec!["worktree", "add", "-b", &branch_name, "--", &dest_str];
+    let mut args = vec!["worktree", "add", "--no-track", "-b", &branch_name, "--", &dest_str];
     if base_branch != "HEAD" {
         args.push(&base_branch);
     }
@@ -4330,5 +4463,73 @@ enterprise.example.com:
 
         setup.gh_authenticated = false;
         assert!(!setup.ready_for_github());
+    }
+
+    #[tokio::test]
+    async fn create_worktree_fetches_origin_default_branch_when_available() {
+        let base = std::env::temp_dir().join(format!(
+            "superviser-wt-origin-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let bare = base.join("origin.git");
+        let seed = base.join("seed");
+        let repo = base.join("repo");
+        let worktrees = base.join("worktrees");
+        std::fs::create_dir_all(&bare).unwrap();
+        std::fs::create_dir_all(&seed).unwrap();
+        std::fs::create_dir_all(&worktrees).unwrap();
+
+        let git_ok = |dir: &Path, args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(dir)
+                .env("GIT_AUTHOR_NAME", "Test")
+                .env("GIT_AUTHOR_EMAIL", "test@example.com")
+                .env("GIT_COMMITTER_NAME", "Test")
+                .env("GIT_COMMITTER_EMAIL", "test@example.com")
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+
+        git_ok(&bare, &["init", "--bare", "--initial-branch=main"]);
+        git_ok(&seed, &["init", "--initial-branch=main"]);
+        std::fs::write(seed.join("f.txt"), "v1\n").unwrap();
+        git_ok(&seed, &["add", "."]);
+        git_ok(&seed, &["commit", "-m", "v1"]);
+        git_ok(&seed, &["remote", "add", "origin", bare.to_str().unwrap()]);
+        git_ok(&seed, &["push", "-u", "origin", "main"]);
+
+        // Clone `repo` at v1
+        git_ok(&base, &["clone", bare.to_str().unwrap(), repo.to_str().unwrap()]);
+
+        // Push a newer commit v2 from `seed` to `origin/main` while `repo` stays stale at v1!
+        std::fs::write(seed.join("f.txt"), "v2-fresh-from-origin\n").unwrap();
+        git_ok(&seed, &["add", "."]);
+        git_ok(&seed, &["commit", "-m", "v2"]);
+        git_ok(&seed, &["push", "origin", "main"]);
+
+        // Creating a worktree in stale `repo` with `base_ref: None` must fetch & start at v2!
+        let created = create_worktree(&repo, &worktrees, "demo", "new feature", None)
+            .await
+            .expect("create_worktree with origin");
+        assert_eq!(created.base_branch, "origin/main");
+        let content = std::fs::read_to_string(created.path.join("f.txt")).unwrap();
+        assert_eq!(content, "v2-fresh-from-origin\n");
+        // Local `repo` main checkout remains untouched at v1.
+        let local_main = std::fs::read_to_string(repo.join("f.txt")).unwrap();
+        assert_eq!(local_main, "v1\n");
+
+        let _ = remove_worktree(&repo, &worktrees, &created.path, true).await;
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

@@ -194,8 +194,8 @@ impl SettingsWindow {
                             .when(self.models_show_engine, |b| b.primary())
                             .when(!self.models_show_engine, |b| b.ghost())
                             .icon(IconName::Settings)
-                            .label("Engine")
-                            .tooltip("Runtimes, saved conversations, auto-unload, KV cache, and HF token")
+                            .label("Engine & Roles")
+                            .tooltip("Agent role defaults (Code / Review / Plan), runtimes, saved conversations, auto-unload, and KV cache")
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.models_show_engine = !this.models_show_engine;
                                 this.models_detail_scroll
@@ -2364,6 +2364,323 @@ impl SettingsWindow {
             )
     }
 
+    fn render_agent_roles_card(
+        &self,
+        p: crate::theme::Palette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        use superviser_backend::{AgentRole, AgentRoleEngine, AgentRoleTarget, ReasoningLevel};
+
+        let roles_cfg = self.backend.app.agent_roles();
+        let installed = self.backend.app.installed();
+        let enabled_providers = self.backend.app.enabled_subscription_providers();
+
+        v_flex()
+            .p_3p5()
+            .gap_2p5()
+            .rounded(px(10.0))
+            .bg(p.panel)
+            .border_1()
+            .border_color(p.line)
+            .child(
+                v_flex()
+                    .gap_0p5()
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                            .text_color(p.text)
+                            .child("Default agents by role (Advanced)"),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(p.muted)
+                            .child("Choose different default harnesses or models when spawning Code, Review, or Plan threads (e.g. a local model for coding and a cloud model for code review). Leave on Inherit to use the current chat's model."),
+                    ),
+            )
+            .children(AgentRole::ALL.iter().enumerate().map(|(ri, &role)| {
+                let current = roles_cfg.get(role).clone();
+                let is_inherit = matches!(current.engine, AgentRoleEngine::Inherit);
+                let is_local = matches!(current.engine, AgentRoleEngine::Local { .. });
+                let cur_local_id = match &current.engine {
+                    AgentRoleEngine::Local { model_id } => model_id.clone(),
+                    _ => None,
+                };
+                let cur_sub = match &current.engine {
+                    AgentRoleEngine::Subscription { provider, family_id } => {
+                        Some((*provider, family_id.clone()))
+                    }
+                    _ => None,
+                };
+                let cur_reasoning = current.reasoning;
+
+                let sub_families = cur_sub.as_ref().map(|(pr, _)| {
+                    let raw: Vec<superviser_backend::RawCloudModel> = self
+                        .provider_models
+                        .get(pr)
+                        .cloned()
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(|m| superviser_backend::RawCloudModel {
+                            id: m.id,
+                            name: m.name,
+                            description: m.description,
+                        })
+                        .collect();
+                    let rcfg = self.backend.app.engines.cached_reasoning_config(
+                        superviser_backend::AcpBackend::from_subscription_provider(*pr),
+                        None,
+                    );
+                    superviser_backend::group_cloud_models(*pr, &raw, rcfg.as_ref())
+                });
+
+                v_flex()
+                    .p_2p5()
+                    .gap_1p5()
+                    .rounded(px(8.0))
+                    .bg(p.surface_subtle)
+                    .border_1()
+                    .border_color(p.line.opacity(0.7))
+                    .child(
+                        v_flex()
+                            .gap_0p5()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                    .text_color(p.text)
+                                    .child(role.label()),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .text_color(p.muted)
+                                    .child(role.description()),
+                            ),
+                    )
+                    // Harness row: Inherit | Local | enabled Cloud providers
+                    .child(
+                        h_flex()
+                            .flex_wrap()
+                            .gap_1()
+                            .items_center()
+                            .child(
+                                Button::new(("role-eng-inherit", ri))
+                                    .xsmall()
+                                    .when(is_inherit, |b| b.primary())
+                                    .when(!is_inherit, |b| b.ghost())
+                                    .label("Inherit")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        let _ = this.backend.app.set_agent_role(
+                                            role,
+                                            AgentRoleTarget::default(),
+                                        );
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                Button::new(("role-eng-local", ri))
+                                    .xsmall()
+                                    .when(is_local, |b| b.primary())
+                                    .when(!is_local, |b| b.ghost())
+                                    .label("Local (This Mac)")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        let _ = this.backend.app.set_agent_role(
+                                            role,
+                                            AgentRoleTarget {
+                                                engine: AgentRoleEngine::Local { model_id: None },
+                                                reasoning: cur_reasoning,
+                                            },
+                                        );
+                                        cx.notify();
+                                    })),
+                            )
+                            .children(enabled_providers.iter().enumerate().map(|(pi, &pr)| {
+                                let active = cur_sub.as_ref().is_some_and(|(p0, _)| *p0 == pr);
+                                Button::new(("role-eng-sub", ri * 10 + pi))
+                                    .xsmall()
+                                    .when(active, |b| b.primary())
+                                    .when(!active, |b| b.ghost())
+                                    .label(pr.label())
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        let _ = this.backend.app.set_agent_role(
+                                            role,
+                                            AgentRoleTarget {
+                                                engine: AgentRoleEngine::Subscription {
+                                                    provider: pr,
+                                                    family_id: None,
+                                                },
+                                                reasoning: cur_reasoning,
+                                            },
+                                        );
+                                        cx.notify();
+                                    }))
+                            })),
+                    )
+                    // Optional local model pick when Local is selected
+                    .when(is_local && !installed.is_empty(), |col| {
+                        col.child(
+                            h_flex()
+                                .flex_wrap()
+                                .gap_1()
+                                .items_center()
+                                .child(
+                                    div()
+                                        .text_size(px(10.5))
+                                        .text_color(p.muted)
+                                        .child("Model:"),
+                                )
+                                .child(
+                                    Button::new(("role-loc-auto", ri))
+                                        .xsmall()
+                                        .when(cur_local_id.is_none(), |b| b.primary())
+                                        .when(cur_local_id.is_some(), |b| b.ghost())
+                                        .label("Active / Auto")
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            let _ = this.backend.app.set_agent_role(
+                                                role,
+                                                AgentRoleTarget {
+                                                    engine: AgentRoleEngine::Local { model_id: None },
+                                                    reasoning: cur_reasoning,
+                                                },
+                                            );
+                                            cx.notify();
+                                        })),
+                                )
+                                .children(installed.iter().take(6).enumerate().map(|(mi, m)| {
+                                    let active = cur_local_id.as_deref() == Some(m.id.as_str());
+                                    let mid = m.id.clone();
+                                    Button::new(("role-loc-m", ri * 100 + mi))
+                                        .xsmall()
+                                        .when(active, |b| b.primary())
+                                        .when(!active, |b| b.ghost())
+                                        .label(m.model.name.clone())
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            let _ = this.backend.app.set_agent_role(
+                                                role,
+                                                AgentRoleTarget {
+                                                    engine: AgentRoleEngine::Local {
+                                                        model_id: Some(mid.clone()),
+                                                    },
+                                                    reasoning: cur_reasoning,
+                                                },
+                                            );
+                                            cx.notify();
+                                        }))
+                                })),
+                        )
+                    })
+                    // Optional cloud model family pick when Subscription is selected
+                    .when_some(cur_sub.zip(sub_families), |col, ((pr, cur_fam), families)| {
+                        col.when(!families.is_empty(), |col| {
+                            col.child(
+                                h_flex()
+                                    .flex_wrap()
+                                    .gap_1()
+                                    .items_center()
+                                    .child(
+                                        div()
+                                            .text_size(px(10.5))
+                                            .text_color(p.muted)
+                                            .child("Model (Latest):"),
+                                    )
+                                    .child(
+                                        Button::new(("role-sub-auto", ri))
+                                            .xsmall()
+                                            .when(cur_fam.is_none(), |b| b.primary())
+                                            .when(cur_fam.is_some(), |b| b.ghost())
+                                            .label("Provider default")
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                let _ = this.backend.app.set_agent_role(
+                                                    role,
+                                                    AgentRoleTarget {
+                                                        engine: AgentRoleEngine::Subscription {
+                                                            provider: pr,
+                                                            family_id: None,
+                                                        },
+                                                        reasoning: cur_reasoning,
+                                                    },
+                                                );
+                                                cx.notify();
+                                            })),
+                                    )
+                                    .children(families.into_iter().take(6).enumerate().map(
+                                        |(fi, fam)| {
+                                            let active = cur_fam.as_deref() == Some(fam.family_id.as_str());
+                                            let fid = fam.family_id.clone();
+                                            Button::new(("role-sub-f", ri * 100 + fi))
+                                                .xsmall()
+                                                .when(active, |b| b.primary())
+                                                .when(!active, |b| b.ghost())
+                                                .label(fam.label)
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    let _ = this.backend.app.set_agent_role(
+                                                        role,
+                                                        AgentRoleTarget {
+                                                            engine: AgentRoleEngine::Subscription {
+                                                                provider: pr,
+                                                                family_id: Some(fid.clone()),
+                                                            },
+                                                            reasoning: cur_reasoning,
+                                                        },
+                                                    );
+                                                    cx.notify();
+                                                }))
+                                        },
+                                    )),
+                            )
+                        })
+                    })
+                    // Reasoning depth override when not Inherit
+                    .when(!is_inherit, |col| {
+                        let eng_for_r = current.engine.clone();
+                        col.child(
+                            h_flex()
+                                .flex_wrap()
+                                .gap_1()
+                                .items_center()
+                                .child(
+                                    div()
+                                        .text_size(px(10.5))
+                                        .text_color(p.muted)
+                                        .child("Reasoning:"),
+                                )
+                                .children(
+                                    [
+                                        ReasoningLevel::Default,
+                                        ReasoningLevel::Low,
+                                        ReasoningLevel::Medium,
+                                        ReasoningLevel::High,
+                                        ReasoningLevel::Max,
+                                    ]
+                                    .into_iter()
+                                    .enumerate()
+                                    .map(|(li, lvl)| {
+                                        let active = cur_reasoning == lvl;
+                                        let eng_c = eng_for_r.clone();
+                                        Button::new(("role-reason", ri * 10 + li))
+                                            .xsmall()
+                                            .when(active, |b| b.primary())
+                                            .when(!active, |b| b.ghost())
+                                            .label(lvl.compact_label())
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                let _ = this.backend.app.set_agent_role(
+                                                    role,
+                                                    AgentRoleTarget {
+                                                        engine: eng_c.clone(),
+                                                        reasoning: lvl,
+                                                    },
+                                                );
+                                                cx.notify();
+                                            }))
+                                    }),
+                                ),
+                        )
+                    })
+            }))
+    }
+
     fn render_engine_settings_panel(
         &self,
         p: crate::theme::Palette,
@@ -2437,10 +2754,10 @@ impl SettingsWindow {
                                 div()
                                     .text_base()
                                     .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                    .child("Engine & storage settings"),
+                                    .child("Engine, roles & storage settings"),
                             )
                             .child(div().text_xs().text_color(p.muted).child(
-                                "Local runtimes, memory & context policy, conversation caching, and Hugging Face access.",
+                                "Default agents by role (Code / Review / Plan), local runtimes, memory & context policy, and conversation caching.",
                             )),
                     )
                     .child(
@@ -2454,6 +2771,7 @@ impl SettingsWindow {
                             })),
                     ),
             )
+            .child(self.render_agent_roles_card(p, cx))
             // Local runtimes card (Splash stays hidden until installed)
             .child(
                 v_flex()
@@ -3802,141 +4120,245 @@ impl SettingsWindow {
                             })
                             .into_any_element()
                     } else {
+                        let raw_for_group: Vec<superviser_backend::RawCloudModel> = discovered_models
+                            .iter()
+                            .map(|m| superviser_backend::RawCloudModel {
+                                id: m.id.clone(),
+                                name: m.name.clone(),
+                                description: m.description.clone(),
+                            })
+                            .collect();
+                        let acp_rcfg = self.backend.app.engines.cached_reasoning_config(
+                            superviser_backend::AcpBackend::from_subscription_provider(provider),
+                            None,
+                        );
+                        let families = superviser_backend::group_cloud_models(
+                            provider,
+                            &raw_for_group,
+                            acp_rcfg.as_ref(),
+                        );
+                        let cur_sel = self.backend.app.subscription_model_selection(provider);
                         v_flex()
-                            .gap_1()
-                            .children(discovered_models.iter().enumerate().map(|(mi, model)| {
-                                let mid = model.id.clone();
-                                let mid_pin = model.id.clone();
-                                let is_shown = !hidden_ids.iter().any(|h| h == &model.id);
-                                let is_pinned = pinned_model_id.as_deref() == Some(model.id.as_str());
-                                let label = if model.name.is_empty() {
-                                    model.id.clone()
-                                } else {
-                                    model.name.clone()
-                                };
-                                let hint = model
-                                    .description
-                                    .clone()
+                            .gap_1p5()
+                            .children(families.into_iter().enumerate().map(|(mi, fam)| {
+                                let raw_ids = fam.all_raw_ids();
+                                let raw_ids_toggle = raw_ids.clone();
+                                let is_shown = raw_ids
+                                    .iter()
+                                    .any(|rid| !hidden_ids.iter().any(|h| h == rid));
+                                let is_selected_fam = cur_sel
+                                    .as_ref()
+                                    .map(|s| s.family_id == fam.family_id)
+                                    .unwrap_or_else(|| {
+                                        pinned_model_id
+                                            .as_deref()
+                                            .is_some_and(|pid| fam.contains_raw_id(pid))
+                                    });
+                                let pinned_ver = cur_sel
+                                    .as_ref()
+                                    .filter(|s| s.family_id == fam.family_id)
+                                    .and_then(|s| s.pinned_version.clone());
+                                let latest_ver = fam.latest_version().cloned();
+                                let latest_lbl = latest_ver
+                                    .as_ref()
+                                    .map(|v| v.version_label.clone())
+                                    .unwrap_or_else(|| "Latest".into());
+                                let latest_raw_id = latest_ver
+                                    .as_ref()
+                                    .map(|v| v.default_raw_id.clone())
+                                    .unwrap_or_else(|| fam.family_id.clone());
+                                let hint = latest_ver
+                                    .as_ref()
+                                    .and_then(|v| v.description.clone())
                                     .filter(|d| !d.trim().is_empty())
-                                    .or_else(|| infer_cloud_model_hint(provider, &model.id, &model.name).map(str::to_string));
-                                let show_id = !model.name.is_empty() && model.name != model.id;
+                                    .or_else(|| {
+                                        infer_cloud_model_hint(provider, &latest_raw_id, &fam.label)
+                                            .map(str::to_string)
+                                    });
+                                let fid_latest = fam.family_id.clone();
+                                let fid_pins = fam.family_id.clone();
+                                let versions = fam.versions.clone();
+                                let has_multi = versions.len() > 1;
+                                let def_reason_lbl = fam.default_reasoning.label();
 
-                                h_flex()
+                                v_flex()
                                     .px_2p5()
-                                    .py_1p5()
-                                    .gap_2()
-                                    .items_center()
-                                    .justify_between()
+                                    .py_2()
+                                    .gap_1p5()
                                     .rounded(px(7.0))
                                     .bg(p.surface_subtle)
                                     .border_1()
-                                    .border_color(if is_pinned {
+                                    .border_color(if is_selected_fam {
                                         accent_fg.opacity(0.4)
                                     } else {
                                         p.line.opacity(0.5)
                                     })
                                     .child(
                                         h_flex()
-                                            .flex_1()
-                                            .min_w_0()
                                             .gap_2()
-                                            .items_start()
+                                            .items_center()
+                                            .justify_between()
                                             .child(
-                                                Checkbox::new((id_prefix, 1000 + mi))
-                                                    .checked(is_shown)
-                                                    .on_click(cx.listener(
-                                                        move |this, checked: &bool, _, cx| {
+                                                h_flex()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .gap_2()
+                                                    .items_start()
+                                                    .child(
+                                                        Checkbox::new((id_prefix, 1000 + mi))
+                                                            .checked(is_shown)
+                                                            .on_click(cx.listener(
+                                                                move |this, checked: &bool, _, cx| {
+                                                                    for rid in &raw_ids_toggle {
+                                                                        if let Err(e) = this
+                                                                            .backend
+                                                                            .app
+                                                                            .set_subscription_model_visible(
+                                                                                provider,
+                                                                                rid,
+                                                                                *checked,
+                                                                            )
+                                                                        {
+                                                                            this.set_notice(
+                                                                                format!("{e:#}"),
+                                                                                true,
+                                                                                cx,
+                                                                            );
+                                                                            return;
+                                                                        }
+                                                                    }
+                                                                    cx.notify();
+                                                                },
+                                                            )),
+                                                    )
+                                                    .child(
+                                                        v_flex()
+                                                            .flex_1()
+                                                            .min_w_0()
+                                                            .gap_0p5()
+                                                            .child(
+                                                                h_flex()
+                                                                    .gap_1p5()
+                                                                    .items_center()
+                                                                    .flex_wrap()
+                                                                    .child(
+                                                                        div()
+                                                                            .text_xs()
+                                                                            .font_weight(
+                                                                                gpui_kit::FontWeight::SEMIBOLD,
+                                                                            )
+                                                                            .text_color(if is_shown {
+                                                                                p.text
+                                                                            } else {
+                                                                                p.muted
+                                                                            })
+                                                                            .child(fam.label.clone()),
+                                                                    )
+                                                                    .when(latest_lbl != "Default", |r| {
+                                                                        r.child(
+                                                                            Tag::secondary()
+                                                                                .small()
+                                                                                .child(format!("Latest {latest_lbl}")),
+                                                                        )
+                                                                    })
+                                                                    .when(!fam.supported_reasoning.is_empty(), |r| {
+                                                                        r.child(
+                                                                            div()
+                                                                                .text_size(px(10.0))
+                                                                                .text_color(p.muted)
+                                                                                .child(format!("Default thinking: {def_reason_lbl}")),
+                                                                        )
+                                                                    }),
+                                                            )
+                                                            .when_some(hint, |col, h| {
+                                                                col.child(
+                                                                    div()
+                                                                        .text_size(px(11.0))
+                                                                        .text_color(p.muted)
+                                                                        .child(h),
+                                                                )
+                                                            }),
+                                                    ),
+                                            )
+                                            .child(if is_selected_fam && pinned_ver.is_none() {
+                                                Tag::primary()
+                                                    .small()
+                                                    .child("Default · Latest")
+                                                    .into_any_element()
+                                            } else {
+                                                let latest_raw = latest_raw_id.clone();
+                                                Button::new((id_prefix, 2000 + mi))
+                                                    .ghost()
+                                                    .xsmall()
+                                                    .disabled(!is_shown)
+                                                    .label("Use Latest")
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        let sel = superviser_backend::CloudModelSelection::latest(
+                                                            fid_latest.clone(),
+                                                        );
+                                                        if let Err(e) = this
+                                                            .backend
+                                                            .app
+                                                            .set_subscription_model_selection(
+                                                                provider,
+                                                                Some(sel),
+                                                                Some(latest_raw.clone()),
+                                                            )
+                                                        {
+                                                            this.set_notice(format!("{e:#}"), true, cx);
+                                                        } else {
+                                                            cx.notify();
+                                                        }
+                                                    }))
+                                                    .into_any_element()
+                                            }),
+                                    )
+                                    .when(has_multi && is_shown, |card| {
+                                        card.child(
+                                            h_flex()
+                                                .pl_6()
+                                                .gap_1()
+                                                .flex_wrap()
+                                                .items_center()
+                                                .child(
+                                                    div()
+                                                        .text_size(px(10.0))
+                                                        .text_color(p.muted)
+                                                        .child("Lock version:"),
+                                                )
+                                                .children(versions.into_iter().enumerate().map(|(vi, ver)| {
+                                                    let is_this_pin = is_selected_fam
+                                                        && pinned_ver.as_deref() == Some(ver.version_key.as_str());
+                                                    let fid_p = fid_pins.clone();
+                                                    let vk = ver.version_key.clone();
+                                                    let raw = ver.default_raw_id.clone();
+                                                    Button::new((id_prefix, 4000 + mi * 100 + vi))
+                                                        .xsmall()
+                                                        .when(is_this_pin, |b| b.primary())
+                                                        .when(!is_this_pin, |b| b.ghost())
+                                                        .label(ver.version_label.clone())
+                                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                                            let sel = superviser_backend::CloudModelSelection::pinned(
+                                                                fid_p.clone(),
+                                                                vk.clone(),
+                                                                Some(raw.clone()),
+                                                            );
                                                             if let Err(e) = this
                                                                 .backend
                                                                 .app
-                                                                .set_subscription_model_visible(
+                                                                .set_subscription_model_selection(
                                                                     provider,
-                                                                    &mid,
-                                                                    *checked,
+                                                                    Some(sel),
+                                                                    Some(raw.clone()),
                                                                 )
                                                             {
-                                                                this.set_notice(
-                                                                    format!("{e:#}"),
-                                                                    true,
-                                                                    cx,
-                                                                );
+                                                                this.set_notice(format!("{e:#}"), true, cx);
                                                             } else {
                                                                 cx.notify();
                                                             }
-                                                        },
-                                                    )),
-                                            )
-                                            .child(
-                                                v_flex()
-                                                    .flex_1()
-                                                    .min_w_0()
-                                                    .gap_0p5()
-                                                    .child(
-                                                        h_flex()
-                                                            .gap_1p5()
-                                                            .items_center()
-                                                            .flex_wrap()
-                                                            .child(
-                                                                div()
-                                                                    .text_xs()
-                                                                    .font_weight(
-                                                                        gpui_kit::FontWeight::MEDIUM,
-                                                                    )
-                                                                    .text_color(if is_shown {
-                                                                        p.text
-                                                                    } else {
-                                                                        p.muted
-                                                                    })
-                                                                    .child(label),
-                                                            )
-                                                            .when(show_id, |r| {
-                                                                r.child(
-                                                                    div()
-                                                                        .text_size(px(10.0))
-                                                                        .font_family("Menlo")
-                                                                        .text_color(
-                                                                            p.muted.opacity(0.8),
-                                                                        )
-                                                                        .child(model.id.clone()),
-                                                                )
-                                                            }),
-                                                    )
-                                                    .when_some(hint, |col, h| {
-                                                        col.child(
-                                                            div()
-                                                                .text_size(px(11.0))
-                                                                .text_color(p.muted)
-                                                                .child(h),
-                                                        )
-                                                    }),
-                                            ),
-                                    )
-                                    .child(if is_pinned {
-                                        Tag::primary()
-                                            .small()
-                                            .child("Default")
-                                            .into_any_element()
-                                    } else {
-                                        Button::new((id_prefix, 2000 + mi))
-                                            .ghost()
-                                            .xsmall()
-                                            .disabled(!is_shown)
-                                            .label("Set default")
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                if let Err(e) = this
-                                                    .backend
-                                                    .app
-                                                    .set_subscription_model(
-                                                        provider,
-                                                        Some(mid_pin.clone()),
-                                                    )
-                                                {
-                                                    this.set_notice(format!("{e:#}"), true, cx);
-                                                } else {
-                                                    cx.notify();
-                                                }
-                                            }))
-                                            .into_any_element()
+                                                        }))
+                                                })),
+                                        )
                                     })
                             }))
                             .into_any_element()

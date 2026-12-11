@@ -896,8 +896,9 @@ impl ChatWindow {
             self.close_new_chat_modal(window, cx);
         } else if self.show_projects_popout {
             self.close_projects_popout(window, cx);
-        } else if self.show_model_popover || self.show_context_popover {
+        } else if self.show_model_popover || self.show_reasoning_popover || self.show_context_popover {
             self.show_model_popover = false;
+            self.show_reasoning_popover = false;
             self.show_context_popover = false;
             self.show_spec_how_explainer = false;
             self.focus_composer(window, cx);
