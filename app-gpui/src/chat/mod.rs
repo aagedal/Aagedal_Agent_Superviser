@@ -300,7 +300,6 @@ pub struct ChatWindow {
     expanded_work_groups: HashSet<usize>,
     expanded_cli_groups: HashSet<usize>,
     show_shortcuts_help: bool,
-    settings_overlay_open: bool,
     show_judge_explainer: bool,
     show_isolation_explainer: bool,
     empty_chat_entered_at: Instant,
@@ -851,7 +850,6 @@ impl ChatWindow {
             expanded_work_groups: HashSet::new(),
             expanded_cli_groups: HashSet::new(),
             show_shortcuts_help: false,
-            settings_overlay_open: false,
             show_judge_explainer: false,
             show_isolation_explainer: false,
             empty_chat_entered_at: Instant::now(),
@@ -1277,13 +1275,6 @@ impl ChatWindow {
 
     /// Model, thinking, context, speculative-decoding, and unload controls rendered inside the
     /// unified window toolbar when in Chat Mode.
-    pub fn set_settings_overlay_open(&mut self, open: bool, cx: &mut Context<Self>) {
-        if self.settings_overlay_open != open {
-            self.settings_overlay_open = open;
-            cx.notify();
-        }
-    }
-
     pub fn render_toolbar_controls(&self, cx: &mut Context<Self>) -> Option<gpui_kit::AnyElement> {
         let is_dark = cx.theme().mode == ThemeMode::Dark;
         let p = palette(is_dark);
@@ -4983,7 +4974,7 @@ impl Render for ChatWindow {
         };
         let info_panel_fits = proj.is_some()
             && !full_sub
-            && info_panel::info_panel_fits_width(viewport_w, 288.0, right_drawers_w);
+            && info_panel::info_panel_fits_width(viewport_w, 308.0, right_drawers_w);
         let show_floating_info_panel = info_panel_fits && self.show_info_panel;
         self.info_panel_visible_last_frame
             .set(show_floating_info_panel);
@@ -5137,7 +5128,7 @@ impl Render for ChatWindow {
             // (flat on `p.bg` with no panel fill or horizontal/vertical rules).
             .child(
                 v_flex()
-                    .w(px(288.0))
+                    .w(px(308.0))
                     .flex_shrink_0()
                     .h_full()
                     // Top 44px draggable strip hosting the Chat/Server mode switcher at the
@@ -5673,23 +5664,17 @@ impl Render for ChatWindow {
                             .justify_between()
                             .border_t_1()
                             .border_color(p.line.opacity(0.7))
-                            .child({
-                                let overlay_open = self.settings_overlay_open;
+                            .child(
                                 Button::new("toolbar-settings-toggle")
+                                    .ghost()
                                     .xsmall()
                                     .icon(IconName::Settings)
                                     .label("Settings")
-                                    .when(overlay_open, |b| b.primary())
-                                    .when(!overlay_open, |b| b.ghost())
-                                    .tooltip(if overlay_open {
-                                        "Close Settings (⌘, / Esc)"
-                                    } else {
-                                        "Settings (⌘,)"
-                                    })
+                                    .tooltip("Settings (⌘,)")
                                     .on_click(|_, _, cx| {
-                                        crate::windows::toggle_settings_overlay(cx);
-                                    })
-                            })
+                                        open_settings(None, cx);
+                                    }),
+                            )
                             .child(
                                 Button::new("toggle-shortcuts-help")
                                     .ghost()

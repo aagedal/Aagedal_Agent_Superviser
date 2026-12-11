@@ -114,6 +114,13 @@ impl SettingsWindow {
                     parts.push(mlx_part);
                 }
             }
+            if let SplashRuntimeStatus::Ready { version, source } = &self.splash_status {
+                let splash_part = match version.as_deref() {
+                    Some(v) => format!("Splash {v} ({source})"),
+                    None => format!("Splash ({source})"),
+                };
+                parts.push(splash_part);
+            }
             parts.join(" · ")
         };
 
@@ -636,8 +643,8 @@ impl SettingsWindow {
                                             .border_color(p.line)
                                             .cursor_pointer()
                                             .hover(|d| d.bg(p.chip.opacity(0.55)))
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.set_tab(SettingsTab::Safety, cx);
+                                            .on_click(cx.listener(|_this, _, _, cx| {
+                                                open_settings(Some(SettingsTab::Safety), cx);
                                             }))
                                             .child(
                                                 h_flex()
@@ -788,8 +795,8 @@ impl SettingsWindow {
                                         .primary()
                                         .xsmall()
                                         .label("Browse models")
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.set_tab(SettingsTab::Models, cx);
+                                        .on_click(cx.listener(|_this, _, _, cx| {
+                                            open_settings(Some(SettingsTab::Models), cx);
                                         }))
                                         .into_any_element(),
                                 })

@@ -14,6 +14,7 @@ use gpui_kit::{
 };
 use superviser_backend::files;
 use superviser_core::mlx::{self, MlxRuntimeStatus};
+use superviser_core::splash::SplashRuntimeStatus;
 
 use crate::Dismiss;
 use crate::backend::Backend;
@@ -26,6 +27,7 @@ const REPO_URL: &str = env!("CARGO_PKG_REPOSITORY");
 struct RuntimeProbe {
     llama: String,
     mlx: Option<String>,
+    splash: Option<String>,
     kiwix: String,
 }
 
@@ -34,6 +36,7 @@ impl Default for RuntimeProbe {
         Self {
             llama: "Checking…".into(),
             mlx: mlx::is_supported_platform().then(|| "Checking…".into()),
+            splash: None,
             kiwix: "Checking…".into(),
         }
     }
@@ -90,6 +93,13 @@ impl AboutWindow {
                 } else {
                     None
                 };
+                let splash = match app.splash_runtime_status() {
+                    SplashRuntimeStatus::Ready { version, source } => Some(match version {
+                        Some(v) => format!("{v} ({source})"),
+                        None => source,
+                    }),
+                    _ => None,
+                };
                 let kiwix = match superviser_core::knowledge::resolve_kiwix_serve() {
                     Some(info) => match info.version {
                         Some(v) => format!("{v} ({})", info.source),
@@ -97,7 +107,7 @@ impl AboutWindow {
                     },
                     None => "Not found".into(),
                 };
-                RuntimeProbe { llama, mlx, kiwix }
+                RuntimeProbe { llama, mlx, splash, kiwix }
             })
             .await;
             if let Ok(p) = probe {
@@ -267,6 +277,9 @@ impl Render for AboutWindow {
                     .child(info_row("llama.cpp", self.runtimes.llama.clone()))
                     .when_some(self.runtimes.mlx.clone(), |card, mlx| {
                         card.child(info_row("MLX", mlx))
+                    })
+                    .when_some(self.runtimes.splash.clone(), |card, splash| {
+                        card.child(info_row("Splash", splash))
                     })
                     .child(info_row("Offline docs", self.runtimes.kiwix.clone())),
             )

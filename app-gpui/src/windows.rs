@@ -45,12 +45,8 @@ pub fn main_window_title(mode: AppMode) -> &'static str {
     }
 }
 
-fn default_server_tab(backend: &Backend) -> SettingsTab {
-    if backend.app.installed().is_empty() {
-        SettingsTab::Models
-    } else {
-        SettingsTab::Status
-    }
+fn default_server_tab(_backend: &Backend) -> SettingsTab {
+    SettingsTab::Status
 }
 
 /// Switches between integrated Chat mode and standalone Server mode, updating menus, tray,
@@ -72,9 +68,8 @@ pub fn switch_mode(mode: AppMode, open_primary: bool, cx: &mut App) {
         let server_tab = default_server_tab(&backend);
 
         if let Some((handle, entity)) = cx.global::<AppGlobals>().main_window.clone() {
-            let tab = (mode == AppMode::Server).then_some(server_tab);
             let ok = handle.update(cx, |_, window, cx| {
-                entity.update(cx, |view, cx| view.on_mode_changed(mode, tab, window, cx));
+                entity.update(cx, |view, cx| view.on_mode_changed(mode, None, window, cx));
                 if open_primary {
                     window.activate_window();
                 }
@@ -344,14 +339,21 @@ fn unified_main_options(mode: AppMode, cx: &App) -> WindowOptions {
 
 fn spawn_main_window(
     initial_project: Option<String>,
-    open_settings_overlay: bool,
+    open_settings_view: bool,
     initial_settings_tab: SettingsTab,
     cx: &mut App,
 ) -> Option<(AnyWindowHandle, Entity<MainWindow>)> {
     let backend = cx.global::<AppGlobals>().backend.clone();
     let mode = backend.app.mode();
     let options = unified_main_options(mode, cx);
-    let tab = initial_settings_tab.coerce_for_mode(mode);
+    let surface = if open_settings_view {
+        crate::settings::SettingsSurface::Settings
+    } else if mode == AppMode::Server {
+        crate::settings::SettingsSurface::Server
+    } else {
+        crate::settings::SettingsSurface::Settings
+    };
+    let tab = initial_settings_tab.coerce_for_surface(surface);
     match gpui_kit::open_window(options, cx, |window, cx| {
         apply_theme(Some(window), cx);
         window
@@ -360,7 +362,7 @@ fn spawn_main_window(
                 window.refresh();
             })
             .detach();
-        cx.new(|cx| MainWindow::new(backend, initial_project, open_settings_overlay, tab, window, cx))
+        cx.new(|cx| MainWindow::new(backend, initial_project, open_settings_view, tab, window, cx))
     }) {
         Ok((handle, entity)) => {
             cx.global_mut::<AppGlobals>().main_window = Some((handle, entity.clone()));
@@ -389,8 +391,14 @@ fn refocus_main_window_now(cx: &mut App) {
 }
 
 pub fn open_chat_now(project_id: Option<String>, cx: &mut App) {
-    if cx.global::<AppGlobals>().backend.app.mode() != AppMode::Chat {
-        return;
+    let backend = cx.global::<AppGlobals>().backend.clone();
+    if backend.app.mode() != AppMode::Chat {
+        if let Err(e) = backend.app.set_mode(AppMode::Chat) {
+            tracing::warn!("switching to chat mode: {e:#}");
+        }
+        backend.spawn_start_server();
+        crate::apply_app_menus(AppMode::Chat, cx);
+        cx.global::<AppGlobals>().refresh_tray();
     }
     if let Some((handle, entity)) = cx.global::<AppGlobals>().main_window.clone() {
         let ok = handle.update(cx, |_, window, cx| {
@@ -408,6 +416,16 @@ pub fn open_chat_now(project_id: Option<String>, cx: &mut App) {
 }
 
 pub fn open_settings_now(initial_tab: Option<SettingsTab>, cx: &mut App) {
+    let wants_server_surface = initial_tab
+        .is_some_and(|t| t.surface() == crate::settings::SettingsSurface::Server);
+    let backend = cx.global::<AppGlobals>().backend.clone();
+    if wants_server_surface && backend.app.mode() != AppMode::Server {
+        if let Err(e) = backend.app.set_mode(AppMode::Server) {
+            tracing::warn!("switching to server mode: {e:#}");
+        }
+        crate::apply_app_menus(AppMode::Server, cx);
+        cx.global::<AppGlobals>().refresh_tray();
+    }
     if let Some((handle, entity)) = cx.global::<AppGlobals>().main_window.clone() {
         let ok = handle.update(cx, |_, window, cx| {
             entity.update(cx, |view, cx| {
@@ -420,16 +438,14 @@ pub fn open_settings_now(initial_tab: Option<SettingsTab>, cx: &mut App) {
             return;
         }
     }
-    let backend = cx.global::<AppGlobals>().backend.clone();
-    let mode = backend.app.mode();
-    let default_tab = if mode == AppMode::Server {
+    let default_tab = if wants_server_surface {
         default_server_tab(&backend)
     } else {
         SettingsTab::Models
     };
     spawn_main_window(
         None,
-        mode == AppMode::Chat,
+        !wants_server_surface,
         initial_tab.unwrap_or(default_tab),
         cx,
     );
@@ -455,9 +471,6 @@ pub fn open_settings_with_notice(
 }
 
 pub fn open_chat(project_id: Option<String>, cx: &mut App) {
-    if cx.global::<AppGlobals>().backend.app.mode() != AppMode::Chat {
-        return;
-    }
     cx.defer(move |cx| {
         open_chat_now(project_id, cx);
     });
@@ -515,14 +528,7 @@ pub fn toggle_settings_overlay(cx: &mut App) {
                 return;
             }
         }
-        let backend = cx.global::<AppGlobals>().backend.clone();
-        let mode = backend.app.mode();
-        let default_tab = if mode == AppMode::Server {
-            default_server_tab(&backend)
-        } else {
-            SettingsTab::Models
-        };
-        spawn_main_window(None, mode == AppMode::Chat, default_tab, cx);
+        spawn_main_window(None, true, SettingsTab::Models, cx);
     });
 }
 
@@ -583,9 +589,8 @@ pub fn open_settings_subscriptions(cx: &mut App) {
                 return;
             }
         }
-        let mode = cx.global::<AppGlobals>().backend.app.mode();
         if let Some((handle, entity)) =
-            spawn_main_window(None, mode == AppMode::Chat, SettingsTab::Models, cx)
+            spawn_main_window(None, true, SettingsTab::Models, cx)
         {
             let _ = handle.update(cx, |_, window, cx| {
                 entity.update(cx, |view, cx| {
@@ -627,10 +632,6 @@ pub fn open_project_settings(
     tab: Option<ProjectEditorTab>,
     cx: &mut App,
 ) {
-    if cx.global::<AppGlobals>().backend.app.mode() != AppMode::Chat {
-        open_settings(None, cx);
-        return;
-    }
     cx.defer(move |cx| {
         activate_regular(cx);
         if let Some((handle, entity)) = cx.global::<AppGlobals>().main_window.clone() {

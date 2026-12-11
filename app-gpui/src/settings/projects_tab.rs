@@ -165,11 +165,10 @@ impl SettingsWindow {
                                             .and_then(|s| s.to_str())
                                             .map(str::to_string)
                                             .unwrap_or_else(|| proj.main().display().to_string());
-                                        let has_core_warn =
+                                        let core_warn =
                                             superviser_core::project::core_folder_warning(
                                                 proj.main(),
-                                            )
-                                            .is_some();
+                                            );
                                         let proj_clone = proj.clone();
                                         let pid = proj.id.clone();
 
@@ -241,12 +240,27 @@ impl SettingsWindow {
                                                             .child(folder_hint),
                                                     ),
                                             )
-                                            .when(has_core_warn, |row| {
+                                            .when_some(core_warn, |row, warn| {
                                                 row.child(
-                                                    Icon::new(IconName::TriangleAlert)
-                                                        .size(px(12.5))
+                                                    div()
+                                                        .id(("projects-rail-warn", i))
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_center()
+                                                        .p_0p5()
+                                                        .rounded(px(4.0))
                                                         .flex_shrink_0()
-                                                        .text_color(p.warn),
+                                                        .tooltip(move |w, cx| {
+                                                            gpui_kit::component::tooltip::Tooltip::new(
+                                                                warn.clone(),
+                                                            )
+                                                            .build(w, cx)
+                                                        })
+                                                        .child(
+                                                            Icon::new(IconName::TriangleAlert)
+                                                                .size(px(12.5))
+                                                                .text_color(p.warn),
+                                                        ),
                                                 )
                                             })
                                     })),
@@ -1160,6 +1174,7 @@ impl SettingsWindow {
             live_name
         };
         let main_path = editor.project.main().display().to_string();
+        let core_warn = superviser_core::project::core_folder_warning(editor.project.main());
         let folder_open = editor.project.main().to_path_buf();
         let pid = editor.project.id.clone();
         let pid_chat = pid.clone();
@@ -1300,6 +1315,48 @@ impl SettingsWindow {
                             ),
                     ),
             )
+            // Core / personal folder safety warning banner
+            .when_some(core_warn, |root, warn| {
+                root.child(
+                    h_flex()
+                        .flex_shrink_0()
+                        .mx_6()
+                        .mb_2()
+                        .p_2p5()
+                        .gap_2()
+                        .items_start()
+                        .rounded(crate::design::radius::MD)
+                        .bg(p.warn.opacity(0.11))
+                        .border_1()
+                        .border_color(p.warn.opacity(0.45))
+                        .child(
+                            Icon::new(IconName::TriangleAlert)
+                                .size(px(14.0))
+                                .flex_shrink_0()
+                                .mt(px(1.0))
+                                .text_color(p.warn),
+                        )
+                        .child(
+                            v_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .gap_0p5()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                        .text_color(p.text)
+                                        .child("Broad folder access warning"),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(p.text.opacity(0.88))
+                                        .child(warn),
+                                ),
+                        ),
+                )
+            })
             // Inline delete confirmation banner
             .when(confirming_del, |root| {
                 let pid_confirm = pid.clone();
