@@ -874,8 +874,26 @@ async fn ensure_uv(paths: &Paths) -> anyhow::Result<PathBuf> {
 
     let mut nonce = [0u8; 6];
     let _ = getrandom::fill(&mut nonce);
+    struct TempCleanup {
+        path: PathBuf,
+        is_dir: bool,
+        armed: bool,
+    }
+    impl Drop for TempCleanup {
+        fn drop(&mut self) {
+            if self.armed {
+                if self.is_dir {
+                    let _ = std::fs::remove_dir_all(&self.path);
+                } else {
+                    let _ = std::fs::remove_file(&self.path);
+                }
+            }
+        }
+    }
+
     let tmp_dir = paths.cache.join(format!("uv-bootstrap-{}", hex::encode(nonce)));
     std::fs::create_dir_all(&tmp_dir)?;
+    let _tmp_guard = TempCleanup { path: tmp_dir.clone(), is_dir: true, armed: true };
 
     let result: anyhow::Result<PathBuf> = async {
         let download_url = format!(
@@ -945,6 +963,7 @@ async fn ensure_uv(paths: &Paths) -> anyhow::Result<PathBuf> {
         }
 
         let staged = target.with_extension(format!("tmp-{}", hex::encode(nonce)));
+        let mut staged_guard = TempCleanup { path: staged.clone(), is_dir: false, armed: true };
         std::fs::copy(&canon_extracted, &staged).context("staging uv binary")?;
         #[cfg(unix)]
         {
@@ -952,11 +971,11 @@ async fn ensure_uv(paths: &Paths) -> anyhow::Result<PathBuf> {
             let _ = std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o755));
         }
         std::fs::rename(&staged, &target).context("installing managed uv binary")?;
+        staged_guard.armed = false;
         Ok(target)
     }
     .await;
 
-    let _ = std::fs::remove_dir_all(&tmp_dir);
     result
 }
 

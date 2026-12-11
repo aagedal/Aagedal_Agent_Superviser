@@ -873,27 +873,33 @@ pub(crate) async fn port_owned_by_child(port: u16, expected_pid: Option<u32>, ex
             return false;
         };
         let stdout = String::from_utf8_lossy(&out.stdout);
+        let mut saw_owned = false;
         for line in stdout.lines() {
             if let Some(rest) = line.strip_prefix('p')
                 && let Ok(owner_pid) = rest.trim().parse::<u32>()
             {
-                if owner_pid == pid {
-                    return true;
-                }
-                if let Some(pgid) = expected_pgid
-                    && let Ok(ps_out) = tokio::process::Command::new("/bin/ps")
+                let owned = if owner_pid == pid {
+                    true
+                } else if let Some(pgid) = expected_pgid {
+                    tokio::process::Command::new("/bin/ps")
                         .args(["-o", "pgid=", "-p", &owner_pid.to_string()])
                         .stdin(Stdio::null())
                         .stderr(Stdio::null())
                         .output()
                         .await
-                    && String::from_utf8_lossy(&ps_out.stdout).trim().parse::<u32>().ok() == Some(pgid)
-                {
-                    return true;
+                        .ok()
+                        .and_then(|ps_out| String::from_utf8_lossy(&ps_out.stdout).trim().parse::<u32>().ok())
+                        == Some(pgid)
+                } else {
+                    false
+                };
+                if !owned {
+                    return false;
                 }
+                saw_owned = true;
             }
         }
-        false
+        saw_owned
     }
     #[cfg(not(target_os = "macos"))]
     {

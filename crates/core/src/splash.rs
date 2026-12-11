@@ -256,7 +256,10 @@ struct GitHubAsset {
 }
 
 fn is_safe_splash_tag(tag: &str) -> bool {
-    let trimmed = tag.trim().trim_start_matches(['v', 'V']);
+    if tag != tag.trim() {
+        return false;
+    }
+    let trimmed = tag.trim_start_matches(['v', 'V']);
     !trimmed.is_empty()
         && !tag.contains('/')
         && !tag.contains('\\')
@@ -316,28 +319,39 @@ fn select_latest_splash_release(releases: &[GitHubRelease]) -> Option<SplashRele
 }
 
 fn find_extracted_splash_root(root: &Path) -> Option<PathBuf> {
-    let mut stack = vec![root.to_path_buf()];
-    while let Some(dir) = stack.pop() {
+    const MAX_DEPTH: usize = 8;
+    const MAX_ENTRIES: usize = 10_000;
+    let mut stack = vec![(root.to_path_buf(), 0usize)];
+    let mut visited = 0usize;
+    while let Some((dir, depth)) = stack.pop() {
         let launcher = dir.join("splash");
         let engine = dir.join("engine").join("splash");
-        if launcher.is_file() && engine.is_file() {
+        if std::fs::symlink_metadata(&launcher).is_ok_and(|m| m.file_type().is_file())
+            && std::fs::symlink_metadata(&engine).is_ok_and(|m| m.file_type().is_file())
+        {
             return Some(dir);
+        }
+        if depth >= MAX_DEPTH {
+            continue;
         }
         let Ok(entries) = std::fs::read_dir(&dir) else {
             continue;
         };
         for entry in entries.flatten() {
-            let path = entry.path();
-            if path.is_dir() {
-                stack.push(path);
+            visited += 1;
+            if visited > MAX_ENTRIES {
+                return None;
+            }
+            if entry.file_type().is_ok_and(|ft| ft.is_dir()) {
+                stack.push((entry.path(), depth + 1));
             }
         }
     }
     None
 }
 
-/// Ensures no symlink anywhere inside `dir` escapes `canon_extract`.
-fn verify_no_escaping_symlinks(dir: &Path, canon_extract: &Path) -> anyhow::Result<()> {
+/// Ensures no symlink anywhere inside `dir` is absolute or escapes `canon_root`.
+fn verify_no_escaping_symlinks(dir: &Path, canon_root: &Path) -> anyhow::Result<()> {
     let mut stack = vec![dir.to_path_buf()];
     while let Some(cur) = stack.pop() {
         let entries = std::fs::read_dir(&cur)
@@ -346,11 +360,19 @@ fn verify_no_escaping_symlinks(dir: &Path, canon_extract: &Path) -> anyhow::Resu
             let path = entry.path();
             let meta = std::fs::symlink_metadata(&path)?;
             if meta.file_type().is_symlink() {
+                let raw_target = std::fs::read_link(&path).with_context(|| {
+                    format!("reading symlink {} in Splash archive", path.display())
+                })?;
+                anyhow::ensure!(
+                    !raw_target.is_absolute(),
+                    "extracted Splash symlink {} uses an absolute target",
+                    path.display()
+                );
                 let target = std::fs::canonicalize(&path).with_context(|| {
                     format!("resolving symlink {} in Splash archive", path.display())
                 })?;
                 anyhow::ensure!(
-                    target.starts_with(canon_extract),
+                    target.starts_with(canon_root),
                     "extracted Splash symlink {} escapes archive root",
                     path.display()
                 );
@@ -484,8 +506,18 @@ async fn download_and_activate_splash(
     let mut nonce = [0u8; 6];
     let _ = getrandom::fill(&mut nonce);
     let nonce_hex = hex::encode(nonce);
+    struct StagingDirGuard(Option<PathBuf>);
+    impl Drop for StagingDirGuard {
+        fn drop(&mut self) {
+            if let Some(dir) = self.0.take() {
+                let _ = std::fs::remove_dir_all(&dir);
+            }
+        }
+    }
+
     let tmp_root = paths.cache.join(format!("splash-update-{nonce_hex}"));
     tokio::fs::create_dir_all(&tmp_root).await?;
+    let _tmp_guard = StagingDirGuard(Some(tmp_root.clone()));
 
     let install_result: anyhow::Result<SplashRuntimeInfo> = async {
         let archive_path = tmp_root.join(&latest.name);
@@ -564,15 +596,6 @@ async fn download_and_activate_splash(
             );
         }
 
-        struct StagingDirGuard(Option<PathBuf>);
-        impl Drop for StagingDirGuard {
-            fn drop(&mut self) {
-                if let Some(dir) = self.0.take() {
-                    let _ = std::fs::remove_dir_all(&dir);
-                }
-            }
-        }
-
         let staging_dir = managed_root.join(format!(".staging-{nonce_hex}"));
         let mut staging_guard = StagingDirGuard(Some(staging_dir.clone()));
         let extract_dir_for_copy = extract_dir.clone();
@@ -588,7 +611,7 @@ async fn download_and_activate_splash(
                 canon_src.starts_with(&canon_extract),
                 "extracted Splash root escapes extraction directory"
             );
-            verify_no_escaping_symlinks(&canon_src, &canon_extract)?;
+            verify_no_escaping_symlinks(&canon_src, &canon_src)?;
 
             if let Some(parent) = staging_dir_for_copy.parent() {
                 std::fs::create_dir_all(parent)?;
@@ -1205,5 +1228,33 @@ mod tests {
         assert!(p2.stage.contains("6/12"));
         let p3 = parse_load_progress("Warming up · 12 of 12 steps\nReady\n");
         assert!(p3.fraction >= 0.95);
+    }
+
+    #[test]
+    fn safe_splash_tag_rejects_whitespace_and_symlink_check_enforces_src_root() {
+        assert!(is_safe_splash_tag("v1.8.0"));
+        assert!(!is_safe_splash_tag("v1.8.0 "));
+        assert!(!is_safe_splash_tag(" v1.8.0"));
+
+        #[cfg(unix)]
+        {
+            let tmp = std::env::temp_dir().join(format!(
+                "superviser-splash-symlink-test-{}",
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            let nested = tmp.join("a").join("b").join("splash");
+            std::fs::create_dir_all(&nested).unwrap();
+            std::fs::write(tmp.join("outside.txt"), "secret").unwrap();
+            std::os::unix::fs::symlink("../../../outside.txt", nested.join("escape")).unwrap();
+            let canon_src = std::fs::canonicalize(&nested).unwrap();
+            assert!(
+                verify_no_escaping_symlinks(&canon_src, &canon_src).is_err(),
+                "symlink escaping canon_src must be rejected even when inside outer extract dir"
+            );
+            let _ = std::fs::remove_dir_all(&tmp);
+        }
     }
 }

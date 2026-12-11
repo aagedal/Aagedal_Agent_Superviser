@@ -483,22 +483,38 @@ impl Policy {
         }
         out.push_str(&format!(
             "\n;; Docker's daemon and guard VM Unix socket.\n(deny network-outbound{})\n",
-            sockets.iter().map(|p| format!("\n  (remote unix-socket (path-literal {}))", path(p))).collect::<String>()
+            sockets
+                .iter()
+                .map(|p| {
+                    let ci_re = format!("^{}$", ascii_case_insensitive_ere(&p.display().to_string()));
+                    format!(
+                        "\n  (remote unix-socket (path-literal {}))\n  (remote unix-socket (path-regex #\"{}\"))",
+                        path(p),
+                        sbpl_escape(&ci_re)
+                    )
+                })
+                .collect::<String>()
         ));
         if self.network == Network::LocalOnly {
-            out.push_str(
+            let mdns_private_re = format!("^{}$", ascii_case_insensitive_ere("/private/var/run/mDNSResponder"));
+            let mdns_var_re = format!("^{}$", ascii_case_insensitive_ere("/var/run/mDNSResponder"));
+            out.push_str(&format!(
                 "\n;; Only this machine (also block mDNSResponder / DNS lookups to prevent DNS exfiltration).\n\
                  (deny network-outbound (remote ip \"*:*\"))\n\
                  (allow network-outbound (remote ip \"localhost:*\"))\n\
                  (deny network-outbound\n\
                    (remote unix-socket (path-literal \"/private/var/run/mDNSResponder\"))\n\
-                   (remote unix-socket (path-literal \"/var/run/mDNSResponder\")))\n\
+                   (remote unix-socket (path-regex #\"{}\"))\n\
+                   (remote unix-socket (path-literal \"/var/run/mDNSResponder\"))\n\
+                   (remote unix-socket (path-regex #\"{}\")))\n\
                  (deny mach-lookup (global-name \"com.apple.dnssd.service\"))\n\
                  (deny network-bind (local ip \"*:*\"))\n\
                  (allow network-bind (local ip \"localhost:*\"))\n\
                  (deny network-inbound (local ip \"*:*\"))\n\
                  (allow network-inbound (local ip \"localhost:*\"))\n",
-            );
+                sbpl_escape(&mdns_private_re),
+                sbpl_escape(&mdns_var_re),
+            ));
         }
         out
     }
@@ -561,6 +577,31 @@ pub fn write_project_profile_with_options(
     )
 }
 
+fn validate_seatbelt_folder(folder: &Path, home: Option<&Path>, check_home_containment: bool) -> anyhow::Result<()> {
+    let raw = folder.to_string_lossy();
+    anyhow::ensure!(
+        !raw.chars().any(|c| matches!(c, '\n' | '\r' | '\0')),
+        "sandbox folder path contains unsupported control characters"
+    );
+    let resolved = real(folder);
+    let resolved_str = resolved.to_string_lossy();
+    anyhow::ensure!(
+        !resolved_str.chars().any(|c| matches!(c, '\n' | '\r' | '\0')),
+        "sandbox folder path contains unsupported control characters"
+    );
+    if check_home_containment
+        && let Some(home) = home
+    {
+        let real_home = real(home);
+        anyhow::ensure!(
+            !real_home.starts_with(&resolved),
+            "{} contains your home folder; pick a project folder inside it",
+            resolved.display()
+        );
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn write_project_profile_inner(
     paths: &Paths,
@@ -574,6 +615,14 @@ fn write_project_profile_inner(
     stem: &str,
 ) -> anyhow::Result<PathBuf> {
     validate_stem(stem)?;
+    let home = directories::BaseDirs::new().map(|d| d.home_dir().to_path_buf());
+    validate_seatbelt_folder(main, home.as_deref(), true)?;
+    for folder in related {
+        validate_seatbelt_folder(&folder.path, home.as_deref(), folder.writable)?;
+    }
+    for dir in harness_dirs {
+        validate_seatbelt_folder(dir, home.as_deref(), false)?;
+    }
     let mut policy = Policy::new_with_options(main, paths, network, allow_common_dirs)?;
     policy.write_also(related.iter().filter(|f| f.writable).map(|f| f.path.clone()));
     policy.block_programs(blocked_programs);
@@ -853,9 +902,15 @@ impl Backend for Seatbelt {
                     }
                     config["model"] = model_ref;
                 } else if v2_keys {
-                    config["providers"] = serde_json::json!({ PROVIDER_ID: { "settings": { "baseURL": base_url } } });
+                    let api_key = format!("{{file:{}}}", key_path.display());
+                    config["providers"] = serde_json::json!({
+                        PROVIDER_ID: { "settings": { "baseURL": base_url, "apiKey": api_key } }
+                    });
                 } else {
-                    config["provider"] = serde_json::json!({ PROVIDER_ID: { "options": { "baseURL": base_url } } });
+                    let api_key = format!("{{file:{}}}", key_path.display());
+                    config["provider"] = serde_json::json!({
+                        PROVIDER_ID: { "options": { "baseURL": base_url, "apiKey": api_key } }
+                    });
                 }
                 config["enabled_providers"] = serde_json::json!([PROVIDER_ID]);
                 let config_file = opencode_config_dir.join("opencode.json");
