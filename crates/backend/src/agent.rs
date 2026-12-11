@@ -27,7 +27,7 @@ use entropy::{
     WebFetchProvider, WebSearchConfig, WebSearchProvider, WebSearchProviderKind, Workspace,
     WorkspaceFolder, WorkspaceTrustStatus, WorkspaceTrustStore, apply_imports_to_config,
     authorize_mcp_oauth, compact_chat, config_sha256_hex, detect_post_edit_check, discover_imports,
-    distill_project_memory, extract_worktree_patch_path, is_lsp_post_edit_mode,
+    distill_project_memory, is_lsp_post_edit_mode,
     probe_host_memory, resolve_post_edit_check, run_process, run_process_streaming,
     run_subagent_loop_with_capabilities, run_turn,
 };
@@ -581,6 +581,7 @@ impl Chats {
         self.chat_projects.lock().unwrap().remove(chat);
         self.persistent_shells.lock().unwrap().remove(chat);
         if let Some(session) = self.sessions.lock().unwrap().remove(chat) {
+            session.background_processes().stop_all();
             session.stop_and_delete(chat);
         }
     }
@@ -633,6 +634,26 @@ impl Chats {
     /// Drops any cached host MCP/LSP managers for `project_id` across its main folder and all
     /// linked worktrees (e.g. when project isolation, network, or `mcp_off` settings change).
     pub(crate) fn invalidate_project_managers(&self, project_id: &str) {
+        let project_chats: Vec<String> = self
+            .chat_projects
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, p)| p.as_str() == project_id)
+            .map(|(c, _)| c.clone())
+            .collect();
+        if !project_chats.is_empty() {
+            let sessions: Vec<Arc<SessionManager>> = {
+                let map = self.sessions.lock().unwrap();
+                project_chats
+                    .iter()
+                    .filter_map(|c| map.get(c).cloned())
+                    .collect()
+            };
+            for session in sessions {
+                session.background_processes().stop_all();
+            }
+        }
         self.lsp_managers
             .lock()
             .unwrap()
@@ -776,6 +797,7 @@ impl Chats {
                 .collect()
         };
         for session in removed {
+            session.background_processes().stop_all();
             session.stop_project(project);
         }
     }
@@ -791,6 +813,7 @@ impl Chats {
         self.persistent_shells.lock().unwrap().clear();
         let all: Vec<Arc<SessionManager>> = self.sessions.lock().unwrap().drain().map(|(_, s)| s).collect();
         for session in all {
+            session.background_processes().stop_all();
             session.stop_all();
         }
     }
@@ -1151,6 +1174,9 @@ pub async fn compact(app: &App, project_id: &str, chat_id: &str, model: &str) ->
         bail!("Chat was deleted while compacting.");
     }
     if summary.is_some() {
+        let tracker = session.file_tracker();
+        tracker.clear_read_ranges();
+        tracker.clear_loaded_instructions();
         app.bus.emit(AppEvent::Chat(ChatEvent::Notice {
             chat: chat.id.clone(),
             text: "Compacted earlier turns into a summary checkpoint.".into(),
@@ -1873,6 +1899,7 @@ async fn run_project_turn(
     let runner_for_subagents = stateless_runner;
     let mut workspace = Workspace::new(&ws_folders, runner, edits)?
         .with_read_tracker(read_tracker)
+        .with_background_processes(session.background_processes())
         .with_block_anchor_threshold(runtime_profile.block_anchor_threshold as f32)
         .with_allowed_read_files(prompt_cfg.skills.iter().map(|s| s.path.clone()));
     if let Some(mapper) = path_mapper {
@@ -2282,6 +2309,10 @@ impl CommandRunner for SeatbeltRunner {
         let cmd = seatbelt::shell(&self.profile, &self.main, command);
         Box::pin(run_process_streaming(cmd, timeout, cancel, on_output))
     }
+
+    fn build_command(&self, command: &str) -> Result<std::process::Command, String> {
+        Ok(seatbelt::shell(&self.profile, &self.main, command))
+    }
 }
 
 struct LinuxVmRunner {
@@ -2540,7 +2571,13 @@ impl SubagentObserver for BackendSubagentObserver<'_> {
                     &id,
                     &self.app.bus,
                     |rec| {
-                        if let Some(step) = rec.steps.iter_mut().find(|s| s.id == step_id) {
+                        if let Some(idx) = rec
+                            .steps
+                            .iter()
+                            .rposition(|s| s.id == step_id && s.status == "in_progress")
+                            .or_else(|| rec.steps.iter().rposition(|s| s.id == step_id))
+                        {
+                            let step = &mut rec.steps[idx];
                             step.status = if failed { "failed" } else { "completed" }.into();
                             step.output = Some(output);
                         }
@@ -2579,10 +2616,11 @@ impl SubagentObserver for BackendSubagentObserver<'_> {
                 result,
                 usage,
                 child_chat,
+                patch_path,
             } => {
-                // Only accept a saved patch path for `worktree` sub-agents, and validate that it
-                // resolves to a real `entropy-out-wt-*.txt` file inside the OS temp directory so
-                // prompt-injected sub-agent prose can never plant an arbitrary host path.
+                // Only accept the harness-recorded patch path for `worktree` sub-agents (never
+                // scraping prose), and still validate that it resolves to a real
+                // `entropy-out-wt-*.txt` file inside the OS temp directory as defense in depth.
                 let is_worktree = self
                     .app
                     .subagents
@@ -2591,7 +2629,7 @@ impl SubagentObserver for BackendSubagentObserver<'_> {
                     .as_deref()
                     == Some("worktree");
                 let patch_path = if is_worktree {
-                    extract_worktree_patch_path(&result)
+                    patch_path
                         .and_then(|p| validate_worktree_patch_path(&p).ok())
                         .map(|p| p.to_string_lossy().into_owned())
                 } else {
@@ -3919,5 +3957,107 @@ background = false
         let mgr_other_2 = chats.lsp_manager_for("proj-2", &main_root, &empty, true).unwrap();
         assert!(!Arc::ptr_eq(&mgr_main_1, &mgr_main_3));
         assert!(Arc::ptr_eq(&mgr_other, &mgr_other_2));
+    }
+
+    #[test]
+    fn subagent_observer_uses_harness_patch_path_and_updates_latest_running_step() {
+        let dir = std::env::temp_dir().join(format!(
+            "superviser-subagent-v09-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let paths = superviser_core::paths::Paths::at(dir.join("data"));
+        let app = App::new_with_paths(paths, false).unwrap();
+
+        // Create a valid temp-dir worktree patch file and a spoofed prose path.
+        let real_patch = std::env::temp_dir().join(format!(
+            "entropy-out-wt-v09-test-{}.txt",
+            std::process::id()
+        ));
+        std::fs::write(&real_patch, "--- a/f\n+++ b/f\n").unwrap();
+
+        let observer = BackendSubagentObserver {
+            app: &app,
+            project_id: "proj-1".into(),
+            parent_session: "chat-1".into(),
+            mode: SubagentMode::Worktree,
+        };
+        observer.on_event(SubagentEvent::Started {
+            id: "sub-1".into(),
+            parent_chat: "chat-1".into(),
+            child_chat: Some("child-1".into()),
+            role: "Editor".into(),
+            title: "Refactor".into(),
+            prompt: "Rename foo".into(),
+            model_label: "local".into(),
+        });
+
+        // Duplicate `step_id` across resumed turns should update the latest running entry.
+        observer.on_event(SubagentEvent::StepStarted {
+            id: "sub-1".into(),
+            step_id: "call_0".into(),
+            verb: "Read".into(),
+            subject: "a.rs".into(),
+        });
+        observer.on_event(SubagentEvent::StepFinished {
+            id: "sub-1".into(),
+            step_id: "call_0".into(),
+            failed: false,
+            preview: "first".into(),
+            full_output: "first".into(),
+        });
+        observer.on_event(SubagentEvent::StepStarted {
+            id: "sub-1".into(),
+            step_id: "call_0".into(),
+            verb: "Edit".into(),
+            subject: "a.rs".into(),
+        });
+        observer.on_event(SubagentEvent::StepFinished {
+            id: "sub-1".into(),
+            step_id: "call_0".into(),
+            failed: false,
+            preview: "second".into(),
+            full_output: "second".into(),
+        });
+
+        // Prose mentioning a patch path with `patch_path: None` must NOT populate `rec.patch_path`.
+        observer.on_event(SubagentEvent::Completed {
+            id: "sub-1".into(),
+            result: format!("Saved patch to {}", real_patch.display()),
+            usage: None,
+            child_chat: Some("child-1".into()),
+            patch_path: None,
+        });
+        let rec = app.subagents.get_scoped("proj-1", "chat-1", "sub-1").unwrap();
+        assert_eq!(rec.steps.len(), 2);
+        assert_eq!(rec.steps[0].output.as_deref(), Some("first"));
+        assert_eq!(rec.steps[1].output.as_deref(), Some("second"));
+        assert_eq!(rec.steps[1].status, "completed");
+        assert!(rec.patch_path.is_none(), "prose scraping must not set patch_path");
+
+        // Harness-recorded `patch_path` is accepted after validation.
+        observer.on_event(SubagentEvent::Completed {
+            id: "sub-1".into(),
+            result: "Done.".into(),
+            usage: None,
+            child_chat: Some("child-1".into()),
+            patch_path: Some(real_patch.clone()),
+        });
+        let rec = app.subagents.get_scoped("proj-1", "chat-1", "sub-1").unwrap();
+        assert!(rec.patch_path.is_some());
+
+        let _ = std::fs::remove_file(&real_patch);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn seatbelt_runner_supports_build_command_for_auto_backgrounding() {
+        let runner = SeatbeltRunner {
+            profile: PathBuf::from("/tmp/test-profile.sb"),
+            main: PathBuf::from("/tmp"),
+        };
+        let cmd = runner.build_command("echo hello").expect("build_command should succeed");
+        assert_eq!(cmd.get_program(), std::ffi::OsStr::new("/usr/bin/sandbox-exec"));
     }
 }

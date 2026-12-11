@@ -1275,7 +1275,14 @@ impl ChatWindow {
                         serde_json::from_str(args_str).unwrap_or_else(|_| Value::Object(Default::default()));
                     let kind = match name {
                         "read" | "knowledge_read" => "read",
-                        "glob" | "grep" | "lsp" | "knowledge_search" | "web_search"
+                        "lsp" => {
+                            if entropy::is_lsp_mutating_args(args_str) {
+                                "edit"
+                            } else {
+                                "search"
+                            }
+                        }
+                        "glob" | "grep" | "knowledge_search" | "web_search"
                         | "mcp_discover" | "mcp_resource" | "mcp_prompt" => "search",
                         "web_fetch" => "fetch",
                         "write" | "edit" => "edit",
@@ -1295,14 +1302,17 @@ impl ChatWindow {
             }
             "tool" => {
                 let cid = message["tool_call_id"].as_str().unwrap_or("");
-                let text = message["content"].as_str().unwrap_or("");
-                let failed = text.starts_with("Error:")
-                    || text.starts_with("The user declined")
-                    || text.starts_with("Not run:");
+                let display_text = tool_message_display_text(message);
+                let check_text = message["content"]
+                    .as_str()
+                    .unwrap_or(display_text.as_str());
+                let failed = check_text.starts_with("Error:")
+                    || check_text.starts_with("The user declined")
+                    || check_text.starts_with("Not run:");
                 let synth = serde_json::json!({
                     "toolCallId": cid,
                     "status": if failed { "failed" } else { "completed" },
-                    "content": [{ "type": "content", "content": { "type": "text", "text": text } }],
+                    "content": [{ "type": "content", "content": { "type": "text", "text": display_text } }],
                 });
                 self.upsert_tool_call(&synth);
             }
@@ -1557,6 +1567,7 @@ impl ChatWindow {
                     _ => {}
                 }
             }
+            let joined_output = (!texts.is_empty()).then(|| texts.join("\n"));
             if !new_diff.is_empty() {
                 *diff = new_diff;
             } else if diff.is_empty() && call_kind == "edit" {
@@ -1567,9 +1578,16 @@ impl ChatWindow {
                     .unwrap_or("edit");
                 // Fast in-memory diff preview (never blocks the UI thread with disk I/O);
                 // live pre-approval calls enrich this asynchronously via `upsert_tool_call_live`.
-                *diff = compute_tool_diff_preview(None, tool_name, raw_in, false);
+                let preview = compute_tool_diff_preview(None, tool_name, raw_in, false);
+                if !preview.is_empty() {
+                    *diff = preview;
+                } else if tool_name == "lsp"
+                    && let Some(out) = joined_output.as_deref()
+                {
+                    *diff = parse_tool_output_unified_diff(out);
+                }
             }
-            *output = (!texts.is_empty()).then(|| texts.join("\n"));
+            *output = joined_output;
         }
     }
 
