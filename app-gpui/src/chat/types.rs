@@ -624,6 +624,7 @@ pub(super) struct PendingHarnessSwitch {
 pub(super) struct MidThreadModelWarning {
     pub(super) engine: ChatEngine,
     pub(super) from_id: Option<String>,
+    pub(super) from_selection: Option<superviser_core::model_families::CloudModelSelection>,
     pub(super) from_name: String,
     pub(super) to_name: String,
 }

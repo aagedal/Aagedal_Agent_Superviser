@@ -557,6 +557,15 @@ pub fn remove_companion_file(paths: &Paths, model: &InstalledModel, target: &Pat
             anyhow::ensure!(canon_primary != canon_target, "refusing to delete primary model weight");
         }
     }
+    if let Some(draft) = &model.model.splash_draft {
+        let draft_dir = canon_dir.join("draft");
+        for file in &draft.files {
+            let draft_path = draft_dir.join(&file.path);
+            if let Ok(canon_draft) = std::fs::canonicalize(&draft_path) {
+                anyhow::ensure!(canon_draft != canon_target, "refusing to delete Splash draft weight");
+            }
+        }
+    }
     std::fs::remove_file(&canon_target)?;
     prune_empty_ancestors(canon_target.parent(), &canon_dir);
     Ok(true)

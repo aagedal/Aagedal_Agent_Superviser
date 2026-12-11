@@ -549,6 +549,7 @@ pub fn open_chat_subscription(provider: SubscriptionProvider, cx: &mut App) {
             if let Err(e) = backend.app.set_mode(AppMode::Chat) {
                 tracing::warn!("switching to chat mode: {e:#}");
             }
+            backend.spawn_start_server();
             crate::apply_app_menus(AppMode::Chat, cx);
             cx.global::<AppGlobals>().refresh_tray();
         }

@@ -295,7 +295,7 @@ pub struct ChatWindow {
     diff_resizing: Option<(f32, f32)>,
     // Floating right-side workspace info panel (shown automatically when window is wide enough)
     show_info_panel: bool,
-    info_panel_visible_last_frame: std::cell::Cell<bool>,
+    info_panel_last_rendered: std::cell::Cell<Option<Instant>>,
     system_metrics: Option<superviser_core::hardware::SystemMetrics>,
     // In-chat transcript find bar (⌘⌥F)
     show_transcript_find: bool,
@@ -853,7 +853,7 @@ impl ChatWindow {
             diff_drawer_width: 380.0,
             diff_resizing: None,
             show_info_panel: true,
-            info_panel_visible_last_frame: std::cell::Cell::new(false),
+            info_panel_last_rendered: std::cell::Cell::new(None),
             system_metrics: None,
             show_transcript_find: false,
             transcript_find_input,
@@ -916,7 +916,10 @@ impl ChatWindow {
             let mut first_sample = true;
             loop {
                 let (should_sample, workspace_path) = match this.update(cx, |this, _| {
-                    let visible = this.info_panel_visible_last_frame.get();
+                    let visible = this
+                        .info_panel_last_rendered
+                        .get()
+                        .is_some_and(|t| t.elapsed() < Duration::from_secs(6));
                     (first_sample || visible, this.project_root())
                 }) {
                     Ok(val) => val,
@@ -941,7 +944,11 @@ impl ChatWindow {
                         let alive = this
                             .update(cx, |this, cx| {
                                 this.system_metrics = Some(metrics);
-                                if this.info_panel_visible_last_frame.get() || first_sample {
+                                let visible = this
+                                    .info_panel_last_rendered
+                                    .get()
+                                    .is_some_and(|t| t.elapsed() < Duration::from_secs(6));
+                                if visible || first_sample {
                                     cx.notify();
                                 }
                             })
@@ -5075,8 +5082,8 @@ impl Render for ChatWindow {
             && !full_sub
             && info_panel::info_panel_fits_width(viewport_w, 308.0, right_drawers_w);
         let show_floating_info_panel = info_panel_fits && self.show_info_panel;
-        self.info_panel_visible_last_frame
-            .set(show_floating_info_panel);
+        self.info_panel_last_rendered
+            .set(show_floating_info_panel.then(Instant::now));
 
         h_flex()
             .id("chat-window-root")

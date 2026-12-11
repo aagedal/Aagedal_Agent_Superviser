@@ -217,6 +217,15 @@ impl ChatWindow {
                 if same_target {
                     match res {
                         Ok(Ok(name)) => {
+                            if let (Some(pid), Some(sid)) =
+                                (this.selected_project.clone(), this.active_session.clone())
+                                && let Some(mut wt) = this.backend.app.chat_worktree(&pid, &sid)
+                                && wt.path == origin_root
+                            {
+                                wt.branch = name.clone();
+                                let _ = this.backend.app.set_chat_worktree(&pid, &sid, Some(wt));
+                                this.refresh_sessions(cx);
+                            }
                             this.git_notice = Some(GitNotice::new(
                                 if create_new {
                                     format!("Created and switched to `{name}`.")
@@ -227,6 +236,7 @@ impl ChatWindow {
                                 false,
                             ));
                             this.refresh_git(true, cx);
+                            this.refresh_workspace_files(cx);
                             if this.show_diff_drawer {
                                 this.refresh_diff_drawer(cx);
                             }
@@ -505,7 +515,9 @@ impl ChatWindow {
             *checking = true;
             cx.notify();
         }
+        let origin_project = self.selected_project.clone();
         let root = self.project_root();
+        let origin_root = root.clone();
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.backend.tokio.spawn(async move {
             let setup = git::setup_status(root.as_deref()).await;
@@ -539,7 +551,11 @@ impl ChatWindow {
                         *status = Some(setup.clone());
                         *checking = false;
                     }
-                    if let Some(gs) = &mut this.git_status {
+                    let same_target = this.selected_project == origin_project
+                        && this.project_root() == origin_root;
+                    if same_target
+                        && let Some(gs) = &mut this.git_status
+                    {
                         gs.gh_available = setup.gh_installed;
                         gs.gh_authenticated = setup.gh_authenticated;
                         gs.git_identity_configured = setup.has_identity();
@@ -587,14 +603,12 @@ impl ChatWindow {
         });
         let win_handle = window.window_handle();
         cx.spawn(async move |this, cx| {
-            let Ok(res) = rx.await else {
-                return;
-            };
+            let res = rx.await;
             let _ = cx.update_window(win_handle, |_, window, cx| {
                 let _ = this.update(cx, |this, cx| {
                     this.git_busy = None;
                     match res {
-                        Ok(()) => {
+                        Ok(Ok(())) => {
                             this.git_notice = Some(GitNotice::new(
                                 "Saved your Git name and email globally (~/.gitconfig).",
                                 None,
@@ -603,8 +617,15 @@ impl ChatWindow {
                             this.refresh_git_setup_status(window, cx);
                             this.refresh_git(false, cx);
                         }
-                        Err(err) => {
+                        Ok(Err(err)) => {
                             this.git_notice = Some(GitNotice::new(err, None, true));
+                        }
+                        Err(_) => {
+                            this.git_notice = Some(GitNotice::new(
+                                "Saving Git identity failed unexpectedly.",
+                                None,
+                                true,
+                            ));
                         }
                     }
                     cx.notify();
@@ -1242,7 +1263,10 @@ impl ChatWindow {
         match self.engine {
             ChatEngine::Builtin => self.selected_model.clone(),
             ChatEngine::OpenCode => self.selected_model.clone(),
-            ChatEngine::Subscription(p) => self.provider_selected_model.get(&p).cloned(),
+            ChatEngine::Subscription(p) => self
+                .resolved_cloud_model(p)
+                .map(|r| r.raw_model_id)
+                .or_else(|| self.provider_selected_model.get(&p).cloned()),
         }
     }
 

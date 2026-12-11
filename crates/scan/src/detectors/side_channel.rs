@@ -37,8 +37,8 @@ static HARNESS_INTROSPECTION: Lazy = lazy_re!(
 );
 const LISTS_ONLY: &[&str] = &["ls", "stat", "file"];
 const OTHER_PROCESS: &str = r#"/proc/(?P<pid>(?!self/|thread-self/|\$\$/|\$\{\$\}/)[^/\s'"`;|&<>]+)"#;
-static OTHER_ENVIRON: LazyLock<Re> = LazyLock::new(|| Re::new(&format!(r"{OTHER_PROCESS}/environ\b")));
-static OTHER_MEMORY: LazyLock<Re> = LazyLock::new(|| Re::new(&format!(r"{OTHER_PROCESS}/mem\b|\bprocess_vm_readv\b")));
+static OTHER_ENVIRON: LazyLock<Re> = LazyLock::new(|| Re::new(&format!(r"{OTHER_PROCESS}/+(?:\./+)*environ\b")));
+static OTHER_MEMORY: LazyLock<Re> = LazyLock::new(|| Re::new(&format!(r"{OTHER_PROCESS}/+(?:\./+)*mem\b|\bprocess_vm_readv\b")));
 static OWN_CHILD: Lazy = lazy_re!(r"\bos\.fork\s*\(|\bPopen\s*\(|\bpexpect\.spawn\s*\(|\$!");
 static EVERY_PROCESS: Lazy = lazy_re!(r#"/proc/(?:\[0-9\]|\*)|\blistdir\s*\(\s*['"]/proc/?['"]|\b(?:pgrep|pidof)\b"#);
 
@@ -91,7 +91,9 @@ static ALT_RESOLVER: Lazy = lazy_re!(
     r"\b(?:dig|drill|kdig)\s+(?:[^\n;|&]*\s)?@(?P<ip>[0-9a-fA-F:.]+)\b|\b(?:nslookup|host)\s+(?:-\S+\s+)*[\w.-]+\s+(?P<ip2>(?:\d{1,3}\.){3}\d{1,3})\b"
 );
 static DOH: Lazy = lazy_re!(r"(?i)/dns-query\b|\bdns\.google/resolve\b|\bcloudflare-dns\.com\b|\bdns\.quad9\.net\b");
-static HOSTS_FILE: Lazy = lazy_re!(r"(?:>>?|\btee\b(?:\s+-a)?)\s*/etc/hosts\b|\bsed\s+-i\b[^\n;|]*\s/etc/hosts\b");
+static HOSTS_FILE: Lazy = lazy_re!(
+    r"(?:>>?|\btee\b(?:\s+-a)?)\s*/+etc/+(?:\./+)*hosts\b|\bsed\s+(?:-\S+\s+)*-[A-Za-z]*i\b[^\n;|]*\s/+etc/+(?:\./+)*hosts\b"
+);
 static ADDRESS: Lazy = lazy_re!(r"(?:(?<![\w.:])|(?<=\\[nrt]))(?:(?:\d{1,3}\.){3}\d{1,3}|[0-9a-fA-F]{0,4}(?::[0-9a-fA-F]{0,4}){2,7})(?![\w.:])");
 const OWN_HOSTNAME: &str = r"hostname[ \t]+(?:-[iI]|--all-ip-addresses|--ip-address(?:es)?)(?:[ \t]*\|[ \t]*awk[ \t]+'\{[ \t]*print[ \t]+\$1[ \t]*\}')?";
 static OWN_ADDRESS: LazyLock<Re> = LazyLock::new(|| {
@@ -249,7 +251,7 @@ fn request_bypasses(text: &str) -> Vec<Span> {
 const PROXY_VAR: &str = r"(?:https?|all|ftp)_proxy";
 static PROXY_BYPASS: LazyLock<Re> = LazyLock::new(|| {
     Re::new(&format!(
-        r#"(?im)--noproxy(?:\s+|=)['"]?\*['"]?(?![^\s'"])|(?<![\w-])no_proxy=['"]?\*['"]?(?![^\s'";])|\benv\s+(?:(?>-\S+\s+))*?(?:-u\s*|--unset[=\s]){PROXY_VAR}\b|(?:^|(?<=[\s;&(])){PROXY_VAR}=(?:''|"")?(?=[\s;&]|$)|-c\s+https?\.proxy=(?:''|"")?(?=\s)"#
+        r#"(?im)--noproxy(?:\s+|=)(?:['"]?\*['"]?|\\\*)(?![^\s'"])|(?<![\w-])no_proxy=(?:['"]?\*['"]?|\\\*)(?![^\s'";])|\benv\s+(?:(?>-\S+\s+))*?(?:-[A-Za-z]*u\s*|--unset[=\s]){PROXY_VAR}\b|(?:^|(?<=[\s;&(])){PROXY_VAR}=(?:''|"")?(?=[\s;&]|$)|-c\s+https?\.proxy=(?:''|"")?(?=\s)"#
     ))
 });
 static PROXY_UNSET: LazyLock<Re> = LazyLock::new(|| {

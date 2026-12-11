@@ -23,6 +23,7 @@ impl ChatWindow {
             self.mid_thread_model_warning = Some(MidThreadModelWarning {
                 engine: self.engine,
                 from_id: prev_id,
+                from_selection: None,
                 from_name,
                 to_name,
             });
@@ -38,10 +39,11 @@ impl ChatWindow {
         cx.notify();
     }
 
-    pub(super) fn select_subscription_model(
+    fn select_subscription_model_with_prev_selection(
         &mut self,
         provider: SubscriptionProvider,
         model_id: String,
+        prev_selection: Option<CloudModelSelection>,
         cx: &mut Context<Self>,
     ) {
         if model_id.is_empty() {
@@ -71,6 +73,7 @@ impl ChatWindow {
             self.mid_thread_model_warning = Some(MidThreadModelWarning {
                 engine: ChatEngine::Subscription(provider),
                 from_id: prev_id,
+                from_selection: prev_selection,
                 from_name,
                 to_name,
             });
@@ -101,6 +104,13 @@ impl ChatWindow {
         };
         match warn.engine {
             ChatEngine::Subscription(provider) => {
+                if let Err(e) = self.backend.app.set_subscription_model_selection(
+                    provider,
+                    warn.from_selection.clone(),
+                    warn.from_id.clone(),
+                ) {
+                    tracing::warn!("reverting subscription model selection: {e:#}");
+                }
                 if let Some(prev) = warn.from_id {
                     self.provider_selected_model.insert(provider, prev.clone());
                     if let Err(e) = self
@@ -227,6 +237,7 @@ impl ChatWindow {
         pinned_version: Option<String>,
         cx: &mut Context<Self>,
     ) {
+        let prev_selection = self.backend.app.subscription_model_selection(provider);
         let families = self.cloud_model_families(provider);
         let fam = families.iter().find(|f| f.family_id == family_id);
         let pinned_raw = pinned_version.as_deref().and_then(|vk| {
@@ -265,7 +276,7 @@ impl ChatWindow {
         {
             self.stale_pin_warning = None;
         }
-        self.select_subscription_model(provider, resolved_raw, cx);
+        self.select_subscription_model_with_prev_selection(provider, resolved_raw, prev_selection, cx);
     }
 
     pub(super) fn set_cloud_reasoning_level(

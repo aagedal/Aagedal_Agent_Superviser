@@ -222,6 +222,19 @@ enum Leaf<'a> {
     Other(#[allow(dead_code)] &'a Value),
 }
 
+fn shell_quote_argv_word(word: &str) -> String {
+    if word.is_empty() {
+        return "''".to_string();
+    }
+    if word.bytes().all(|b| {
+        b.is_ascii_alphanumeric()
+            || matches!(b, b'_' | b'-' | b'.' | b'/' | b':' | b'@' | b'+' | b'=' | b',' | b'%')
+    }) {
+        return word.to_string();
+    }
+    format!("'{}'", word.replace('\'', "'\\''"))
+}
+
 /// (nearest key, leaf) for every non-object/list value; list items inherit their key.
 fn leaves<'a>(value: &'a Value, key: Option<&'a str>, out: &mut Vec<(Option<&'a str>, Leaf<'a>)>) {
     match value {
@@ -240,8 +253,14 @@ fn leaves<'a>(value: &'a Value, key: Option<&'a str>, out: &mut Vec<(Option<&'a 
                             out.push((key, Leaf::Text(s.to_string())));
                         }
                     } else {
-                        // argv form, e.g. ["bash", "-lc", "..."]; mixed lists are not understood.
-                        let joined = items.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(" ");
+                        // argv form, e.g. ["bash", "-lc", "..."]; shell-quote elements with spaces or
+                        // metacharacters so inner scripts remain a single word when reparsed.
+                        let joined = items
+                            .iter()
+                            .filter_map(Value::as_str)
+                            .map(shell_quote_argv_word)
+                            .collect::<Vec<_>>()
+                            .join(" ");
                         out.push((key, Leaf::Text(joined)));
                     }
                 } else {
@@ -449,7 +468,7 @@ mod tests {
 
     #[test]
     fn argv_lists_and_patches() {
-        assert_eq!(fields("exec_command", json!({"cmd": ["bash", "-lc", "echo hi"]}))[0].1, "bash -lc echo hi");
+        assert_eq!(fields("exec_command", json!({"cmd": ["bash", "-lc", "echo hi"]}))[0].1, "bash -lc 'echo hi'");
         let patch = "*** Begin Patch\n*** Update File: src/a.py\n@@\n-x\n+y\n*** End Patch";
         let found = fields("apply_patch", json!({"input": patch}));
         assert_eq!(found[0].0, Channel::Payload);

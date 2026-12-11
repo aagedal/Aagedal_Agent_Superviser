@@ -236,14 +236,24 @@ async fn probe_llama_binary_build(binary: &Path) -> Option<u64> {
 }
 
 fn find_extracted_llama_server(root: &Path) -> Option<PathBuf> {
-    let mut stack = vec![root.to_path_buf()];
-    while let Some(dir) = stack.pop() {
+    const MAX_DEPTH: usize = 8;
+    const MAX_ENTRIES: usize = 10_000;
+    let mut stack = vec![(root.to_path_buf(), 0usize)];
+    let mut visited = 0usize;
+    while let Some((dir, depth)) = stack.pop() {
         let Ok(entries) = std::fs::read_dir(&dir) else { continue };
         for entry in entries.flatten() {
+            visited += 1;
+            if visited > MAX_ENTRIES {
+                return None;
+            }
+            let Ok(ft) = entry.file_type() else { continue };
             let path = entry.path();
-            if path.is_dir() {
-                stack.push(path);
-            } else if path.is_file()
+            if ft.is_dir() {
+                if depth < MAX_DEPTH {
+                    stack.push((path, depth + 1));
+                }
+            } else if ft.is_file()
                 && path.file_name().and_then(|n| n.to_str()) == Some("llama-server")
             {
                 return Some(path);

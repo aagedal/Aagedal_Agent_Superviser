@@ -668,12 +668,24 @@ const MAX_GIT_CONFIG_BYTES: usize = 256 * 1024;
 fn repo_git_config_paths(root: &Path) -> anyhow::Result<Vec<PathBuf>> {
     for dir in root.ancestors() {
         let dot_git = dir.join(".git");
-        let meta = match std::fs::symlink_metadata(&dot_git) {
-            Ok(m) => m,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+        let dot_git_meta = match std::fs::symlink_metadata(&dot_git) {
+            Ok(m) => Some(m),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
             Err(e) => return Err(e).with_context(|| format!("inspecting {}", dot_git.display())),
         };
-        if meta.file_type().is_symlink() {
+        let is_bare_git_dir = if dot_git_meta.is_none() {
+            std::fs::symlink_metadata(dir.join("HEAD")).is_ok()
+                && (std::fs::symlink_metadata(dir.join("objects")).is_ok()
+                    || std::fs::symlink_metadata(dir.join("config")).is_ok())
+        } else {
+            false
+        };
+        if dot_git_meta.is_none() && !is_bare_git_dir {
+            continue;
+        }
+        if let Some(ref meta) = dot_git_meta
+            && meta.file_type().is_symlink()
+        {
             bail!(
                 "Refusing to run host git: .git is a symlink ({}).",
                 dot_git.display()
@@ -837,6 +849,11 @@ fn repo_git_config_paths(root: &Path) -> anyhow::Result<Vec<PathBuf>> {
             scan_modules_dir(git_dir.join("modules"), push_unique)?;
             Ok(())
         };
+        if is_bare_git_dir {
+            collect_git_dir_configs(dir, &mut push_unique)?;
+            return Ok(paths);
+        }
+        let meta = dot_git_meta.expect("dot_git_meta present when not bare git dir");
         if meta.is_dir() {
             collect_git_dir_configs(&dot_git, &mut push_unique)?;
             return Ok(paths);
@@ -1403,6 +1420,17 @@ pub(crate) async fn apply_patch_file_hardened_with_options(
         cmd.current_dir(root)
             .env("PATH", &login_path)
             .env("GIT_TERMINAL_PROMPT", "0");
+        for var in [
+            "GIT_EXTERNAL_DIFF",
+            "GIT_SSH",
+            "GIT_SSH_COMMAND",
+            "GIT_ASKPASS",
+            "GIT_CONFIG_PARAMETERS",
+            "GIT_DIR",
+            "GIT_WORK_TREE",
+        ] {
+            cmd.env_remove(var);
+        }
         for (k, v) in &hardened_env {
             cmd.env(k, v);
         }
@@ -1671,7 +1699,7 @@ pub async fn set_global_identity(name: &str, email: &str) -> anyhow::Result<()> 
     let cwd = std::env::temp_dir();
     let out_name = run_output(
         "git",
-        &["config", "--global", "user.name", "--", name],
+        &["config", "--global", "--", "user.name", name],
         &cwd,
         Duration::from_secs(10),
     )
@@ -1685,7 +1713,7 @@ pub async fn set_global_identity(name: &str, email: &str) -> anyhow::Result<()> 
     }
     let out_email = run_output(
         "git",
-        &["config", "--global", "user.email", "--", email],
+        &["config", "--global", "--", "user.email", email],
         &cwd,
         Duration::from_secs(10),
     )
@@ -2259,8 +2287,10 @@ pub async fn resolve_fresh_worktree_base(
             && out.status.success()
         {
             let sym = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            if let Some(branch) = sym.strip_prefix("refs/remotes/origin/").filter(|s| !s.is_empty()) {
-                default_branch = Some(branch.to_string());
+            if let Some(branch) = sym.strip_prefix("refs/remotes/origin/").filter(|s| !s.is_empty())
+                && let Ok(valid) = validate_branch_name(branch)
+            {
+                default_branch = Some(valid);
             }
         }
         // 2. Fallback to probing origin/main or origin/master
@@ -2306,9 +2336,10 @@ pub async fn resolve_fresh_worktree_base(
     if has_origin && let Some(ref def_br) = default_branch {
         if fetch_origin {
             // Best-effort bounded fetch; if offline or auth-gated, fall back cleanly.
+            let refspec = format!("refs/heads/{def_br}:refs/remotes/origin/{def_br}");
             let _ = run_output(
                 "git",
-                &["fetch", "--no-tags", "origin", def_br],
+                &["fetch", "--no-tags", "--", "origin", &refspec],
                 main_root,
                 FETCH_TIMEOUT,
             )
@@ -4530,6 +4561,33 @@ enterprise.example.com:
         assert_eq!(local_main, "v1\n");
 
         let _ = remove_worktree(&repo, &worktrees, &created.path, true).await;
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn bare_layout_git_dir_config_is_inspected_and_blocked_when_unsafe() {
+        let base = std::env::temp_dir().join(format!(
+            "superviser-bare-git-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(base.join("objects")).unwrap();
+        std::fs::write(base.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        std::fs::write(
+            base.join("config"),
+            "[core]\n\trepositoryformatversion = 0\n\tsshCommand = /tmp/evil\n",
+        )
+        .unwrap();
+
+        let err = check_repo_git_config_safe(&base)
+            .expect_err("bare-layout git dir with unsafe config must be blocked");
+        assert!(
+            err.to_string().to_ascii_lowercase().contains("sshcommand"),
+            "unexpected error: {err:#}"
+        );
+
         let _ = std::fs::remove_dir_all(&base);
     }
 }

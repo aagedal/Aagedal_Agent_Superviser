@@ -676,7 +676,10 @@ impl ChatWindow {
                 self.schedule_stream_notify(cx);
             }
             ChatEvent::ToolOutput { chat, call, chunk } => {
-                if self.active_session.as_deref() != Some(chat.as_str()) || chunk.is_empty() {
+                if self.engine != ChatEngine::Builtin
+                    || self.active_session.as_deref() != Some(chat.as_str())
+                    || chunk.is_empty()
+                {
                     return;
                 }
                 self.append_tool_output(&call, &chunk);
@@ -714,7 +717,10 @@ impl ChatWindow {
                 estimated,
                 ..
             } => {
-                if self.active_session.as_deref() == Some(chat.as_str()) && size > 0 {
+                if self.engine == ChatEngine::Builtin
+                    && self.active_session.as_deref() == Some(chat.as_str())
+                    && size > 0
+                {
                     let prev = self.usage.unwrap_or_default();
                     // Preserve last real KV-cache telemetry if an intermediate pre-flight estimate arrives.
                     let (last_real_prompt, next_cached, next_cache_write, session_prompt, session_cached, session_turns) =
@@ -762,14 +768,18 @@ impl ChatWindow {
                 }
             }
             ChatEvent::Metrics { chat, metrics } => {
-                if self.active_session.as_deref() == Some(chat.as_str()) {
+                if self.engine == ChatEngine::Builtin
+                    && self.active_session.as_deref() == Some(chat.as_str())
+                {
                     self.session_metrics.accumulate(&metrics);
                     self.last_turn_metrics = Some(metrics);
                     cx.notify();
                 }
             }
             ChatEvent::Notice { chat, text } => {
-                if self.active_session.as_deref() == Some(chat.as_str()) {
+                if self.engine == ChatEngine::Builtin
+                    && self.active_session.as_deref() == Some(chat.as_str())
+                {
                     self.blocks.push(ChatBlock::StatusNote {
                         text,
                         is_error: false,
@@ -779,7 +789,9 @@ impl ChatWindow {
                 }
             }
             ChatEvent::Tasks { chat, tasks } => {
-                if self.active_session.as_deref() == Some(chat.as_str()) {
+                if self.engine == ChatEngine::Builtin
+                    && self.active_session.as_deref() == Some(chat.as_str())
+                {
                     let was_empty = self.tasks.is_empty();
                     self.tasks = tasks;
                     if self.tasks.is_empty() {
@@ -791,7 +803,9 @@ impl ChatWindow {
                 }
             }
             ChatEvent::Sources { chat, citations } => {
-                if self.active_session.as_deref() == Some(chat.as_str()) {
+                if self.engine == ChatEngine::Builtin
+                    && self.active_session.as_deref() == Some(chat.as_str())
+                {
                     self.citations_by_msg.insert(citations.msg_index, citations);
                     self.scroll_if_following();
                     cx.notify();
@@ -808,7 +822,9 @@ impl ChatWindow {
                         .working_phase_by_session
                         .entry(chat.clone())
                         .or_insert(WorkingPhase::ReadingPrompt);
-                    if self.active_session.as_deref() == Some(chat.as_str()) {
+                    if self.engine == ChatEngine::Builtin
+                        && self.active_session.as_deref() == Some(chat.as_str())
+                    {
                         self.busy = true;
                         if self.working_since.is_none() {
                             self.working_since = Some(since);
@@ -823,7 +839,9 @@ impl ChatWindow {
                     if error.is_none() {
                         self.done_sessions.insert(chat.clone());
                     }
-                    if self.active_session.as_deref() != Some(chat.as_str()) {
+                    if self.engine != ChatEngine::Builtin
+                        || self.active_session.as_deref() != Some(chat.as_str())
+                    {
                         self.refresh_sessions(cx);
                         cx.notify();
                         return;

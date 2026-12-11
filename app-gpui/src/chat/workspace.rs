@@ -161,9 +161,9 @@ impl ChatWindow {
             return;
         }
         let model_id = if let Some(provider) = self.engine.subscription() {
-            self.provider_selected_model
-                .get(&provider)
-                .cloned()
+            self.resolved_cloud_model(provider)
+                .map(|r| r.raw_model_id)
+                .or_else(|| self.provider_selected_model.get(&provider).cloned())
                 .unwrap_or_default()
         } else {
             let Some(mid) = self.selected_model.clone() else {

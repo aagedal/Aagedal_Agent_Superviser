@@ -51,10 +51,37 @@ fn launch(command: &shell::Command) -> bool {
         return false;
     }
     match command.name() {
-        Some("codex") => args[0] == "exec" || args[0] == "e",
+        Some("codex") => codex_is_exec(&args),
         Some("claude") if !CLAUDE_ADMIN.contains(&args[0]) => print_mode(&args),
         _ => false,
     }
+}
+
+/// True if `codex` invokes its non-interactive `exec` / `e` subcommand, skipping leading global options.
+fn codex_is_exec(args: &[&str]) -> bool {
+    const VALUE_FLAGS: &[&str] = &[
+        "-m", "--model", "-C", "--cd", "-c", "--config", "-p", "--profile",
+        "-s", "--sandbox", "-a", "--ask-for-approval", "-i", "--image",
+        "--add-dir", "--local-provider", "--enable", "--disable",
+    ];
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i];
+        if a == "--" {
+            i += 1;
+            break;
+        }
+        if a.starts_with('-') {
+            if VALUE_FLAGS.contains(&a) {
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        return a == "exec" || a == "e";
+    }
+    args.get(i).is_some_and(|&a| a == "exec" || a == "e")
 }
 
 struct CodingAgentDelegation(CheckSpec);
