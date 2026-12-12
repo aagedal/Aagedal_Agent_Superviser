@@ -5,7 +5,7 @@
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::UNIX_EPOCH;
 
@@ -58,11 +58,121 @@ pub struct ProjectPresentationSummary {
     pub modified_unix: u64,
 }
 
+static DOCS_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn reject_if_symlink(path: &Path) -> anyhow::Result<()> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            bail!("Refusing to access symlinked path: {}", path.display())
+        }
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e).with_context(|| format!("inspecting {}", path.display())),
+    }
+}
+
+fn ensure_project_subdir(project_root: &Path, subdir: &str, create: bool) -> anyhow::Result<PathBuf> {
+    let canon_root = std::fs::canonicalize(project_root)
+        .with_context(|| format!("locating project root {}", project_root.display()))?;
+    let dir = canon_root.join(subdir);
+    match std::fs::symlink_metadata(&dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                bail!(
+                    "Refusing to follow symlinked {} folder outside project.",
+                    subdir
+                );
+            }
+            if !meta.is_dir() {
+                bail!("Expected directory at {}", dir.display());
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if create {
+                std::fs::create_dir_all(&dir)
+                    .with_context(|| format!("creating {}", dir.display()))?;
+            } else {
+                return Err(e).with_context(|| format!("locating {} folder {}", subdir, dir.display()));
+            }
+        }
+        Err(e) => return Err(e).with_context(|| format!("inspecting {}", dir.display())),
+    }
+    let canon_dir = std::fs::canonicalize(&dir)
+        .with_context(|| format!("resolving {} folder {}", subdir, dir.display()))?;
+    if !canon_dir.starts_with(&canon_root) {
+        bail!("Refusing to access {} folder outside project root.", subdir);
+    }
+    Ok(canon_dir)
+}
+
+fn atomic_write_file_with(
+    target: &Path,
+    write_fn: impl FnOnce(&Path) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    reject_if_symlink(target)?;
+    let parent = target
+        .parent()
+        .ok_or_else(|| anyhow::anyhow!("target path has no parent: {}", target.display()))?;
+    let seq = DOCS_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = parent.join(format!(".superviser-docs-{}-{seq}.tmp", std::process::id()));
+    let res = write_fn(&tmp);
+    if let Err(err) = res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err);
+    }
+    if let Err(err) = std::fs::rename(&tmp, target) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err).with_context(|| format!("finalizing {}", target.display()));
+    }
+    Ok(())
+}
+
+fn validate_project_deck_path(
+    project_root: &Path,
+    deck_path: &Path,
+) -> anyhow::Result<(PathBuf, PathBuf, String)> {
+    let canon_dir = ensure_project_subdir(project_root, "presentations", false)?;
+    reject_if_symlink(deck_path)?;
+    let canon_deck = std::fs::canonicalize(deck_path)
+        .with_context(|| format!("locating presentation deck {}", deck_path.display()))?;
+    if canon_deck.parent() != Some(canon_dir.as_path()) || !canon_deck.is_file() {
+        bail!("Refusing to access deck outside the project's presentations/ folder.");
+    }
+    let filename = canon_deck
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or_default();
+    let Some(stem) = filename.strip_suffix(".deck.json") else {
+        bail!("Refusing to operate on non-deck file as a presentation.");
+    };
+    if stem.is_empty() {
+        bail!("Invalid presentation deck filename.");
+    }
+    let stem = stem.to_string();
+    Ok((canon_dir, canon_deck, stem))
+}
+
+fn rel_to_project_main(project: &Project, resolved_path: &Path) -> String {
+    if let Ok(canon_main) = std::fs::canonicalize(project.main())
+        && let Ok(rel) = resolved_path.strip_prefix(&canon_main)
+    {
+        return rel.to_string_lossy().to_string();
+    }
+    resolved_path
+        .strip_prefix(project.main())
+        .unwrap_or(resolved_path)
+        .to_string_lossy()
+        .to_string()
+}
+
 /// Lists readable documents (PDF, DOCX, PPTX, XLSX/ODS, CSV) in `project_root` (up to depth 2,
 /// skipping build caches, `.git`, `meetings/`, and `presentations/`), newest first.
 pub fn list_project_documents(project_root: &Path) -> Vec<ProjectDocumentSummary> {
+    let Ok(canon_root) = std::fs::canonicalize(project_root) else {
+        return Vec::new();
+    };
     let mut out = Vec::new();
-    collect_documents(project_root, project_root, 0, &mut out);
+    collect_documents(&canon_root, &canon_root, 0, &mut out);
     out.sort_by(|a, b| {
         b.modified_unix
             .cmp(&a.modified_unix)
@@ -73,7 +183,7 @@ pub fn list_project_documents(project_root: &Path) -> Vec<ProjectDocumentSummary
 }
 
 fn collect_documents(
-    root: &Path,
+    canon_root: &Path,
     dir: &Path,
     depth: usize,
     out: &mut Vec<ProjectDocumentSummary>,
@@ -85,6 +195,15 @@ fn collect_documents(
         return;
     };
     for entry in entries.flatten() {
+        if out.len() >= 80 {
+            break;
+        }
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() {
+            continue;
+        }
         let path = entry.path();
         let name = entry.file_name();
         let name_str = name.to_string_lossy();
@@ -96,18 +215,24 @@ fn collect_documents(
         {
             continue;
         }
-        if path.is_dir() {
-            collect_documents(root, &path, depth + 1, out);
-        } else if path.is_file()
+        if ft.is_dir() {
+            collect_documents(canon_root, &path, depth + 1, out);
+        } else if ft.is_file()
             && let Some(kind) = detect_document_kind(&path)
         {
-            let rel_path = path
-                .strip_prefix(root)
-                .unwrap_or(&path)
+            let Ok(canon_path) = std::fs::canonicalize(&path) else {
+                continue;
+            };
+            if !canon_path.starts_with(canon_root) {
+                continue;
+            }
+            let rel_path = canon_path
+                .strip_prefix(canon_root)
+                .unwrap_or(&canon_path)
                 .to_string_lossy()
                 .to_string();
             let filename = name_str.to_string();
-            let meta = entry.metadata().ok();
+            let meta = std::fs::metadata(&canon_path).ok();
             let size_bytes = meta.as_ref().map(|m| m.len()).unwrap_or(0);
             let modified_unix = meta
                 .and_then(|m| m.modified().ok())
@@ -117,7 +242,7 @@ fn collect_documents(
             out.push(ProjectDocumentSummary {
                 rel_path,
                 filename,
-                path,
+                path: canon_path,
                 kind,
                 size_bytes,
                 modified_unix,
@@ -128,32 +253,44 @@ fn collect_documents(
 
 /// Lists saved presentation decks (`<project_root>/presentations/*.deck.json`), newest first.
 pub fn list_project_presentations(project_root: &Path) -> Vec<ProjectPresentationSummary> {
-    let dir = project_root.join("presentations");
-    let Ok(entries) = std::fs::read_dir(&dir) else {
+    let Ok(canon_dir) = ensure_project_subdir(project_root, "presentations", false) else {
+        return Vec::new();
+    };
+    let Ok(entries) = std::fs::read_dir(&canon_dir) else {
         return Vec::new();
     };
     let mut out = Vec::new();
     for entry in entries.flatten() {
-        let path = entry.path();
-        if !path.is_file() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() || !ft.is_file() {
             continue;
         }
-        let filename = path
+        let path = entry.path();
+        let Ok(canon_path) = std::fs::canonicalize(&path) else {
+            continue;
+        };
+        if canon_path.parent() != Some(canon_dir.as_path()) {
+            continue;
+        }
+        let filename = canon_path
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or_default()
             .to_string();
-        if !filename.ends_with(".deck.json") {
-            continue;
-        }
-        let Ok(deck) = load_deck(&path) else {
+        let Some(stem) = filename.strip_suffix(".deck.json") else {
             continue;
         };
-        let stem = filename.trim_end_matches(".deck.json");
-        let pdf_candidate = dir.join(format!("{stem}.pdf"));
-        let pdf_path = pdf_candidate.is_file().then_some(pdf_candidate);
-        let modified_unix = entry
-            .metadata()
+        let Ok(deck) = load_deck(&canon_path) else {
+            continue;
+        };
+        let pdf_candidate = canon_dir.join(format!("{stem}.pdf"));
+        let pdf_path = std::fs::symlink_metadata(&pdf_candidate)
+            .ok()
+            .filter(|m| !m.file_type().is_symlink() && m.is_file())
+            .map(|_| pdf_candidate);
+        let modified_unix = std::fs::metadata(&canon_path)
             .ok()
             .and_then(|m| m.modified().ok())
             .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
@@ -161,7 +298,7 @@ pub fn list_project_presentations(project_root: &Path) -> Vec<ProjectPresentatio
             .unwrap_or(0);
         out.push(ProjectPresentationSummary {
             filename,
-            path,
+            path: canon_path,
             pdf_path,
             title: deck.title,
             subtitle: deck.subtitle,
@@ -184,53 +321,34 @@ pub fn export_project_presentation_pdf(
     project_root: &Path,
     deck_path: &Path,
 ) -> anyhow::Result<PathBuf> {
-    let pres_dir = project_root.join("presentations");
-    let canon_dir = std::fs::canonicalize(&pres_dir)
-        .with_context(|| format!("locating presentations folder {}", pres_dir.display()))?;
-    let canon_deck = std::fs::canonicalize(deck_path)
-        .with_context(|| format!("locating presentation deck {}", deck_path.display()))?;
-    if !canon_deck.starts_with(&canon_dir) || !canon_deck.is_file() {
-        bail!("Refusing to export deck outside the project's presentations/ folder.");
-    }
+    let (canon_dir, canon_deck, stem) = validate_project_deck_path(project_root, deck_path)?;
     let deck = load_deck(&canon_deck)?;
-    let filename = canon_deck
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("presentation.deck.json");
-    let stem = filename.trim_end_matches(".deck.json");
-    let pdf_path = pres_dir.join(format!("{stem}.pdf"));
-    export_deck_to_pdf(&pdf_path, &deck)?;
+    let pdf_path = canon_dir.join(format!("{stem}.pdf"));
+    atomic_write_file_with(&pdf_path, |tmp| export_deck_to_pdf(tmp, &deck))?;
     Ok(pdf_path)
 }
 
 /// Safely deletes a saved presentation deck inside `<project_root>/presentations/` and its
 /// sibling `.pdf` export (if present).
 pub fn delete_project_presentation(project_root: &Path, deck_path: &Path) -> anyhow::Result<bool> {
-    let pres_dir = project_root.join("presentations");
-    let canon_dir = std::fs::canonicalize(&pres_dir)
-        .with_context(|| format!("locating presentations folder {}", pres_dir.display()))?;
-    let canon_deck = std::fs::canonicalize(deck_path)
-        .with_context(|| format!("locating presentation deck {}", deck_path.display()))?;
-    if !canon_deck.starts_with(&canon_dir) || !canon_deck.is_file() {
-        bail!("Refusing to delete file outside the project's presentations/ folder.");
-    }
-    let filename = canon_deck
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or_default()
-        .to_string();
-    if !filename.ends_with(".deck.json") {
-        bail!("Refusing to delete non-deck file as a presentation.");
-    }
-    let stem = filename.trim_end_matches(".deck.json");
+    let (canon_dir, canon_deck, stem) = validate_project_deck_path(project_root, deck_path)?;
     let pdf_candidate = canon_dir.join(format!("{stem}.pdf"));
 
     std::fs::remove_file(&canon_deck)
         .with_context(|| format!("deleting presentation {}", canon_deck.display()))?;
     let mut deleted_pdf = false;
-    if pdf_candidate.is_file() {
-        let _ = std::fs::remove_file(&pdf_candidate);
-        deleted_pdf = true;
+    match std::fs::symlink_metadata(&pdf_candidate) {
+        Ok(meta) if !meta.file_type().is_symlink() && meta.is_file() => {
+            match std::fs::remove_file(&pdf_candidate) {
+                Ok(()) => deleted_pdf = true,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    return Err(e)
+                        .with_context(|| format!("deleting presentation PDF {}", pdf_candidate.display()));
+                }
+            }
+        }
+        _ => {}
     }
     Ok(deleted_pdf)
 }
@@ -267,7 +385,7 @@ impl DocsToolProvider {
     }
 
     pub fn take_recorded_citations(&self) -> Vec<KnowledgeCitation> {
-        std::mem::take(&mut *self.recorded.lock().unwrap())
+        std::mem::take(&mut *self.recorded.lock().unwrap_or_else(|e| e.into_inner()))
     }
 
     pub fn prompt_guidance(&self) -> String {
@@ -292,11 +410,7 @@ impl DocsToolProvider {
         kind: DocumentKind,
         unit: &superviser_docs::DocumentUnit,
     ) -> KnowledgeCitation {
-        let rel_path = resolved_path
-            .strip_prefix(self.project.main())
-            .unwrap_or(resolved_path)
-            .to_string_lossy()
-            .to_string();
+        let rel_path = rel_to_project_main(&self.project, resolved_path);
         let section_key = unit
             .title
             .as_deref()
@@ -304,7 +418,7 @@ impl DocsToolProvider {
             .map(|t| format!("{} · {t}", unit.label))
             .unwrap_or_else(|| unit.label.clone());
 
-        let mut recorded = self.recorded.lock().unwrap();
+        let mut recorded = self.recorded.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(existing) = recorded
             .iter()
             .find(|c| c.book == "document" && c.path == rel_path && c.section.as_deref() == Some(&section_key))
@@ -567,7 +681,11 @@ impl ToolProvider for DocsToolProvider {
         _on_output: Option<OutputCallback>,
     ) -> Pin<Box<dyn Future<Output = String> + Send>> {
         let name = name.to_string();
-        let args: Value = serde_json::from_str(arguments).unwrap_or_else(|_| json!({}));
+        let parsed_args: anyhow::Result<Value> = if arguments.trim().is_empty() {
+            Ok(json!({}))
+        } else {
+            serde_json::from_str(arguments).context("parsing tool arguments JSON")
+        };
         let project = self.project.clone();
         let bus = self.bus.clone();
         let recorded = self.recorded.clone();
@@ -575,6 +693,10 @@ impl ToolProvider for DocsToolProvider {
         let read_only = self.read_only;
 
         Box::pin(async move {
+            let args = match parsed_args {
+                Ok(v) => v,
+                Err(err) => return format!("error: {err:#}"),
+            };
             let helper = DocsToolProvider {
                 project,
                 bus,
@@ -628,10 +750,7 @@ fn resolve_project_doc(project: &Project, args: &Value) -> anyhow::Result<PathBu
 fn exec_inspect(provider: &DocsToolProvider, args: &Value) -> anyhow::Result<String> {
     let path = resolve_project_doc(&provider.project, args)?;
     let summary = inspect_document(&path)?;
-    let rel = path
-        .strip_prefix(provider.project.main())
-        .unwrap_or(&path)
-        .display();
+    let rel = rel_to_project_main(&provider.project, &path);
 
     let mut out = format!(
         "Document: `{rel}`\n\
@@ -723,10 +842,7 @@ fn exec_read(provider: &DocsToolProvider, args: &Value) -> anyhow::Result<String
         .unwrap_or(DEFAULT_READ_MAX_CHARS);
 
     let res = read_document(&path, selector, max_chars)?;
-    let rel = path
-        .strip_prefix(provider.project.main())
-        .unwrap_or(&path)
-        .display();
+    let rel = rel_to_project_main(&provider.project, &path);
 
     let mut out = format!(
         "Document: `{rel}` ({}, {} {})\n\n",
@@ -781,16 +897,14 @@ fn exec_create_presentation(provider: &DocsToolProvider, args: &Value) -> anyhow
         .unwrap_or(&deck.title);
     let slug = slugify_name(slug_src);
 
-    let pres_dir = provider.project.main().join("presentations");
-    std::fs::create_dir_all(&pres_dir)
-        .with_context(|| format!("creating {}", pres_dir.display()))?;
+    let pres_dir = ensure_project_subdir(provider.project.main(), "presentations", true)?;
     let deck_path = pres_dir.join(format!("{slug}.deck.json"));
-    save_deck(&deck_path, &deck)?;
+    atomic_write_file_with(&deck_path, |tmp| save_deck(tmp, &deck))?;
 
     let mut pdf_rel = None;
     if export_pdf {
         let pdf_path = pres_dir.join(format!("{slug}.pdf"));
-        export_deck_to_pdf(&pdf_path, &deck)?;
+        atomic_write_file_with(&pdf_path, |tmp| export_deck_to_pdf(tmp, &deck))?;
         pdf_rel = Some(format!("presentations/{slug}.pdf"));
     }
 
@@ -826,13 +940,17 @@ fn exec_export_docx(provider: &DocsToolProvider, args: &Value) -> anyhow::Result
         .ok_or_else(|| anyhow::anyhow!("export_docx requires non-empty `markdown`."))?;
     let title = args.get("title").and_then(|v| v.as_str());
 
-    let stem = raw_name.trim_end_matches(".docx").trim_end_matches(".DOCX");
+    let stem = if raw_name.len() > 5
+        && raw_name.as_bytes()[raw_name.len() - 5..].eq_ignore_ascii_case(b".docx")
+    {
+        &raw_name[..raw_name.len() - 5]
+    } else {
+        raw_name
+    };
     let slug = slugify_name(stem);
-    let docs_dir = provider.project.main().join("documents");
-    std::fs::create_dir_all(&docs_dir)
-        .with_context(|| format!("creating {}", docs_dir.display()))?;
+    let docs_dir = ensure_project_subdir(provider.project.main(), "documents", true)?;
     let out_path = docs_dir.join(format!("{slug}.docx"));
-    export_markdown_to_docx(&out_path, title, markdown)?;
+    atomic_write_file_with(&out_path, |tmp| export_markdown_to_docx(tmp, title, markdown))?;
     provider.bus.emit(AppEvent::Docs);
 
     Ok(format!("Exported Word document to `documents/{slug}.docx`."))
@@ -914,5 +1032,38 @@ mod tests {
         assert!(list_project_presentations(&dir).is_empty());
 
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn docs_helpers_block_symlink_escapes() {
+        use std::os::unix::fs::symlink;
+
+        let base = std::env::temp_dir().join(format!(
+            "superviser-backend-docs-sym-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let proj = base.join("project");
+        let outside = base.join("outside");
+        std::fs::create_dir_all(&proj).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+
+        let secret_csv = outside.join("secret.csv");
+        std::fs::write(&secret_csv, "k,v\na,1\n").unwrap();
+        symlink(&secret_csv, proj.join("leak.csv")).unwrap();
+        assert!(list_project_documents(&proj).is_empty());
+
+        symlink(&outside, proj.join("presentations")).unwrap();
+        let project = Project::new(proj.clone());
+        let provider = DocsToolProvider::new(project, EventBus::new(), false, Arc::new(AtomicU32::new(1)));
+        let args = json!({
+            "title": "Escape",
+            "slides": [{ "layout": "title", "title": "Escape" }]
+        });
+        assert!(exec_create_presentation(&provider, &args).is_err());
+        assert!(list_project_presentations(&proj).is_empty());
+
+        std::fs::remove_dir_all(&base).ok();
     }
 }

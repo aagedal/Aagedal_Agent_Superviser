@@ -218,6 +218,20 @@ pub fn validate_deck(deck: &PresentationDeck) -> anyhow::Result<()> {
     if deck.slides.len() > 80 {
         bail!("Presentation deck exceeds the 80-slide safety limit.");
     }
+    for (s_idx, slide) in deck.slides.iter().enumerate() {
+        for (c_idx, chart) in slide.charts.iter().enumerate() {
+            for item in &chart.items {
+                if !item.value.is_finite() {
+                    bail!(
+                        "Slide {} chart {} datum '{}' has non-finite value.",
+                        s_idx + 1,
+                        c_idx + 1,
+                        item.label
+                    );
+                }
+            }
+        }
+    }
     Ok(())
 }
 
@@ -234,7 +248,7 @@ pub fn load_deck(path: &Path) -> anyhow::Result<PresentationDeck> {
 /// Validates and writes a `.deck.json` presentation file cleanly to disk.
 pub fn save_deck(path: &Path, deck: &PresentationDeck) -> anyhow::Result<()> {
     validate_deck(deck)?;
-    if let Some(parent) = path.parent() {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent)?;
     }
     let json = serde_json::to_string_pretty(deck)?;

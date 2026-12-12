@@ -133,7 +133,7 @@ fn pdf_theme(theme: DeckTheme) -> PdfTheme {
 /// Exports a [`PresentationDeck`] to a crisp 16:9 vector PDF file at `output_path`.
 pub fn export_deck_to_pdf(output_path: &Path, deck: &PresentationDeck) -> anyhow::Result<()> {
     validate_deck(deck)?;
-    if let Some(parent) = output_path.parent() {
+    if let Some(parent) = output_path.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent)?;
     }
 
@@ -294,14 +294,16 @@ fn render_slide_stream(
             }
         }
         SlideLayout::Section => {
-            if let Some(kicker) = &slide.kicker {
-                c.draw_text(MARGIN_X, 185.0, 12.0, true, p.accent, &kicker.to_uppercase());
-            }
-            let y = c.draw_wrapped(MARGIN_X, 200.0, content_w, 36.0, 44.0, true, p.text, &slide.title, 2);
-            if let Some(sub) = &slide.subtitle {
-                c.draw_wrapped(MARGIN_X, y + 10.0, content_w * 0.82, 17.0, 24.0, false, p.muted, sub, 3);
-            }
             c.fill_rect(MARGIN_X, 170.0, 4.0, 120.0, p.accent);
+            let text_x = MARGIN_X + 20.0;
+            let text_w = content_w - 20.0;
+            if let Some(kicker) = &slide.kicker {
+                c.draw_text(text_x, 185.0, 12.0, true, p.accent, &kicker.to_uppercase());
+            }
+            let y = c.draw_wrapped(text_x, 200.0, text_w, 36.0, 44.0, true, p.text, &slide.title, 2);
+            if let Some(sub) = &slide.subtitle {
+                c.draw_wrapped(text_x, y + 10.0, text_w * 0.85, 17.0, 24.0, false, p.muted, sub, 3);
+            }
         }
         SlideLayout::Quote => {
             let mut y = draw_slide_header(&mut c, slide, content_w, p);
@@ -340,7 +342,8 @@ fn render_slide_stream(
             y += 12.0;
             let gap = 22.0;
             let col_w = (content_w - gap) / 2.0;
-            let body_h = if slide.callout.is_some() { 290.0 } else { 340.0 };
+            let bottom_limit = if slide.callout.is_some() { PAGE_H - 96.0 } else { PAGE_H - 52.0 };
+            let body_h = (bottom_limit - y).max(120.0);
 
             // Left column card
             c.fill_rect(MARGIN_X, y, col_w, body_h, p.card);
@@ -375,7 +378,7 @@ fn render_slide_stream(
             }
 
             if let Some(callout) = &slide.callout {
-                draw_callout(&mut c, MARGIN_X, y + body_h + 14.0, content_w, callout, p);
+                draw_callout(&mut c, MARGIN_X, PAGE_H - 86.0, content_w, callout, p);
             }
         }
         SlideLayout::Visual => {
@@ -550,8 +553,13 @@ fn draw_chart_box(c: &mut Canvas, x: f32, mut y: f32, w: f32, mut h: f32, chart:
     }
 
     let unit = chart.unit.as_deref().unwrap_or("");
-    let max_val = chart
-        .items
+    let visible_count = match chart.kind {
+        DeckChartKind::Hbar | DeckChartKind::Pie | DeckChartKind::Donut => chart.items.len().min(8),
+        DeckChartKind::Bar => chart.items.len().min(10),
+        DeckChartKind::Line | DeckChartKind::Area => chart.items.len(),
+    };
+    let visible_items = &chart.items[..visible_count];
+    let max_val = visible_items
         .iter()
         .map(|d| d.value.abs())
         .fold(0.0_f64, f64::max)
@@ -559,12 +567,12 @@ fn draw_chart_box(c: &mut Canvas, x: f32, mut y: f32, w: f32, mut h: f32, chart:
 
     match chart.kind {
         DeckChartKind::Hbar => {
-            let count = chart.items.len().min(8);
+            let count = visible_items.len();
             let row_h = (h / count as f32).min(30.0);
             let label_w = (w * 0.30).min(130.0);
             let val_w = 54.0;
             let bar_area_w = (w - label_w - val_w - 14.0).max(40.0);
-            for (i, item) in chart.items.iter().take(count).enumerate() {
+            for (i, item) in visible_items.iter().enumerate() {
                 let ry = y + i as f32 * row_h;
                 let lbl = wrap_text(&item.label, label_w - 6.0, 10.5, false, 1)
                     .into_iter()
@@ -585,12 +593,16 @@ fn draw_chart_box(c: &mut Canvas, x: f32, mut y: f32, w: f32, mut h: f32, chart:
             }
         }
         DeckChartKind::Pie | DeckChartKind::Donut => {
-            let total: f64 = chart.items.iter().map(|d| d.value.max(0.0)).sum::<f64>().max(1e-6);
+            let total: f64 = visible_items
+                .iter()
+                .map(|d| d.value.max(0.0))
+                .sum::<f64>()
+                .max(1e-6);
             let radius = (h * 0.42).min(w * 0.22).max(28.0);
             let cx = x + radius + 16.0;
             let cy = y + h * 0.5;
             let mut angle = -std::f32::consts::FRAC_PI_2;
-            for (i, item) in chart.items.iter().take(8).enumerate() {
+            for (i, item) in visible_items.iter().enumerate() {
                 let sweep = ((item.value.max(0.0) / total) as f32) * std::f32::consts::TAU;
                 let steps = ((sweep / 0.14).ceil() as usize).clamp(3, 48);
                 let mut pts = Vec::with_capacity(steps + 2);
@@ -614,7 +626,7 @@ fn draw_chart_box(c: &mut Canvas, x: f32, mut y: f32, w: f32, mut h: f32, chart:
             // Legend on the right
             let lx = cx + radius + 28.0;
             let mut ly = y + 14.0;
-            for (i, item) in chart.items.iter().take(8).enumerate() {
+            for (i, item) in visible_items.iter().enumerate() {
                 let pct = (item.value.max(0.0) / total) * 100.0;
                 c.fill_rect(lx, ly + 2.0, 9.0, 9.0, p.series[i % p.series.len()]);
                 let entry = format!("{} ({:.0}%)", item.label, pct);
@@ -623,13 +635,12 @@ fn draw_chart_box(c: &mut Canvas, x: f32, mut y: f32, w: f32, mut h: f32, chart:
             }
         }
         DeckChartKind::Line | DeckChartKind::Area => {
-            let count = chart.items.len();
+            let count = visible_items.len();
             let plot_h = (h - 32.0).max(30.0);
             let plot_y = y + 8.0;
             c.draw_line(x, plot_y + plot_h, x + w, plot_y + plot_h, p.border, 0.8);
             let step = if count > 1 { w / (count - 1) as f32 } else { 0.0 };
-            let pts: Vec<(f32, f32)> = chart
-                .items
+            let pts: Vec<(f32, f32)> = visible_items
                 .iter()
                 .enumerate()
                 .map(|(i, d)| {
@@ -655,22 +666,23 @@ fn draw_chart_box(c: &mut Canvas, x: f32, mut y: f32, w: f32, mut h: f32, chart:
             }
             for (i, &(px, py)) in pts.iter().enumerate() {
                 c.fill_rect(px - 3.0, py - 3.0, 6.0, 6.0, p.accent);
-                let lbl = wrap_text(&chart.items[i].label, 60.0, 9.5, false, 1)
+                let lbl = wrap_text(&visible_items[i].label, 60.0_f32.min(w), 9.5, false, 1)
                     .into_iter()
                     .next()
                     .unwrap_or_default();
                 let lw = estimate_text_width(&lbl, 9.5, false);
-                c.draw_text((px - lw / 2.0).clamp(x, x + w - lw), plot_y + plot_h + 15.0, 9.5, false, p.muted, &lbl);
+                let max_x = (x + w - lw).max(x);
+                c.draw_text((px - lw / 2.0).clamp(x, max_x), plot_y + plot_h + 15.0, 9.5, false, p.muted, &lbl);
             }
         }
         DeckChartKind::Bar => {
-            let count = chart.items.len().min(10);
+            let count = visible_items.len();
             let plot_h = (h - 36.0).max(30.0);
             let plot_y = y + 14.0;
             c.draw_line(x, plot_y + plot_h, x + w, plot_y + plot_h, p.border, 0.8);
             let slot_w = w / count as f32;
             let bar_w = (slot_w * 0.56).clamp(10.0, 56.0);
-            for (i, item) in chart.items.iter().take(count).enumerate() {
+            for (i, item) in visible_items.iter().enumerate() {
                 let frac = (item.value.max(0.0) / max_val) as f32;
                 let bh = (plot_h * frac * 0.92).max(3.0);
                 let bx = x + i as f32 * slot_w + (slot_w - bar_w) * 0.5;
@@ -705,7 +717,11 @@ fn draw_table_box(c: &mut Canvas, x: f32, mut y: f32, w: f32, h: f32, table: &De
         c.draw_text(x, y + 13.0, 13.0, true, p.text, t);
         y += 22.0;
     }
-    let cols = table.columns.len().max(1);
+    let cols = table
+        .columns
+        .len()
+        .max(table.rows.iter().map(Vec::len).max().unwrap_or(0))
+        .max(1);
     let col_w = w / cols as f32;
     let row_h = 24.0;
     // Header
@@ -765,6 +781,27 @@ fn estimate_text_width(text: &str, size: f32, bold: bool) -> f32 {
         * size
 }
 
+fn truncate_word_to_width(word: &str, max_w: f32, size: f32, bold: bool) -> String {
+    if max_w <= 0.0 || estimate_text_width(word, size, bold) <= max_w {
+        return word.to_string();
+    }
+    let ellipsis = "...";
+    let ellipsis_w = estimate_text_width(ellipsis, size, bold);
+    let mut out = String::new();
+    for ch in word.chars() {
+        let mut next = out.clone();
+        next.push(ch);
+        if !out.is_empty() && estimate_text_width(&next, size, bold) + ellipsis_w > max_w {
+            break;
+        }
+        out = next;
+    }
+    if estimate_text_width(&out, size, bold) + ellipsis_w <= max_w {
+        out.push_str(ellipsis);
+    }
+    out
+}
+
 fn wrap_text(text: &str, max_w: f32, size: f32, bold: bool, max_lines: usize) -> Vec<String> {
     if max_lines == 0 {
         return Vec::new();
@@ -772,24 +809,25 @@ fn wrap_text(text: &str, max_w: f32, size: f32, bold: bool, max_lines: usize) ->
     let mut lines = Vec::new();
     let mut cur = String::new();
     for word in text.split_whitespace() {
-        let candidate = if cur.is_empty() {
-            word.to_string()
-        } else {
-            format!("{cur} {word}")
-        };
-        if estimate_text_width(&candidate, size, bold) <= max_w || cur.is_empty() {
+        if cur.is_empty() {
+            cur = truncate_word_to_width(word, max_w, size, bold);
+            continue;
+        }
+        let candidate = format!("{cur} {word}");
+        if estimate_text_width(&candidate, size, bold) <= max_w {
             cur = candidate;
         } else {
             lines.push(cur);
             if lines.len() >= max_lines {
                 if let Some(last) = lines.last_mut()
                     && !last.ends_with('…')
+                    && !last.ends_with("...")
                 {
                     last.push_str("...");
                 }
                 return lines;
             }
-            cur = word.to_string();
+            cur = truncate_word_to_width(word, max_w, size, bold);
         }
     }
     if !cur.is_empty() && lines.len() < max_lines {
@@ -802,6 +840,7 @@ fn pdf_escape_winansi(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 8);
     for ch in s.chars() {
         let byte = match ch {
+            '\t' | '\n' | '\r' => b' ',
             '\x20'..='\x7E' => ch as u8,
             '€' => 0x80,
             '…' => 0x85,
@@ -821,6 +860,19 @@ fn pdf_escape_winansi(s: &str) -> String {
             b'\\' => out.push_str("\\\\"),
             0x20..=0x7E => out.push(byte as char),
             other => out.push_str(&format!("\\{:03o}", other)),
+        }
+    }
+    out
+}
+
+fn pdf_utf16be_hex(s: &str) -> String {
+    let mut out = String::with_capacity(4 + s.len() * 4);
+    out.push_str("FEFF");
+    let mut buf = [0u16; 2];
+    for ch in s.chars() {
+        let ch = if matches!(ch, '\t' | '\n' | '\r') { ' ' } else { ch };
+        for unit in ch.encode_utf16(&mut buf) {
+            out.push_str(&format!("{unit:04X}"));
         }
     }
     out
@@ -888,8 +940,8 @@ fn assemble_pdf(title: &str, compressed_pages: &[Vec<u8>]) -> Vec<u8> {
         b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold /Encoding /WinAnsiEncoding >>",
     );
     let info_dict = format!(
-        "<< /Title ({}) /Creator (Agent Superviser) >>",
-        pdf_escape_winansi(title)
+        "<< /Title <{}> /Creator (Agent Superviser) >>",
+        pdf_utf16be_hex(title)
     );
     write_obj(&mut out, &mut offsets, 5, info_dict.as_bytes());
 

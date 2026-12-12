@@ -20,7 +20,7 @@ pub fn export_markdown_to_docx(
     if markdown.trim().is_empty() {
         bail!("Cannot export an empty Markdown document to DOCX.");
     }
-    if let Some(parent) = output_path.parent() {
+    if let Some(parent) = output_path.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent)?;
     }
 
@@ -104,8 +104,13 @@ fn build_document_xml(title: Option<&str>, markdown: &str) -> String {
             continue;
         }
 
-        // Headings
-        if let Some(h) = trimmed.strip_prefix("### ") {
+        // Headings (`#` through `######`)
+        if let Some(h) = trimmed
+            .strip_prefix("###### ")
+            .or_else(|| trimmed.strip_prefix("##### "))
+            .or_else(|| trimmed.strip_prefix("#### "))
+            .or_else(|| trimmed.strip_prefix("### "))
+        {
             append_paragraph(&mut body, Some("Heading3"), h.trim(), false);
             i += 1;
             continue;
@@ -133,11 +138,7 @@ fn build_document_xml(title: Option<&str>, markdown: &str) -> String {
         }
 
         // Numbered list item (e.g. "1. text")
-        if let Some(dot) = trimmed.find(". ")
-            && dot > 0
-            && dot <= 3
-            && trimmed[..dot].chars().all(|c| c.is_ascii_digit())
-        {
+        if is_numbered_list_item(trimmed) {
             append_paragraph(&mut body, Some("ListParagraph"), trimmed, false);
             i += 1;
             continue;
@@ -159,6 +160,8 @@ fn build_document_xml(title: Option<&str>, markdown: &str) -> String {
                 || next.starts_with('#')
                 || next.starts_with("- ")
                 || next.starts_with("* ")
+                || next.starts_with("• ")
+                || is_numbered_list_item(next)
                 || next.starts_with("> ")
                 || next.starts_with('|')
                 || next.starts_with("```")
@@ -242,6 +245,18 @@ fn append_inline_runs(out: &mut String, text: &str, italic_default: bool) {
             i = end + 2;
             continue;
         }
+        if chars[i] == '*'
+            && i + 1 < chars.len()
+            && !chars[i + 1].is_whitespace()
+            && let Some(end) = find_single_star(&chars, i + 1)
+        {
+            flush(out, &mut buf, false, italic_default, false);
+            let inner: String = chars[i + 1..end].iter().collect();
+            buf.push_str(&inner);
+            flush(out, &mut buf, false, true, false);
+            i = end + 1;
+            continue;
+        }
         if chars[i] == '`'
             && let Some(rel_end) = chars[i + 1..].iter().position(|&c| c == '`')
         {
@@ -270,6 +285,25 @@ fn find_double_star(chars: &[char], start: usize) -> Option<usize> {
     None
 }
 
+fn find_single_star(chars: &[char], start: usize) -> Option<usize> {
+    let mut j = start;
+    while j < chars.len() {
+        if chars[j] == '*' && !chars[j.saturating_sub(1)].is_whitespace() {
+            return Some(j);
+        }
+        j += 1;
+    }
+    None
+}
+
+fn is_numbered_list_item(trimmed: &str) -> bool {
+    if let Some(dot) = trimmed.find(". ") {
+        dot > 0 && dot <= 3 && trimmed[..dot].chars().all(|c| c.is_ascii_digit())
+    } else {
+        false
+    }
+}
+
 fn is_table_separator(line: &str) -> bool {
     line.starts_with('|')
         && line
@@ -279,20 +313,48 @@ fn is_table_separator(line: &str) -> bool {
 }
 
 fn parse_table_row(line: &str) -> Vec<String> {
-    line.trim()
-        .trim_matches('|')
-        .split('|')
-        .map(|cell| cell.trim().to_string())
-        .collect()
+    let mut s = line.trim();
+    if let Some(stripped) = s.strip_prefix('|') {
+        s = stripped;
+    }
+    if s.ends_with('|') && !s.ends_with("\\|") {
+        s = &s[..s.len() - 1];
+    }
+    let mut cells = Vec::new();
+    let mut cur = String::new();
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\\' && chars.peek() == Some(&'|') {
+            chars.next();
+            cur.push('|');
+        } else if c == '|' {
+            cells.push(cur.trim().to_string());
+            cur.clear();
+        } else {
+            cur.push(c);
+        }
+    }
+    cells.push(cur.trim().to_string());
+    cells
 }
 
 fn append_table(out: &mut String, header: &[String], rows: &[Vec<String>]) {
+    let col_count = header
+        .len()
+        .max(rows.iter().map(Vec::len).max().unwrap_or(0))
+        .max(1);
+    let col_w = (9360 / col_count).max(600);
     out.push_str(
-        r#"<w:tbl><w:tblPr><w:tblW w:w="9360" w:type="dxa"/><w:tblBorders><w:top w:val="single" w:sz="4" w:color="CCCCCC"/><w:bottom w:val="single" w:sz="4" w:color="CCCCCC"/><w:insideH w:val="single" w:sz="4" w:color="E5E7EB"/></w:tblBorders></w:tblPr>"#,
+        r#"<w:tbl><w:tblPr><w:tblW w:w="9360" w:type="dxa"/><w:tblBorders><w:top w:val="single" w:sz="4" w:color="CCCCCC"/><w:bottom w:val="single" w:sz="4" w:color="CCCCCC"/><w:insideH w:val="single" w:sz="4" w:color="E5E7EB"/></w:tblBorders></w:tblPr><w:tblGrid>"#,
     );
+    for _ in 0..col_count {
+        out.push_str(&format!(r#"<w:gridCol w:w="{col_w}"/>"#));
+    }
+    out.push_str("</w:tblGrid>");
     // Header row
     out.push_str("<w:tr>");
-    for cell in header {
+    for c_idx in 0..col_count {
+        let cell = header.get(c_idx).map(String::as_str).unwrap_or("");
         out.push_str(r#"<w:tc><w:tcPr><w:shd w:val="clear" w:fill="F3F4F6"/></w:tcPr><w:p><w:r><w:rPr><w:b/></w:rPr><w:t xml:space="preserve">"#);
         out.push_str(&xml_escape(cell));
         out.push_str("</w:t></w:r></w:p></w:tc>");
@@ -300,7 +362,7 @@ fn append_table(out: &mut String, header: &[String], rows: &[Vec<String>]) {
     out.push_str("</w:tr>\n");
     for row in rows {
         out.push_str("<w:tr>");
-        for c_idx in 0..header.len().max(row.len()) {
+        for c_idx in 0..col_count {
             let text = row.get(c_idx).map(String::as_str).unwrap_or("");
             out.push_str("<w:tc><w:p>");
             append_inline_runs(out, text, false);
@@ -320,6 +382,7 @@ fn xml_escape(s: &str) -> String {
             '>' => out.push_str("&gt;"),
             '"' => out.push_str("&quot;"),
             '\'' => out.push_str("&apos;"),
+            '\u{FFFE}' | '\u{FFFF}' => {}
             c if c.is_control() && c != '\t' => {}
             c => out.push(c),
         }
