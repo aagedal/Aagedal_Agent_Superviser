@@ -247,6 +247,7 @@ fn append_inline_runs(out: &mut String, text: &str, italic_default: bool) {
         }
         if chars[i] == '*'
             && i + 1 < chars.len()
+            && chars[i + 1] != '*'
             && !chars[i + 1].is_whitespace()
             && let Some(end) = find_single_star(&chars, i + 1)
         {
@@ -288,7 +289,7 @@ fn find_double_star(chars: &[char], start: usize) -> Option<usize> {
 fn find_single_star(chars: &[char], start: usize) -> Option<usize> {
     let mut j = start;
     while j < chars.len() {
-        if chars[j] == '*' && !chars[j.saturating_sub(1)].is_whitespace() {
+        if j > start && chars[j] == '*' && !chars[j.saturating_sub(1)].is_whitespace() {
             return Some(j);
         }
         j += 1;
@@ -421,3 +422,15 @@ const STYLES_XML: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes
   <w:style w:type="paragraph" w:styleId="ListParagraph"><w:name w:val="List Paragraph"/><w:pPr><w:ind w:left="360"/><w:spacing w:after="80"/></w:pPr></w:style>
   <w:style w:type="paragraph" w:styleId="Quote"><w:name w:val="Quote"/><w:pPr><w:ind w:left="480"/><w:spacing w:before="120" w:after="120"/></w:pPr><w:rPr><w:i/><w:color w:val="4B5563"/></w:rPr></w:style>
 </w:styles>"#;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unclosed_double_star_is_preserved_literally() {
+        let mut out = String::new();
+        append_inline_runs(&mut out, "**Note: check value", false);
+        assert!(out.contains("**Note: check value"), "got: {out}");
+    }
+}

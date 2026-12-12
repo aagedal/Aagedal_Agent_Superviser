@@ -346,6 +346,8 @@ fn parse_docx_document_xml(xml: &str) -> anyhow::Result<Vec<String>> {
     let mut in_text = false;
     let mut table_depth = 0usize;
     let mut cell_depth = 0usize;
+    let mut para_depth = 0usize;
+    let mut para_stack: Vec<(String, Option<String>)> = Vec::new();
     let mut cur_para = String::new();
     let mut cur_style: Option<String> = None;
     let mut cur_row: Vec<String> = Vec::new();
@@ -373,8 +375,13 @@ fn parse_docx_document_xml(xml: &str) -> anyhow::Result<Vec<String>> {
                         }
                     }
                     "p" => {
-                        cur_para.clear();
-                        cur_style = None;
+                        if para_depth > 0 {
+                            para_stack.push((std::mem::take(&mut cur_para), cur_style.take()));
+                        } else {
+                            cur_para.clear();
+                            cur_style = None;
+                        }
+                        para_depth += 1;
                     }
                     "pStyle" => {
                         for attr in e.attributes().flatten() {
@@ -507,8 +514,14 @@ fn parse_docx_document_xml(xml: &str) -> anyhow::Result<Vec<String>> {
                         } else if !cur_para.trim().is_empty() {
                             push_docx_paragraph(pages.last_mut().unwrap(), &cur_para, cur_style.as_deref());
                         }
-                        cur_para.clear();
-                        cur_style = None;
+                        para_depth = para_depth.saturating_sub(1);
+                        if let Some((prev_para, prev_style)) = para_stack.pop() {
+                            cur_para = prev_para;
+                            cur_style = prev_style;
+                        } else {
+                            cur_para.clear();
+                            cur_style = None;
+                        }
                     }
                     "tc" if cell_depth > 0 => {
                         cell_depth -= 1;
@@ -763,12 +776,13 @@ fn ooxml_rels_path_for(part_path: &str) -> String {
 }
 
 fn resolve_ooxml_target(base_part: &str, target: &str) -> String {
-    let combined = if let Some(abs) = target.strip_prefix('/') {
+    let normalized = target.replace('\\', "/");
+    let combined = if let Some(abs) = normalized.strip_prefix('/') {
         abs.to_string()
     } else if let Some((dir, _)) = base_part.rsplit_once('/') {
-        format!("{dir}/{target}")
+        format!("{dir}/{normalized}")
     } else {
-        target.to_string()
+        normalized
     };
     let mut parts: Vec<&str> = Vec::new();
     for seg in combined.split('/') {
@@ -797,13 +811,13 @@ fn parse_ooxml_rels(xml: &str) -> Vec<(String, String, String)> {
                 let mut target = None;
                 let mut external = false;
                 for attr in e.attributes().flatten() {
-                    let Ok(val) = std::str::from_utf8(&attr.value) else {
+                    let Ok(val) = attr.normalized_value(quick_xml::XmlVersion::Implicit1_0) else {
                         continue;
                     };
                     match local_xml_name(attr.key.as_ref()).as_str() {
-                        "Id" => id = Some(val.to_string()),
-                        "Type" => rel_type = Some(val.to_string()),
-                        "Target" => target = Some(val.to_string()),
+                        "Id" => id = Some(val.into_owned()),
+                        "Type" => rel_type = Some(val.into_owned()),
+                        "Target" => target = Some(val.into_owned()),
                         "TargetMode" if val.eq_ignore_ascii_case("External") => external = true,
                         _ => {}
                     }
@@ -885,6 +899,8 @@ fn extract_drawingml_paragraphs(xml: &str) -> anyhow::Result<Vec<String>> {
                     cur.clear();
                 } else if name == "t" && in_p {
                     in_t = true;
+                } else if name == "br" && in_p {
+                    cur.push('\n');
                 }
             }
             Ok(Event::Empty(e)) => {
@@ -1121,7 +1137,12 @@ fn parse_csv_records(raw: &str, delim: char) -> Vec<Vec<String>> {
                 cur.push(c);
             }
         } else if c == '"' {
-            in_quotes = true;
+            if cur.trim().is_empty() {
+                cur.clear();
+                in_quotes = true;
+            } else {
+                cur.push('"');
+            }
         } else if c == delim {
             cells.push(cur.trim().to_string());
             cur.clear();
@@ -1658,5 +1679,50 @@ mod tests {
         );
 
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn docx_nested_paragraph_preserves_outer_text_and_style() {
+        let xml = r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+          <w:body>
+            <w:p>
+              <w:pPr><w:pStyle w:val="Heading1"/></w:pPr>
+              <w:r><w:t>Outer start </w:t></w:r>
+              <w:r><w:drawing><w:txbxContent><w:p><w:r><w:t>Box text</w:t></w:r></w:p></w:txbxContent></w:drawing></w:r>
+              <w:r><w:t>outer end</w:t></w:r>
+            </w:p>
+          </w:body>
+        </w:document>"#;
+        let pages = parse_docx_document_xml(xml).unwrap();
+        let joined = pages.join("\n");
+        assert!(joined.contains("Box text"), "got: {joined}");
+        assert!(joined.contains("# Outer start outer end"), "got: {joined}");
+    }
+
+    #[test]
+    fn pptx_non_empty_br_ooxml_backslashes_and_csv_midfield_quotes() {
+        let slide = r#"<p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
+          <a:p><a:r><a:t>Line 1</a:t></a:r><a:br><a:rPr lang="en-US"/></a:br><a:r><a:t>Line 2</a:t></a:r></a:p>
+        </p:sld>"#;
+        let paras = extract_drawingml_paragraphs(slide).unwrap();
+        assert_eq!(paras, vec!["Line 1\nLine 2".to_string()]);
+
+        assert_eq!(
+            resolve_ooxml_target("ppt/presentation.xml", r"slides\slide1.xml"),
+            "ppt/slides/slide1.xml"
+        );
+        assert_eq!(
+            resolve_ooxml_target("ppt/slides/slide1.xml", r"..\notesSlides\notesSlide1.xml"),
+            "ppt/notesSlides/notesSlide1.xml"
+        );
+
+        let rows = parse_csv_records("24\" Monitor,399\n27\" Monitor,499\n", ',');
+        assert_eq!(
+            rows,
+            vec![
+                vec!["24\" Monitor".to_string(), "399".to_string()],
+                vec!["27\" Monitor".to_string(), "499".to_string()],
+            ]
+        );
     }
 }
