@@ -142,7 +142,33 @@ impl MlxConfig {
 
     pub fn is_non_chat(&self) -> bool {
         let lower = self.arch.to_ascii_lowercase();
-        NON_CHAT_ARCHS.iter().any(|bad| lower == *bad || lower.contains(bad))
+        let tokens: Vec<&str> = lower
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .filter(|t| !t.is_empty())
+            .collect();
+        const CLASS_SUFFIXES: &[&str] = &[
+            "for", "model", "encoder", "decoder", "lm", "vision", "audio", "text",
+        ];
+        NON_CHAT_ARCHS.iter().any(|bad| {
+            if lower == *bad {
+                return true;
+            }
+            let bad_tokens: Vec<&str> = bad
+                .split(|c: char| !c.is_ascii_alphanumeric())
+                .filter(|t| !t.is_empty())
+                .collect();
+            if !bad_tokens.is_empty()
+                && tokens.windows(bad_tokens.len()).any(|w| w == bad_tokens.as_slice())
+            {
+                return true;
+            }
+            if let Some(rest) = lower.strip_prefix(bad)
+                && CLASS_SUFFIXES.iter().any(|s| rest.starts_with(s))
+            {
+                return true;
+            }
+            false
+        })
     }
 
     /// Enforces Agent Superviser's 4-bit minimum quantization policy.
@@ -1114,7 +1140,11 @@ fn venv_has_server_entrypoint(venv: &Path) -> bool {
         || (bin.join("python3").is_file() && venv_has_mlx_lm(venv))
 }
 
-async fn install_venv_fresh<F>(paths: &Paths, on_progress: &mut F) -> anyhow::Result<()>
+async fn install_venv_fresh<F>(
+    paths: &Paths,
+    on_progress: &mut F,
+    is_mlx_in_use: impl Fn() -> bool,
+) -> anyhow::Result<bool>
 where
     F: FnMut(f32, &str),
 {
@@ -1255,9 +1285,14 @@ where
         bail!("mlx-lm installed into staging venv, but no mlx_lm.server executable was found");
     }
     let _ = write_version_marker(&staging);
+    // Re-check immediately before swapping so an MLX server started during the download/install
+    // window never has its active venv deleted out from under it.
+    if is_mlx_in_use() {
+        return Ok(false);
+    }
     swap_dir_atomically(&staging, &venv)?;
     staging_guard.0 = None;
-    Ok(())
+    Ok(true)
 }
 
 /// Same as [`install_managed_runtime`], reporting stage-by-stage progress fractions (`0.0..=0.4`)
@@ -1280,7 +1315,7 @@ where
         return Ok(existing);
     }
 
-    install_venv_fresh(paths, &mut on_progress).await?;
+    let _ = install_venv_fresh(paths, &mut on_progress, || false).await?;
 
     on_progress(0.38, "MLX runtime ready — starting MLX server…");
     find_managed_venv_runtime(paths)
@@ -1291,15 +1326,33 @@ where
 /// staged fresh venv and swapping it into place so an existing working venv is never corrupted
 /// if the upgrade fails mid-flight.
 pub async fn upgrade_managed_runtime(paths: &Paths) -> anyhow::Result<MlxRuntime> {
+    upgrade_managed_runtime_if_unused(paths, || false)
+        .await?
+        .context("mlx-lm upgrade was deferred unexpectedly")
+}
+
+/// Like [`upgrade_managed_runtime`], re-checking `is_mlx_in_use` immediately before swapping the
+/// staged venv into `paths.mlx_venv()` and returning `Ok(None)` if an MLX server became active
+/// while the upgrade was building.
+pub async fn upgrade_managed_runtime_if_unused(
+    paths: &Paths,
+    is_mlx_in_use: impl Fn() -> bool,
+) -> anyhow::Result<Option<MlxRuntime>> {
     if !is_supported_platform() {
         bail!("MLX requires a Mac with Apple Silicon.");
     }
     let _guard = install_lock().lock().await;
+    if is_mlx_in_use() {
+        return Ok(None);
+    }
 
-    install_venv_fresh(paths, &mut |_, _| {}).await?;
+    if !install_venv_fresh(paths, &mut |_, _| {}, &is_mlx_in_use).await? {
+        return Ok(None);
+    }
 
     find_managed_venv_runtime(paths)
         .context("mlx-lm upgraded, but no mlx_lm.server executable was found in the venv")
+        .map(Some)
 }
 
 #[derive(Debug, Clone)]
@@ -2333,5 +2386,32 @@ mod tests {
         assert_eq!(detect_quant(&empty, &empty, "mlx-community/Model-2bit"), (Some(2), "MLX-2bit".into()));
         assert_eq!(detect_quant(&empty, &empty, "mlx-community/Model-6bit"), (Some(6), "MLX-6bit".into()));
         assert_eq!(detect_quant(&empty, &empty, "mlx-community/Model-4bit-DWQ"), (Some(4), "MLX-4bit".into()));
+    }
+
+    #[test]
+    fn is_non_chat_uses_token_boundaries_not_raw_substrings() {
+        let cfg = |arch: &str| MlxConfig {
+            arch: arch.to_string(),
+            context_length: Some(32768),
+            bits: Some(4),
+            quant_label: "MLX-4bit".into(),
+            kv: None,
+            has_vision: false,
+        };
+        assert!(!cfg("gpt5").is_non_chat());
+        assert!(!cfg("gpt5_moe").is_non_chat());
+        assert!(!cfg("GPT5ForCausalLM").is_non_chat());
+        assert!(!cfg("qwen3_5_moe").is_non_chat());
+        assert!(!cfg("gemma4").is_non_chat());
+
+        assert!(cfg("t5").is_non_chat());
+        assert!(cfg("mt5").is_non_chat());
+        assert!(cfg("T5ForConditionalGeneration").is_non_chat());
+        assert!(cfg("ViTModel").is_non_chat());
+        assert!(cfg("CLIPVisionModel").is_non_chat());
+        assert!(cfg("BertForMaskedLM").is_non_chat());
+        assert!(cfg("deberta-v2").is_non_chat());
+        assert!(cfg("xlm_roberta_large").is_non_chat());
+        assert!(cfg("stable_diffusion_xl").is_non_chat());
     }
 }

@@ -348,8 +348,18 @@ pub async fn update_llama_cpp(paths: &Paths) -> anyhow::Result<Option<String>> {
     let mut nonce = [0u8; 6];
     let _ = getrandom::fill(&mut nonce);
     let nonce_hex = hex::encode(nonce);
+    struct StagingDirGuard(Option<PathBuf>);
+    impl Drop for StagingDirGuard {
+        fn drop(&mut self) {
+            if let Some(dir) = self.0.take() {
+                let _ = std::fs::remove_dir_all(&dir);
+            }
+        }
+    }
+
     let tmp_root = paths.cache.join(format!("llama-update-{nonce_hex}"));
     tokio::fs::create_dir_all(&tmp_root).await?;
+    let _tmp_guard = StagingDirGuard(Some(tmp_root.clone()));
 
     let install_result: anyhow::Result<String> = async {
         let archive_path = tmp_root.join(&latest.name);
@@ -404,15 +414,6 @@ pub async fn update_llama_cpp(paths: &Paths) -> anyhow::Result<Option<String>> {
                 "tar failed extracting llama.cpp: {}",
                 String::from_utf8_lossy(&tar.stderr).trim()
             );
-        }
-
-        struct StagingDirGuard(Option<PathBuf>);
-        impl Drop for StagingDirGuard {
-            fn drop(&mut self) {
-                if let Some(dir) = self.0.take() {
-                    let _ = std::fs::remove_dir_all(&dir);
-                }
-            }
         }
 
         // Stage directly inside `managed_root` so final activation is always a same-filesystem atomic rename.
@@ -626,7 +627,12 @@ pub async fn update_mlx_runtime_with(
         active.version.as_deref().unwrap_or("unknown"),
         target_version
     );
-    let upgraded = mlx::upgrade_managed_runtime(paths).await?;
+    let Some(upgraded) = mlx::upgrade_managed_runtime_if_unused(paths, &is_mlx_in_use).await? else {
+        tracing::info!(
+            "deferring mlx-lm {target_version} activation because an MLX model became active during upgrade"
+        );
+        return Ok(MlxUpdateStatus::DeferredInUse(target_version));
+    };
     let installed = upgraded.version.unwrap_or(target_version);
     tracing::info!("activated auto-updated mlx-lm {installed}");
     Ok(MlxUpdateStatus::Updated(installed))

@@ -415,6 +415,11 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
+fn install_lock() -> &'static tokio::sync::Mutex<()> {
+    static LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
+    LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+}
+
 fn prune_old_splash_versions(managed_root: &Path, active_tag: &str) {
     let Ok(entries) = std::fs::read_dir(managed_root) else {
         return;
@@ -434,12 +439,21 @@ fn prune_old_splash_versions(managed_root: &Path, active_tag: &str) {
         others.push((name.to_string(), path));
     }
     others.sort_by(|a, b| {
-        if mlx::is_newer_version(&a.0, &b.0) {
-            std::cmp::Ordering::Less
-        } else if mlx::is_newer_version(&b.0, &a.0) {
-            std::cmp::Ordering::Greater
-        } else {
-            b.0.cmp(&a.0)
+        let a_ver = mlx::parse_version_parts(&a.0).is_some();
+        let b_ver = mlx::parse_version_parts(&b.0).is_some();
+        match (a_ver, b_ver) {
+            (true, false) => std::cmp::Ordering::Less,
+            (false, true) => std::cmp::Ordering::Greater,
+            (true, true) => {
+                if mlx::is_newer_version(&a.0, &b.0) {
+                    std::cmp::Ordering::Less
+                } else if mlx::is_newer_version(&b.0, &a.0) {
+                    std::cmp::Ordering::Greater
+                } else {
+                    b.0.cmp(&a.0)
+                }
+            }
+            (false, false) => b.0.cmp(&a.0),
         }
     });
     for (_, old_dir) in others.into_iter().skip(1) {
@@ -713,6 +727,11 @@ pub async fn install_managed_runtime_with_progress(
     if let Some(existing) = resolve_splash(Some(paths)) {
         return Ok(existing);
     }
+    let _guard = install_lock().lock().await;
+    // Re-check inside the lock in case a concurrent warmup/install already finished.
+    if let Some(existing) = resolve_splash(Some(paths)) {
+        return Ok(existing);
+    }
     download_and_activate_splash(paths, false, on_progress)
         .await?
         .context("Splash installation returned no runtime")
@@ -722,6 +741,10 @@ pub async fn install_managed_runtime_with_progress(
 /// Never downloads Splash if the user has not already installed the managed Splash runtime.
 pub async fn update_splash_if_installed(paths: &Paths) -> anyhow::Result<Option<String>> {
     if !is_supported_platform() || managed_splash(paths).is_none() {
+        return Ok(None);
+    }
+    let _guard = install_lock().lock().await;
+    if managed_splash(paths).is_none() {
         return Ok(None);
     }
     Ok(download_and_activate_splash(paths, true, |_, _| {})
@@ -1256,5 +1279,25 @@ mod tests {
             );
             let _ = std::fs::remove_dir_all(&tmp);
         }
+    }
+
+    #[test]
+    fn prune_old_splash_versions_handles_mixed_version_and_non_version_dirs_without_panic() {
+        let tmp = std::env::temp_dir().join(format!(
+            "superviser-splash-prune-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        for name in ["v3.0.0", "2.0", "v1.0", "backup", "notes", "zzz"] {
+            std::fs::create_dir_all(tmp.join(name)).unwrap();
+        }
+        prune_old_splash_versions(&tmp, "v3.0.0");
+        assert!(tmp.join("v3.0.0").exists(), "active version must stay");
+        assert!(tmp.join("2.0").exists(), "newest previous version must be kept");
+        assert!(!tmp.join("v1.0").exists(), "older version should be pruned");
+        assert!(!tmp.join("backup").exists(), "non-version dir should be pruned");
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }
