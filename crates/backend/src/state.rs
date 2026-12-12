@@ -6023,15 +6023,34 @@ impl App {
                 )?;
             }
         }
-        {
+        let removed_worktrees: Vec<std::path::PathBuf> = {
             let mut wts = self.chat_worktrees.lock().unwrap_or_else(|e| e.into_inner());
+            let prefix = format!("{id}/");
+            let removed: Vec<std::path::PathBuf> = wts
+                .iter()
+                .filter(|(key, _)| key.starts_with(&prefix))
+                .map(|(_, wt)| wt.path.clone())
+                .collect();
             let before = wts.len();
-            wts.retain(|key, _| !key.starts_with(&format!("{id}/")));
+            wts.retain(|key, _| !key.starts_with(&prefix));
             if wts.len() != before {
                 superviser_core::paths::write_private(
                     &self.paths.chat_worktrees(),
                     serde_json::to_string(&*wts)?.as_bytes(),
                 )?;
+            }
+            removed
+        };
+        if let Some(root) = project_root
+            && !removed_worktrees.is_empty()
+        {
+            let worktrees_dir = self.paths.worktrees_dir();
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn(async move {
+                    for wt_path in removed_worktrees {
+                        let _ = crate::git::remove_worktree(&root, &worktrees_dir, &wt_path, true).await;
+                    }
+                });
             }
         }
         self.save_settings()?;

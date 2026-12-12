@@ -849,28 +849,50 @@ fn restore_git_tree_in(root: &Path, tree_sha: &str, store_root: Option<&Path>) -
 
     // 2b. Verify no checkpoint file path is blocked by a non-empty directory containing files
     //     that Step 3 will not remove (e.g. gitignored files), before deleting anything.
+    //     Recursively inspect nested subdirectories because `git ls-files` only lists leaf files,
+    //     never intermediate directory paths.
+    fn dir_has_unremovable_blocker(
+        dir: &Path,
+        rel_prefix: &str,
+        current_set: &HashSet<&str>,
+        is_root: bool,
+    ) -> bool {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return true;
+        };
+        let mut has_entries = false;
+        for entry in entries {
+            has_entries = true;
+            let Ok(e) = entry else {
+                return true;
+            };
+            let child_path = e.path();
+            let Ok(meta) = std::fs::symlink_metadata(&child_path) else {
+                return true;
+            };
+            let child_rel = format!("{rel_prefix}{}", e.file_name().to_string_lossy());
+            if !meta.file_type().is_symlink() && meta.is_dir() {
+                if dir_has_unremovable_blocker(&child_path, &format!("{child_rel}/"), current_set, false) {
+                    return true;
+                }
+            } else if !current_set.contains(child_rel.as_str()) {
+                return true;
+            }
+        }
+        // An empty nested subdirectory is not listed by `git ls-files` and won't be pruned by
+        // Step 3, so it would still block `remove_dir` on `p` in Step 3b.
+        !is_root && !has_entries
+    }
+
     let current_set: HashSet<&str> = current_paths.iter().map(String::as_str).collect();
     for rel in &tree_paths {
         let p = root.join(rel);
         if let Ok(meta) = std::fs::symlink_metadata(&p)
             && !meta.file_type().is_symlink()
             && meta.is_dir()
+            && dir_has_unremovable_blocker(&p, &format!("{rel}/"), &current_set, true)
         {
-            let prefix = format!("{rel}/");
-            let has_untracked_or_ignored_blocker = std::fs::read_dir(&p)
-                .ok()
-                .map(|mut rd| {
-                    rd.any(|entry| {
-                        entry.ok().is_some_and(|e| {
-                            let child_rel = format!("{prefix}{}", e.file_name().to_string_lossy());
-                            !current_set.contains(child_rel.as_str())
-                        })
-                    })
-                })
-                .unwrap_or(true);
-            if has_untracked_or_ignored_blocker {
-                bail!("cannot restore `{rel}`: a non-empty directory blocks this path");
-            }
+            bail!("cannot restore `{rel}`: a non-empty directory blocks this path");
         }
     }
 
