@@ -20,44 +20,57 @@ use crate::theme::Palette;
 #[derive(Clone)]
 pub(super) struct ActivePresentation {
     pub path: PathBuf,
+    pub project_root: PathBuf,
     pub deck: PresentationDeck,
     pub slide_idx: usize,
     pub show_notes: bool,
     pub status_msg: Option<String>,
 }
 
-/// Opens any local file (PDF, DOCX, PPTX, XLSX, etc.) in the OS default viewer.
+/// Opens any local file (PDF, DOCX, PPTX, XLSX, etc.) in the OS default viewer without blocking
+/// the GPUI foreground thread.
 pub(super) fn open_path_in_os(path: &std::path::Path) -> Result<(), String> {
     #[cfg(target_os = "macos")]
-    let status = std::process::Command::new("open").arg(path).status();
+    let res = std::process::Command::new("open").arg(path).spawn();
     #[cfg(target_os = "linux")]
-    let status = std::process::Command::new("xdg-open").arg(path).status();
+    let res = std::process::Command::new("xdg-open").arg(path).spawn();
     #[cfg(target_os = "windows")]
-    let status = std::process::Command::new("cmd")
+    let res = std::process::Command::new("cmd")
         .args(["/C", "start", ""])
         .arg(path)
-        .status();
+        .spawn();
 
-    match status {
-        Ok(s) if s.success() => Ok(()),
-        Ok(s) => Err(format!("OS viewer exited with status {s}")),
+    match res {
+        Ok(_) => Ok(()),
         Err(e) => Err(format!("Could not launch OS viewer: {e}")),
     }
 }
 
 impl ChatWindow {
     /// Loads a `.deck.json` presentation file and opens it in full-window GPUI Presentation Mode.
-    pub(super) fn open_presentation_deck(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+    pub(super) fn open_presentation_deck(
+        &mut self,
+        path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let project_root = self
+            .active_project()
+            .map(|p| p.main().to_path_buf())
+            .or_else(|| path.parent().and_then(|p| p.parent()).map(PathBuf::from))
+            .unwrap_or_default();
         match load_deck(&path) {
             Ok(deck) => {
                 self.active_presentation = Some(ActivePresentation {
                     path,
+                    project_root,
                     deck,
                     slide_idx: 0,
                     show_notes: false,
                     status_msg: None,
                 });
                 self.desk_error = None;
+                self.focus_handle.focus(window, cx);
             }
             Err(e) => {
                 self.desk_error = Some(format!("Could not open presentation: {e:#}"));
@@ -113,42 +126,99 @@ impl ChatWindow {
         if pres.deck.theme == theme {
             return;
         }
+        let prev_theme = pres.deck.theme;
         pres.deck.theme = theme;
-        let _ = save_deck(&pres.path, &pres.deck);
+        let path = pres.path.clone();
+        let deck = pres.deck.clone();
         pres.status_msg = Some(format!("Theme set to {}", theme.label()));
-        self.refresh_desk_files(cx);
         cx.notify();
+
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.backend.tokio.spawn_blocking(move || {
+            let _ = tx.send(save_deck(&path, &deck).map_err(|e| format!("{e:#}")));
+        });
+        let target_path = self
+            .active_presentation
+            .as_ref()
+            .map(|p| p.path.clone())
+            .unwrap_or_default();
+        cx.spawn(async move |this, cx| {
+            if let Ok(res) = rx.await {
+                let _ = this.update(cx, |this, cx| {
+                    match res {
+                        Ok(()) => {
+                            this.refresh_desk_files(cx);
+                        }
+                        Err(e) => {
+                            if let Some(pres) = this.active_presentation.as_mut()
+                                && pres.path == target_path
+                                && pres.deck.theme == theme
+                            {
+                                pres.deck.theme = prev_theme;
+                                pres.status_msg = Some(format!("Could not save theme: {e}"));
+                            }
+                        }
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
     }
 
-    /// Exports the active presentation to a 16:9 vector PDF and opens it in the OS PDF viewer.
+    /// Exports the active presentation to a 16:9 vector PDF off the UI thread and opens it in the OS PDF viewer.
     pub(super) fn export_active_presentation_pdf(&mut self, cx: &mut Context<Self>) {
-        let Some(proj) = self.active_project() else {
+        let Some((root, deck_path)) = self
+            .active_presentation
+            .as_ref()
+            .map(|p| (p.project_root.clone(), p.path.clone()))
+        else {
             return;
         };
-        let Some(deck_path) = self.active_presentation.as_ref().map(|p| p.path.clone()) else {
-            return;
-        };
-        let root = proj.main().to_path_buf();
-        match export_project_presentation_pdf(&root, &deck_path) {
-            Ok(pdf_path) => {
-                let fname = pdf_path
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or("presentation.pdf")
-                    .to_string();
-                let _ = open_path_in_os(&pdf_path);
-                if let Some(pres) = self.active_presentation.as_mut() {
-                    pres.status_msg = Some(format!("Exported presentations/{fname}"));
-                }
-                self.refresh_desk_files(cx);
-            }
-            Err(e) => {
-                if let Some(pres) = self.active_presentation.as_mut() {
-                    pres.status_msg = Some(format!("PDF export failed: {e:#}"));
-                }
-            }
+        if let Some(pres) = self.active_presentation.as_mut() {
+            pres.status_msg = Some("Exporting PDF…".to_string());
         }
         cx.notify();
+
+        let target_path = deck_path.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.backend.tokio.spawn_blocking(move || {
+            let res =
+                export_project_presentation_pdf(&root, &deck_path).map_err(|e| format!("{e:#}"));
+            let _ = tx.send(res);
+        });
+        cx.spawn(async move |this, cx| {
+            let res = rx
+                .await
+                .unwrap_or_else(|_| Err("PDF export cancelled.".to_string()));
+            let _ = this.update(cx, |this, cx| {
+                match res {
+                    Ok(pdf_path) => {
+                        let fname = pdf_path
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("presentation.pdf")
+                            .to_string();
+                        let _ = open_path_in_os(&pdf_path);
+                        if let Some(pres) = this.active_presentation.as_mut()
+                            && pres.path == target_path
+                        {
+                            pres.status_msg = Some(format!("Exported presentations/{fname}"));
+                        }
+                        this.refresh_desk_files(cx);
+                    }
+                    Err(e) => {
+                        if let Some(pres) = this.active_presentation.as_mut()
+                            && pres.path == target_path
+                        {
+                            pres.status_msg = Some(format!("PDF export failed: {e}"));
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// Renders the full-window / full-screen native GPUI Presentation Mode overlay.
@@ -158,9 +228,29 @@ impl ChatWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
-        let total = pres.deck.slides.len().max(1);
+        let total = pres.deck.slides.len();
+        if total == 0 {
+            return v_flex()
+                .id("presentation-mode-overlay")
+                .absolute()
+                .inset_0()
+                .w_full()
+                .h_full()
+                .items_center()
+                .justify_center()
+                .bg(rgb(0x090a0a))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, window, cx| {
+                        this.focus_handle.focus(window, cx);
+                        cx.stop_propagation();
+                    }),
+                )
+                .child(div().text_sm().text_color(rgb(0xe5e7eb)).child("Empty presentation deck."));
+        }
         let idx = pres.slide_idx.min(total - 1);
-        let slide = &pres.deck.slides[idx];
+        let fallback = SlideSpec::default();
+        let slide = pres.deck.slides.get(idx).unwrap_or(&fallback);
         let (sp, is_dark) = slide_palette(pres.deck.theme);
         let is_fullscreen = window.is_fullscreen();
         let has_notes = slide
@@ -444,7 +534,13 @@ impl ChatWindow {
             .w_full()
             .h_full()
             .bg(backdrop)
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| {
+                    this.focus_handle.focus(window, cx);
+                    cx.stop_propagation();
+                }),
+            )
             .child(top_bar)
             .child(
                 v_flex()

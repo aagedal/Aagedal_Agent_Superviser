@@ -84,6 +84,14 @@ impl ChatWindow {
         self.desk_git_warning_dismissed = false;
         self.desk_error = None;
         self.desk_notice = None;
+        self.desk_busy = None;
+        self.desk_op_gen = self.desk_op_gen.wrapping_add(1);
+        self.desk_confirm_delete_meeting = None;
+        self.desk_confirm_delete_deck = None;
+        self.desk_editing_title = false;
+        self.desk_selected_meeting = None;
+        self.active_presentation = None;
+        self.pause_desk_audio();
         let prefers_desk = self
             .active_project()
             .is_some_and(|pr| pr.prefers_desk_mode());
@@ -3408,6 +3416,7 @@ impl ChatWindow {
             self.refresh_desk_files(cx);
         } else {
             self.show_desk_drawer = false;
+            self.pause_desk_audio();
         }
         cx.notify();
     }

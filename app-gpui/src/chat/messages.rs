@@ -2153,9 +2153,10 @@ impl ChatWindow {
                                                     .icon(IconName::Play)
                                                     .label("Present")
                                                     .on_click(cx.listener(
-                                                        move |this, _, _, cx| {
+                                                        move |this, _, window, cx| {
                                                             this.open_presentation_deck(
                                                                 present_path.clone(),
+                                                                window,
                                                                 cx,
                                                             );
                                                         },
@@ -3350,6 +3351,7 @@ impl ChatWindow {
 
         let has_local_docs = turn.sources.iter().any(|s| s.local_file.is_some());
         let render_chip = |cite: superviser_backend::KnowledgeCitation,
+                           is_extra: bool,
                            chip_id: usize,
                            cx: &mut Context<Self>| {
             let is_open = self.expanded_citation == Some((msg_idx, cite.ref_id));
@@ -3369,6 +3371,16 @@ impl ChatWindow {
             let path_open = cite.path.clone();
             let sec_open = cite.section.clone();
             let local_open = cite.local_file.clone();
+            let pill_prefix = if is_extra {
+                "kcite-pill-extra"
+            } else {
+                "kcite-pill-primary"
+            };
+            let open_prefix = if is_extra {
+                "kcite-open-extra"
+            } else {
+                "kcite-open-primary"
+            };
 
             h_flex()
                 .px_2()
@@ -3384,7 +3396,7 @@ impl ChatWindow {
                     p.line.opacity(0.75)
                 })
                 .child(
-                    Button::new(("kcite-pill", chip_id))
+                    Button::new((pill_prefix, chip_id))
                         .ghost()
                         .xsmall()
                         .label(if is_doc {
@@ -3403,7 +3415,7 @@ impl ChatWindow {
                         })),
                 )
                 .child(
-                    Button::new(("kcite-open", chip_id))
+                    Button::new((open_prefix, chip_id))
                         .ghost()
                         .xsmall()
                         .label("Open ↗")
@@ -3482,8 +3494,8 @@ impl ChatWindow {
                     .gap_1p5()
                     .items_center()
                     .children(primary.into_iter().enumerate().map(|(i, cite)| {
-                        let chip_id = block_id.saturating_mul(64).saturating_add(i);
-                        render_chip(cite, chip_id, cx)
+                        let chip_id = block_id.saturating_mul(1024).saturating_add(i);
+                        render_chip(cite, false, chip_id, cx)
                     })),
             )
             .when(extra_expanded && !extra.is_empty(), |col| {
@@ -3503,8 +3515,8 @@ impl ChatWindow {
                                 .items_center()
                                 .children(extra.into_iter().enumerate().map(|(i, cite)| {
                                     let chip_id =
-                                        block_id.saturating_mul(64).saturating_add(32 + i);
-                                    render_chip(cite, chip_id, cx)
+                                        block_id.saturating_mul(1024).saturating_add(i);
+                                    render_chip(cite, true, chip_id, cx)
                                 })),
                         ),
                 )

@@ -539,10 +539,19 @@ impl Backend {
         rx
     }
 
-    /// Starts quick microphone dictation for the chat composer.
-    pub fn start_dictation(self: &Arc<Self>) -> std::result::Result<(), String> {
-        let _enter = self.tokio.enter();
-        self.app.speech.start_dictation().map_err(|e| format!("{e:#}"))
+    /// Starts quick microphone dictation for the chat composer off the UI thread.
+    pub fn start_dictation(
+        self: &Arc<Self>,
+    ) -> tokio::sync::oneshot::Receiver<std::result::Result<(), String>> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let app = self.app.clone();
+        let handle = self.tokio.handle().clone();
+        self.tokio.spawn_blocking(move || {
+            let _enter = handle.enter();
+            let res = app.speech.start_dictation().map_err(|e| format!("{e:#}"));
+            let _ = tx.send(res);
+        });
+        rx
     }
 
     /// Re-transcribes a meeting's paired audio file with the currently active local speech model

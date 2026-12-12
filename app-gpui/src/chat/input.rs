@@ -454,6 +454,31 @@ impl ChatWindow {
                 .read(cx)
                 .focus_handle(cx)
                 .is_focused(window)
+            || self
+                .diff_filter_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+            || self
+                .desk_meeting_title_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+            || self
+                .desk_meeting_notes_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+            || self
+                .desk_detail_title_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+            || self
+                .desk_detail_notes_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
         {
             return true;
         }
@@ -930,6 +955,10 @@ impl ChatWindow {
     }
 
     pub(super) fn handle_dismiss(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.active_presentation.is_some() {
+            self.close_presentation(window, cx);
+            return;
+        }
         if self.inspected_image.is_some() {
             self.inspected_image = None;
             self.focus_composer(window, cx);
@@ -1007,6 +1036,24 @@ impl ChatWindow {
             cx.notify();
         } else if self.show_diff_drawer {
             self.show_diff_drawer = false;
+            self.focus_composer(window, cx);
+            cx.notify();
+        } else if self.desk_editing_title {
+            self.desk_editing_title = false;
+            if let Some(title) = self.desk_selected_meeting.as_ref().map(|m| m.title.clone()) {
+                self.desk_detail_title_input
+                    .update(cx, |s, cx| s.set_value(title, window, cx));
+            }
+            cx.notify();
+        } else if self.desk_confirm_delete_meeting.take().is_some()
+            || self.desk_confirm_delete_deck.take().is_some()
+        {
+            cx.notify();
+        } else if self.desk_selected_meeting.is_some() {
+            self.close_desk_meeting(cx);
+        } else if self.show_desk_drawer {
+            self.show_desk_drawer = false;
+            self.pause_desk_audio();
             self.focus_composer(window, cx);
             cx.notify();
         } else if self.subagent_full_view {
