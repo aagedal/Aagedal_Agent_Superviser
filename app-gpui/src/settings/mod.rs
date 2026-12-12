@@ -1198,9 +1198,6 @@ impl SettingsWindow {
         if switched_to_status || switched_to_connect {
             self.refresh_connect_info(cx);
             self.ensure_live_stats_ticker(cx);
-        if self.active_tab == SettingsTab::Speech && !self.speech_devices_loaded {
-            self.refresh_speech_tab_data(false, cx);
-        }
         }
         if switched_to_speech || (next == SettingsTab::Speech && !self.speech_devices_loaded) {
             self.refresh_speech_tab_data(false, cx);
@@ -3548,7 +3545,7 @@ impl Render for SettingsWindow {
             .when(self.show_shortcuts_help, |col| {
                 let shortcuts_text = match surface {
                     SettingsSurface::Settings => {
-                        "Shortcuts: ⌘1–4 switch tabs · ⌃Tab / ⌘⇧[ ] cycle tabs · ⌘F search models · ⌘S / ⌘↵ save project · Esc / ⌘, return · Tab / ⇧Tab move focus"
+                        "Shortcuts: ⌘1–5 switch tabs · ⌃Tab / ⌘⇧[ ] cycle tabs · ⌘F search models · ⌘S / ⌘↵ save project · Esc / ⌘, return · Tab / ⇧Tab move focus"
                     }
                     SettingsSurface::Server => {
                         "Shortcuts: ⌘1–2 switch tabs · ⌃Tab / ⌘⇧[ ] cycle tabs · ⌘, open Settings · ⌘F search models · Tab / ⇧Tab move focus"

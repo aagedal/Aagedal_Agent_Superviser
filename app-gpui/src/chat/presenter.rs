@@ -42,7 +42,14 @@ pub(super) fn open_path_in_os(path: &std::path::Path) -> Result<(), String> {
         .spawn();
 
     match res {
-        Ok(_) => Ok(()),
+        Ok(mut child) => {
+            let _ = std::thread::Builder::new()
+                .name("superviser-os-open-reaper".into())
+                .spawn(move || {
+                    let _ = child.wait();
+                });
+            Ok(())
+        }
         Err(e) => Err(format!("Could not launch OS viewer: {e}")),
     }
 }
@@ -220,11 +227,14 @@ impl ChatWindow {
                             .and_then(|n| n.to_str())
                             .unwrap_or("presentation.pdf")
                             .to_string();
-                        let _ = open_path_in_os(&pdf_path);
+                        let open_err = open_path_in_os(&pdf_path).err();
                         if let Some(pres) = this.active_presentation.as_mut()
                             && pres.path == target_path
                         {
-                            pres.status_msg = Some(format!("Exported presentations/{fname}"));
+                            pres.status_msg = Some(match open_err {
+                                Some(err) => format!("Exported presentations/{fname} ({err})"),
+                                None => format!("Exported presentations/{fname}"),
+                            });
                         }
                         this.refresh_desk_files(cx);
                     }
@@ -267,7 +277,18 @@ impl ChatWindow {
                         cx.stop_propagation();
                     }),
                 )
-                .child(div().text_sm().text_color(rgb(0xe5e7eb)).child("Empty presentation deck."));
+                .gap_3()
+                .child(div().text_sm().text_color(rgb(0xe5e7eb)).child("Empty presentation deck."))
+                .child(
+                    Button::new("pres-empty-close")
+                        .xsmall()
+                        .ghost()
+                        .icon(IconName::Close)
+                        .label("Close (Esc)")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.close_presentation(window, cx);
+                        })),
+                );
         }
         let idx = pres.slide_idx.min(total - 1);
         let fallback = SlideSpec::default();
