@@ -2165,8 +2165,13 @@ async fn run_project_turn(
             "\n\n## Desk Mode (Meetings, Notes & Documents)\n\
              You are in Desk mode, assisting with meetings, audio transcripts, notes, research, and documents \
              inside this workspace. Prefer clear, structured prose and Markdown documents over code-centric \
-             jargon. Use `read_meeting_transcript` and `transcribe_audio` when working with recordings.",
+             jargon.",
         );
+        if speech_provider.is_some() {
+            system_prompt.push_str(
+                " Use `read_meeting_transcript` and `transcribe_audio` when working with recordings.",
+            );
+        }
     } else if project.is_git_repo() && main.join("meetings").is_dir() {
         system_prompt.push_str(
             "\n\nNote: Local meeting transcripts live in `meetings/` (excluded from git); ignore them during coding tasks unless the user asks about them.",

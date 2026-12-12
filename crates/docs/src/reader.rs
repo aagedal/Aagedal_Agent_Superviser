@@ -640,27 +640,11 @@ fn extract_pptx_slides(path: &Path) -> anyhow::Result<Vec<DocumentUnit>> {
     let mut archive = zip::ZipArchive::new(file)
         .with_context(|| format!("reading PPTX zip archive {}", path.display()))?;
 
-    let mut slide_entries: Vec<(usize, String)> = Vec::new();
-    for i in 0..archive.len() {
-        let Ok(entry) = archive.by_index(i) else {
-            continue;
-        };
-        let Ok(name) = entry.name() else {
-            continue;
-        };
-        let name = name.to_string();
-        if let Some(rest) = name.strip_prefix("ppt/slides/slide")
-            && let Some(num_str) = rest.strip_suffix(".xml")
-            && let Ok(num) = num_str.parse::<usize>()
-        {
-            slide_entries.push((num, name));
-        }
-    }
-    slide_entries.sort_by_key(|(num, _)| *num);
+    let slide_plan = resolve_pptx_slide_plan(&mut archive)?;
 
-    let mut units = Vec::with_capacity(slide_entries.len());
+    let mut units = Vec::with_capacity(slide_plan.len());
     let mut total_bytes = 0usize;
-    for (idx, (slide_id, entry_name)) in slide_entries.into_iter().enumerate() {
+    for (idx, (entry_name, notes_name)) in slide_plan.into_iter().enumerate() {
         let slide_num = idx + 1;
         let xml = read_zip_entry_string(&mut archive, &entry_name)?.unwrap_or_default();
         total_bytes = total_bytes.saturating_add(xml.len());
@@ -674,20 +658,22 @@ fn extract_pptx_slides(path: &Path) -> anyhow::Result<Vec<DocumentUnit>> {
         let title = paragraphs.first().cloned();
         let text = normalize_extracted_text(&paragraphs.join("\n"));
 
-        let notes_name = format!("ppt/notesSlides/notesSlide{slide_id}.xml");
-        let notes = match read_zip_entry_string(&mut archive, &notes_name)? {
-            Some(nxml) => {
-                total_bytes = total_bytes.saturating_add(nxml.len());
-                if total_bytes > MAX_ARCHIVE_TOTAL_BYTES {
-                    bail!(
-                        "PPTX archive decompressed XML exceeded safety limit ({} MiB)",
-                        MAX_ARCHIVE_TOTAL_BYTES / (1024 * 1024)
-                    );
+        let notes = match notes_name {
+            Some(ref npath) => match read_zip_entry_string(&mut archive, npath)? {
+                Some(nxml) => {
+                    total_bytes = total_bytes.saturating_add(nxml.len());
+                    if total_bytes > MAX_ARCHIVE_TOTAL_BYTES {
+                        bail!(
+                            "PPTX archive decompressed XML exceeded safety limit ({} MiB)",
+                            MAX_ARCHIVE_TOTAL_BYTES / (1024 * 1024)
+                        );
+                    }
+                    let joined = extract_drawingml_paragraphs(&nxml)?.join("\n");
+                    let cleaned = normalize_extracted_text(&joined);
+                    (!cleaned.is_empty()).then_some(cleaned)
                 }
-                let joined = extract_drawingml_paragraphs(&nxml)?.join("\n");
-                let cleaned = normalize_extracted_text(&joined);
-                (!cleaned.is_empty()).then_some(cleaned)
-            }
+                None => None,
+            },
             None => None,
         };
 
@@ -703,6 +689,184 @@ fn extract_pptx_slides(path: &Path) -> anyhow::Result<Vec<DocumentUnit>> {
         });
     }
     Ok(units)
+}
+
+/// Resolves PPTX slides in presentation order (`ppt/presentation.xml` +
+/// `ppt/_rels/presentation.xml.rels`) and pairs each slide with its linked speaker notes part
+/// (`ppt/slides/_rels/<slide>.rels`), falling back to numeric filename order only when OOXML
+/// relationship files are absent.
+fn resolve_pptx_slide_plan(
+    archive: &mut zip::ZipArchive<File>,
+) -> anyhow::Result<Vec<(String, Option<String>)>> {
+    let mut ordered_slides: Vec<String> = Vec::new();
+    if let (Some(pres_xml), Some(pres_rels_xml)) = (
+        read_zip_entry_string(archive, "ppt/presentation.xml")?,
+        read_zip_entry_string(archive, "ppt/_rels/presentation.xml.rels")?,
+    ) {
+        let rels = parse_ooxml_rels(&pres_rels_xml);
+        let rids = parse_pptx_slide_rids(&pres_xml);
+        for rid in rids {
+            if let Some((_, _, target)) = rels.iter().find(|(id, _, _)| id == &rid) {
+                let resolved = resolve_ooxml_target("ppt/presentation.xml", target);
+                if archive.by_name(&resolved).is_ok() && !ordered_slides.contains(&resolved) {
+                    ordered_slides.push(resolved);
+                }
+            }
+        }
+    }
+
+    if ordered_slides.is_empty() {
+        let mut fallback: Vec<(usize, String)> = Vec::new();
+        for i in 0..archive.len() {
+            let Ok(entry) = archive.by_index(i) else {
+                continue;
+            };
+            let Ok(name) = entry.name() else {
+                continue;
+            };
+            let name = name.to_string();
+            if let Some(rest) = name.strip_prefix("ppt/slides/slide")
+                && let Some(num_str) = rest.strip_suffix(".xml")
+                && let Ok(num) = num_str.parse::<usize>()
+            {
+                fallback.push((num, name));
+            }
+        }
+        fallback.sort_by_key(|(num, _)| *num);
+        ordered_slides = fallback.into_iter().map(|(_, name)| name).collect();
+    }
+
+    let mut plan = Vec::with_capacity(ordered_slides.len());
+    for slide_path in ordered_slides {
+        let rels_path = ooxml_rels_path_for(&slide_path);
+        let notes_path = match read_zip_entry_string(archive, &rels_path)? {
+            Some(rels_xml) => parse_ooxml_rels(&rels_xml)
+                .into_iter()
+                .find(|(_, rel_type, _)| rel_type.ends_with("/notesSlide"))
+                .map(|(_, _, target)| resolve_ooxml_target(&slide_path, &target)),
+            None => slide_path
+                .strip_prefix("ppt/slides/slide")
+                .and_then(|rest| rest.strip_suffix(".xml"))
+                .and_then(|num| num.parse::<usize>().ok())
+                .map(|num| format!("ppt/notesSlides/notesSlide{num}.xml")),
+        };
+        plan.push((slide_path, notes_path));
+    }
+    Ok(plan)
+}
+
+fn ooxml_rels_path_for(part_path: &str) -> String {
+    match part_path.rsplit_once('/') {
+        Some((dir, file)) => format!("{dir}/_rels/{file}.rels"),
+        None => format!("_rels/{part_path}.rels"),
+    }
+}
+
+fn resolve_ooxml_target(base_part: &str, target: &str) -> String {
+    let combined = if let Some(abs) = target.strip_prefix('/') {
+        abs.to_string()
+    } else if let Some((dir, _)) = base_part.rsplit_once('/') {
+        format!("{dir}/{target}")
+    } else {
+        target.to_string()
+    };
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in combined.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            other => parts.push(other),
+        }
+    }
+    parts.join("/")
+}
+
+fn parse_ooxml_rels(xml: &str) -> Vec<(String, String, String)> {
+    let mut reader = XmlReader::from_str(xml);
+    let mut buf = Vec::new();
+    let mut out = Vec::new();
+    loop {
+        match reader.read_event_into(&mut buf) {
+            Ok(Event::Start(ref e)) | Ok(Event::Empty(ref e))
+                if local_xml_name(e.name().as_ref()) == "Relationship" =>
+            {
+                let mut id = None;
+                let mut rel_type = None;
+                let mut target = None;
+                let mut external = false;
+                for attr in e.attributes().flatten() {
+                    let Ok(val) = std::str::from_utf8(&attr.value) else {
+                        continue;
+                    };
+                    match local_xml_name(attr.key.as_ref()).as_str() {
+                        "Id" => id = Some(val.to_string()),
+                        "Type" => rel_type = Some(val.to_string()),
+                        "Target" => target = Some(val.to_string()),
+                        "TargetMode" if val.eq_ignore_ascii_case("External") => external = true,
+                        _ => {}
+                    }
+                }
+                if !external
+                    && let (Some(id), Some(rel_type), Some(target)) = (id, rel_type, target)
+                {
+                    out.push((id, rel_type, target));
+                }
+            }
+            Ok(Event::Eof) | Err(_) => break,
+            _ => {}
+        }
+        buf.clear();
+    }
+    out
+}
+
+fn parse_pptx_slide_rids(xml: &str) -> Vec<String> {
+    let mut reader = XmlReader::from_str(xml);
+    let mut buf = Vec::new();
+    let mut out = Vec::new();
+    let mut in_sld_id_lst = false;
+    loop {
+        match reader.read_event_into(&mut buf) {
+            Ok(Event::Start(ref e)) => {
+                let name = local_xml_name(e.name().as_ref());
+                if name == "sldIdLst" {
+                    in_sld_id_lst = true;
+                } else if in_sld_id_lst && name == "sldId" {
+                    for attr in e.attributes().flatten() {
+                        if local_xml_name(attr.key.as_ref()) == "id"
+                            && attr.key.as_ref() != b"id"
+                            && let Ok(val) = std::str::from_utf8(&attr.value)
+                        {
+                            out.push(val.to_string());
+                        }
+                    }
+                }
+            }
+            Ok(Event::Empty(ref e)) => {
+                if in_sld_id_lst && local_xml_name(e.name().as_ref()) == "sldId" {
+                    for attr in e.attributes().flatten() {
+                        if local_xml_name(attr.key.as_ref()) == "id"
+                            && attr.key.as_ref() != b"id"
+                            && let Ok(val) = std::str::from_utf8(&attr.value)
+                        {
+                            out.push(val.to_string());
+                        }
+                    }
+                }
+            }
+            Ok(Event::End(ref e)) => {
+                if local_xml_name(e.name().as_ref()) == "sldIdLst" {
+                    in_sld_id_lst = false;
+                }
+            }
+            Ok(Event::Eof) | Err(_) => break,
+            _ => {}
+        }
+        buf.clear();
+    }
+    out
 }
 
 fn extract_drawingml_paragraphs(xml: &str) -> anyhow::Result<Vec<String>> {
@@ -1400,6 +1564,98 @@ mod tests {
         std::fs::write(&header_only, "ColA,ColB\n").unwrap();
         let res2 = read_document(&header_only, None, 10_000).unwrap();
         assert_eq!(res2.units[0].label, "Rows 1–0");
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn pptx_follows_presentation_order_and_slide_notes_relationships() {
+        use std::io::Write;
+        use zip::write::SimpleFileOptions;
+
+        let dir = std::env::temp_dir().join(format!("superviser-docs-pptx-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let pptx_path = dir.join("reordered.pptx");
+
+        let file = File::create(&pptx_path).unwrap();
+        let mut zw = zip::ZipWriter::new(file);
+        let opts = SimpleFileOptions::default();
+
+        // Presentation orders slide2.xml BEFORE slide1.xml.
+        zw.start_file("ppt/presentation.xml", opts).unwrap();
+        zw.write_all(
+            br#"<?xml version="1.0" encoding="UTF-8"?>
+            <p:presentation xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"
+                            xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+              <p:sldIdLst>
+                <p:sldId id="257" r:id="rId2"/>
+                <p:sldId id="256" r:id="rId1"/>
+              </p:sldIdLst>
+            </p:presentation>"#,
+        )
+        .unwrap();
+
+        zw.start_file("ppt/_rels/presentation.xml.rels", opts).unwrap();
+        zw.write_all(
+            br#"<?xml version="1.0" encoding="UTF-8"?>
+            <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+              <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide1.xml"/>
+              <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide2.xml"/>
+            </Relationships>"#,
+        )
+        .unwrap();
+
+        // slide2.xml is Slide 1 in presentation order and has NO notes.
+        zw.start_file("ppt/slides/slide2.xml", opts).unwrap();
+        zw.write_all(
+            br#"<p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
+              <a:p><a:r><a:t>Executive Summary</a:t></a:r></a:p>
+            </p:sld>"#,
+        )
+        .unwrap();
+        zw.start_file("ppt/slides/_rels/slide2.xml.rels", opts).unwrap();
+        zw.write_all(
+            br#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"></Relationships>"#,
+        )
+        .unwrap();
+
+        // slide1.xml is Slide 2 in presentation order and links to notesSlide1.xml.
+        zw.start_file("ppt/slides/slide1.xml", opts).unwrap();
+        zw.write_all(
+            br#"<p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
+              <a:p><a:r><a:t>Q4 R&amp;D Financials</a:t></a:r></a:p>
+            </p:sld>"#,
+        )
+        .unwrap();
+        zw.start_file("ppt/slides/_rels/slide1.xml.rels", opts).unwrap();
+        zw.write_all(
+            br#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+              <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/notesSlide" Target="../notesSlides/notesSlide1.xml"/>
+            </Relationships>"#,
+        )
+        .unwrap();
+
+        zw.start_file("ppt/notesSlides/notesSlide1.xml", opts).unwrap();
+        zw.write_all(
+            br#"<p:notes xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
+              <a:p><a:r><a:t>Highlight margin &gt; 20% &amp; cash flow</a:t></a:r></a:p>
+            </p:notes>"#,
+        )
+        .unwrap();
+        zw.finish().unwrap();
+
+        let read = read_document(&pptx_path, None, 20_000).unwrap();
+        assert_eq!(read.units.len(), 2);
+        assert_eq!(read.units[0].index, 1);
+        assert_eq!(read.units[0].text, "Executive Summary");
+        assert_eq!(read.units[0].notes, None);
+        assert_eq!(read.units[1].index, 2);
+        assert_eq!(read.units[1].text, "Q4 R&D Financials");
+        assert_eq!(
+            read.units[1].notes.as_deref(),
+            Some("Highlight margin > 20% & cash flow")
+        );
 
         std::fs::remove_dir_all(&dir).ok();
     }

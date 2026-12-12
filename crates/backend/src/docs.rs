@@ -165,6 +165,9 @@ fn rel_to_project_main(project: &Project, resolved_path: &Path) -> String {
         .to_string()
 }
 
+const MAX_LISTED_DOCUMENTS: usize = 80;
+const MAX_SCANNED_DOCUMENTS: usize = 1_000;
+
 /// Lists readable documents (PDF, DOCX, PPTX, XLSX/ODS, CSV) in `project_root` (up to depth 2,
 /// skipping build caches, `.git`, `meetings/`, and `presentations/`), newest first.
 pub fn list_project_documents(project_root: &Path) -> Vec<ProjectDocumentSummary> {
@@ -178,7 +181,7 @@ pub fn list_project_documents(project_root: &Path) -> Vec<ProjectDocumentSummary
             .cmp(&a.modified_unix)
             .then_with(|| a.rel_path.cmp(&b.rel_path))
     });
-    out.truncate(80);
+    out.truncate(MAX_LISTED_DOCUMENTS);
     out
 }
 
@@ -188,14 +191,14 @@ fn collect_documents(
     depth: usize,
     out: &mut Vec<ProjectDocumentSummary>,
 ) {
-    if depth > 2 || out.len() >= 80 {
+    if depth > 2 || out.len() >= MAX_SCANNED_DOCUMENTS {
         return;
     }
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
     for entry in entries.flatten() {
-        if out.len() >= 80 {
+        if out.len() >= MAX_SCANNED_DOCUMENTS {
             break;
         }
         let Ok(ft) = entry.file_type() else {
@@ -668,9 +671,9 @@ impl ToolProvider for DocsToolProvider {
         }
     }
 
-    fn needs_approval(&self, _name: &str, _policy: ApprovalPolicy) -> bool {
-        // Strictly scoped to project folders; pure local Rust document parsing & workspace output.
-        false
+    fn needs_approval(&self, name: &str, policy: ApprovalPolicy) -> bool {
+        matches!(name, TOOL_CREATE_PRESENTATION | TOOL_EXPORT_DOCX)
+            && policy == ApprovalPolicy::Everything
     }
 
     fn run(
@@ -995,6 +998,10 @@ mod tests {
         assert!(provider.handles(TOOL_SEARCH_DOCUMENT));
         assert!(provider.handles(TOOL_CREATE_PRESENTATION));
         assert!(provider.handles(TOOL_EXPORT_DOCX));
+        assert!(!provider.needs_approval(TOOL_READ_DOCUMENT, ApprovalPolicy::Everything));
+        assert!(provider.needs_approval(TOOL_CREATE_PRESENTATION, ApprovalPolicy::Everything));
+        assert!(provider.needs_approval(TOOL_EXPORT_DOCX, ApprovalPolicy::Everything));
+        assert!(!provider.needs_approval(TOOL_CREATE_PRESENTATION, ApprovalPolicy::Commands));
 
         let create_args = json!({
             "title": "Product Strategy 2026",
