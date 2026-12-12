@@ -13,6 +13,7 @@ use gpui_kit::{
     IntoElement, ObjectFit, ParentElement, Render, Styled, StyledImage, Window, div, img, px,
 };
 use superviser_backend::files;
+use superviser_core::entropy_runtime::EntropyRuntimeStatus;
 use superviser_core::mlx::{self, MlxRuntimeStatus};
 use superviser_core::splash::SplashRuntimeStatus;
 
@@ -28,6 +29,7 @@ struct RuntimeProbe {
     llama: String,
     mlx: Option<String>,
     splash: Option<String>,
+    entropy: String,
     kiwix: String,
 }
 
@@ -37,6 +39,10 @@ impl Default for RuntimeProbe {
             llama: "Checking…".into(),
             mlx: mlx::is_supported_platform().then(|| "Checking…".into()),
             splash: None,
+            entropy: format!(
+                "v{} (embedded)",
+                superviser_core::entropy_runtime::EMBEDDED_VERSION
+            ),
             kiwix: "Checking…".into(),
         }
     }
@@ -100,6 +106,15 @@ impl AboutWindow {
                     }),
                     _ => None,
                 };
+                let entropy = match app.entropy_runtime_status() {
+                    EntropyRuntimeStatus::Embedded { version } => format!("v{version} (embedded)"),
+                    EntropyRuntimeStatus::UpdatedSidecar {
+                        version,
+                        embedded_version,
+                        source,
+                        ..
+                    } => format!("v{version} ({source} · embedded v{embedded_version})"),
+                };
                 let kiwix = match superviser_core::knowledge::resolve_kiwix_serve() {
                     Some(info) => match info.version {
                         Some(v) => format!("{v} ({})", info.source),
@@ -107,7 +122,7 @@ impl AboutWindow {
                     },
                     None => "Not found".into(),
                 };
-                RuntimeProbe { llama, mlx, splash, kiwix }
+                RuntimeProbe { llama, mlx, splash, entropy, kiwix }
             })
             .await;
             if let Ok(p) = probe {
@@ -159,6 +174,7 @@ impl AboutWindow {
         if let Some(mlx) = &self.runtimes.mlx {
             lines.push(format!("MLX: {mlx}"));
         }
+        lines.push(format!("Entropy: {}", self.runtimes.entropy));
         lines.push(format!("kiwix-serve: {}", self.runtimes.kiwix));
         lines.join("\n")
     }
@@ -281,6 +297,7 @@ impl Render for AboutWindow {
                     .when_some(self.runtimes.splash.clone(), |card, splash| {
                         card.child(info_row("Splash", splash))
                     })
+                    .child(info_row("Entropy", self.runtimes.entropy.clone()))
                     .child(info_row("Offline docs", self.runtimes.kiwix.clone())),
             )
             // Credits & quick actions

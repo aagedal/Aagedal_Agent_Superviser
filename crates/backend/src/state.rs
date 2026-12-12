@@ -14,6 +14,7 @@ use superviser_core::catalog::{
 };
 use superviser_core::conversations::{self, Conversations};
 use superviser_core::discover::{self, Discovery, Locations};
+use superviser_core::entropy_runtime::{self, EntropyRuntimeStatus};
 use superviser_core::hardware::Hardware;
 use superviser_core::hub::{self, Hub};
 use superviser_core::installed::{self, InstalledModel, Source};
@@ -1334,6 +1335,22 @@ impl App {
         splash::runtime_status(&self.paths)
     }
 
+    /// Status of the Entropy coding harness (embedded baseline vs newer out-of-band sidecar).
+    pub fn entropy_runtime_status(&self) -> EntropyRuntimeStatus {
+        entropy_runtime::runtime_status(&self.paths)
+    }
+
+    /// Removes any app-managed out-of-band Entropy sidecar builds and reverts to the embedded
+    /// Entropy harness compiled into the app.
+    pub fn remove_entropy_sidecar(&self) -> anyhow::Result<bool> {
+        self.engines.stop_backend(crate::acp::AcpBackend::Entropy);
+        let removed = entropy_runtime::remove_managed_sidecar(&self.paths)?;
+        if removed {
+            self.bus.emit(AppEvent::Discovery);
+        }
+        Ok(removed)
+    }
+
     /// Active `llama-server` binary, build tag, and source (env override, auto-updated, bundled, or PATH).
     pub fn llama_runtime_info(&self) -> Option<LlamaRuntimeInfo> {
         runtime::resolve_llama_server(Some(&self.paths))
@@ -1381,13 +1398,17 @@ impl App {
             .any(|m| m.format.is_mlx() && !matches!(m.state, LoadState::Failed { .. }))
     }
 
-    /// Checks for and installs newer `llama.cpp` and Apple Silicon MLX (`mlx-lm`) runtimes.
-    /// When `force` is `false`, skips runtimes already checked within the last 7 days.
+    /// Checks for and installs newer `llama.cpp`, Apple Silicon MLX (`mlx-lm`), Splash, and
+    /// out-of-band Entropy harness sidecar updates. When `force` is `false`, skips runtimes
+    /// already checked within the last 7 days.
     pub async fn check_runtime_updates(&self, force: bool) -> RuntimeUpdateOutcome {
         let outcome = updates::check_and_update_runtimes_with(&self.paths, force, || {
             self.has_running_mlx_server()
         })
         .await;
+        if outcome.entropy_updated.is_some() {
+            self.engines.stop_backend(crate::acp::AcpBackend::Entropy);
+        }
         if outcome.updated_any() {
             self.bus.emit(AppEvent::Discovery);
         }

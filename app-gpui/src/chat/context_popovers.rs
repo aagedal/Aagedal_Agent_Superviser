@@ -132,7 +132,7 @@ impl ChatWindow {
                     }
                 }
             }
-            ChatEngine::Builtin | ChatEngine::OpenCode => {
+            ChatEngine::Builtin | ChatEngine::OpenCode | ChatEngine::EntropySidecar => {
                 if let Some(prev) = warn.from_id {
                     self.selected_model = Some(prev.clone());
                     if let (Some(pid), Some(sid)) = (&self.selected_project, &self.active_session)
@@ -1628,6 +1628,15 @@ impl ChatWindow {
         };
         let _ = (&active_row, &selected_id);
 
+        let is_entropy_sidecar = self.engine == ChatEngine::EntropySidecar;
+        let entropy_sidecar_ver = if self.show_model_popover || is_entropy_sidecar {
+            superviser_core::entropy_runtime::resolve_entropy_sidecar(Some(
+                &self.backend.app.paths,
+            ))
+            .map(|info| info.version)
+        } else {
+            None
+        };
         let view = cx.entity().downgrade();
         let view_for_open = view.clone();
 
@@ -1734,7 +1743,7 @@ impl ChatWindow {
                                         let pop_l = pop_state.clone();
                                         Button::new("pop-harness-local")
                                             .xsmall()
-                                            .when(!is_subscription, |b| b.primary())
+                                            .when(!is_subscription && !is_entropy_sidecar, |b| b.primary())
                                             .label("Local (This Mac)")
                                             .on_click(move |_, window, cx| {
                                                 let mut should_dismiss = false;
@@ -1755,6 +1764,44 @@ impl ChatWindow {
                                                     pop.update(cx, |s, cx| s.dismiss(window, cx));
                                                 }
                                             })
+                                    })
+                                    .when_some(entropy_sidecar_ver.clone(), |row, ver| {
+                                        let view_e = view_harness.clone();
+                                        let pop_e = pop_state.clone();
+                                        let label = if ver == "custom" {
+                                            "Entropy (custom)".to_string()
+                                        } else {
+                                            format!("Entropy v{ver}")
+                                        };
+                                        row.child(
+                                            Button::new("pop-harness-entropy-sidecar")
+                                                .xsmall()
+                                                .when(is_entropy_sidecar, |b| b.primary())
+                                                .label(label)
+                                                .tooltip(format!(
+                                                    "Use updated out-of-band Entropy sidecar (embedded baseline is v{})",
+                                                    superviser_core::entropy_runtime::EMBEDDED_VERSION
+                                                ))
+                                                .on_click(move |_, window, cx| {
+                                                    let mut should_dismiss = false;
+                                                    if let Some(v) = view_e.upgrade() {
+                                                        v.update(cx, |this, cx| {
+                                                            this.request_switch_engine(
+                                                                ChatEngine::EntropySidecar,
+                                                                window,
+                                                                cx,
+                                                            );
+                                                            should_dismiss =
+                                                                this.pending_harness_switch.is_some();
+                                                        });
+                                                    }
+                                                    if should_dismiss
+                                                        && let Some(pop) = pop_e.upgrade()
+                                                    {
+                                                        pop.update(cx, |s, cx| s.dismiss(window, cx));
+                                                    }
+                                                }),
+                                        )
                                     })
                                     .children(enabled_providers.iter().enumerate().map(
                                         |(ix, &provider)| {

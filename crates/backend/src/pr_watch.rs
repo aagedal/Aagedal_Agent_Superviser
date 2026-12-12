@@ -165,6 +165,7 @@ impl PrWatchHarness {
     pub fn from_acp_key(key: &str) -> Self {
         match key.trim().to_ascii_lowercase().as_str() {
             "opencode" | "open-code" => Self::Acp { backend: AcpBackend::OpenCode },
+            "entropy" => Self::Acp { backend: AcpBackend::Entropy },
             "antigravity" => Self::Acp { backend: AcpBackend::Antigravity },
             "claude" => Self::Acp { backend: AcpBackend::Claude },
             "codex" => Self::Acp { backend: AcpBackend::Codex },
@@ -1949,7 +1950,8 @@ async fn dispatch_prompt_to_thread(
             Ok(chat_id)
         }
         PrWatchHarness::Acp { backend } => {
-            let (prompt_model, stored_model) = if backend == AcpBackend::OpenCode {
+            let (prompt_model, stored_model) =
+                if matches!(backend, AcpBackend::OpenCode | AcpBackend::Entropy) {
                 // Local OpenCode expects the loaded model's guard alias (`superviser/{alias}`),
                 // while chat metadata stores the installed model ID.
                 let loaded_model =

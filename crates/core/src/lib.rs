@@ -9,6 +9,7 @@ pub mod catalog;
 pub mod connect;
 pub mod conversations;
 pub mod discover;
+pub mod entropy_runtime;
 pub mod gguf;
 pub mod hardware;
 pub mod hub;

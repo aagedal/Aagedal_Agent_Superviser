@@ -916,7 +916,7 @@ impl ChatWindow {
                             div()
                                 .text_xs()
                                 .text_color(p.muted)
-                                .child("Migrate MCP servers from Claude Code, Codex CLI, Pi, or OpenCode (dry run)"),
+                                .child("Migrate MCP servers or skills (`/import skills`) from other harnesses (dry run)"),
                         )
                         .into_any_element(),
                     SlashMenuItem::Compact => h_flex()
@@ -2400,14 +2400,17 @@ impl ChatWindow {
         let origin_gen = self.chat_gen;
         let app = self.backend.app.clone();
         let arg_owned = arg.trim().to_string();
+        let preferred_model = self.selected_model.clone();
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.backend.tokio.spawn(async move {
-            let res = tokio::task::spawn_blocking(move || {
-                superviser_backend::agent::run_import_command(&app, &pid, &arg_owned)
-            })
+            let res = superviser_backend::agent::run_import_command_async(
+                &app,
+                &pid,
+                &arg_owned,
+                preferred_model.as_deref(),
+            )
             .await
-            .map_err(|e| format!("Import task failed: {e}"))
-            .and_then(|inner| inner.map_err(|e| format!("{e:#}")));
+            .map_err(|e| format!("{e:#}"));
             let _ = tx.send(res);
         });
 
@@ -2420,6 +2423,9 @@ impl ChatWindow {
                             if outcome.modified_project_config {
                                 this.refresh_workspace_trust();
                                 this.workspace_trust_dismissed_project = None;
+                            }
+                            if outcome.modified_skills {
+                                this.refresh_skills();
                             }
                             this.blocks.push(ChatBlock::StatusNote {
                                 text: outcome.message,

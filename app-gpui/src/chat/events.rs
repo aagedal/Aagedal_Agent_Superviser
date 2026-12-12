@@ -178,6 +178,7 @@ impl ChatWindow {
                 "codex" => ChatEngine::Subscription(SubscriptionProvider::Codex),
                 "opencode-go" => ChatEngine::Subscription(SubscriptionProvider::OpenCodeGo),
                 "opencode" => ChatEngine::OpenCode,
+                "entropy" => ChatEngine::EntropySidecar,
                 _ => ChatEngine::Builtin,
             }
         };

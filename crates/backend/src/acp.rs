@@ -21,8 +21,8 @@ use superviser_core::awake::Awake;
 use superviser_core::project::{Approvals, Folder, Project};
 use superviser_core::providers::{self, SubscriptionProvider};
 use superviser_core::sandbox::container::{self, Use, Vm};
-use superviser_core::sandbox::{self, Isolation, seatbelt};
-use superviser_core::{opencode, secrets};
+use superviser_core::sandbox::{self, Isolation, Network, seatbelt};
+use superviser_core::{entropy_runtime, opencode, secrets};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::ChildStdin;
 use tokio::sync::oneshot;
@@ -43,6 +43,7 @@ const PROTOCOL_VERSION: u64 = 1;
 pub enum AcpBackend {
     #[default]
     OpenCode,
+    Entropy,
     Antigravity,
     Claude,
     Codex,
@@ -52,6 +53,7 @@ pub enum AcpBackend {
 impl AcpBackend {
     pub const ALL: &'static [Self] = &[
         Self::OpenCode,
+        Self::Entropy,
         Self::Antigravity,
         Self::Claude,
         Self::Codex,
@@ -69,7 +71,7 @@ impl AcpBackend {
 
     pub fn subscription_provider(self) -> Option<SubscriptionProvider> {
         match self {
-            Self::OpenCode => None,
+            Self::OpenCode | Self::Entropy => None,
             Self::Antigravity => Some(SubscriptionProvider::Antigravity),
             Self::Claude => Some(SubscriptionProvider::Claude),
             Self::Codex => Some(SubscriptionProvider::Codex),
@@ -84,6 +86,7 @@ impl AcpBackend {
     pub fn label(self) -> &'static str {
         match self {
             Self::OpenCode => "OpenCode",
+            Self::Entropy => "Entropy",
             Self::Antigravity => "Antigravity",
             Self::Claude => "Claude",
             Self::Codex => "Codex",
@@ -94,6 +97,7 @@ impl AcpBackend {
     pub fn key(self) -> &'static str {
         match self {
             Self::OpenCode => "opencode",
+            Self::Entropy => "entropy",
             Self::Antigravity => "antigravity",
             Self::Claude => "claude",
             Self::Codex => "codex",
@@ -104,6 +108,7 @@ impl AcpBackend {
     pub fn log_file_name(self) -> &'static str {
         match self {
             Self::OpenCode => "opencode-acp.log",
+            Self::Entropy => "entropy-acp.log",
             Self::Antigravity => "antigravity-acp.log",
             Self::Claude => "claude-acp.log",
             Self::Codex => "codex-acp.log",
@@ -891,7 +896,9 @@ fn effective_seatbelt_worktree_root(
     backend: AcpBackend,
     worktree_root: Option<&Path>,
 ) -> Option<PathBuf> {
-    if backend != AcpBackend::OpenCode || project.isolation != Isolation::MacosSandbox {
+    if !matches!(backend, AcpBackend::OpenCode | AcpBackend::Entropy)
+        || project.isolation != Isolation::MacosSandbox
+    {
         return None;
     }
     let wt = worktree_root?;
@@ -1082,6 +1089,35 @@ impl Launch {
                     worktree_root: None,
                 })
             }
+            AcpBackend::Entropy => {
+                let guard = app.guard_url().context("the guard is not running")?;
+                let api_key = secrets::local_api_key(&app.paths)?;
+                let sidecar = entropy_runtime::resolve_entropy_sidecar(Some(&app.paths)).context(
+                    "No updated Entropy sidecar is installed; use the built-in embedded Entropy harness or check for updates in Settings.",
+                )?;
+                let base_url = format!("{}{}/v1", guard.trim_end_matches("/v1"), project.guard_path());
+                let config = json!({
+                    "base_url": base_url,
+                    "binary": sidecar.path,
+                    "version": sidecar.version,
+                });
+                let fingerprint = json!({
+                    "backend": "entropy",
+                    "project": project,
+                    "main": main,
+                    "config": config,
+                    "key": api_key,
+                })
+                .to_string();
+                Ok(Self {
+                    backend,
+                    config,
+                    fingerprint,
+                    main,
+                    related,
+                    worktree_root: wt_root_owned,
+                })
+            }
             AcpBackend::OpenCode => {
                 let guard = app.guard_url().context("the guard is not running")?;
                 let api_key = secrets::local_api_key(&app.paths)?;
@@ -1209,6 +1245,46 @@ impl Launch {
                 }
                 cmd.current_dir(&self.main);
                 providers::sanitize_command_env(provider, &mut cmd);
+                (cmd, None)
+            }
+            AcpBackend::Entropy => {
+                let sidecar = entropy_runtime::resolve_entropy_sidecar(Some(&app.paths)).context(
+                    "No updated Entropy sidecar is installed; check for updates in Settings → Models.",
+                )?;
+                let guard = app.guard_url().context("the guard is not running")?;
+                let api_key = secrets::local_api_key(&app.paths)?;
+                let base_url = format!("{}{}/v1", guard.trim_end_matches("/v1"), project.guard_path());
+                let approvals_arg = match project.approvals {
+                    Approvals::Never => "never",
+                    Approvals::Commands => "commands",
+                    Approvals::Everything => "everything",
+                };
+                let sandbox_arg = match project.network {
+                    Network::LocalOnly => "workspace",
+                    Network::Internet => "workspace-net",
+                };
+                let mut cmd = std::process::Command::new(&sidecar.path);
+                cmd.arg("--acp")
+                    .arg("--chats-dir")
+                    .arg(app.paths.data.join("chats"))
+                    .arg("--approvals")
+                    .arg(approvals_arg)
+                    .arg("--sandbox")
+                    .arg(sandbox_arg);
+                if !project.allows("edits") {
+                    cmd.arg("--no-edits");
+                }
+                if !project.allows("bash") {
+                    cmd.arg("--no-bash");
+                }
+                if project.network == Network::Internet && project.allows("web") {
+                    cmd.arg("--web-fetch");
+                }
+                cmd.arg("--")
+                    .arg(&self.main)
+                    .current_dir(&self.main)
+                    .env("ENTROPY_BASE_URL", base_url)
+                    .env("ENTROPY_API_KEY", api_key);
                 (cmd, None)
             }
             AcpBackend::OpenCode => match project.isolation {
@@ -2416,7 +2492,10 @@ impl Engine {
                     formatted,
                 )
             }
-            AcpBackend::Antigravity | AcpBackend::Claude | AcpBackend::Codex => (
+            AcpBackend::Entropy
+            | AcpBackend::Antigravity
+            | AcpBackend::Claude
+            | AcpBackend::Codex => (
                 session.to_string(),
                 text.to_string(),
                 images.to_vec(),

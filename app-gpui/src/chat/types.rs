@@ -8,6 +8,7 @@ pub(super) const LONG_CHAT_RATIO: f64 = 0.78;
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum ChatEngine {
     OpenCode,
+    EntropySidecar,
     Subscription(SubscriptionProvider),
     Builtin,
 }
@@ -16,7 +17,7 @@ impl ChatEngine {
     pub(super) fn subscription(self) -> Option<SubscriptionProvider> {
         match self {
             Self::Subscription(p) => Some(p),
-            Self::OpenCode | Self::Builtin => None,
+            Self::OpenCode | Self::EntropySidecar | Self::Builtin => None,
         }
     }
 
@@ -27,6 +28,7 @@ impl ChatEngine {
     pub(super) fn short_label(self) -> &'static str {
         match self {
             Self::Builtin => "Local",
+            Self::EntropySidecar => "Entropy (updated)",
             Self::OpenCode => "OpenCode",
             Self::Subscription(p) => p.label(),
         }
@@ -35,6 +37,9 @@ impl ChatEngine {
     pub(super) fn security_summary(self) -> &'static str {
         match self {
             Self::Builtin | Self::OpenCode => "Local kernel sandbox (models run on this Mac)",
+            Self::EntropySidecar => {
+                "Updated Entropy sidecar (local workspace sandbox + Superviser guard)"
+            }
             Self::Subscription(p) => match p {
                 SubscriptionProvider::Antigravity => {
                     "Cloud subscription (Antigravity sandbox + Superviser tool guard)"
@@ -55,6 +60,7 @@ impl ChatEngine {
     pub(super) fn acp_backend(self) -> Option<superviser_backend::AcpBackend> {
         match self {
             Self::OpenCode => Some(superviser_backend::AcpBackend::OpenCode),
+            Self::EntropySidecar => Some(superviser_backend::AcpBackend::Entropy),
             Self::Subscription(p) => {
                 Some(superviser_backend::AcpBackend::from_subscription_provider(p))
             }

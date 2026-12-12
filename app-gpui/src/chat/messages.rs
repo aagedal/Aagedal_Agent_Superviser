@@ -2788,6 +2788,7 @@ impl ChatWindow {
         let show_row_actions = active || is_focused || confirming_del;
         let harness_key_for_drag = match s.engine {
             ChatEngine::Builtin => "builtin".to_string(),
+            ChatEngine::EntropySidecar => "entropy".to_string(),
             ChatEngine::OpenCode => "opencode".to_string(),
             ChatEngine::Subscription(pr) => pr.id().to_string(),
         };

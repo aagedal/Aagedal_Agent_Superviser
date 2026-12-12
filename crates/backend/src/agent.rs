@@ -27,7 +27,7 @@ use entropy::{
     WebFetchProvider, WebSearchConfig, WebSearchProvider, WebSearchProviderKind, Workspace,
     WorkspaceFolder, WorkspaceTrustStatus, WorkspaceTrustStore, apply_imports_to_config,
     authorize_mcp_oauth, compact_chat, config_sha256_hex, detect_post_edit_check, discover_imports,
-    distill_project_memory, is_lsp_post_edit_mode,
+    distill_project_memory, execute_skill_import, is_lsp_post_edit_mode, parse_skill_import_args,
     probe_host_memory, resolve_post_edit_check, run_process, run_process_streaming,
     run_subagent_loop_with_capabilities, run_turn,
 };
@@ -190,17 +190,25 @@ pub fn detect_local_runtime_profile(context_window: u64) -> RuntimeProfile {
     RuntimeProfile::from_signals(true, context_window, probe_host_memory())
 }
 
-/// Applies trusted Entropy v0.7 endpoint options (`reasoning_summary`, `stream_idle_timeout_secs`)
-/// to a [`ModelEndpoint`].
+/// Applies trusted Entropy v0.10 endpoint options (`first_step_effort`, `reasoning_summary`,
+/// `stream_idle_timeout_secs`, and sampling/`extra_body` `request_overrides`) to a
+/// [`ModelEndpoint`].
 fn apply_entropy_endpoint_config(
     mut endpoint: ModelEndpoint,
     cfg: &EntropyConfig,
 ) -> ModelEndpoint {
+    if let Some(first) = cfg.first_step_effort {
+        endpoint = endpoint.with_first_step_effort(first);
+    }
     if let Some(summary) = cfg.reasoning_summary {
         endpoint = endpoint.with_reasoning_summary(summary);
     }
     if let Some(timeout_secs) = cfg.stream_idle_timeout_secs {
         endpoint = endpoint.with_stream_idle_timeout_secs(timeout_secs);
+    }
+    let overrides = cfg.top_level_request_overrides();
+    if !overrides.is_empty() {
+        endpoint = endpoint.with_request_overrides(overrides);
     }
     endpoint
 }
@@ -1301,16 +1309,130 @@ pub async fn authorize_mcp_server(
     Ok(outcome)
 }
 
-/// Result of running Entropy's cross-harness `/import` command.
+/// Result of running Entropy's cross-harness `/import` command (MCP servers or skills).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ImportCommandOutcome {
     pub message: String,
     pub is_error: bool,
     pub modified_project_config: bool,
+    pub modified_skills: bool,
     pub applied_count: usize,
 }
 
-/// Runs Entropy v0.7's cross-harness `/import [claude|codex|pi|opencode] [--project] [--apply] [--overwrite]`
+/// Runs Entropy v0.10's cross-harness `/import` command — supporting both:
+/// - `/import [claude|codex|pi|opencode] [--project] [--apply] [--overwrite]` (MCP servers)
+/// - `/import skills [claude|codex|pi|opencode|agents|gemini|cursor|<path>|<git-url>] [--only <name>] [--as <slug>] [--project] [--apply] [--overwrite] [--adapt]` (reusable `SKILL.md` skills)
+pub async fn run_import_command_async(
+    app: &App,
+    project_id: &str,
+    arg: &str,
+    preferred_model_id: Option<&str>,
+) -> anyhow::Result<ImportCommandOutcome> {
+    let trimmed = arg.trim();
+    if let Some(skill_rest) = strip_skills_subcommand(trimmed) {
+        let project = app.project(project_id).context("that project no longer exists")?;
+        let main = std::fs::canonicalize(project.main())
+            .with_context(|| format!("{} is gone", project.main().display()))?;
+        let trust = workspace_trust_status(&main);
+        let opts = match parse_skill_import_args(skill_rest) {
+            Ok(o) => o,
+            Err(msg) => {
+                return Ok(ImportCommandOutcome {
+                    message: msg,
+                    is_error: true,
+                    modified_project_config: false,
+                    modified_skills: false,
+                    applied_count: 0,
+                });
+            }
+        };
+        if opts.include_project && opts.apply && trust.is_untrusted() {
+            return Ok(ImportCommandOutcome {
+                message: "Refusing to import workspace-local skills while workspace trust is pending. Run `/trust allow` first, or omit `--project` to import only user-global skills.".into(),
+                is_error: true,
+                modified_project_config: false,
+                modified_skills: false,
+                applied_count: 0,
+            });
+        }
+        let endpoint = if opts.adapt {
+            let guard_url = app
+                .guard_url()
+                .ok_or_else(|| anyhow::anyhow!("The guard isn't running."))?;
+            let (model, context_window) = preferred_model_id
+                .and_then(|id| app.loaded(id))
+                .or_else(|| app.latest_model())
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "Load a local model first to use `--adapt` with `/import skills`."
+                    )
+                })?;
+            let api_key = secrets::local_api_key(&app.paths)?;
+            let entropy_cfg = load_project_entropy_config(&main).config;
+            Some(apply_entropy_endpoint_config(
+                ModelEndpoint::new(
+                    format!("{}/chat/completions", guard_url.trim_end_matches('/')),
+                    api_key,
+                    model.alias,
+                    context_window,
+                ),
+                &entropy_cfg,
+            ))
+        } else {
+            None
+        };
+        let home_dir = std::env::var_os("HOME")
+            .or_else(|| std::env::var_os("USERPROFILE"))
+            .map(PathBuf::from);
+        let res = execute_skill_import(opts, main, home_dir, None, endpoint).await;
+        return Ok(ImportCommandOutcome {
+            message: res.message,
+            is_error: res.is_error,
+            modified_project_config: false,
+            modified_skills: res.changed,
+            applied_count: usize::from(res.changed),
+        });
+    }
+
+    let project = app.project(project_id).context("that project no longer exists")?;
+    let main = std::fs::canonicalize(project.main())
+        .with_context(|| format!("{} is gone", project.main().display()))?;
+    let trust = workspace_trust_status(&main);
+    let home_dir = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from);
+    let global_path = EntropyConfig::global_path();
+    let arg_owned = trimmed.to_string();
+    let outcome = tokio::task::spawn_blocking(move || {
+        run_import_command_in(
+            &main,
+            home_dir.as_deref(),
+            global_path.as_deref(),
+            &trust,
+            &arg_owned,
+        )
+    })
+    .await
+    .context("import task panicked")?;
+    if outcome.applied_count > 0 {
+        app.chats.invalidate_mcp_project(&project.id);
+    }
+    Ok(outcome)
+}
+
+fn strip_skills_subcommand(trimmed: &str) -> Option<&str> {
+    if trimmed.eq_ignore_ascii_case("skills") || trimmed.eq_ignore_ascii_case("skill") {
+        return Some("");
+    }
+    let (head, tail) = trimmed.split_once(char::is_whitespace)?;
+    if head.eq_ignore_ascii_case("skills") || head.eq_ignore_ascii_case("skill") {
+        Some(tail.trim())
+    } else {
+        None
+    }
+}
+
+/// Runs Entropy's cross-harness MCP `/import [claude|codex|pi|opencode] [--project] [--apply] [--overwrite]`
 /// command for `project_id`, keeping workspace-local MCP files strictly isolated from global config
 /// and gated behind workspace trust.
 pub fn run_import_command(
@@ -1365,10 +1487,11 @@ pub(crate) fn run_import_command_in(
                 } else {
                     return ImportCommandOutcome {
                         message: format!(
-                            "Unknown `/import` option `{tok}`. Usage: `/import [claude|codex|pi|opencode] [--project] [--apply] [--overwrite]`."
+                            "Unknown `/import` option `{tok}`. Usage: `/import [claude|codex|pi|opencode] [--project] [--apply] [--overwrite]` or `/import skills ...`."
                         ),
                         is_error: true,
                         modified_project_config: false,
+                        modified_skills: false,
                         applied_count: 0,
                     };
                 }
@@ -1381,6 +1504,7 @@ pub(crate) fn run_import_command_in(
             message: "Refusing to import workspace-local MCP files while workspace trust is pending. Run `/trust allow` first, or omit `--project` to import only your user-global harness configs.".into(),
             is_error: true,
             modified_project_config: false,
+            modified_skills: false,
             applied_count: 0,
         };
     }
@@ -1420,6 +1544,7 @@ pub(crate) fn run_import_command_in(
             message: msg,
             is_error: false,
             modified_project_config: false,
+            modified_skills: false,
             applied_count: 0,
         };
     }
@@ -1432,6 +1557,7 @@ pub(crate) fn run_import_command_in(
                 message: "Could not locate `~/.config/entropy/config.toml`.".into(),
                 is_error: true,
                 modified_project_config: false,
+                modified_skills: false,
                 applied_count: 0,
             };
         };
@@ -1446,6 +1572,7 @@ pub(crate) fn run_import_command_in(
                     message: format!("Could not read {}: {e:#}", target_path.display()),
                     is_error: true,
                     modified_project_config: false,
+                    modified_skills: false,
                     applied_count: 0,
                 };
             }
@@ -1528,6 +1655,7 @@ pub(crate) fn run_import_command_in(
             message: lines.join("\n"),
             is_error: false,
             modified_project_config: false,
+            modified_skills: false,
             applied_count: 0,
         };
     }
@@ -1543,6 +1671,7 @@ pub(crate) fn run_import_command_in(
             ),
             is_error: false,
             modified_project_config: false,
+            modified_skills: false,
             applied_count: 0,
         };
     }
@@ -1552,6 +1681,7 @@ pub(crate) fn run_import_command_in(
             message: format!("Failed saving `{}`: {e:#}", target_path.display()),
             is_error: true,
             modified_project_config: false,
+            modified_skills: false,
             applied_count: 0,
         };
     }
@@ -1585,6 +1715,7 @@ pub(crate) fn run_import_command_in(
         message: msg,
         is_error: false,
         modified_project_config: include_project,
+        modified_skills: false,
         applied_count,
     }
 }
