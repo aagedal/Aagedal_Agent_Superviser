@@ -622,7 +622,7 @@ impl ChatWindow {
                         return true;
                     }
                     "f" => {
-                        window.toggle_fullscreen();
+                        self.toggle_presentation_fullscreen(window, cx);
                         return true;
                     }
                     _ => {}
@@ -1228,6 +1228,21 @@ impl ChatWindow {
     }
 
     pub(super) fn open_new_project_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let default_kind = if self.chat_mode.is_desk() {
+            superviser_core::project::ProjectKind::Office
+        } else {
+            superviser_core::project::ProjectKind::Develop
+        };
+        self.open_new_project_modal_with_kind(default_kind, window, cx);
+    }
+
+    pub(super) fn open_new_project_modal_with_kind(
+        &mut self,
+        kind: superviser_core::project::ProjectKind,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.new_project_kind = kind;
         self.show_projects_popout = false;
         self.show_new_chat_modal = false;
         self.show_new_project_modal = true;

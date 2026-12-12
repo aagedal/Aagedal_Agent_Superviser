@@ -24,6 +24,7 @@ pub(super) struct ActivePresentation {
     pub deck: PresentationDeck,
     pub slide_idx: usize,
     pub show_notes: bool,
+    pub entered_fullscreen: bool,
     pub status_msg: Option<String>,
 }
 
@@ -67,6 +68,7 @@ impl ChatWindow {
                     deck,
                     slide_idx: 0,
                     show_notes: false,
+                    entered_fullscreen: false,
                     status_msg: None,
                 });
                 self.desk_error = None;
@@ -79,9 +81,28 @@ impl ChatWindow {
         cx.notify();
     }
 
-    /// Exits Presentation Mode (also leaving OS full-screen if currently full-screen).
+    /// Toggles OS full-screen while Presentation Mode is open and tracks whether Presentation Mode
+    /// itself initiated full-screen so closing restores the user's prior window state.
+    pub(super) fn toggle_presentation_fullscreen(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let was_fullscreen = window.is_fullscreen();
+        window.toggle_fullscreen();
+        if let Some(pres) = self.active_presentation.as_mut() {
+            pres.entered_fullscreen = !was_fullscreen;
+        }
+        cx.notify();
+    }
+
+    /// Exits Presentation Mode (only leaving OS full-screen if Presentation Mode entered it).
     pub(super) fn close_presentation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if window.is_fullscreen() {
+        let should_exit_fullscreen = self
+            .active_presentation
+            .as_ref()
+            .is_some_and(|p| p.entered_fullscreen);
+        if should_exit_fullscreen && window.is_fullscreen() {
             window.toggle_fullscreen();
         }
         self.active_presentation = None;
@@ -399,9 +420,9 @@ impl ChatWindow {
                             })
                             .label(if is_fullscreen { "Windowed" } else { "Full screen" })
                             .tooltip("Toggle full screen (F)")
-                            .on_click(|_, window, _| {
-                                window.toggle_fullscreen();
-                            }),
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.toggle_presentation_fullscreen(window, cx);
+                            })),
                     )
                     .child(
                         Button::new("pres-close")

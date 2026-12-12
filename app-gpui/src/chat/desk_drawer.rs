@@ -244,7 +244,11 @@ impl ChatWindow {
                     }
                     Err(e) => {
                         if this.selected_project == origin_project {
-                            this.desk_error = Some(format!("PDF export failed: {e}"));
+                            let msg = format!("PDF export failed: {e}");
+                            this.desk_error = Some(msg.clone());
+                            if !this.show_desk_drawer || !this.chat_mode.is_desk() {
+                                this.attach_notice = Some(msg);
+                            }
                         }
                     }
                 }
@@ -1310,8 +1314,11 @@ impl ChatWindow {
                                 .xsmall()
                                 .label("New Office project in ~/Documents")
                                 .on_click(cx.listener(|this, _, window, cx| {
-                                    this.new_project_kind = ProjectKind::Office;
-                                    this.open_new_project_modal(window, cx);
+                                    this.open_new_project_modal_with_kind(
+                                        ProjectKind::Office,
+                                        window,
+                                        cx,
+                                    );
                                 })),
                         ),
                     ),
