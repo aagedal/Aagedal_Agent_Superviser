@@ -401,17 +401,48 @@ impl ChatWindow {
                             div()
                                 .text_xs()
                                 .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                .text_color(if self.plan_mode { p.warn } else { p.text })
+                                .text_color(if self.chat_mode.is_plan() { p.warn } else { p.text })
                                 .child("/plan"),
                         )
                         .child(
                             div()
                                 .text_xs()
                                 .text_color(p.muted)
-                                .child(if self.plan_mode {
+                                .child(if self.chat_mode.is_plan() {
                                     "Switch back to Build mode (enable edits & commands)"
                                 } else {
                                     "Switch to read-only Plan mode (no edits or shell commands)"
+                                }),
+                        )
+                        .into_any_element(),
+                    SlashMenuItem::Desk => h_flex()
+                        .id(("slash-item", i))
+                        .cursor_pointer()
+                        .px_2()
+                        .py(px(5.0))
+                        .gap_2()
+                        .items_center()
+                        .rounded(px(6.0))
+                        .when(is_selected, move |d| d.bg(p.chip))
+                        .hover(move |d| d.bg(p.chip))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.activate_slash_item(SlashMenuItem::Desk, window, cx);
+                        }))
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                .text_color(if self.chat_mode.is_desk() { p.good } else { p.text })
+                                .child("/desk"),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(p.muted)
+                                .child(if self.chat_mode.is_desk() {
+                                    "Switch back to Build mode (show Git & code controls)"
+                                } else {
+                                    "Switch to Desk mode (meetings, audio transcription & documents)"
                                 }),
                         )
                         .into_any_element(),

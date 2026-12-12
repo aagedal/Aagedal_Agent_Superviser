@@ -30,5 +30,9 @@
     <true/>
     <key>NSSupportsAutomaticGraphicsSwitching</key>
     <true/>
+    <key>NSMicrophoneUsageDescription</key>
+    <string>Agent Superviser uses your microphone when you start a meeting recording in Desk mode to transcribe speech locally on your Mac.</string>
+    <key>NSAudioCaptureUsageDescription</key>
+    <string>Agent Superviser captures system audio when you start a meeting recording in Desk mode so remote participants are transcribed locally on your Mac.</string>
 </dict>
 </plist>

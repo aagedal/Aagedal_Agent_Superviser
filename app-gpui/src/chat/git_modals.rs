@@ -4227,12 +4227,21 @@ impl ChatWindow {
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let typed = self.new_project_name_input.read(cx).value().to_string();
+        let kind = self.new_project_kind;
+        let root_display = kind.default_root_display();
         let preview_path = if typed.trim().is_empty() {
-            "~/Developer/my-project".to_string()
+            format!(
+                "{root_display}/{}",
+                if kind == superviser_core::project::ProjectKind::Office {
+                    "my-workspace"
+                } else {
+                    "my-project"
+                }
+            )
         } else {
             match superviser_core::project::sanitize_project_folder_name(&typed) {
-                Ok(clean) => format!("~/Developer/{clean}"),
-                Err(_) => "~/Developer/…".to_string(),
+                Ok(clean) => format!("{root_display}/{clean}"),
+                Err(_) => format!("{root_display}/…"),
             }
         };
         let can_create = superviser_core::project::sanitize_project_folder_name(&typed).is_ok();
@@ -4287,7 +4296,7 @@ impl ChatWindow {
                                         div()
                                             .text_xs()
                                             .text_color(p.muted)
-                                            .child("Creates a dedicated folder in ~/Developer to keep your projects organized."),
+                                            .child("Pick Develop (~/Developer) for code or Office (~/Documents) for meetings & docs."),
                                     ),
                             )
                             .child(
@@ -4306,7 +4315,96 @@ impl ChatWindow {
                             .w_full()
                             .p_4()
                             .gap_3()
-                            // Primary option: create new folder in ~/Developer
+                            // Project kind selector: Develop (~/Developer) vs Office (~/Documents)
+                            .child(
+                                h_flex()
+                                    .gap_2()
+                                    .child(
+                                        v_flex()
+                                            .id("modal-proj-kind-develop")
+                                            .flex_1()
+                                            .p_2p5()
+                                            .gap_0p5()
+                                            .cursor_pointer()
+                                            .rounded(px(8.0))
+                                            .border_1()
+                                            .border_color(
+                                                if kind == superviser_core::project::ProjectKind::Develop {
+                                                    p.accent
+                                                } else {
+                                                    p.line
+                                                },
+                                            )
+                                            .bg(
+                                                if kind == superviser_core::project::ProjectKind::Develop {
+                                                    p.accent.opacity(0.10)
+                                                } else {
+                                                    p.surface_subtle
+                                                },
+                                            )
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.new_project_kind =
+                                                    superviser_core::project::ProjectKind::Develop;
+                                                cx.notify();
+                                            }))
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                    .text_color(p.text)
+                                                    .child("Develop  ·  ~/Developer"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(p.muted)
+                                                    .child("Code repos, Git & Build mode"),
+                                            ),
+                                    )
+                                    .child(
+                                        v_flex()
+                                            .id("modal-proj-kind-office")
+                                            .flex_1()
+                                            .p_2p5()
+                                            .gap_0p5()
+                                            .cursor_pointer()
+                                            .rounded(px(8.0))
+                                            .border_1()
+                                            .border_color(
+                                                if kind == superviser_core::project::ProjectKind::Office {
+                                                    p.accent
+                                                } else {
+                                                    p.line
+                                                },
+                                            )
+                                            .bg(
+                                                if kind == superviser_core::project::ProjectKind::Office {
+                                                    p.accent.opacity(0.10)
+                                                } else {
+                                                    p.surface_subtle
+                                                },
+                                            )
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.new_project_kind =
+                                                    superviser_core::project::ProjectKind::Office;
+                                                cx.notify();
+                                            }))
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                    .text_color(p.text)
+                                                    .child("Office  ·  ~/Documents"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(p.muted)
+                                                    .child("Meetings, notes & Desk mode"),
+                                            ),
+                                    ),
+                            )
+                            // Primary option: create new folder in ~/Developer or ~/Documents
                             .child(
                                 v_flex()
                                     .gap_1p5()
@@ -4338,7 +4436,7 @@ impl ChatWindow {
                                                     .primary()
                                                     .small()
                                                     .disabled(!can_create)
-                                                    .label("Create in ~/Developer")
+                                                    .label(format!("Create in {root_display}"))
                                                     .on_click(cx.listener(
                                                         |this, _, window, cx| {
                                                             this.submit_new_project_in_developer(

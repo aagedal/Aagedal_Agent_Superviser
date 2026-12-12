@@ -1,0 +1,682 @@
+//! Unified speech transcription engine supporting Whisper (`whisper.cpp`), Parakeet TDT v3
+//! (ONNX), and Silero VAD silence filtering (with energy-VAD fallback).
+
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+use anyhow::{Context, bail};
+use serde::{Deserialize, Serialize};
+use transcribe_cpp::{
+    Feature as TranscribeCppFeature, Model as TranscribeCppModel, RunExtension,
+    RunOptions as TranscribeCppRunOptions, WhisperRunOptions,
+};
+use transcribe_rs::onnx::Quantization;
+use transcribe_rs::onnx::canary::CanaryModel;
+use transcribe_rs::onnx::cohere::CohereModel;
+use transcribe_rs::onnx::moonshine::{MoonshineModel, MoonshineVariant};
+use transcribe_rs::onnx::parakeet::ParakeetModel;
+use transcribe_rs::onnx::sense_voice::SenseVoiceModel;
+use transcribe_rs::transcriber::{Transcriber, VadChunked, VadChunkedConfig};
+use transcribe_rs::vad::{EnergyVad, SileroVad, SmoothedVad, Vad};
+use transcribe_rs::{
+    ModelCapabilities, SpeechModel, TranscribeError, TranscribeOptions, TranscriptionResult,
+    TranscriptionSegment,
+};
+
+use crate::catalog::{
+    DiscoveredSpeechModel, SpeechBackend, ensure_bundled_silero_vad, find_model,
+};
+use crate::decode::decode_audio_file_to_16k_mono;
+
+/// Speaker / source channel label for meeting transcripts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SpeakerChannel {
+    /// Local user's microphone.
+    You,
+    /// System audio (other participants in Zoom/Meet/Teams/etc.).
+    Other,
+    /// Single-track recorded audio file.
+    File,
+}
+
+impl SpeakerChannel {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::You => "You",
+            Self::Other => "Other",
+            Self::File => "Speaker",
+        }
+    }
+}
+
+/// One timestamped transcript segment.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TranscriptSegment {
+    /// Segment start offset in seconds.
+    pub start_secs: f32,
+    /// Segment end offset in seconds.
+    pub end_secs: f32,
+    /// Source speaker channel (`You`, `Other`, or `File`).
+    pub speaker: SpeakerChannel,
+    /// Transcribed text.
+    pub text: String,
+}
+
+impl TranscriptSegment {
+    /// Formats `start_secs` as `[MM:SS]` or `[H:MM:SS]`.
+    pub fn timestamp_label(&self) -> String {
+        format_timestamp(self.start_secs)
+    }
+}
+
+/// Complete transcription output for an audio file.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FileTranscription {
+    pub model_id: String,
+    pub model_name: String,
+    pub language: String,
+    pub duration_secs: f32,
+    pub vad_used: String,
+    pub text: String,
+    pub segments: Vec<TranscriptSegment>,
+}
+
+/// Options controlling VAD and language behavior for transcription.
+#[derive(Debug, Clone)]
+pub struct TranscriptionConfig {
+    /// ISO-639-1 language code (e.g. `"en"`, `"no"`, `"de"`) or `"auto"`.
+    pub language: String,
+    /// Whether to run Silero VAD silence filtering & chunking before transcription.
+    pub use_vad: bool,
+    /// Silero VAD speech probability threshold (default `0.3`).
+    pub vad_threshold: f32,
+    /// Maximum chunk duration in seconds when force-splitting long monologues.
+    pub max_chunk_secs: f32,
+    /// Optional user-supplied context (meeting title, notes, attendee names, acronyms, domain terms)
+    /// forwarded to models that support prompting or custom vocabulary biasing.
+    pub context_hint: Option<String>,
+}
+
+impl Default for TranscriptionConfig {
+    fn default() -> Self {
+        Self {
+            language: "auto".to_string(),
+            use_vad: true,
+            vad_threshold: 0.3,
+            max_chunk_secs: 25.0,
+            context_hint: None,
+        }
+    }
+}
+
+impl TranscriptionConfig {
+    /// Converts to `transcribe-rs`'s `TranscribeOptions`.
+    pub fn to_transcribe_options(&self, supports_language_hint: bool) -> TranscribeOptions {
+        let lang = self.language.trim().to_ascii_lowercase();
+        let language = if !supports_language_hint || lang.is_empty() || lang == "auto" {
+            None
+        } else {
+            Some(lang)
+        };
+        TranscribeOptions {
+            language,
+            translate: false,
+            ..Default::default()
+        }
+    }
+}
+
+/// Descriptor of a concrete on-disk speech model ready to be loaded (either curated or external).
+#[derive(Debug, Clone)]
+pub struct SpeechModelLoadTarget {
+    pub id: String,
+    pub name: String,
+    pub backend: SpeechBackend,
+    pub load_path: PathBuf,
+    pub is_fp32: bool,
+    pub supports_language_hint: bool,
+}
+
+impl SpeechModelLoadTarget {
+    pub fn from_discovered(d: &DiscoveredSpeechModel) -> Self {
+        Self {
+            id: d.id.clone(),
+            name: d.name.clone(),
+            backend: d.backend,
+            load_path: d.load_path.clone(),
+            is_fp32: d.is_fp32,
+            supports_language_hint: d.supports_language_hint,
+        }
+    }
+}
+
+/// Loaded local speech model (`WhisperEngine`, `ParakeetModel`, `SenseVoiceModel`, `CanaryModel`,
+/// `MoonshineModel`, or `CohereModel`) kept in memory for reuse.
+pub struct LoadedSpeechModel {
+    pub id: String,
+    pub name: String,
+    pub backend: SpeechBackend,
+    pub supports_language_hint: bool,
+    context_hint: Option<Arc<Mutex<Option<String>>>>,
+    model: Box<dyn SpeechModel + Send>,
+}
+
+/// Adapter bridging `transcribe-cpp` (`handy-computer/transcribe.cpp` — supports Whisper `.bin`
+/// and all Handy GGUF speech models: Parakeet, Canary, Nemotron, Qwen3-ASR, etc.) into
+/// `transcribe-rs`'s `SpeechModel` trait so it shares our Silero VAD chunking & live pipeline.
+struct TranscribeCppAdapter {
+    _model: TranscribeCppModel,
+    session: transcribe_cpp::Session,
+    supports_context_prompt: bool,
+    supports_initial_prompt: bool,
+    supports_vocabulary: bool,
+    context_hint: Arc<Mutex<Option<String>>>,
+}
+
+impl TranscribeCppAdapter {
+    fn load(
+        path: &Path,
+        name: &str,
+        context_hint: Arc<Mutex<Option<String>>>,
+    ) -> anyhow::Result<Self> {
+        let model = TranscribeCppModel::load(path)
+            .map_err(|e| anyhow::anyhow!("failed to load {name}: {e}"))?;
+        let supports_context_prompt = model.supports(TranscribeCppFeature::ContextPrompt);
+        let supports_initial_prompt = model.supports(TranscribeCppFeature::InitialPrompt);
+        let supports_vocabulary = model.supports(TranscribeCppFeature::Vocabulary);
+        let session = model
+            .session()
+            .map_err(|e| anyhow::anyhow!("failed to open session for {name}: {e}"))?;
+        Ok(Self {
+            _model: model,
+            session,
+            supports_context_prompt,
+            supports_initial_prompt,
+            supports_vocabulary,
+            context_hint,
+        })
+    }
+}
+
+impl SpeechModel for TranscribeCppAdapter {
+    fn capabilities(&self) -> ModelCapabilities {
+        ModelCapabilities {
+            name: "transcribe.cpp",
+            engine_id: "transcribe_cpp",
+            sample_rate: 16_000,
+            languages: &[],
+            supports_timestamps: true,
+            supports_translation: false,
+            supports_streaming: false,
+        }
+    }
+
+    fn transcribe_raw(
+        &mut self,
+        samples: &[f32],
+        options: &TranscribeOptions,
+    ) -> Result<TranscriptionResult, TranscribeError> {
+        let mut opts = TranscribeCppRunOptions::default();
+        if let Some(lang) = &options.language {
+            opts.language = Some(lang.clone());
+        }
+        let hint = self.context_hint.lock().unwrap().clone();
+        if let Some(raw_hint) = hint
+            && let Some(compact) = compact_context_prompt(&raw_hint)
+        {
+            if self.supports_context_prompt {
+                opts.prompt = Some(compact);
+            } else if self.supports_initial_prompt {
+                opts.family = Some(RunExtension::Whisper(WhisperRunOptions {
+                    initial_prompt: Some(compact),
+                    ..Default::default()
+                }));
+            } else if self.supports_vocabulary {
+                let terms = extract_vocabulary_terms(&raw_hint);
+                if !terms.is_empty() {
+                    opts.vocabulary = terms;
+                }
+            }
+        }
+        let res = self
+            .session
+            .run(samples, &opts)
+            .map_err(|e| TranscribeError::Inference(e.to_string()))?;
+        let segments = if !res.segments.is_empty() {
+            Some(
+                res.segments
+                    .into_iter()
+                    .map(|s| TranscriptionSegment {
+                        start: (s.t0_ms.max(0) as f32) / 1000.0,
+                        end: (s.t1_ms.max(s.t0_ms.max(0)) as f32) / 1000.0,
+                        text: s.text,
+                    })
+                    .collect(),
+            )
+        } else {
+            None
+        };
+        Ok(TranscriptionResult {
+            text: res.text,
+            segments,
+        })
+    }
+}
+
+impl LoadedSpeechModel {
+    /// Loads a curated Whisper or Parakeet model from `speech_models_dir` (or in place from Handy).
+    pub fn load(model_id: &str, speech_models_dir: &Path) -> anyhow::Result<Self> {
+        let spec = find_model(model_id)
+            .ok_or_else(|| anyhow::anyhow!("Unknown speech model '{model_id}'"))?;
+        let resolved = spec.resolve_location(speech_models_dir).ok_or_else(|| {
+            anyhow::anyhow!(
+                "Speech model '{}' is not downloaded yet. Download it in Settings → Speech.",
+                spec.name
+            )
+        })?;
+        Self::load_target(&SpeechModelLoadTarget {
+            id: spec.id.to_string(),
+            name: spec.name.to_string(),
+            backend: spec.backend,
+            load_path: resolved.load_path,
+            is_fp32: false,
+            supports_language_hint: spec.supports_language_hint,
+        })
+    }
+
+    /// Loads any curated or dynamically discovered external speech model from its on-disk target.
+    pub fn load_target(target: &SpeechModelLoadTarget) -> anyhow::Result<Self> {
+        let quant = if target.is_fp32 {
+            Quantization::FP32
+        } else {
+            Quantization::Int8
+        };
+        let mut context_hint = None;
+        let model: Box<dyn SpeechModel + Send> = match target.backend {
+            SpeechBackend::Whisper | SpeechBackend::TranscribeCpp => {
+                let shared = Arc::new(Mutex::new(None));
+                context_hint = Some(shared.clone());
+                Box::new(TranscribeCppAdapter::load(
+                    &target.load_path,
+                    &target.name,
+                    shared,
+                )?)
+            }
+            SpeechBackend::Parakeet => {
+                let engine = ParakeetModel::load(&target.load_path, &quant)
+                    .map_err(|e| anyhow::anyhow!("failed to load {}: {e}", target.name))?;
+                Box::new(engine)
+            }
+            SpeechBackend::SenseVoice => {
+                let engine = SenseVoiceModel::load(&target.load_path, &quant)
+                    .map_err(|e| anyhow::anyhow!("failed to load {}: {e}", target.name))?;
+                Box::new(engine)
+            }
+            SpeechBackend::Canary => {
+                let engine = CanaryModel::load(&target.load_path, &quant)
+                    .map_err(|e| anyhow::anyhow!("failed to load {}: {e}", target.name))?;
+                Box::new(engine)
+            }
+            SpeechBackend::Moonshine => {
+                let variant = if target.name.to_ascii_lowercase().contains("tiny") {
+                    MoonshineVariant::Tiny
+                } else {
+                    MoonshineVariant::Base
+                };
+                let engine = MoonshineModel::load(&target.load_path, variant, &quant)
+                    .map_err(|e| anyhow::anyhow!("failed to load {}: {e}", target.name))?;
+                Box::new(engine)
+            }
+            SpeechBackend::Cohere => {
+                let engine = CohereModel::load(&target.load_path, &quant)
+                    .map_err(|e| anyhow::anyhow!("failed to load {}: {e}", target.name))?;
+                Box::new(engine)
+            }
+            SpeechBackend::SileroVad => {
+                bail!("Silero VAD is a voice-activity model, not a transcription model.");
+            }
+        };
+
+        Ok(Self {
+            id: target.id.clone(),
+            name: target.name.clone(),
+            backend: target.backend,
+            supports_language_hint: target.supports_language_hint,
+            context_hint,
+            model,
+        })
+    }
+
+    /// Updates the dynamic transcription context hint (meeting title, attendee names, acronyms,
+    /// and notes) forwarded to prompting/vocabulary-capable models (such as Whisper and Handy
+    /// GGUF models) on subsequent chunks.
+    pub fn set_context_hint(&self, hint: Option<&str>) {
+        if let Some(slot) = &self.context_hint {
+            let cleaned = hint
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            *slot.lock().unwrap() = cleaned;
+        }
+    }
+
+    /// Transcribes a decoded 16 kHz mono `f32` buffer using bundled Silero VAD (when enabled)
+    /// or smoothed energy VAD chunking.
+    pub fn transcribe_samples(
+        &mut self,
+        samples_16k: &[f32],
+        speech_models_dir: &Path,
+        config: &TranscriptionConfig,
+        speaker: SpeakerChannel,
+    ) -> anyhow::Result<(String, Vec<TranscriptSegment>, String)> {
+        if samples_16k.is_empty() {
+            return Ok((String::new(), Vec::new(), "none".to_string()));
+        }
+
+        self.set_context_hint(config.context_hint.as_deref());
+        let opts = config.to_transcribe_options(self.supports_language_hint);
+
+        if config.use_vad {
+            let (vad, vad_label) = build_vad(speech_models_dir, config.vad_threshold);
+            let chunk_cfg = VadChunkedConfig {
+                min_chunk_secs: 0.8,
+                max_chunk_secs: config.max_chunk_secs.clamp(8.0, 30.0),
+                padding_secs: 0.25,
+                smart_split_search_secs: Some(3.0),
+                merge_separator: " ".to_string(),
+            };
+            let mut chunker = VadChunked::new(vad, chunk_cfg, opts);
+            let result = chunker
+                .transcribe(self.model.as_mut(), samples_16k)
+                .map_err(|e| anyhow::anyhow!("transcription failed: {e}"))?;
+            let segments = convert_segments(&result, speaker);
+            let text = clean_transcript_text(&result.text);
+            return Ok((text, segments, vad_label));
+        }
+
+        let result = self
+            .model
+            .transcribe(samples_16k, &opts)
+            .map_err(|e| anyhow::anyhow!("transcription failed: {e}"))?;
+        let segments = convert_segments(&result, speaker);
+        let text = clean_transcript_text(&result.text);
+        Ok((text, segments, "disabled".to_string()))
+    }
+
+    /// Decodes an audio file in pure Rust and transcribes it end-to-end.
+    pub fn transcribe_file(
+        &mut self,
+        audio_path: &Path,
+        speech_models_dir: &Path,
+        config: &TranscriptionConfig,
+    ) -> anyhow::Result<FileTranscription> {
+        let decoded = decode_audio_file_to_16k_mono(audio_path)
+            .with_context(|| format!("decoding {}", audio_path.display()))?;
+        let (text, segments, vad_used) = self.transcribe_samples(
+            &decoded.samples_16k,
+            speech_models_dir,
+            config,
+            SpeakerChannel::File,
+        )?;
+        Ok(FileTranscription {
+            model_id: self.id.clone(),
+            model_name: self.name.clone(),
+            language: config.language.clone(),
+            duration_secs: decoded.duration_secs,
+            vad_used,
+            text,
+            segments,
+        })
+    }
+
+    /// Creates a streaming VAD-chunked session for one live audio channel (`You` or `Other`).
+    pub fn new_live_stream(
+        &self,
+        speech_models_dir: &Path,
+        config: &TranscriptionConfig,
+        speaker: SpeakerChannel,
+    ) -> LiveChannelStream {
+        let (vad, vad_label) = if config.use_vad {
+            build_vad(speech_models_dir, config.vad_threshold)
+        } else {
+            (
+                Box::new(SmoothedVad::new(Box::new(EnergyVad::new(480, 0.008)), 15, 15, 2))
+                    as Box<dyn Vad>,
+                "energy-vad".to_string(),
+            )
+        };
+        let chunk_cfg = VadChunkedConfig {
+            min_chunk_secs: 1.0,
+            // Shorter chunks in live mode so transcript lines appear promptly during meetings.
+            max_chunk_secs: config.max_chunk_secs.clamp(6.0, 15.0),
+            padding_secs: 0.2,
+            smart_split_search_secs: Some(2.0),
+            merge_separator: " ".to_string(),
+        };
+        let opts = config.to_transcribe_options(self.supports_language_hint);
+        LiveChannelStream {
+            speaker,
+            vad_label,
+            chunker: VadChunked::new(vad, chunk_cfg, opts),
+        }
+    }
+
+    /// Feeds live 16 kHz mono samples into a [`LiveChannelStream`], returning any completed
+    /// speech chunks immediately.
+    pub fn feed_live(
+        &mut self,
+        stream: &mut LiveChannelStream,
+        samples_16k: &[f32],
+    ) -> anyhow::Result<Vec<TranscriptSegment>> {
+        if samples_16k.is_empty() {
+            return Ok(Vec::new());
+        }
+        let completed = stream
+            .chunker
+            .feed(self.model.as_mut(), samples_16k)
+            .map_err(|e| anyhow::anyhow!("live transcription failed: {e}"))?;
+        let mut out = Vec::new();
+        for res in completed {
+            let segs = convert_segments(&res, stream.speaker);
+            if !segs.is_empty() {
+                out.extend(segs);
+            } else {
+                let text = clean_transcript_text(&res.text);
+                if !text.is_empty() {
+                    out.push(TranscriptSegment {
+                        start_secs: 0.0,
+                        end_secs: 0.0,
+                        speaker: stream.speaker,
+                        text,
+                    });
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Flushes any trailing buffered speech at the end of a live recording session.
+    pub fn finish_live(
+        &mut self,
+        stream: &mut LiveChannelStream,
+    ) -> anyhow::Result<Vec<TranscriptSegment>> {
+        let final_res = stream
+            .chunker
+            .finish(self.model.as_mut())
+            .map_err(|e| anyhow::anyhow!("finalizing live transcription: {e}"))?;
+        Ok(convert_segments(&final_res, stream.speaker))
+    }
+}
+
+/// Stateful per-channel live VAD chunker (`You` from mic, `Other` from system audio).
+pub struct LiveChannelStream {
+    pub speaker: SpeakerChannel,
+    pub vad_label: String,
+    chunker: VadChunked,
+}
+
+/// Builds a smoothed Silero VAD from the bundled `silero_vad_v4.onnx` weights (materializing
+/// them into `speech_models_dir` on first use), falling back to smoothed energy VAD only if
+/// disk write or ONNX initialization fails.
+pub fn build_vad(speech_models_dir: &Path, threshold: f32) -> (Box<dyn Vad>, String) {
+    if let Ok(silero_path) = ensure_bundled_silero_vad(speech_models_dir) {
+        match SileroVad::new(&silero_path, threshold.clamp(0.05, 0.95)) {
+            Ok(silero) => {
+                // Handy's recommended Silero smoothing: 15 prefill (450ms), 15 hangover (450ms), 2 onset (60ms).
+                let smoothed = SmoothedVad::new(Box::new(silero), 15, 15, 2);
+                return (Box::new(smoothed), "silero-v4".to_string());
+            }
+            Err(err) => {
+                tracing::warn!(
+                    "failed to initialize bundled Silero VAD at {} ({err}); falling back to EnergyVad",
+                    silero_path.display()
+                );
+            }
+        }
+    }
+    let energy = EnergyVad::new(480, 0.012);
+    let smoothed = SmoothedVad::new(Box::new(energy), 15, 15, 2);
+    (Box::new(smoothed), "energy-vad".to_string())
+}
+
+fn convert_segments(
+    result: &transcribe_rs::TranscriptionResult,
+    speaker: SpeakerChannel,
+) -> Vec<TranscriptSegment> {
+    if let Some(segs) = &result.segments {
+        let mut out = Vec::new();
+        for seg in segs {
+            let text = clean_transcript_text(&seg.text);
+            if text.is_empty() {
+                continue;
+            }
+            out.push(TranscriptSegment {
+                start_secs: seg.start.max(0.0),
+                end_secs: seg.end.max(seg.start.max(0.0)),
+                speaker,
+                text,
+            });
+        }
+        if !out.is_empty() {
+            return out;
+        }
+    }
+    let text = clean_transcript_text(&result.text);
+    if text.is_empty() {
+        Vec::new()
+    } else {
+        vec![TranscriptSegment {
+            start_secs: 0.0,
+            end_secs: 0.0,
+            speaker,
+            text,
+        }]
+    }
+}
+
+/// Strips Whisper/Parakeet bracketed silence artifacts and collapses redundant whitespace.
+pub fn clean_transcript_text(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "[blank_audio]" | "(blank audio)" | "[silence]" | "(silence)" | "[music]" | "(music)"
+    ) {
+        return String::new();
+    }
+    trimmed.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Compacts free-form meeting notes / names / terms into a clean single-line conditioning prompt
+/// bounded to ~350 characters so Whisper / prompting-capable models stay well inside their prompt
+/// token budget.
+fn compact_context_prompt(raw: &str) -> Option<String> {
+    let cleaned = raw
+        .lines()
+        .map(|l| l.trim().trim_start_matches(['-', '*', '•', '#']).trim())
+        .filter(|l| !l.is_empty())
+        .collect::<Vec<_>>()
+        .join("; ");
+    let collapsed = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.is_empty() {
+        return None;
+    }
+    let bounded: String = collapsed.chars().take(350).collect();
+    Some(bounded)
+}
+
+/// Extracts up to 32 concise custom vocabulary terms (names, acronyms, domain phrases) from
+/// meeting notes for models that expose `Feature::Vocabulary`.
+fn extract_vocabulary_terms(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for part in raw.split(['\n', ',', ';']) {
+        let term = part
+            .trim()
+            .trim_start_matches(['-', '*', '•', '#'])
+            .trim();
+        if term.len() < 2 || term.len() > 64 {
+            continue;
+        }
+        let key = term.to_ascii_lowercase();
+        if seen.insert(key) {
+            out.push(term.to_string());
+            if out.len() >= 32 {
+                break;
+            }
+        }
+    }
+    out
+}
+
+/// Formats seconds as `MM:SS` (or `H:MM:SS` for recordings >= 1 hour).
+pub fn format_timestamp(secs: f32) -> String {
+    let total = secs.max(0.0).floor() as u64;
+    let h = total / 3600;
+    let m = (total % 3600) / 60;
+    let s = total % 60;
+    if h > 0 {
+        format!("{h}:{m:02}:{s:02}")
+    } else {
+        format!("{m:02}:{s:02}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn formats_timestamps_and_cleans_blank_artifacts() {
+        assert_eq!(format_timestamp(0.0), "00:00");
+        assert_eq!(format_timestamp(65.9), "01:05");
+        assert_eq!(format_timestamp(3661.0), "1:01:01");
+        assert_eq!(clean_transcript_text("  [BLANK_AUDIO] "), "");
+        assert_eq!(clean_transcript_text("  hello   world \n "), "hello world");
+    }
+
+    #[test]
+    fn compacts_context_prompt_and_extracts_vocabulary_terms() {
+        let notes = "- Truls Aagedal, Silero VAD\n- GPUI; Parakeet V3\n- truls aagedal\n";
+        let prompt = compact_context_prompt(notes).unwrap();
+        assert_eq!(prompt, "Truls Aagedal, Silero VAD; GPUI; Parakeet V3; truls aagedal");
+
+        let terms = extract_vocabulary_terms(notes);
+        assert_eq!(terms, vec!["Truls Aagedal", "Silero VAD", "GPUI", "Parakeet V3"]);
+    }
+
+    #[test]
+    fn bundled_silero_vad_loads_and_classifies_silence() {
+        let dir = std::env::temp_dir().join(format!("superviser-silero-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (mut vad, label) = build_vad(&dir, 0.3);
+        assert_eq!(label, "silero-v4");
+        let silence = vec![0.0f32; 480];
+        assert!(!vad.is_speech(&silence).unwrap());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+}

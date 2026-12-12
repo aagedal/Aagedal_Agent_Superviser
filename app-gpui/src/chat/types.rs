@@ -69,6 +69,36 @@ pub(super) enum DiffScope {
     ThisChat,
 }
 
+/// Top-level chat workflow mode in the built-in harness:
+/// - `Build`: engineering/coding mode (git controls, diff drawer, post-edit checks).
+/// - `Plan`: read-only analysis and planning mode.
+/// - `Desk`: meetings, audio transcription, notes, and documents (replaces git UI with Desk drawer).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum ChatMode {
+    #[default]
+    Build,
+    Plan,
+    Desk,
+}
+
+impl ChatMode {
+    pub(super) fn label(self) -> &'static str {
+        match self {
+            Self::Build => "Build",
+            Self::Plan => "Plan",
+            Self::Desk => "Desk",
+        }
+    }
+
+    pub(super) fn is_plan(self) -> bool {
+        self == Self::Plan
+    }
+
+    pub(super) fn is_desk(self) -> bool {
+        self == Self::Desk
+    }
+}
+
 #[derive(Clone)]
 pub(super) struct QueuedFollowup {
     pub(super) display_text: String,
@@ -650,6 +680,7 @@ pub(super) struct SkillEditor {
 pub(super) enum SlashMenuItem {
     Skill(Skill),
     Plan,
+    Desk,
     Check,
     Shell,
     WebSearch,

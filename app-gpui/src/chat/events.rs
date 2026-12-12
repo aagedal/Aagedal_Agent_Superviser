@@ -98,6 +98,13 @@ impl ChatWindow {
             AppEvent::LoadProgress { .. } | AppEvent::Reasoning | AppEvent::Knowledge => {
                 cx.notify();
             }
+            AppEvent::Speech => {
+                if self.backend.app.speech.is_recording() {
+                    self.start_recording_ticker(cx);
+                }
+                self.refresh_desk_files(cx);
+                cx.notify();
+            }
             AppEvent::Projects => {
                 self.rebuild_project_select(window, cx);
                 self.refresh_post_edit_check();

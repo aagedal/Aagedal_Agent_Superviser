@@ -96,6 +96,8 @@ impl Backend {
             .get_or_init(|| async {
                 self.supervisor.abort();
                 self.pr_poller.abort();
+                self.app.speech.stop_audio();
+                let _ = self.app.speech.stop_meeting().await;
                 self.app.shutdown_async().await;
             })
             .await;
@@ -431,6 +433,201 @@ impl Backend {
                 }
                 Err(e) => Err(format!("{e:#}")),
             };
+            let _ = tx.send(res);
+        });
+        rx
+    }
+
+    /// Starts downloading a local speech model (Whisper, Parakeet V3, or Silero VAD) on Tokio.
+    pub fn download_speech_model(
+        self: &Arc<Self>,
+        model_id: String,
+    ) -> std::result::Result<String, String> {
+        let _enter = self.tokio.enter();
+        self.app
+            .speech
+            .start_download(&self.app, &model_id)
+            .map_err(|e| format!("{e:#}"))
+    }
+
+    /// Deletes a managed local speech model from disk on Tokio.
+    pub fn delete_speech_model(
+        self: &Arc<Self>,
+        model_id: String,
+    ) -> tokio::sync::oneshot::Receiver<std::result::Result<(), String>> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let app = self.app.clone();
+        self.tokio.spawn(async move {
+            let res = app
+                .speech
+                .delete_model(&model_id)
+                .await
+                .map_err(|e| format!("{e:#}"));
+            let _ = tx.send(res);
+        });
+        rx
+    }
+
+    /// Transcribes a local audio file on Tokio and optionally saves a Markdown transcript in `save_root/meetings/`.
+    pub fn transcribe_audio_file(
+        self: &Arc<Self>,
+        audio_path: std::path::PathBuf,
+        language: Option<String>,
+        save_root: Option<std::path::PathBuf>,
+    ) -> tokio::sync::oneshot::Receiver<
+        std::result::Result<(superviser_speech::FileTranscription, Option<std::path::PathBuf>), String>,
+    > {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let app = self.app.clone();
+        self.tokio.spawn(async move {
+            let res = app
+                .speech
+                .transcribe_audio_file(&audio_path, language.as_deref(), save_root.as_deref())
+                .await
+                .map_err(|e| format!("{e:#}"));
+            let _ = tx.send(res);
+        });
+        rx
+    }
+
+    /// Starts a user-initiated live dual-channel meeting recording on Tokio.
+    pub fn start_meeting(
+        self: &Arc<Self>,
+        project_id: String,
+        project_root: std::path::PathBuf,
+        title: Option<String>,
+        source: Option<superviser_speech::CaptureSource>,
+        language: Option<String>,
+    ) -> tokio::sync::oneshot::Receiver<
+        std::result::Result<superviser_backend::ActiveMeetingSnapshot, String>,
+    > {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let app = self.app.clone();
+        self.tokio.spawn(async move {
+            let res = app
+                .speech
+                .start_meeting(
+                    &project_id,
+                    &project_root,
+                    title.as_deref(),
+                    source,
+                    language.as_deref(),
+                )
+                .await
+                .map_err(|e| format!("{e:#}"));
+            let _ = tx.send(res);
+        });
+        rx
+    }
+
+    /// Stops the active live meeting recording and flushes remaining speech on Tokio.
+    pub fn stop_meeting(
+        self: &Arc<Self>,
+    ) -> tokio::sync::oneshot::Receiver<
+        std::result::Result<Option<superviser_backend::ActiveMeetingSnapshot>, String>,
+    > {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let app = self.app.clone();
+        self.tokio.spawn(async move {
+            let res = app
+                .speech
+                .stop_meeting()
+                .await
+                .map_err(|e| format!("{e:#}"));
+            let _ = tx.send(res);
+        });
+        rx
+    }
+
+    /// Starts quick microphone dictation for the chat composer.
+    pub fn start_dictation(self: &Arc<Self>) -> std::result::Result<(), String> {
+        let _enter = self.tokio.enter();
+        self.app.speech.start_dictation().map_err(|e| format!("{e:#}"))
+    }
+
+    /// Re-transcribes a meeting's paired audio file with the currently active local speech model
+    /// and language, preserving the meeting title and user notes.
+    pub fn retranscribe_meeting(
+        self: &Arc<Self>,
+        project_root: std::path::PathBuf,
+        transcript_path: std::path::PathBuf,
+        audio_path: std::path::PathBuf,
+        language: Option<String>,
+    ) -> tokio::sync::oneshot::Receiver<std::result::Result<superviser_speech::FileTranscription, String>>
+    {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let app = self.app.clone();
+        self.tokio.spawn(async move {
+            let res = app
+                .speech
+                .retranscribe_meeting(
+                    &project_root,
+                    &transcript_path,
+                    &audio_path,
+                    language.as_deref(),
+                )
+                .await
+                .map_err(|e| format!("{e:#}"));
+            let _ = tx.send(res);
+        });
+        rx
+    }
+
+    /// Loads (off the UI thread) and starts/seeks inline audio playback for `path`.
+    pub fn play_audio(
+        self: &Arc<Self>,
+        path: std::path::PathBuf,
+        start_secs: Option<f32>,
+    ) -> tokio::sync::oneshot::Receiver<std::result::Result<superviser_speech::PlaybackState, String>>
+    {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let app = self.app.clone();
+        self.tokio.spawn(async move {
+            let res = tokio::task::spawn_blocking(move || {
+                app.speech
+                    .play_audio(&path, start_secs)
+                    .map_err(|e| format!("{e:#}"))
+            })
+            .await
+            .unwrap_or_else(|e| Err(format!("playback task panicked: {e}")));
+            let _ = tx.send(res);
+        });
+        rx
+    }
+
+    /// Toggles play/pause for `path` (decodes off the UI thread if not yet loaded).
+    pub fn toggle_audio_playback(
+        self: &Arc<Self>,
+        path: std::path::PathBuf,
+    ) -> tokio::sync::oneshot::Receiver<std::result::Result<superviser_speech::PlaybackState, String>>
+    {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let app = self.app.clone();
+        self.tokio.spawn(async move {
+            let res = tokio::task::spawn_blocking(move || {
+                app.speech
+                    .toggle_audio_playback(&path)
+                    .map_err(|e| format!("{e:#}"))
+            })
+            .await
+            .unwrap_or_else(|e| Err(format!("playback task panicked: {e}")));
+            let _ = tx.send(res);
+        });
+        rx
+    }
+
+    /// Stops composer dictation and returns the locally transcribed text.
+    pub fn stop_dictation(
+        self: &Arc<Self>,
+    ) -> tokio::sync::oneshot::Receiver<std::result::Result<String, String>> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let app = self.app.clone();
+        self.tokio.spawn(async move {
+            let res = app
+                .speech
+                .stop_dictation_and_transcribe()
+                .await
+                .map_err(|e| format!("{e:#}"));
             let _ = tx.send(res);
         });
         rx

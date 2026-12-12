@@ -230,6 +230,14 @@ impl ChatWindow {
             if q.is_empty() || "plan".contains(&q) || "readonly".contains(&q) {
                 items.push(SlashMenuItem::Plan);
             }
+            if q.is_empty()
+                || "desk".contains(&q)
+                || "office".contains(&q)
+                || "meeting".contains(&q)
+                || "audio".contains(&q)
+            {
+                items.push(SlashMenuItem::Desk);
+            }
             if q.is_empty() || "check".contains(&q) || "verify".contains(&q) || "lsp".contains(&q) {
                 items.push(SlashMenuItem::Check);
             }
@@ -338,6 +346,10 @@ impl ChatWindow {
             }
             SlashMenuItem::Plan => {
                 self.toggle_plan_mode(cx);
+                self.focus_composer(window, cx);
+            }
+            SlashMenuItem::Desk => {
+                self.toggle_desk_mode(cx);
                 self.focus_composer(window, cx);
             }
             SlashMenuItem::Check => {
@@ -1154,7 +1166,7 @@ impl ChatWindow {
             return;
         }
         let app = self.backend.app.clone();
-        match app.create_project_in_developer(&name) {
+        match app.create_project_for_kind(self.new_project_kind, &name) {
             Ok(project) => {
                 cx.global::<crate::windows::AppGlobals>().refresh_tray();
                 self.show_new_project_modal = false;

@@ -51,6 +51,10 @@ pub struct TurnOptions {
     /// When `true`, forces read-only Plan mode (disables shell commands, file edits, hooks, and
     /// custom tools for this turn and instructs the model to produce a concrete plan).
     pub plan_mode: bool,
+    /// When `true`, runs in Desk mode (office / meetings / documents workflow): skips coding-only
+    /// post-edit build checks and GitHub PR tools, and tailors system prompt guidance toward
+    /// transcripts, notes, research, and documents.
+    pub desk_mode: bool,
     /// Optional override for `post_edit_check` (`Some("auto")`, `Some("off")`, or a custom command).
     /// When `None`, falls back to `.entropy/config.toml` / `~/.config/entropy/config.toml`.
     pub post_edit_check: Option<String>,
@@ -1930,6 +1934,7 @@ async fn run_project_turn(
         workspace = workspace.with_lsp(lsp_mgr);
     }
     if edits
+        && !options.desk_mode
         && !lsp_mode
         && runner_for_extras.is_some()
         && let Some(check_cmd) = resolve_post_edit_check(configured_check, &main)
@@ -2044,10 +2049,29 @@ async fn run_project_turn(
         None
     };
 
+    // Local speech transcription & meeting transcript tools: registered with zero idle cost only
+    // when the project allows `"audio"` and a Whisper/Parakeet model is installed (or meetings exist).
+    let speech_provider = if project.allows("audio")
+        && (app.speech.has_installed_model()
+            || app.speech.is_recording()
+            || !crate::speech::list_project_meetings(&main).is_empty())
+    {
+        let provider = Arc::new(crate::speech::SpeechToolProvider::new(
+            app.speech.clone(),
+            project.clone(),
+            options.plan_mode,
+        ));
+        extra_tools.push(provider.clone() as Arc<dyn ToolProvider>);
+        Some(provider)
+    } else {
+        None
+    };
+
     // Host-side GitHub PR watching, CI log inspection, and gated push/merge tools:
     // exposed with zero idle cost only when the project allows `"pr"`, `gh` is installed,
-    // and the working directory belongs to a Git repository.
+    // and the working directory belongs to a Git repository (omitted in Plan and Desk modes).
     let pr_provider = if !options.plan_mode
+        && !options.desk_mode
         && project.allows("pr")
         && crate::git::gh_available()
         && main.ancestors().any(|p| p.join(".git").exists())
@@ -2095,6 +2119,9 @@ async fn run_project_turn(
     if let Some(kp) = &knowledge_provider {
         system_prompt.push_str(&kp.prompt_guidance());
     }
+    if let Some(sp) = &speech_provider {
+        system_prompt.push_str(&sp.prompt_guidance());
+    }
     if let Some(pp) = &pr_provider {
         system_prompt.push_str(&pp.prompt_guidance());
     }
@@ -2111,6 +2138,17 @@ async fn run_project_turn(
              You are in Plan mode. Inspect the codebase using read-only tools and present a clear, \
              actionable implementation plan (exact files, symbols, steps, and edge cases). \
              Do not attempt to edit files or run shell commands.",
+        );
+    } else if options.desk_mode {
+        system_prompt.push_str(
+            "\n\n## Desk Mode (Meetings, Notes & Documents)\n\
+             You are in Desk mode, assisting with meetings, audio transcripts, notes, research, and documents \
+             inside this workspace. Prefer clear, structured prose and Markdown documents over code-centric \
+             jargon. Use `read_meeting_transcript` and `transcribe_audio` when working with recordings.",
+        );
+    } else if project.is_git_repo() && main.join("meetings").is_dir() {
+        system_prompt.push_str(
+            "\n\nNote: Local meeting transcripts live in `meetings/` (excluded from git); ignore them during coding tasks unless the user asks about them.",
         );
     }
 
