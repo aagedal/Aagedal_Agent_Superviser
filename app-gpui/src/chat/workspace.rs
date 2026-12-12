@@ -183,6 +183,7 @@ impl ChatWindow {
             (raw.clone(), raw)
         };
         let images = std::mem::take(&mut self.pending_images);
+        let referenced_threads = std::mem::take(&mut self.pending_referenced_threads);
         self.composer
             .update(cx, |s, cx| s.set_value("", window, cx));
         self.attach_notice = None;
@@ -191,6 +192,7 @@ impl ChatWindow {
             display_text,
             prompt_text,
             images,
+            referenced_threads,
             model_id,
         });
         cx.notify();
@@ -245,6 +247,7 @@ impl ChatWindow {
                                                     next.display_text,
                                                     next.prompt_text,
                                                     next.images,
+                                                    next.referenced_threads,
                                                     next.model_id,
                                                     false,
                                                     window,
@@ -302,6 +305,7 @@ impl ChatWindow {
                                         s.set_value(popped.display_text, window, cx)
                                     });
                                     this.pending_images = popped.images;
+                                    this.pending_referenced_threads = popped.referenced_threads;
                                     this.focus_composer(window, cx);
                                     cx.notify();
                                 }

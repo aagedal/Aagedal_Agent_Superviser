@@ -175,6 +175,10 @@ pub struct ChatWindow {
     desk_confirm_delete_meeting: Option<PathBuf>,
     desk_confirm_delete_deck: Option<PathBuf>,
     active_presentation: Option<presenter::ActivePresentation>,
+    presentation_load_gen: u64,
+    desk_detail_gen: u64,
+    memory_load_gen: u64,
+    desk_notes_flush_seq: Arc<std::sync::atomic::AtomicU64>,
     desk_editing_title: bool,
     desk_meeting_title_input: Entity<InputState>,
     desk_meeting_notes_input: Entity<TextareaState>,
@@ -452,9 +456,22 @@ impl ChatWindow {
                 if matches!(event, InputEvent::Change) {
                     let notes = entity.read(cx).value().to_string();
                     this.backend.app.speech.set_live_notes_memory(&notes);
+                    // Debounce disk flushes so rapid typing coalesces into one background write.
+                    let seq = this
+                        .desk_notes_flush_seq
+                        .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                        .wrapping_add(1);
+                    let seq_ref = this.desk_notes_flush_seq.clone();
                     let app = this.backend.app.clone();
-                    this.backend.tokio.spawn_blocking(move || {
-                        app.speech.flush_live_notes_disk();
+                    this.backend.tokio.spawn(async move {
+                        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+                        if seq_ref.load(std::sync::atomic::Ordering::SeqCst) != seq {
+                            return;
+                        }
+                        let _ = tokio::task::spawn_blocking(move || {
+                            app.speech.flush_live_notes_disk();
+                        })
+                        .await;
                     });
                 }
             },
@@ -839,6 +856,10 @@ impl ChatWindow {
             desk_confirm_delete_meeting: None,
             desk_confirm_delete_deck: None,
             active_presentation: None,
+            presentation_load_gen: 0,
+            desk_detail_gen: 0,
+            memory_load_gen: 0,
+            desk_notes_flush_seq: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             desk_editing_title: false,
             desk_meeting_title_input,
             desk_meeting_notes_input,
@@ -1017,7 +1038,7 @@ impl ChatWindow {
         self.refresh_post_edit_check();
         self.refresh_persistent_shell();
         self.refresh_web_search();
-        self.refresh_project_memory();
+        self.refresh_project_memory(cx);
         self.probe_subscription_providers(cx);
         self.start_system_metrics_polling(cx);
         if self.selected_project.is_some() {
@@ -7014,6 +7035,7 @@ impl Render for ChatWindow {
                         let display_text = pending.display_text.clone();
                         let prompt_text = pending.prompt_text.clone();
                         let images = pending.images.clone();
+                        let referenced_threads = pending.referenced_threads.clone();
                         let mid = pending.model_id.clone();
                         let unload_ids = pending.unload_ids.clone();
                         let from_composer = pending.from_composer;
@@ -7049,12 +7071,14 @@ impl Render for ChatWindow {
                                                     s.set_value("", window, cx);
                                                 });
                                                 this.pending_images.clear();
+                                                this.pending_referenced_threads.clear();
                                                 this.attach_notice = None;
                                             }
                                             this.dispatch_send(
                                                 display_text.clone(),
                                                 prompt_text.clone(),
                                                 images.clone(),
+                                                referenced_threads.clone(),
                                                 mid.clone(),
                                                 unload_ids.clone(),
                                                 window,

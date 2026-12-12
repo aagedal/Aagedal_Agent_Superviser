@@ -1360,10 +1360,32 @@ impl ChatWindow {
 
     // --- Compact Project Memory (.entropy/MEMORY.md) ---
 
-    pub(super) fn refresh_project_memory(&mut self) {
-        self.cached_project_memory = self
-            .current_project_root()
-            .and_then(|root| superviser_backend::agent::load_project_memory(&root));
+    pub(super) fn refresh_project_memory(&mut self, cx: &mut Context<Self>) {
+        let origin_project = self.selected_project.clone();
+        self.memory_load_gen = self.memory_load_gen.wrapping_add(1);
+        let req_gen = self.memory_load_gen;
+        let Some(root) = self.current_project_root() else {
+            self.cached_project_memory = None;
+            return;
+        };
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.backend.tokio.spawn_blocking(move || {
+            let loaded = superviser_backend::agent::load_project_memory(&root);
+            let _ = tx.send(loaded);
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(loaded) = rx.await else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                if this.memory_load_gen != req_gen || this.selected_project != origin_project {
+                    return;
+                }
+                this.cached_project_memory = loaded;
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub(super) fn project_memory_note_count(&self) -> usize {
@@ -1379,7 +1401,7 @@ impl ChatWindow {
     }
 
     pub(super) fn toggle_memory_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.refresh_project_memory();
+        self.refresh_project_memory(cx);
         self.show_memory_panel = !self.show_memory_panel;
         self.confirm_clear_memory = false;
         self.memory_notice = None;
@@ -1412,57 +1434,115 @@ impl ChatWindow {
             cx.notify();
             return;
         };
+        let origin_project = self.selected_project.clone();
+        let origin_chat = self.chat_gen;
+        self.memory_load_gen = self.memory_load_gen.wrapping_add(1);
+        let req_gen = self.memory_load_gen;
         if trimmed.eq_ignore_ascii_case("clear") {
-            match superviser_backend::agent::clear_project_memory(&root) {
-                Ok(removed) => {
-                    self.refresh_project_memory();
-                    self.confirm_clear_memory = false;
-                    self.blocks.push(ChatBlock::StatusNote {
-                        text: if removed {
-                            "Cleared project memory (`.entropy/MEMORY.md`).".into()
-                        } else {
-                            "Project memory is already empty.".into()
-                        },
-                        is_error: false,
-                    });
-                }
-                Err(e) => {
-                    self.blocks.push(ChatBlock::StatusNote {
-                        text: format!("Could not clear project memory: {e:#}"),
-                        is_error: true,
-                    });
-                }
-            }
-            self.scroll_if_following();
-            cx.notify();
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            self.backend.tokio.spawn_blocking(move || {
+                let res = superviser_backend::agent::clear_project_memory(&root)
+                    .map(|removed| {
+                        let fresh = superviser_backend::agent::load_project_memory(&root);
+                        (removed, fresh)
+                    })
+                    .map_err(|e| format!("{e:#}"));
+                let _ = tx.send(res);
+            });
+            cx.spawn(async move |this, cx| {
+                let Ok(res) = rx.await else {
+                    return;
+                };
+                let _ = this.update(cx, |this, cx| {
+                    let same_project = this.selected_project == origin_project;
+                    match res {
+                        Ok((removed, fresh)) => {
+                            if same_project && this.memory_load_gen == req_gen {
+                                this.cached_project_memory = fresh;
+                                this.confirm_clear_memory = false;
+                            }
+                            if this.chat_gen == origin_chat {
+                                this.blocks.push(ChatBlock::StatusNote {
+                                    text: if removed {
+                                        "Cleared project memory (`.entropy/MEMORY.md`).".into()
+                                    } else {
+                                        "Project memory is already empty.".into()
+                                    },
+                                    is_error: false,
+                                });
+                                this.scroll_if_following();
+                            }
+                        }
+                        Err(e) => {
+                            if this.chat_gen == origin_chat {
+                                this.blocks.push(ChatBlock::StatusNote {
+                                    text: format!("Could not clear project memory: {e}"),
+                                    is_error: true,
+                                });
+                                this.scroll_if_following();
+                            }
+                        }
+                    }
+                    cx.notify();
+                });
+            })
+            .detach();
             return;
         }
         let note = trimmed
             .strip_prefix("add ")
             .or_else(|| trimmed.strip_prefix("ADD "))
             .unwrap_or(trimmed)
-            .trim();
-        match superviser_backend::agent::append_project_memory(&root, note) {
-            Ok((_, added)) => {
-                self.refresh_project_memory();
-                self.blocks.push(ChatBlock::StatusNote {
-                    text: if added {
-                        format!("Saved to `.entropy/MEMORY.md`: {note}")
-                    } else {
-                        "That note is already in `.entropy/MEMORY.md`.".into()
-                    },
-                    is_error: false,
-                });
-            }
-            Err(e) => {
-                self.blocks.push(ChatBlock::StatusNote {
-                    text: format!("Could not save project memory: {e:#}"),
-                    is_error: true,
-                });
-            }
-        }
-        self.scroll_if_following();
-        cx.notify();
+            .trim()
+            .to_string();
+        let note_bg = note.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.backend.tokio.spawn_blocking(move || {
+            let res = superviser_backend::agent::append_project_memory(&root, &note_bg)
+                .map(|(_, added)| {
+                    let fresh = superviser_backend::agent::load_project_memory(&root);
+                    (added, fresh)
+                })
+                .map_err(|e| format!("{e:#}"));
+            let _ = tx.send(res);
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(res) = rx.await else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                let same_project = this.selected_project == origin_project;
+                match res {
+                    Ok((added, fresh)) => {
+                        if same_project && this.memory_load_gen == req_gen {
+                            this.cached_project_memory = fresh;
+                        }
+                        if this.chat_gen == origin_chat {
+                            this.blocks.push(ChatBlock::StatusNote {
+                                text: if added {
+                                    format!("Saved to `.entropy/MEMORY.md`: {note}")
+                                } else {
+                                    "That note is already in `.entropy/MEMORY.md`.".into()
+                                },
+                                is_error: false,
+                            });
+                            this.scroll_if_following();
+                        }
+                    }
+                    Err(e) => {
+                        if this.chat_gen == origin_chat {
+                            this.blocks.push(ChatBlock::StatusNote {
+                                text: format!("Could not save project memory: {e}"),
+                                is_error: true,
+                            });
+                            this.scroll_if_following();
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub(super) fn add_project_memory_from_input(
@@ -1479,43 +1559,92 @@ impl ChatWindow {
             cx.notify();
             return;
         };
-        match superviser_backend::agent::append_project_memory(&root, &note) {
-            Ok((_, added)) => {
-                self.refresh_project_memory();
-                self.memory_input
-                    .update(cx, |s, cx| s.set_value("", window, cx));
-                self.confirm_clear_memory = false;
-                self.memory_notice = Some((
-                    if added {
-                        "Added note to .entropy/MEMORY.md.".into()
-                    } else {
-                        "That note is already saved.".into()
-                    },
-                    false,
-                ));
-            }
-            Err(e) => {
-                self.memory_notice = Some((format!("{e:#}"), true));
-            }
-        }
-        cx.notify();
+        let origin_project = self.selected_project.clone();
+        self.memory_load_gen = self.memory_load_gen.wrapping_add(1);
+        let req_gen = self.memory_load_gen;
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.backend.tokio.spawn_blocking(move || {
+            let res = superviser_backend::agent::append_project_memory(&root, &note)
+                .map(|(_, added)| {
+                    let fresh = superviser_backend::agent::load_project_memory(&root);
+                    (added, fresh)
+                })
+                .map_err(|e| format!("{e:#}"));
+            let _ = tx.send(res);
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(res) = rx.await else {
+                return;
+            };
+            let _ = this.update_in(cx, |this, window, cx| {
+                if this.selected_project != origin_project {
+                    return;
+                }
+                match res {
+                    Ok((added, fresh)) => {
+                        if this.memory_load_gen == req_gen {
+                            this.cached_project_memory = fresh;
+                        }
+                        this.memory_input
+                            .update(cx, |s, cx| s.set_value("", window, cx));
+                        this.confirm_clear_memory = false;
+                        this.memory_notice = Some((
+                            if added {
+                                "Added note to .entropy/MEMORY.md.".into()
+                            } else {
+                                "That note is already saved.".into()
+                            },
+                            false,
+                        ));
+                    }
+                    Err(e) => {
+                        this.memory_notice = Some((e, true));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub(super) fn clear_project_memory_confirmed(&mut self, cx: &mut Context<Self>) {
         let Some(root) = self.current_project_root() else {
             return;
         };
-        match superviser_backend::agent::clear_project_memory(&root) {
-            Ok(_) => {
-                self.refresh_project_memory();
-                self.confirm_clear_memory = false;
-                self.memory_notice = Some(("Cleared .entropy/MEMORY.md.".into(), false));
-            }
-            Err(e) => {
-                self.memory_notice = Some((format!("{e:#}"), true));
-            }
-        }
-        cx.notify();
+        let origin_project = self.selected_project.clone();
+        self.memory_load_gen = self.memory_load_gen.wrapping_add(1);
+        let req_gen = self.memory_load_gen;
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.backend.tokio.spawn_blocking(move || {
+            let res = superviser_backend::agent::clear_project_memory(&root)
+                .map(|_| superviser_backend::agent::load_project_memory(&root))
+                .map_err(|e| format!("{e:#}"));
+            let _ = tx.send(res);
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(res) = rx.await else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                if this.selected_project != origin_project {
+                    return;
+                }
+                match res {
+                    Ok(fresh) => {
+                        if this.memory_load_gen == req_gen {
+                            this.cached_project_memory = fresh;
+                        }
+                        this.confirm_clear_memory = false;
+                        this.memory_notice = Some(("Cleared .entropy/MEMORY.md.".into(), false));
+                    }
+                    Err(e) => {
+                        this.memory_notice = Some((e, true));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub(super) fn render_memory_panel(
@@ -1762,7 +1891,7 @@ impl ChatWindow {
             let result = rx.await;
             let _ = this.update(cx, |this, cx| {
                 this.learning_memory = false;
-                this.refresh_project_memory();
+                this.refresh_project_memory(cx);
                 let same_chat = this.chat_gen == origin_gen;
                 let same_project = this.selected_project.as_deref() == Some(origin_pid.as_str());
                 match result {

@@ -445,8 +445,8 @@ impl SettingsWindow {
                     .border_1()
                     .border_color(if active_n > 0 { p.accent } else { p.line })
                     .hover(|s| s.bg(p.chip))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.set_tab(SettingsTab::Status, cx);
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.set_tab(SettingsTab::Status, window, cx);
                     }))
                     .child(div().size(px(7.0)).rounded_full().bg(dot))
                     .child(
@@ -471,8 +471,8 @@ impl SettingsWindow {
                 .border_1()
                 .border_color(p.warn)
                 .hover(|s| s.bg(p.chip))
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.set_tab(SettingsTab::Status, cx);
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.set_tab(SettingsTab::Status, window, cx);
                 }))
                 .child(div().size(px(7.0)).rounded_full().bg(p.warn))
                 .child(

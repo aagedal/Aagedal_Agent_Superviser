@@ -316,7 +316,7 @@ impl ChatWindow {
     }
 
     /// Opens a saved meeting transcript (and its paired audio player, if available) inline inside
-    /// the Desk drawer and hydrates the inline title & notes editors.
+    /// the Desk drawer off the UI thread and hydrates the inline title & notes editors.
     pub(super) fn open_desk_meeting(
         &mut self,
         path: PathBuf,
@@ -326,33 +326,52 @@ impl ChatWindow {
         let Some(proj) = self.active_project() else {
             return;
         };
+        let origin_project = Some(proj.id.clone());
         let root = proj.main().to_path_buf();
-        match read_meeting_detail(&path, &root) {
-            Ok(detail) => {
-                // If another track was playing, stop it when switching to a different meeting.
-                if let Some(st) = self.backend.app.speech.playback_state()
-                    && detail.audio_path.as_deref() != Some(st.path.as_path())
-                {
-                    self.pause_desk_audio();
+        self.desk_detail_gen = self.desk_detail_gen.wrapping_add(1);
+        let req_gen = self.desk_detail_gen;
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.backend.tokio.spawn_blocking(move || {
+            let res = read_meeting_detail(&path, &root).map_err(|e| format!("{e:#}"));
+            let _ = tx.send(res);
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(result) = rx.await else {
+                return;
+            };
+            let _ = this.update_in(cx, |this, window, cx| {
+                if this.desk_detail_gen != req_gen || this.selected_project != origin_project {
+                    return;
                 }
-                let title_val = detail.title.clone();
-                let notes_val = detail.notes.clone();
-                self.desk_detail_title_input
-                    .update(cx, |s, cx| s.set_value(title_val, window, cx));
-                self.desk_detail_notes_input
-                    .update(cx, |s, cx| s.set_value(notes_val, window, cx));
-                self.desk_selected_meeting = Some(detail);
-                self.desk_confirm_delete_meeting = None;
-                self.desk_editing_title = false;
-                self.show_desk_drawer = true;
-                self.show_diff_drawer = false;
-                self.desk_error = None;
-            }
-            Err(e) => {
-                self.desk_error = Some(format!("Could not open meeting transcript: {e:#}"));
-            }
-        }
-        cx.notify();
+                match result {
+                    Ok(detail) => {
+                        // If another track was playing, stop it when switching to a different meeting.
+                        if let Some(st) = this.backend.app.speech.playback_state()
+                            && detail.audio_path.as_deref() != Some(st.path.as_path())
+                        {
+                            this.pause_desk_audio();
+                        }
+                        let title_val = detail.title.clone();
+                        let notes_val = detail.notes.clone();
+                        this.desk_detail_title_input
+                            .update(cx, |s, cx| s.set_value(title_val, window, cx));
+                        this.desk_detail_notes_input
+                            .update(cx, |s, cx| s.set_value(notes_val, window, cx));
+                        this.desk_selected_meeting = Some(detail);
+                        this.desk_confirm_delete_meeting = None;
+                        this.desk_editing_title = false;
+                        this.show_desk_drawer = true;
+                        this.show_diff_drawer = false;
+                        this.desk_error = None;
+                    }
+                    Err(e) => {
+                        this.desk_error = Some(format!("Could not open meeting transcript: {e}"));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// Closes the inline meeting viewer and returns to the Desk overview.
@@ -365,7 +384,7 @@ impl ChatWindow {
     }
 
     /// Persists edited title and notes from the inline meeting detail inputs back to the
-    /// meeting's `meetings/*.md` file and refreshes the Meetings list.
+    /// meeting's `meetings/*.md` file off the UI thread and refreshes the Meetings list.
     pub(super) fn save_desk_meeting_metadata(
         &mut self,
         window: &mut Window,
@@ -377,35 +396,52 @@ impl ChatWindow {
         let Some(current) = self.desk_selected_meeting.as_ref() else {
             return;
         };
+        let origin_project = Some(proj.id.clone());
         let root = proj.main().to_path_buf();
         let path = current.path.clone();
         let new_title = self.desk_detail_title_input.read(cx).value().to_string();
         let new_notes = self.desk_detail_notes_input.read(cx).value().to_string();
-
-        match self
-            .backend
-            .app
-            .speech
-            .update_meeting_metadata(&root, &path, &new_title, &new_notes)
-        {
-            Ok(updated) => {
-                let title_val = updated.title.clone();
-                let notes_val = updated.notes.clone();
-                self.desk_detail_title_input
-                    .update(cx, |s, cx| s.set_value(title_val, window, cx));
-                self.desk_detail_notes_input
-                    .update(cx, |s, cx| s.set_value(notes_val, window, cx));
-                self.desk_selected_meeting = Some(updated);
-                self.desk_editing_title = false;
-                self.desk_error = None;
-                self.desk_notice = Some("Saved meeting title and notes.".to_string());
-                self.refresh_desk_files(cx);
-            }
-            Err(e) => {
-                self.desk_error = Some(format!("Could not save meeting details: {e:#}"));
-                cx.notify();
-            }
-        }
+        self.desk_detail_gen = self.desk_detail_gen.wrapping_add(1);
+        let req_gen = self.desk_detail_gen;
+        let app = self.backend.app.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.backend.tokio.spawn_blocking(move || {
+            let res = app
+                .speech
+                .update_meeting_metadata(&root, &path, &new_title, &new_notes)
+                .map_err(|e| format!("{e:#}"));
+            let _ = tx.send(res);
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(result) = rx.await else {
+                return;
+            };
+            let _ = this.update_in(cx, |this, window, cx| {
+                if this.desk_detail_gen != req_gen || this.selected_project != origin_project {
+                    return;
+                }
+                match result {
+                    Ok(updated) => {
+                        let title_val = updated.title.clone();
+                        let notes_val = updated.notes.clone();
+                        this.desk_detail_title_input
+                            .update(cx, |s, cx| s.set_value(title_val, window, cx));
+                        this.desk_detail_notes_input
+                            .update(cx, |s, cx| s.set_value(notes_val, window, cx));
+                        this.desk_selected_meeting = Some(updated);
+                        this.desk_editing_title = false;
+                        this.desk_error = None;
+                        this.desk_notice = Some("Saved meeting title and notes.".to_string());
+                        this.refresh_desk_files(cx);
+                    }
+                    Err(e) => {
+                        this.desk_error = Some(format!("Could not save meeting details: {e}"));
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
     }
 
     /// Deletes a saved meeting transcript (`meetings/*.md`) and its paired in-app audio recording

@@ -1157,8 +1157,8 @@ impl SettingsWindow {
                                                     .ghost()
                                                     .icon(IconName::FolderOpen)
                                                     .label("Use existing folder…")
-                                                    .on_click(cx.listener(|this, _, _, cx| {
-                                                        this.choose_existing_folder_in_settings(cx);
+                                                    .on_click(cx.listener(|this, _, window, cx| {
+                                                        this.choose_existing_folder_in_settings(window, cx);
                                                     })),
                                             ),
                                     )
@@ -1220,8 +1220,9 @@ impl SettingsWindow {
                                                                     .xsmall()
                                                                     .label("Pick another folder…")
                                                                     .on_click(cx.listener(
-                                                                        |this, _, _, cx| {
+                                                                        |this, _, window, cx| {
                                                                             this.choose_existing_folder_in_settings(
+                                                                                window,
                                                                                 cx,
                                                                             );
                                                                         },
@@ -1233,10 +1234,11 @@ impl SettingsWindow {
                                                                     .xsmall()
                                                                     .label("Use anyway")
                                                                     .on_click(cx.listener(
-                                                                        move |this, _, _, cx| {
+                                                                        move |this, _, window, cx| {
                                                                             this.confirm_project_folder_in_settings(
                                                                                 folder_confirm
                                                                                     .clone(),
+                                                                                window,
                                                                                 cx,
                                                                             );
                                                                         },
@@ -1473,13 +1475,14 @@ impl SettingsWindow {
                                 .danger()
                                 .small()
                                 .label("Remove")
-                                .on_click(cx.listener(move |this, _, _, cx| {
+                                .on_click(cx.listener(move |this, _, window, cx| {
                                     this.confirm_delete_project = None;
                                     this.editing_project = None;
                                     this.projects_selection = ProjectsSelection::AllProjects;
                                     if let Err(e) = this.backend.app.delete_project(&pid_confirm) {
                                         this.set_notice(format!("{e:#}"), true, cx);
                                     } else {
+                                        this.sync_projects_editor(window, cx);
                                         let app = this.backend.app.clone();
                                         this.backend.tokio.spawn(async move {
                                             app.sync_judge().await;

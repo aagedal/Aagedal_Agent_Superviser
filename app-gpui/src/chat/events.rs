@@ -1010,6 +1010,7 @@ impl ChatWindow {
                 next.display_text,
                 next.prompt_text,
                 next.images,
+                next.referenced_threads,
                 next.model_id,
                 false,
                 window,

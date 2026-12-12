@@ -113,7 +113,7 @@ impl ChatWindow {
         self.refresh_post_edit_check();
         self.refresh_persistent_shell();
         self.refresh_web_search();
-        self.refresh_project_memory();
+        self.refresh_project_memory(cx);
         self.refresh_workspace_files(cx);
         self.refresh_isolation_choices(cx);
     }
@@ -776,7 +776,7 @@ impl ChatWindow {
                         .ok_or_else(|| "that project no longer exists".to_string())?;
                     let eng = app
                         .engines
-                        .get_for(&app, &proj, backend)
+                        .get_for_session(&app, &proj, backend, Some(&sid))
                         .await
                         .map_err(|e| format!("{e:#}"))?;
                     let did_load_session = if !eng.is_busy(&sid) {
@@ -1149,7 +1149,7 @@ impl ChatWindow {
                         .ok_or_else(|| "that project no longer exists".to_string())?;
                     let eng = app
                         .engines
-                        .get_for(&app, &proj, backend)
+                        .get_for_session(&app, &proj, backend, Some(&chat_id))
                         .await
                         .map_err(|e| format!("{e:#}"))?;
                     eng.delete_session(&chat_id)
@@ -1496,14 +1496,33 @@ impl ChatWindow {
             self.show_slash_menu = false;
             self.attach_notice = None;
             let images = std::mem::take(&mut self.pending_images);
+            let referenced_threads = std::mem::take(&mut self.pending_referenced_threads);
             self.composer
                 .update(cx, |state, cx| state.set_value("", window, cx));
-            self.dispatch_steer(display_text, prompt_text, images, model_id, window, cx);
+            self.dispatch_steer(
+                display_text,
+                prompt_text,
+                images,
+                referenced_threads,
+                model_id,
+                window,
+                cx,
+            );
             return;
         }
 
         let images = self.pending_images.clone();
-        self.send_or_prompt_room(display_text, prompt_text, images, model_id, true, window, cx);
+        let referenced_threads = self.pending_referenced_threads.clone();
+        self.send_or_prompt_room(
+            display_text,
+            prompt_text,
+            images,
+            referenced_threads,
+            model_id,
+            true,
+            window,
+            cx,
+        );
     }
 
     /// Checks whether a local model needs memory room before dispatching a turn; returns `true`
@@ -1514,6 +1533,7 @@ impl ChatWindow {
         display_text: String,
         prompt_text: String,
         images: Vec<AttachedImage>,
+        referenced_threads: Vec<ReferencedThread>,
         model_id: String,
         from_composer: bool,
         window: &mut Window,
@@ -1551,6 +1571,7 @@ impl ChatWindow {
                             display_text,
                             prompt_text,
                             images,
+                            referenced_threads,
                             model_id,
                             model_name,
                             unload_ids: room.unload,
@@ -1573,17 +1594,29 @@ impl ChatWindow {
             }
         }
 
-        let images = if from_composer {
+        let (images, referenced_threads) = if from_composer {
             self.active_skill = None;
             self.show_slash_menu = false;
             self.attach_notice = None;
             self.composer
                 .update(cx, |state, cx| state.set_value("", window, cx));
-            std::mem::take(&mut self.pending_images)
+            (
+                std::mem::take(&mut self.pending_images),
+                std::mem::take(&mut self.pending_referenced_threads),
+            )
         } else {
-            images
+            (images, referenced_threads)
         };
-        self.dispatch_send(display_text, prompt_text, images, model_id, Vec::new(), window, cx);
+        self.dispatch_send(
+            display_text,
+            prompt_text,
+            images,
+            referenced_threads,
+            model_id,
+            Vec::new(),
+            window,
+            cx,
+        );
         true
     }
 
@@ -1595,6 +1628,7 @@ impl ChatWindow {
                     display_text: pending.display_text,
                     prompt_text: pending.prompt_text,
                     images: pending.images,
+                    referenced_threads: pending.referenced_threads,
                     model_id: pending.model_id,
                 },
             );
@@ -1608,6 +1642,7 @@ impl ChatWindow {
         display_text: String,
         prompt_text: String,
         images: Vec<AttachedImage>,
+        referenced_threads: Vec<ReferencedThread>,
         model_id: String,
         unload_first: Vec<String>,
         window: &mut Window,
@@ -1636,7 +1671,6 @@ impl ChatWindow {
         let start_session = self.active_session.clone();
         let start_session_for_cb = start_session.clone();
         let handoff_prefix = self.pending_handoff.take();
-        let referenced_threads = std::mem::take(&mut self.pending_referenced_threads);
         if let Some(ref sid) = start_session {
             for r in &referenced_threads {
                 self.backend.app.threads.grant_read(
@@ -1891,7 +1925,21 @@ impl ChatWindow {
                                 });
                             }
                         }
-                        let eng = match app.engines.get(&app, &proj).await {
+                        let wt_root = created_wt
+                            .as_ref()
+                            .map(|w| w.path.clone())
+                            .or_else(|| {
+                                start_session
+                                    .as_deref()
+                                    .and_then(|sid| app.chat_worktree(&pid_task, sid))
+                                    .map(|w| w.path)
+                            })
+                            .filter(|p| p.is_dir());
+                        let eng = match app
+                            .engines
+                            .get_for_root(&app, &proj, AcpBackend::OpenCode, wt_root.as_deref())
+                            .await
+                        {
                             Ok(e) => e,
                             Err(e) => {
                                 if let Some(wt) = created_wt {
@@ -2310,11 +2358,13 @@ impl ChatWindow {
         .detach();
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn dispatch_steer(
         &mut self,
         display_text: String,
         prompt_text: String,
         images: Vec<AttachedImage>,
+        referenced_threads: Vec<ReferencedThread>,
         model_id: String,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -2323,6 +2373,15 @@ impl ChatWindow {
         else {
             return;
         };
+        for r in &referenced_threads {
+            self.backend.app.threads.grant_read(
+                &pid,
+                &sid,
+                &r.project_id,
+                &r.session_id,
+            );
+        }
+        let effective_prompt = format_referenced_threads_prompt(&referenced_threads, &prompt_text);
         let my_chat = self.chat_gen;
         self.send_gen += 1;
         let optimistic_key = format!("__optimistic_steer_{}", self.send_gen);
@@ -2345,7 +2404,7 @@ impl ChatWindow {
                 app,
                 &pid,
                 Some(&sid),
-                &prompt_text,
+                &effective_prompt,
                 &raw_images,
                 &model_id,
                 turn_options,
@@ -2374,6 +2433,9 @@ impl ChatWindow {
                     }
                     if this.pending_images.is_empty() && !images.is_empty() {
                         this.pending_images = images;
+                    }
+                    if this.pending_referenced_threads.is_empty() && !referenced_threads.is_empty() {
+                        this.pending_referenced_threads = referenced_threads;
                     }
                     this.blocks.push(ChatBlock::StatusNote {
                         text: err,
@@ -2812,7 +2874,7 @@ impl ChatWindow {
             ChatEngine::OpenCode | ChatEngine::Subscription(_) => {
                 let backend = engine.acp_backend().unwrap_or(AcpBackend::OpenCode);
                 self.backend.tokio.spawn(async move {
-                    if let Some(eng) = app.engines.running_for(backend, &pid).await {
+                    if let Some(eng) = app.engines.running_for_session(&app, backend, &pid, Some(&sid)).await {
                         let _ = eng.cancel(&sid).await;
                     }
                 });
@@ -2926,7 +2988,7 @@ impl ChatWindow {
                 let backend = self.engine.acp_backend().unwrap_or(AcpBackend::OpenCode);
                 let opt_id = option.option_id;
                 self.backend.tokio.spawn(async move {
-                    if let Some(eng) = app.engines.running_for(backend, &pid).await {
+                    if let Some(eng) = app.engines.running_for_ask(backend, &pid, &request_id).await {
                         let _ = eng.answer(&request_id, Some(&opt_id)).await;
                     }
                 });

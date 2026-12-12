@@ -500,10 +500,10 @@ impl SettingsWindow {
 
         // Live updates from shared backend EventBus.
         let mut rx = backend.app.bus.subscribe();
-        cx.spawn(async move |this, cx| {
+        cx.spawn_in(window, async move |this, cx| {
             while let Some(event) = rx.recv().await {
                 if this
-                    .update(cx, |this, cx| match event {
+                    .update_in(cx, |this, window, cx| match event {
                     AppEvent::Download(dl) => {
                         let terminal = dl.finished || dl.error.is_some();
                         if terminal {
@@ -548,8 +548,11 @@ impl SettingsWindow {
                         }
                         cx.notify();
                     }
+                    AppEvent::Projects => {
+                        this.sync_projects_editor(window, cx);
+                        cx.notify();
+                    }
                     AppEvent::GuardCall(_)
-                    | AppEvent::Projects
                     | AppEvent::Providers
                     | AppEvent::Judge
                     | AppEvent::Reasoning
@@ -711,7 +714,48 @@ impl SettingsWindow {
         if eager_init {
             this.ensure_initialized(cx);
         }
+        this.sync_projects_editor(window, cx);
         this
+    }
+
+    /// Synchronizes the split Projects master-detail selection and inline `editing_project`
+    /// state with persisted projects (kept out of `Render::render` for render purity).
+    pub(super) fn sync_projects_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.active_tab.coerce_for_surface(self.surface) != SettingsTab::Projects {
+            return;
+        }
+        let projects = self.backend.app.settings.lock_or_recover().projects.clone();
+        match &self.projects_selection {
+            ProjectsSelection::Project(pid) => {
+                if let Some(proj) = projects.iter().find(|pr| pr.id == *pid).cloned() {
+                    if self
+                        .editing_project
+                        .as_ref()
+                        .is_none_or(|ed| ed.project.id != proj.id)
+                    {
+                        self.start_editing_project(
+                            proj,
+                            ProjectEditorTab::Folders,
+                            window,
+                            cx,
+                        );
+                    }
+                } else if let Some(first) = projects.first().cloned() {
+                    self.projects_selection = ProjectsSelection::Project(first.id.clone());
+                    self.start_editing_project(first, ProjectEditorTab::Folders, window, cx);
+                } else {
+                    self.projects_selection = ProjectsSelection::NewProject;
+                    self.editing_project = None;
+                }
+            }
+            ProjectsSelection::AllProjects => {
+                if projects.is_empty() {
+                    self.projects_selection = ProjectsSelection::NewProject;
+                    self.editing_project = None;
+                }
+            }
+            ProjectsSelection::NewProject => {}
+        }
     }
 
     /// Runs initial Connect, storage, subscription-provider, and knowledge probes once when
@@ -1170,6 +1214,7 @@ impl SettingsWindow {
         &mut self,
         surface: SettingsSurface,
         tab: Option<SettingsTab>,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.surface = surface;
@@ -1179,10 +1224,10 @@ impl SettingsWindow {
                 SettingsSurface::Server => self.last_server_tab.coerce_for_surface(surface),
                 SettingsSurface::Settings => self.last_settings_tab.coerce_for_surface(surface),
             });
-        self.set_tab(target, cx);
+        self.set_tab(target, window, cx);
     }
 
-    pub fn set_tab(&mut self, tab: SettingsTab, cx: &mut Context<Self>) {
+    pub fn set_tab(&mut self, tab: SettingsTab, window: &mut Window, cx: &mut Context<Self>) {
         let next = tab.coerce_for_surface(self.surface);
         let switched_to_status = next == SettingsTab::Status && self.active_tab != SettingsTab::Status;
         let switched_to_connect = next == SettingsTab::Connect && self.active_tab != SettingsTab::Connect;
@@ -1194,6 +1239,9 @@ impl SettingsWindow {
         match self.surface {
             SettingsSurface::Server => self.last_server_tab = next,
             SettingsSurface::Settings => self.last_settings_tab = next,
+        }
+        if next == SettingsTab::Projects {
+            self.sync_projects_editor(window, cx);
         }
         if switched_to_status || switched_to_connect {
             self.refresh_connect_info(cx);
@@ -1214,14 +1262,14 @@ impl SettingsWindow {
         cx.notify();
     }
 
-    fn select_tab_index(&mut self, ix: usize, cx: &mut Context<Self>) {
+    fn select_tab_index(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
         let tabs = SettingsTab::for_surface(self.surface);
         if let Some(&tab) = tabs.get(ix) {
-            self.set_tab(tab, cx);
+            self.set_tab(tab, window, cx);
         }
     }
 
-    fn cycle_tab(&mut self, delta: isize, cx: &mut Context<Self>) {
+    fn cycle_tab(&mut self, delta: isize, window: &mut Window, cx: &mut Context<Self>) {
         let tabs = SettingsTab::for_surface(self.surface);
         let cur_ix = tabs
             .iter()
@@ -1229,7 +1277,7 @@ impl SettingsWindow {
             .unwrap_or(0) as isize;
         let len = tabs.len() as isize;
         let next_ix = ((cur_ix + delta).rem_euclid(len)) as usize;
-        self.set_tab(tabs[next_ix], cx);
+        self.set_tab(tabs[next_ix], window, cx);
     }
 
     pub fn on_mode_changed(&mut self, mode: AppMode, cx: &mut Context<Self>) {
@@ -1397,8 +1445,13 @@ impl SettingsWindow {
         }
     }
 
-    pub(super) fn choose_existing_folder_in_settings(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn choose_existing_folder_in_settings(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let entity = cx.entity().downgrade();
+        let window_handle = window.window_handle();
         choose_folder(
             "Choose an existing project folder",
             move |folder, cx| {
@@ -1409,8 +1462,10 @@ impl SettingsWindow {
                     });
                     return;
                 }
-                let _ = entity.update(cx, |this, cx| {
-                    this.confirm_project_folder_in_settings(folder, cx);
+                let _ = window_handle.update(cx, |_, window, cx| {
+                    let _ = entity.update(cx, |this, cx| {
+                        this.confirm_project_folder_in_settings(folder, window, cx);
+                    });
                 });
             },
             cx,
@@ -1420,19 +1475,18 @@ impl SettingsWindow {
     pub(super) fn confirm_project_folder_in_settings(
         &mut self,
         folder: std::path::PathBuf,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         match self.backend.app.project_for_folder(&folder) {
             Ok(project) => {
                 cx.global::<AppGlobals>().refresh_tray();
                 self.pending_core_folder_warning = None;
+                let pname = project.name.clone();
+                let ppath = project.main().display().to_string();
                 self.projects_selection = ProjectsSelection::Project(project.id.clone());
-                self.editing_project = None;
-                self.set_notice(
-                    format!("Added project {} ({}).", project.name, project.main().display()),
-                    false,
-                    cx,
-                );
+                self.start_editing_project(project, ProjectEditorTab::Folders, window, cx);
+                self.set_notice(format!("Added project {pname} ({ppath})."), false, cx);
             }
             Err(e) => {
                 self.set_notice(format!("Couldn't add folder: {e:#}"), true, cx);
@@ -3326,7 +3380,7 @@ impl SettingsWindow {
 }
 
 impl Render for SettingsWindow {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let is_dark = cx.theme().mode == ThemeMode::Dark;
         let p = palette(is_dark);
         let surface = self.surface;
@@ -3334,47 +3388,11 @@ impl Render for SettingsWindow {
         let active_tab = self.active_tab.coerce_for_surface(surface);
         let selected_ix = tabs.iter().position(|&t| t == active_tab).unwrap_or(0);
 
-        // Keep split Projects master-detail selection & inline editor synchronized.
-        if active_tab == SettingsTab::Projects {
-            let projects = self.backend.app.settings.lock_or_recover().projects.clone();
-            match &self.projects_selection {
-                ProjectsSelection::Project(pid) => {
-                    if let Some(proj) = projects.iter().find(|pr| pr.id == *pid).cloned() {
-                        if self
-                            .editing_project
-                            .as_ref()
-                            .is_none_or(|ed| ed.project.id != proj.id)
-                        {
-                            self.start_editing_project(
-                                proj,
-                                ProjectEditorTab::Folders,
-                                window,
-                                cx,
-                            );
-                        }
-                    } else if let Some(first) = projects.first().cloned() {
-                        self.projects_selection = ProjectsSelection::Project(first.id.clone());
-                        self.start_editing_project(first, ProjectEditorTab::Folders, window, cx);
-                    } else {
-                        self.projects_selection = ProjectsSelection::NewProject;
-                        self.editing_project = None;
-                    }
-                }
-                ProjectsSelection::AllProjects => {
-                    if projects.is_empty() {
-                        self.projects_selection = ProjectsSelection::NewProject;
-                        self.editing_project = None;
-                    }
-                }
-                ProjectsSelection::NewProject => {}
-            }
-        }
-
         let mut tab_bar = TabBar::new("settings-tabs")
             .underline()
             .selected_index(selected_ix)
-            .on_click(cx.listener(|this, ix, _, cx| {
-                this.select_tab_index(*ix, cx);
+            .on_click(cx.listener(|this, ix, window, cx| {
+                this.select_tab_index(*ix, window, cx);
             }));
         let stale_knowledge = self.backend.app.knowledge.stale_update_count();
         for tab in tabs {
@@ -3393,29 +3411,29 @@ impl Render for SettingsWindow {
             .text_color(p.text)
             .track_focus(&self.focus_handle)
             .key_context("SettingsWindow")
-            .on_action(cx.listener(|this, _: &SelectTab1, _, cx| {
-                this.select_tab_index(0, cx);
+            .on_action(cx.listener(|this, _: &SelectTab1, window, cx| {
+                this.select_tab_index(0, window, cx);
             }))
-            .on_action(cx.listener(|this, _: &SelectTab2, _, cx| {
-                this.select_tab_index(1, cx);
+            .on_action(cx.listener(|this, _: &SelectTab2, window, cx| {
+                this.select_tab_index(1, window, cx);
             }))
-            .on_action(cx.listener(|this, _: &SelectTab3, _, cx| {
-                this.select_tab_index(2, cx);
+            .on_action(cx.listener(|this, _: &SelectTab3, window, cx| {
+                this.select_tab_index(2, window, cx);
             }))
-            .on_action(cx.listener(|this, _: &SelectTab4, _, cx| {
-                this.select_tab_index(3, cx);
+            .on_action(cx.listener(|this, _: &SelectTab4, window, cx| {
+                this.select_tab_index(3, window, cx);
             }))
-            .on_action(cx.listener(|this, _: &SelectTab5, _, cx| {
-                this.select_tab_index(4, cx);
+            .on_action(cx.listener(|this, _: &SelectTab5, window, cx| {
+                this.select_tab_index(4, window, cx);
             }))
-            .on_action(cx.listener(|this, _: &SelectTab6, _, cx| {
-                this.select_tab_index(5, cx);
+            .on_action(cx.listener(|this, _: &SelectTab6, window, cx| {
+                this.select_tab_index(5, window, cx);
             }))
-            .on_action(cx.listener(|this, _: &PrevTab, _, cx| {
-                this.cycle_tab(-1, cx);
+            .on_action(cx.listener(|this, _: &PrevTab, window, cx| {
+                this.cycle_tab(-1, window, cx);
             }))
-            .on_action(cx.listener(|this, _: &NextTab, _, cx| {
-                this.cycle_tab(1, cx);
+            .on_action(cx.listener(|this, _: &NextTab, window, cx| {
+                this.cycle_tab(1, window, cx);
             }))
             .on_action(cx.listener(|this, _: &FocusSearch, window, cx| {
                 if this.surface == SettingsSurface::Server {
