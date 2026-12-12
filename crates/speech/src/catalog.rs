@@ -41,6 +41,8 @@ pub fn ensure_bundled_silero_vad(speech_models_dir: &Path) -> anyhow::Result<Pat
         return Err(err)
             .with_context(|| format!("writing bundled Silero VAD to {}", tmp.display()));
     }
+    #[cfg(target_os = "windows")]
+    let _ = std::fs::remove_file(&dest);
     if let Err(err) = std::fs::rename(&tmp, &dest) {
         let _ = std::fs::remove_file(&tmp);
         return Err(err)
@@ -1345,17 +1347,34 @@ async fn download_single_artifact(
         .with_context(|| format!("requesting {url}"))?;
     let status = resp.status();
 
+    let mut range_total: Option<u64> = None;
     let append = if status == reqwest::StatusCode::PARTIAL_CONTENT {
-        let expected_prefix = format!("bytes {existing}-");
-        let valid_range = resp
+        let parsed = resp
             .headers()
             .get(reqwest::header::CONTENT_RANGE)
             .and_then(|v| v.to_str().ok())
-            .is_some_and(|s| s.starts_with(&expected_prefix));
-        if !valid_range {
+            .and_then(|s| s.strip_prefix("bytes "))
+            .and_then(|s| s.split_once('/'))
+            .and_then(|(span, total_str)| {
+                let (start_str, end_str) = span.split_once('-')?;
+                let start = start_str.trim().parse::<u64>().ok()?;
+                let end = end_str.trim().parse::<u64>().ok()?;
+                let total = if total_str.trim() == "*" {
+                    None
+                } else {
+                    Some(total_str.trim().parse::<u64>().ok()?)
+                };
+                Some((start, end, total))
+            });
+        let Some((start, end, total)) = parsed else {
+            let _ = tokio::fs::remove_file(part).await;
+            bail!("Server returned malformed Content-Range while resuming {url}");
+        };
+        if start != existing || end < existing || total.is_some_and(|t| t <= end) {
             let _ = tokio::fs::remove_file(part).await;
             bail!("Server returned mismatched Content-Range while resuming {url}");
         }
+        range_total = total;
         true
     } else if status.is_success() {
         existing = 0;
@@ -1369,6 +1388,8 @@ async fn download_single_artifact(
             .and_then(|s| s.strip_prefix("bytes */"))
             .and_then(|n| n.trim().parse::<u64>().ok());
         if remote_total == Some(existing) {
+            #[cfg(target_os = "windows")]
+            let _ = tokio::fs::remove_file(dest).await;
             tokio::fs::rename(part, dest)
                 .await
                 .with_context(|| format!("finalizing {}", dest.display()))?;
@@ -1383,11 +1404,13 @@ async fn download_single_artifact(
     };
 
     let content_len = resp.content_length().unwrap_or(0);
-    let expected_file_total = if content_len > 0 {
-        existing + content_len
-    } else {
-        0
-    };
+    let expected_file_total = range_total.unwrap_or_else(|| {
+        if content_len > 0 {
+            existing + content_len
+        } else {
+            0
+        }
+    });
     let effective_total = total_estimated.max(base_done + expected_file_total);
 
     let mut file = if append {
@@ -1455,6 +1478,8 @@ async fn download_single_artifact(
         );
     }
 
+    #[cfg(target_os = "windows")]
+    let _ = tokio::fs::remove_file(dest).await;
     tokio::fs::rename(part, dest)
         .await
         .with_context(|| format!("moving {} to {}", part.display(), dest.display()))?;

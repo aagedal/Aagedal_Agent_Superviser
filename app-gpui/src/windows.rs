@@ -528,7 +528,12 @@ pub fn toggle_settings_overlay(cx: &mut App) {
                 return;
             }
         }
-        spawn_main_window(None, true, SettingsTab::Models, cx);
+        let backend = cx.global::<AppGlobals>().backend.clone();
+        if backend.app.mode() == AppMode::Server {
+            spawn_main_window(None, false, default_server_tab(&backend), cx);
+        } else {
+            spawn_main_window(None, true, SettingsTab::Models, cx);
+        }
     });
 }
 

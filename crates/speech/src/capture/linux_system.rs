@@ -152,9 +152,7 @@ impl LinuxSystemCapture {
                 if let Err(e) = stream.connect(
                     spa::utils::Direction::Input,
                     None,
-                    pw::stream::StreamFlags::AUTOCONNECT
-                        | pw::stream::StreamFlags::MAP_BUFFERS
-                        | pw::stream::StreamFlags::RT_PROCESS,
+                    pw::stream::StreamFlags::AUTOCONNECT | pw::stream::StreamFlags::MAP_BUFFERS,
                     &mut params,
                 ) {
                     let _ = ready_tx.send(Err(anyhow::anyhow!(
@@ -169,6 +167,9 @@ impl LinuxSystemCapture {
                 while !worker_stop.load(Ordering::Relaxed) {
                     ml_loop.iterate(std::time::Duration::from_millis(50));
                 }
+                let _ = stream.disconnect();
+                drop(stream);
+                drop(_listener);
                 meters.set(SpeakerChannel::Other, 0.0);
             })
             .context("spawning Linux PipeWire capture thread")?;

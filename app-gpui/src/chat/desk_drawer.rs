@@ -115,6 +115,7 @@ impl ChatWindow {
         let origin_proj_id = proj.id.clone();
         let root = proj.main().to_path_buf();
         let selected_path = self.desk_selected_meeting.as_ref().map(|m| m.path.clone());
+        let expected_selected = selected_path.clone();
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.backend.tokio.spawn_blocking(move || {
             let meetings = list_project_meetings(&root);
@@ -152,7 +153,10 @@ impl ChatWindow {
                 this.desk_audio_files = audio_files;
                 this.desk_documents = documents;
                 this.desk_presentations = presentations;
-                if let Some(updated_detail) = refreshed_selected {
+                if let Some(updated_detail) = refreshed_selected
+                    && this.desk_selected_meeting.as_ref().map(|m| &m.path)
+                        == expected_selected.as_ref()
+                {
                     if updated_detail.is_none() && this.desk_selected_meeting.is_some() {
                         this.pause_desk_audio();
                     }
@@ -235,9 +239,9 @@ impl ChatWindow {
                             .and_then(|n| n.to_str())
                             .unwrap_or("presentation.pdf")
                             .to_string();
-                        let _ = presenter::open_path_in_os(&pdf_path);
+                        let open_err = presenter::open_path_in_os(&pdf_path).err();
                         if this.selected_project == origin_project {
-                            this.desk_error = None;
+                            this.desk_error = open_err;
                             this.desk_notice = Some(format!("Exported presentations/{fname}"));
                             this.refresh_desk_files(cx);
                         }
@@ -614,10 +618,10 @@ impl ChatWindow {
                                 language_label(&t.language)
                             ));
                             this.desk_error = None;
-                            this.refresh_desk_files(cx);
                             if transcript_path.is_file() {
                                 this.open_desk_meeting(transcript_path, window, cx);
                             }
+                            this.refresh_desk_files(cx);
                         }
                         Err(e) => {
                             this.desk_error = Some(e);
@@ -789,9 +793,9 @@ impl ChatWindow {
                                         .and_then(|n| n.to_str())
                                         .unwrap_or("meetings/")
                                 ));
-                                this.refresh_desk_files(cx);
                                 // Keep the finished meeting open inline with its audio player & Summarize action.
                                 this.open_desk_meeting(snap.transcript_path, window, cx);
+                                this.refresh_desk_files(cx);
                             }
                         }
                         Ok(None) => {}
@@ -928,10 +932,10 @@ impl ChatWindow {
                                 t.model_name
                             ));
                             this.desk_error = None;
-                            this.refresh_desk_files(cx);
                             if let Some(saved_path) = saved {
                                 this.open_desk_meeting(saved_path, window, cx);
                             }
+                            this.refresh_desk_files(cx);
                         }
                         Err(e) => {
                             this.desk_error = Some(e);
@@ -1497,6 +1501,7 @@ impl ChatWindow {
                 .text_color(if selected { p.accent } else { p.muted })
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.desk_tab = tab;
+                    cx.notify();
                     this.refresh_desk_files(cx);
                 }))
                 .child(label)
@@ -2561,9 +2566,12 @@ impl ChatWindow {
                                     .xsmall()
                                     .ghost()
                                     .label("Open")
-                                    .on_click(move |_, _, _| {
-                                        let _ = presenter::open_path_in_os(&open_path);
-                                    }),
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if let Err(err) = presenter::open_path_in_os(&open_path) {
+                                            this.desk_error = Some(err);
+                                            cx.notify();
+                                        }
+                                    })),
                                 ),
                         ),
                 );

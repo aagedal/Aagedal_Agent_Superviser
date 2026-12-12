@@ -5474,13 +5474,15 @@ impl Render for ChatWindow {
             viewport_w
         } else {
             let sub_w = if inspected_rec.is_some() { 420.0 } else { 0.0 };
-            let diff_w = if self.show_diff_drawer {
+            let drawer_w = if self.chat_mode.is_desk() && self.show_desk_drawer {
+                self.diff_drawer_width.clamp(320.0, 440.0)
+            } else if !self.chat_mode.is_desk() && self.show_diff_drawer {
                 let (min_w, max_w) = Self::diff_drawer_width_bounds(viewport_w);
                 self.diff_drawer_width.clamp(min_w, max_w)
             } else {
                 0.0
             };
-            sub_w + diff_w
+            sub_w + drawer_w
         };
         let info_panel_fits = proj.is_some()
             && !full_sub

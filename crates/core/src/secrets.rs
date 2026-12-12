@@ -86,7 +86,10 @@ pub fn key_file(path: &Path, prefix: &str) -> anyhow::Result<String> {
         }
         Err(e) if e.kind() == std::io::ErrorKind::Unsupported || e.kind() == std::io::ErrorKind::PermissionDenied => {
             // Filesystems without hard-link support (e.g. FAT/exFAT/network mounts): fall back to atomic rename.
-            std::fs::rename(&tmp, path)?;
+            if let Err(rename_err) = std::fs::rename(&tmp, path) {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(rename_err.into());
+            }
             ensure_private(path);
             Ok(key)
         }
@@ -102,7 +105,7 @@ pub fn local_api_key(paths: &Paths) -> anyhow::Result<String> {
 }
 
 pub fn regenerate_local_api_key(paths: &Paths) -> anyhow::Result<String> {
-    let key = generate_key("sk-local-");
+    let key = try_generate_key("sk-local-")?;
     write_private(&paths.local_api_key(), key.as_bytes())?;
     Ok(key)
 }

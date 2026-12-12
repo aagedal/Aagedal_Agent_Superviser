@@ -70,6 +70,7 @@ impl SetupStep {
 enum FinishTarget {
     Chat,
     ServerConnect,
+    ServerStatus,
     Settings,
 }
 
@@ -533,6 +534,9 @@ impl SetupWindow {
             FinishTarget::Chat => open_chat_and_close_setup(project_id, cx),
             FinishTarget::ServerConnect => {
                 open_settings_and_close_setup(Some(SettingsTab::Connect), cx)
+            }
+            FinishTarget::ServerStatus => {
+                open_settings_and_close_setup(Some(SettingsTab::Status), cx)
             }
             FinishTarget::Settings => open_settings_and_close_setup(None, cx),
         }
@@ -1378,9 +1382,15 @@ impl Render for SetupWindow {
                                                         "Skip setup and open Server Window"
                                                     }
                                                 })
-                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                .on_click(cx.listener(move |this, _, window, cx| {
+                                                    let target = match mode {
+                                                        AppMode::Chat => FinishTarget::Settings,
+                                                        AppMode::Server => {
+                                                            FinishTarget::ServerStatus
+                                                        }
+                                                    };
                                                     this.finish_setup(
-                                                        FinishTarget::Settings,
+                                                        target,
                                                         None,
                                                         None,
                                                         window,

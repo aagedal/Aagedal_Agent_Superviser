@@ -40,6 +40,7 @@ enum WorkerCmd {
     },
     Stop,
     StopIfCurrent(u64),
+    Shutdown,
 }
 
 /// Thread-safe cross-platform inline audio player.
@@ -164,20 +165,36 @@ impl AudioPlayer {
         };
 
         // If already playing this exact track, updating `pos_ms` above already sought seamlessly.
-        if playing
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok()
-        {
-            let (reply_tx, reply_rx) = mpsc::channel();
-            if let Err(err) = self.cmd_tx.send(WorkerCmd::Play {
-                samples_16k,
-                pos_ms: pos_ms.clone(),
-                playing: playing.clone(),
-                reply: reply_tx,
-            }) {
-                playing.store(false, Ordering::Relaxed);
-                return Err(anyhow::anyhow!("audio player thread stopped: {err}"));
+        // Hold `self.track` across the liveness check, `compare_exchange`, and `WorkerCmd::Play`
+        // enqueue so a concurrent `stop()` or replacement `play_file()` cannot leave an evicted
+        // track playing with no way for the UI to stop it.
+        let reply_rx = {
+            let guard = self.track.lock().unwrap_or_else(|e| e.into_inner());
+            let still_current = guard
+                .as_ref()
+                .is_some_and(|cur| Arc::ptr_eq(&cur.playing, &playing));
+            if !still_current {
+                None
+            } else if playing
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                let (reply_tx, reply_rx) = mpsc::channel();
+                if let Err(err) = self.cmd_tx.send(WorkerCmd::Play {
+                    samples_16k,
+                    pos_ms: pos_ms.clone(),
+                    playing: playing.clone(),
+                    reply: reply_tx,
+                }) {
+                    playing.store(false, Ordering::Relaxed);
+                    return Err(anyhow::anyhow!("audio player thread stopped: {err}"));
+                }
+                Some(reply_rx)
+            } else {
+                None
             }
+        };
+        if let Some(reply_rx) = reply_rx {
             match reply_rx.recv() {
                 Ok(Ok(())) => {}
                 Ok(Err(err)) => {
@@ -262,7 +279,7 @@ impl Drop for AudioPlayer {
         if let Some(track) = self.track.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
             track.playing.store(false, Ordering::Relaxed);
         }
-        let _ = self.cmd_tx.send(WorkerCmd::Stop);
+        let _ = self.cmd_tx.send(WorkerCmd::Shutdown);
     }
 }
 
@@ -271,6 +288,7 @@ fn playback_worker(rx: mpsc::Receiver<WorkerCmd>, self_tx: mpsc::Sender<WorkerCm
     let mut next_gen: u64 = 1;
     while let Ok(cmd) = rx.recv() {
         match cmd {
+            WorkerCmd::Shutdown => break,
             WorkerCmd::Stop => {
                 if let Some((_, alive, stream)) = active_stream.take() {
                     alive.store(false, Ordering::Relaxed);
@@ -390,8 +408,11 @@ fn open_output_stream(
 
         frac_idx += step_per_out_frame;
         let new_ms = ((frac_idx / TARGET_SAMPLE_RATE as f64) * 1000.0) as u64;
-        if new_ms != last_written_ms {
-            pos_ms.store(new_ms, Ordering::Relaxed);
+        if new_ms != last_written_ms
+            && pos_ms
+                .compare_exchange(last_written_ms, new_ms, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+        {
             last_written_ms = new_ms;
         }
         sample

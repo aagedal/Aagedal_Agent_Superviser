@@ -625,12 +625,20 @@ fn draw_chart_box(c: &mut Canvas, x: f32, mut y: f32, w: f32, mut h: f32, chart:
             }
             // Legend on the right
             let lx = cx + radius + 28.0;
+            let legend_max_w = (x + w - (lx + 15.0)).max(24.0);
             let mut ly = y + 14.0;
             for (i, item) in visible_items.iter().enumerate() {
+                if ly + 14.0 > y + h {
+                    break;
+                }
                 let pct = (item.value.max(0.0) / total) * 100.0;
                 c.fill_rect(lx, ly + 2.0, 9.0, 9.0, p.series[i % p.series.len()]);
                 let entry = format!("{} ({:.0}%)", item.label, pct);
-                c.draw_text(lx + 15.0, ly + 10.5, 10.5, false, p.text, &entry);
+                let clipped = wrap_text(&entry, legend_max_w, 10.5, false, 1)
+                    .into_iter()
+                    .next()
+                    .unwrap_or(entry);
+                c.draw_text(lx + 15.0, ly + 10.5, 10.5, false, p.text, &clipped);
                 ly += 20.0;
             }
         }

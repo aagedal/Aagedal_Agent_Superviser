@@ -2054,9 +2054,15 @@ async fn run_project_turn(
 
     // Pure-Rust document reader (PDF/DOCX/PPTX/XLSX/CSV with exact page/slide citations),
     // interactive GPUI presentations, and DOCX export (read-only when Plan mode or `edits` is off).
+    // Root at `main` (the chat's linked Git worktree when active) so worktree documents & decks
+    // stay isolated from the main checkout.
     let docs_provider = if project.allows("documents") {
+        let mut docs_project = project.clone();
+        if !docs_project.folders.is_empty() {
+            docs_project.folders[0].path = main.clone();
+        }
         let provider = Arc::new(crate::docs::DocsToolProvider::new(
-            project.clone(),
+            docs_project,
             app.bus.clone(),
             !edits,
             citation_counter.clone(),
@@ -2897,9 +2903,9 @@ pub fn followup_subagent(
             });
         },
     );
-    if updated.is_none() {
+    let Some(updated) = updated else {
         bail!("that sub-agent is no longer available");
-    }
+    };
     if busy_followup {
         bail!("Wait for the previous follow-up question to finish.");
     }
@@ -2954,10 +2960,10 @@ pub fn followup_subagent(
             }),
             json!({
                 "role": "user",
-                "content": subagent_context_summary(&rec),
+                "content": subagent_context_summary(&updated),
             }),
         ];
-        for prior in &rec.follow_ups {
+        for prior in &updated.follow_ups {
             if let Some(ans) = &prior.answer {
                 messages.push(json!({ "role": "user", "content": prior.question }));
                 messages.push(json!({ "role": "assistant", "content": ans }));

@@ -427,7 +427,12 @@ pub fn ensure_git_exclude_meetings(project_root: &Path) -> anyhow::Result<bool> 
         updated.push('\n');
     }
     updated.push_str("# Agent Superviser local meeting recordings & transcripts\nmeetings/\n");
-    let tmp = info_dir.join(format!(".exclude.superviser.{}.tmp", std::process::id()));
+    static EXCLUDE_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = EXCLUDE_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = info_dir.join(format!(
+        ".exclude.superviser.{}.{seq}.tmp",
+        std::process::id()
+    ));
     if let Err(err) = std::fs::write(&tmp, updated) {
         let _ = std::fs::remove_file(&tmp);
         return Err(err.into());

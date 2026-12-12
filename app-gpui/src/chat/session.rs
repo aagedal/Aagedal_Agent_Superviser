@@ -54,8 +54,12 @@ impl ChatWindow {
         }
     }
 
-    fn reset_for_project_switch(&mut self, project_id: String, cx: &mut Context<Self>) {
-        self.selected_project = Some(project_id);
+    pub(super) fn reset_for_project_switch(
+        &mut self,
+        project_id: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.selected_project = project_id;
         self.post_edit_check_override = None;
         self.draft_persistent_shell_override = None;
         self.draft_web_search_override = None;
@@ -124,7 +128,10 @@ impl ChatWindow {
             return;
         }
         self.stash_busy_acp_blocks();
-        self.reset_for_project_switch(project_id, cx);
+        if self.active_presentation.is_some() {
+            self.close_presentation(window, cx);
+        }
+        self.reset_for_project_switch(Some(project_id), cx);
         self.show_chat(None, window, cx);
         self.refresh_sidebar_search(cx);
         self.refresh_sessions(cx);
@@ -159,7 +166,10 @@ impl ChatWindow {
             }
         }
         if self.selected_project.as_deref() != Some(project_id.as_str()) {
-            self.reset_for_project_switch(project_id, cx);
+            if self.active_presentation.is_some() {
+                self.close_presentation(window, cx);
+            }
+            self.reset_for_project_switch(Some(project_id), cx);
         }
         self.show_chat(Some(session_id), window, cx);
     }

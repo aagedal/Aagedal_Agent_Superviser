@@ -566,7 +566,12 @@ impl ProjectRules {
         let script = shell::parse(text);
         let mut has_pipe_to_shell = false;
         for cmd in script.commands() {
-            if let Some(program) = cmd.name() {
+            let is_command_lookup = cmd.words.len() >= 2
+                && cmd.words[0] == "command"
+                && matches!(cmd.words[1].as_str(), "-v" | "-V");
+            if !is_command_lookup
+                && let Some(program) = cmd.name()
+            {
                 if self.blocked_programs.iter().any(|p| p.eq_ignore_ascii_case(program)) {
                     return Some(format!("`{program}` is blocked for project {}", self.name));
                 }

@@ -75,7 +75,10 @@ impl Tools {
         }
         for tool in request.get("tools").and_then(Value::as_array).into_iter().flatten() {
             let function = tool.get("function").unwrap_or(tool);
-            if let (Some(name), Some(schema)) = (function.get("name").and_then(Value::as_str), function.get("parameters"))
+            if let (Some(name), Some(schema)) = (
+                function.get("name").and_then(Value::as_str),
+                function.get("parameters").or_else(|| function.get("input_schema")),
+            )
                 && schemas.contains_key(name)
             {
                 schemas.insert(name.to_string(), schema.clone());
@@ -552,12 +555,17 @@ impl TextHealer {
                     if trimmed.starts_with('{') {
                         json_root_incomplete(trimmed)
                     } else if trimmed.starts_with(FUNCTION) {
-                        looks_like_function_call_prefix(trimmed) && !slice.contains(WRAPPER_END)
+                        looks_like_function_call_prefix(trimmed)
+                            && !slice.contains(FUNCTION_END)
+                            && !slice.contains(WRAPPER_END)
+                            && function_param_tail_plausible(trimmed)
                     } else {
                         false
                     }
                 } else if slice.starts_with(FUNCTION) {
-                    looks_like_function_call_prefix(slice) && !slice.contains(FUNCTION_END)
+                    looks_like_function_call_prefix(slice)
+                        && !slice.contains(FUNCTION_END)
+                        && function_param_tail_plausible(slice)
                 } else if let Some(after) = slice.strip_prefix(INKLING_CALL) {
                     let trimmed = after.trim_start();
                     trimmed.starts_with('{') && json_root_incomplete(trimmed)
@@ -631,6 +639,21 @@ fn looks_like_function_call_prefix(s: &str) -> bool {
         || body.starts_with(FUNCTION_END)
         || PARAMETER.starts_with(body)
         || FUNCTION_END.starts_with(body)
+}
+
+/// After a `</parameter>` tag inside an unclosed `<function=...>`, only another `<parameter=...>`
+/// or `</function>` (or a prefix thereof) is valid. Prose following `</parameter>` must not stall
+/// streaming up to `MAX_HEAL_HELD_BYTES`.
+fn function_param_tail_plausible(s: &str) -> bool {
+    let Some(last_end) = s.rfind(PARAMETER_END) else {
+        return true;
+    };
+    let tail = s[last_end + PARAMETER_END.len()..].trim_start();
+    tail.is_empty()
+        || tail.starts_with(PARAMETER)
+        || tail.starts_with(FUNCTION_END)
+        || PARAMETER.starts_with(tail)
+        || FUNCTION_END.starts_with(tail)
 }
 
 /// Byte offset immediately after the closing `}` or `]` of the root JSON object/array, or `None`
@@ -767,11 +790,28 @@ fn inkling_call(c: &mut Cursor, tools: &Tools, at_end: bool) -> Result<Healed, S
     let call = match try_json_call(c, tools) {
         Ok(call) => call,
         Err(JsonCallError::Syntax) => {
-            if let Some(end_idx) = c.rest().find(INKLING_CALL_END) {
-                let body = &c.rest()[..end_idx];
+            let rest = c.rest();
+            if let Some(end_idx) = rest.find(INKLING_CALL_END) {
+                let body = &rest[..end_idx];
                 let value = parse_json_lenient(body.trim(), true).ok_or(Stop::No)?;
                 c.pos += end_idx + INKLING_CALL_END.len();
                 return parse_json_call_value(&value, tools);
+            }
+            if !at_end {
+                if let Some(end) = json_root_end(rest) {
+                    let trailing = rest[end..].trim_start();
+                    if !trailing.is_empty() && !INKLING_CALL_END.starts_with(trailing) {
+                        return Err(Stop::No);
+                    }
+                }
+                return Err(Stop::More);
+            }
+            if let Some(end) = json_root_end(rest) {
+                let body = &rest[..end];
+                if let Some(value) = parse_json_lenient(body.trim(), true) {
+                    c.pos += end;
+                    return parse_json_call_value(&value, tools);
+                }
             }
             return Err(Stop::No);
         }
@@ -1298,5 +1338,40 @@ mod tests {
         let (out_fn, calls_fn) = h_fn_prose.feed(&fn_prose, &tools);
         assert!(calls_fn.is_empty());
         assert_eq!(out_fn, fn_prose);
+
+        // Prose after `</parameter>` inside unclosed `<function=...>` must not stall past DEFER_PARSE_THRESHOLD.
+        let mut h_param_prose = TextHealer::default();
+        let param_prose = format!(
+            "<function=bash><parameter=command>ls</parameter> followed by prose {}",
+            "z".repeat(200)
+        );
+        let (out_pp, calls_pp) = h_param_prose.feed(&param_prose, &tools);
+        assert!(calls_pp.is_empty());
+        assert_eq!(out_pp, param_prose);
+
+        // Inkling 2 lenient JSON (trailing comma) streamed across chunks still heals once end marker arrives.
+        let mut h_ink = TextHealer::default();
+        let (o1, c1) = h_ink.feed("<|content_invoke_tool_json|>{\"name\":\"bash\",\"arguments\":{\"command\":\"ls\",}}", &tools);
+        assert!(o1.is_empty());
+        assert!(c1.is_empty());
+        let (o2, c2) = h_ink.feed("<|content_invoke_tool_json_end|>", &tools);
+        assert!(o2.is_empty());
+        assert_eq!(c2.len(), 1);
+        assert_eq!(c2[0].name, "bash");
+
+        // Anthropic `input_schema` is picked up by `Tools::new`.
+        let anth_req = json!({
+            "tools": [{
+                "name": "read",
+                "input_schema": {
+                    "type": "object",
+                    "properties": { "limit": { "type": "integer" } }
+                }
+            }]
+        });
+        let anth_tools = Tools::new(&anth_req).unwrap();
+        let (coerced, changed) = anth_tools.coerce_arguments("read", json!({"limit": "42"}), false).unwrap();
+        assert!(changed);
+        assert_eq!(coerced, json!({"limit": 42}));
     }
 }

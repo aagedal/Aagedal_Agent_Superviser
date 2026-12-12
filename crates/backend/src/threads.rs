@@ -842,7 +842,13 @@ async fn exec_thread_message(
         && (ctx.from_mcp
             || app
                 .project(&ctx.project_id)
-                .is_some_and(|p| p.approvals == superviser_core::project::Approvals::Never))
+                .is_some_and(|p| p.approvals == superviser_core::project::Approvals::Never)
+            || app.chats.is_auto_allow_session_for(&ctx.session_id)
+            || app
+                .chats
+                .session_allowed_tools_for(&ctx.session_id)
+                .iter()
+                .any(|t| t == "thread_message"))
     {
         bail!(
             "Refusing automatic cross-project message to `{target_project}` without explicit host approval; ask the user to confirm or switch to that project."
@@ -932,31 +938,38 @@ async fn exec_thread_message(
     };
 
     if let Some(backend) = acp_backend {
+        if !wake_agent {
+            bail!(
+                "Cannot passively queue a message to ACP thread `{target_tid}` (`wake_agent: false`); set `wake_agent: true` to prompt it."
+            );
+        }
         let proj = app
             .project(target_project)
             .context("Target project no longer exists.")?;
         let eng = app.engines.get_for(app, &proj, backend).await?;
-        let mut woke = false;
-        if wake_agent && !eng.is_busy(target_tid) {
-            let model = app
-                .chat_model(target_project, target_tid)
-                .or_else(|| {
-                    backend
-                        .subscription_provider()
-                        .and_then(|p| app.subscription_model(p))
-                })
-                .unwrap_or_default();
-            eng.prompt_with_reasoning(
-                app.bus.clone(),
-                target_tid,
-                &handoff,
-                &[],
-                None,
-                &model,
-                None,
-            )?;
-            woke = true;
+        if eng.is_busy(target_tid) {
+            bail!(
+                "Target ACP thread `{target_tid}` is currently busy and cannot accept a message right now."
+            );
         }
+        let model = app
+            .chat_model(target_project, target_tid)
+            .or_else(|| {
+                backend
+                    .subscription_provider()
+                    .and_then(|p| app.subscription_model(p))
+            })
+            .unwrap_or_default();
+        eng.prompt_with_reasoning(
+            app.bus.clone(),
+            target_tid,
+            &handoff,
+            &[],
+            None,
+            &model,
+            None,
+        )?;
+        let woke = true;
         app.threads.record_acp_turn(
             target_project,
             target_tid,
@@ -1027,12 +1040,19 @@ async fn exec_thread_create(
         .project(target_project)
         .with_context(|| format!("Target project `{target_project}` does not exist."))?;
 
-    // Guard against silent cross-project sandbox escape over MCP or when approvals are disabled.
+    // Guard against silent cross-project sandbox escape over MCP or when approvals are disabled
+    // or bypassed by a same-session/tool-wide approval grant.
     if target_project != ctx.project_id
         && (ctx.from_mcp
             || app
                 .project(&ctx.project_id)
-                .is_some_and(|p| p.approvals == superviser_core::project::Approvals::Never))
+                .is_some_and(|p| p.approvals == superviser_core::project::Approvals::Never)
+            || app.chats.is_auto_allow_session_for(&ctx.session_id)
+            || app
+                .chats
+                .session_allowed_tools_for(&ctx.session_id)
+                .iter()
+                .any(|t| t == "thread_create"))
     {
         bail!(
             "Refusing automatic cross-project thread creation in `{target_project}` without explicit host approval; ask the user to confirm or switch to that project."
@@ -1465,7 +1485,23 @@ pub async fn handle_threads_mcp_jsonrpc(
                 .cloned()
                 .unwrap_or_else(|| json!({}));
             let (backend_key, session_opt) = crate::pr_watch::parse_mcp_query_params(path_and_query);
-            let session_id = session_opt.unwrap_or_default();
+            let session_id = session_opt
+                .or_else(|| {
+                    let acp = match backend_key.as_deref()? {
+                        "antigravity" => AcpBackend::Antigravity,
+                        "claude" => AcpBackend::Claude,
+                        "codex" => AcpBackend::Codex,
+                        "opencode-go" => AcpBackend::OpenCodeGo,
+                        "opencode" => AcpBackend::OpenCode,
+                        _ => return None,
+                    };
+                    app.engines
+                        .busy_for(acp, pid)
+                        .into_iter()
+                        .max_by_key(|(_, started)| *started)
+                        .map(|(sid, _)| sid)
+                })
+                .unwrap_or_default();
             let harness = backend_key.unwrap_or_else(|| "acp".to_string());
             let ctx = ThreadToolContext {
                 project_id: pid.to_string(),

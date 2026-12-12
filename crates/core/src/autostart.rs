@@ -61,9 +61,16 @@ pub fn set_enabled(enabled: bool) -> anyhow::Result<()> {
         std::fs::create_dir_all(parent)
             .with_context(|| format!("creating {}", parent.display()))?;
     }
-    let tmp = path.with_extension("plist.tmp");
-    std::fs::write(&tmp, plist.as_bytes())
-        .with_context(|| format!("writing temporary LaunchAgent {}", tmp.display()))?;
+    static PLIST_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = PLIST_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = path.with_file_name(format!(
+        ".{LAUNCH_AGENT_LABEL}.{}.{seq}.plist.tmp",
+        std::process::id()
+    ));
+    if let Err(e) = std::fs::write(&tmp, plist.as_bytes()) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e).with_context(|| format!("writing temporary LaunchAgent {}", tmp.display()));
+    }
     if let Err(e) = std::fs::rename(&tmp, &path) {
         let _ = std::fs::remove_file(&tmp);
         return Err(e).with_context(|| format!("installing LaunchAgent at {}", path.display()));

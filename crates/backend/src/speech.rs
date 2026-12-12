@@ -169,6 +169,7 @@ struct LiveMeetingRuntime {
     meters: Arc<CaptureMeters>,
     shared: Arc<Mutex<LiveMeetingShared>>,
     worker: Option<tokio::task::JoinHandle<()>>,
+    discard_on_stop: Arc<AtomicBool>,
     _awake: Option<Awake>,
     finalizing: bool,
 }
@@ -202,6 +203,7 @@ pub struct SpeechManager {
     loaded_model: Arc<tokio::sync::Mutex<Option<LoadedSpeechModel>>>,
     live_meeting: Mutex<Option<LiveMeetingRuntime>>,
     meeting_starting: AtomicBool,
+    dictation_starting: AtomicBool,
     dictation: Mutex<Option<DictationRuntime>>,
     last_completed: Mutex<Option<ActiveMeetingSnapshot>>,
     transcribing_file: Mutex<Option<String>>,
@@ -226,6 +228,7 @@ impl SpeechManager {
             loaded_model: Arc::new(tokio::sync::Mutex::new(None)),
             live_meeting: Mutex::new(None),
             meeting_starting: AtomicBool::new(false),
+            dictation_starting: AtomicBool::new(false),
             dictation: Mutex::new(None),
             last_completed: Mutex::new(None),
             transcribing_file: Mutex::new(None),
@@ -283,6 +286,7 @@ impl SpeechManager {
             if guard.as_ref().is_some_and(|rt| rt.project_id == project_id)
                 && let Some(mut rt) = guard.take()
             {
+                rt.discard_on_stop.store(true, Ordering::Relaxed);
                 if let Some(cap) = rt.capture.take() {
                     cap.stop();
                 }
@@ -818,7 +822,9 @@ impl SpeechManager {
         if self.live_meeting.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
             bail!("A meeting recording is already in progress. Stop it before starting a new one.");
         }
-        if self.dictation.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
+        if self.dictation_starting.load(Ordering::Acquire)
+            || self.dictation.lock().unwrap_or_else(|e| e.into_inner()).is_some()
+        {
             bail!("Stop active voice dictation before starting a meeting recording.");
         }
 
@@ -869,7 +875,9 @@ impl SpeechManager {
             .then(|| meetings_dir.join(format!("{id}-{slug}.wav")));
 
         let (tx, mut rx) = mpsc::unbounded_channel::<CapturedChunk>();
-        if self.dictation.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
+        if self.dictation_starting.load(Ordering::Acquire)
+            || self.dictation.lock().unwrap_or_else(|e| e.into_inner()).is_some()
+        {
             bail!("Stop active voice dictation before starting a meeting recording.");
         }
         let capture = LiveCapture::start(source, settings.mic_device.as_deref(), tx)?;
@@ -924,6 +932,8 @@ impl SpeechManager {
         let worker_title = title_str.clone();
         let worker_lang = lang.clone();
         let worker_model_name = model_name_display.clone();
+        let discard_on_stop = Arc::new(AtomicBool::new(false));
+        let worker_discard = discard_on_stop.clone();
 
         let worker = tokio::task::spawn_blocking(move || {
             let mut guard = worker_loaded.blocking_lock();
@@ -991,7 +1001,10 @@ impl SpeechManager {
             }
 
             // Flush any trailing buffered speech once capture closes, and ALWAYS persist markdown +
-            // raw WAV even if the loaded STT model was cleared.
+            // raw WAV unless the project was deleted / explicitly discarded via `stop_for_project`.
+            if worker_discard.load(Ordering::Relaxed) {
+                return;
+            }
             let mut tail = Vec::new();
             {
                 let mut guard = worker_loaded.blocking_lock();
@@ -1054,6 +1067,7 @@ impl SpeechManager {
             meters,
             shared,
             worker: Some(worker),
+            discard_on_stop,
             _awake: Some(Awake::hold()),
             finalizing: false,
         };
@@ -1127,19 +1141,68 @@ impl SpeechManager {
     /// Stops the active meeting recording, flushes any remaining speech, and returns the final
     /// snapshot.
     pub async fn stop_meeting(&self) -> anyhow::Result<Option<ActiveMeetingSnapshot>> {
-        let taken = {
-            let mut guard = self.live_meeting.lock().unwrap();
-            let Some(mut rt) = guard.take() else {
+        let (meeting_id, worker) = {
+            let mut guard = self.live_meeting.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(rt) = guard.as_mut() else {
                 return Ok(None);
             };
+            if rt.finalizing {
+                return Ok(None);
+            }
             rt.finalizing = true;
             // Stopping capture closes the channel sender so the worker flushes and exits.
+            // Keep `LiveMeetingRuntime` in `self.live_meeting` with `finalizing = true` until
+            // the worker completes so concurrent delete/start/unload calls cannot race with the
+            // final markdown/WAV flush.
             if let Some(cap) = rt.capture.take() {
                 cap.stop();
             }
-            rt
+            (rt.id.clone(), rt.worker.take())
         };
         self.bus.emit(AppEvent::Speech);
+
+        struct ClearFinalizingGuard<'a> {
+            live_meeting: &'a Mutex<Option<LiveMeetingRuntime>>,
+            bus: &'a EventBus,
+            meeting_id: String,
+            armed: bool,
+        }
+        impl Drop for ClearFinalizingGuard<'_> {
+            fn drop(&mut self) {
+                if self.armed {
+                    let mut guard = self.live_meeting.lock().unwrap_or_else(|e| e.into_inner());
+                    if guard.as_ref().is_some_and(|rt| rt.id == self.meeting_id) {
+                        *guard = None;
+                    }
+                    drop(guard);
+                    self.bus.emit(AppEvent::Speech);
+                }
+            }
+        }
+        let mut clear_guard = ClearFinalizingGuard {
+            live_meeting: &self.live_meeting,
+            bus: &self.bus,
+            meeting_id: meeting_id.clone(),
+            armed: true,
+        };
+
+        if let Some(handle) = worker {
+            let _ = handle.await;
+        }
+
+        let taken = {
+            let mut guard = self.live_meeting.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.as_ref().is_some_and(|rt| rt.id == meeting_id) {
+                guard.take()
+            } else {
+                None
+            }
+        };
+        clear_guard.armed = false;
+        let Some(taken) = taken else {
+            self.bus.emit(AppEvent::Speech);
+            return Ok(None);
+        };
 
         let LiveMeetingRuntime {
             id,
@@ -1154,18 +1217,14 @@ impl SpeechManager {
             audio_path,
             warning,
             shared,
-            worker,
             _awake,
             ..
         } = taken;
 
-        if let Some(handle) = worker {
-            let _ = handle.await;
-        }
         drop(_awake);
 
         let (segments, notes) = {
-            let st = shared.lock().unwrap();
+            let st = shared.lock().unwrap_or_else(|e| e.into_inner());
             (st.segments.clone(), st.notes.clone())
         };
         let snap = ActiveMeetingSnapshot {
@@ -1188,7 +1247,7 @@ impl SpeechManager {
             recording: false,
             finalizing: false,
         };
-        *self.last_completed.lock().unwrap() = Some(snap.clone());
+        *self.last_completed.lock().unwrap_or_else(|e| e.into_inner()) = Some(snap.clone());
         self.bus.emit(AppEvent::Speech);
         Ok(Some(snap))
     }
@@ -1296,10 +1355,27 @@ impl SpeechManager {
     /// Starts quick push-to-talk microphone capture for the chat composer.
     pub fn start_dictation(&self) -> anyhow::Result<()> {
         self.pause_audio();
-        if self.dictation.lock().unwrap().is_some() {
+        if self
+            .dictation_starting
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
             return Ok(());
         }
-        if self.live_meeting.lock().unwrap().is_some() {
+        struct DictationStartGuard<'a>(&'a AtomicBool);
+        impl Drop for DictationStartGuard<'_> {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::Release);
+            }
+        }
+        let _start_guard = DictationStartGuard(&self.dictation_starting);
+
+        if self.dictation.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
+            return Ok(());
+        }
+        if self.meeting_starting.load(Ordering::Acquire)
+            || self.live_meeting.lock().unwrap_or_else(|e| e.into_inner()).is_some()
+        {
             bail!("Stop the active meeting recording before using voice dictation.");
         }
         let settings = self.settings();
@@ -1318,7 +1394,7 @@ impl SpeechManager {
         let collector = tokio::spawn(async move {
             while let Some(chunk) = rx.recv().await {
                 if !chunk.samples_16k.is_empty() {
-                    let mut buf = buf_clone.lock().unwrap();
+                    let mut buf = buf_clone.lock().unwrap_or_else(|e| e.into_inner());
                     // Cap single dictation utterance at 5 minutes (~4.8M samples) to bound RAM.
                     if buf.len() < 16_000 * 300 {
                         buf.extend_from_slice(&chunk.samples_16k);
@@ -1326,12 +1402,22 @@ impl SpeechManager {
                 }
             }
         });
-        *self.dictation.lock().unwrap() = Some(DictationRuntime {
+        let mut dict_guard = self.dictation.lock().unwrap_or_else(|e| e.into_inner());
+        if dict_guard.is_some()
+            || self.meeting_starting.load(Ordering::Acquire)
+            || self.live_meeting.lock().unwrap_or_else(|e| e.into_inner()).is_some()
+        {
+            capture.stop();
+            collector.abort();
+            bail!("Stop the active meeting recording before using voice dictation.");
+        }
+        *dict_guard = Some(DictationRuntime {
             capture: Some(capture),
             meters,
             samples,
             collector: Some(collector),
         });
+        drop(dict_guard);
         self.bus.emit(AppEvent::Speech);
         Ok(())
     }

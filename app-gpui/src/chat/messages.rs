@@ -1224,13 +1224,13 @@ impl ChatWindow {
         let is_open = *open;
         let is_execute = kind == "execute" && !subject.is_empty();
         let state_color = match status.as_str() {
-            "failed" => p.bad,
+            "failed" | "blocked" | "blocked by guard" => p.bad,
             "declined" | "waiting for you" => p.warn,
             "running…" => p.accent,
             _ => p.muted,
         };
         let icon_color = match status.as_str() {
-            "failed" => p.bad,
+            "failed" | "blocked" | "blocked by guard" => p.bad,
             "declined" | "waiting for you" => p.warn,
             "running…" => p.accent,
             _ => p.muted,
@@ -1332,7 +1332,7 @@ impl ChatWindow {
 
         let row_border = if tool_focused {
             p.accent
-        } else if status == "failed" {
+        } else if matches!(status.as_str(), "failed" | "blocked" | "blocked by guard") {
             p.bad.opacity(0.75)
         } else if approval.is_some() {
             p.warn.opacity(0.75)
@@ -1691,8 +1691,15 @@ impl ChatWindow {
                 ChatBlock::ToolCall(tc) => {
                     let is_edit_kind = matches!(tc.kind.as_str(), "edit" | "delete" | "move")
                         || !tc.diff.is_empty();
-                    let failed_or_declined =
-                        matches!(tc.status.as_str(), "declined" | "failed" | "blocked");
+                    let failed_or_declined = matches!(
+                        tc.status.as_str(),
+                        "declined"
+                            | "failed"
+                            | "blocked"
+                            | "blocked by guard"
+                            | "running…"
+                            | "waiting for you"
+                    );
                     if is_edit_kind && !failed_or_declined {
                         count += 1;
                         if !tc.subject.trim().is_empty() {
@@ -1717,7 +1724,15 @@ impl ChatWindow {
         let has_later_edits = self.blocks[pos + 1..].iter().any(|b| {
             matches!(b, ChatBlock::ToolCall(tc)
                 if (matches!(tc.kind.as_str(), "edit" | "delete" | "move") || !tc.diff.is_empty())
-                    && !matches!(tc.status.as_str(), "declined" | "failed" | "blocked"))
+                    && !matches!(
+                        tc.status.as_str(),
+                        "declined"
+                            | "failed"
+                            | "blocked"
+                            | "blocked by guard"
+                            | "running…"
+                            | "waiting for you"
+                    ))
         });
         Some((files.len().max(1), adds, dels, !has_later_edits))
     }

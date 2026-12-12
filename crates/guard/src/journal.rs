@@ -1,9 +1,10 @@
 //! Calls the guard didn't simply pass, kept as JSON lines for later inspection. Arguments can
 //! hold secrets, so the file is readable by its owner only.
 
+use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, LazyLock, Mutex};
 
 use serde_json::{Map, Value};
 
@@ -15,10 +16,23 @@ const TAIL_SCAN_BYTES: u64 = 64 * 1024;
 /// Maximum tail window read when the last line exceeds `TAIL_SCAN_BYTES`.
 const MAX_TAIL_SCAN_BYTES: u64 = 1024 * 1024;
 
+type PathNextId = Arc<Mutex<Option<u64>>>;
+
+static PATH_LOCKS: LazyLock<Mutex<HashMap<PathBuf, PathNextId>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn shared_path_lock(path: &Path) -> PathNextId {
+    let key = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    let mut map = PATH_LOCKS.lock().unwrap_or_else(|e| e.into_inner());
+    map.entry(key)
+        .or_insert_with(|| Arc::new(Mutex::new(None)))
+        .clone()
+}
+
 pub struct Journal {
     path: PathBuf,
     max_bytes: u64,
-    next_id: Mutex<Option<u64>>,
+    next_id: Arc<Mutex<Option<u64>>>,
 }
 
 /// The recorded calls, oldest first; unreadable lines are skipped.
@@ -72,7 +86,9 @@ impl Journal {
     }
 
     pub fn with_max_bytes(path: impl Into<PathBuf>, max_bytes: u64) -> Self {
-        Self { path: path.into(), max_bytes, next_id: Mutex::new(None) }
+        let path = path.into();
+        let next_id = shared_path_lock(&path);
+        Self { path, max_bytes, next_id }
     }
 
     pub fn path(&self) -> &Path {
@@ -83,6 +99,9 @@ impl Journal {
     /// and returns that id.
     pub fn append(&self, entry: Map<String, Value>) -> std::io::Result<u64> {
         let mut next = self.next_id.lock().unwrap_or_else(|e| e.into_inner());
+        if !self.path.exists() && !rotated_path(&self.path).exists() {
+            *next = None;
+        }
         let id = match *next {
             Some(id) => id,
             None => {
@@ -186,6 +205,21 @@ mod tests {
         let mut entry = Map::new();
         entry.insert("verdict".into(), "blocked".into());
         assert_eq!(journal.append(entry).unwrap(), 43);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn separate_journal_instances_on_same_path_do_not_collide_ids() {
+        let dir = std::env::temp_dir().join(format!("guard-journal-shared-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("calls.jsonl");
+        let j1 = Journal::new(&path);
+        let j2 = Journal::new(&path);
+        let mut entry = Map::new();
+        entry.insert("verdict".into(), "blocked".into());
+        assert_eq!(j1.append(entry.clone()).unwrap(), 1);
+        assert_eq!(j2.append(entry.clone()).unwrap(), 2);
+        assert_eq!(j1.append(entry).unwrap(), 3);
         std::fs::remove_dir_all(dir).unwrap();
     }
 }
