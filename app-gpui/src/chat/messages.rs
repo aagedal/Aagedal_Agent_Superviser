@@ -2062,6 +2062,127 @@ impl ChatWindow {
                     .when_some(turn_citations, |col, citations| {
                         col.child(self.render_offline_sources_card(block_id, citations, cx))
                     })
+                    .when(has_text && !self.desk_presentations.is_empty(), |col| {
+                        let matched_decks: Vec<superviser_backend::ProjectPresentationSummary> = self
+                            .desk_presentations
+                            .iter()
+                            .filter(|d| {
+                                text.contains(&d.filename)
+                                    || d.pdf_path
+                                        .as_ref()
+                                        .and_then(|p| p.file_name())
+                                        .and_then(|n| n.to_str())
+                                        .is_some_and(|pdf| text.contains(pdf))
+                            })
+                            .cloned()
+                            .collect();
+                        col.when(!matched_decks.is_empty(), |col| {
+                            col.children(matched_decks.into_iter().enumerate().map(|(di, deck)| {
+                                let present_path = deck.path.clone();
+                                let pdf_deck_path = deck.path.clone();
+                                let has_pdf = deck.pdf_path.is_some();
+                                let id_base = block_id.saturating_mul(16).saturating_add(di);
+                                h_flex()
+                                    .w_full()
+                                    .p_3()
+                                    .gap_3()
+                                    .items_center()
+                                    .justify_between()
+                                    .rounded(crate::design::radius::MD)
+                                    .bg(p.surface_subtle)
+                                    .border_1()
+                                    .border_color(p.accent.opacity(0.4))
+                                    .child(
+                                        h_flex()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .gap_2p5()
+                                            .items_center()
+                                            .child(
+                                                h_flex()
+                                                    .size(px(34.0))
+                                                    .flex_shrink_0()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .rounded(crate::design::radius::SM)
+                                                    .bg(p.accent.opacity(0.14))
+                                                    .child(
+                                                        Icon::new(IconName::Presentation)
+                                                            .size(px(16.0))
+                                                            .text_color(p.accent),
+                                                    ),
+                                            )
+                                            .child(
+                                                v_flex()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .gap_0p5()
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .font_weight(
+                                                                gpui_kit::FontWeight::SEMIBOLD,
+                                                            )
+                                                            .text_color(p.text)
+                                                            .truncate()
+                                                            .child(deck.title.clone()),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .text_color(p.muted)
+                                                            .truncate()
+                                                            .child(format!(
+                                                                "{} slides  ·  {} theme  ·  presentations/{}",
+                                                                deck.slide_count,
+                                                                deck.theme.label(),
+                                                                deck.filename
+                                                            )),
+                                                    ),
+                                            ),
+                                    )
+                                    .child(
+                                        h_flex()
+                                            .gap_1p5()
+                                            .items_center()
+                                            .flex_shrink_0()
+                                            .child(
+                                                Button::new(("chat-deck-present", id_base))
+                                                    .small()
+                                                    .primary()
+                                                    .icon(IconName::Play)
+                                                    .label("Present")
+                                                    .on_click(cx.listener(
+                                                        move |this, _, _, cx| {
+                                                            this.open_presentation_deck(
+                                                                present_path.clone(),
+                                                                cx,
+                                                            );
+                                                        },
+                                                    )),
+                                            )
+                                            .child(
+                                                Button::new(("chat-deck-pdf", id_base))
+                                                    .small()
+                                                    .icon(IconName::Download)
+                                                    .label(if has_pdf {
+                                                        "Open PDF"
+                                                    } else {
+                                                        "Export PDF"
+                                                    })
+                                                    .on_click(cx.listener(
+                                                        move |this, _, _, cx| {
+                                                            this.export_desk_deck_pdf(
+                                                                pdf_deck_path.clone(),
+                                                                cx,
+                                                            );
+                                                        },
+                                                    )),
+                                            ),
+                                    )
+                            }))
+                        })
+                    })
                     .when(show_actions, |col| {
                         let mentioned = self
                             .selected_project
@@ -3160,15 +3281,27 @@ impl ChatWindow {
             .child(card)
     }
 
-    /// Lazily starts `kiwix-serve` (if needed) and opens an offline ZIM article in the default
-    /// web browser using its port-independent `(book, path, section)` citation coordinates.
+    /// Opens a citation source: local workspace documents open directly in the OS default viewer
+    /// (Preview / Word / Excel), while offline Kiwix ZIM articles lazily start `kiwix-serve`.
     pub(super) fn open_knowledge_citation(
         &mut self,
         book: String,
         path: String,
         section: Option<String>,
+        local_file: Option<PathBuf>,
         cx: &mut Context<Self>,
     ) {
+        if let Some(local) = local_file {
+            if let Err(err) = presenter::open_path_in_os(&local) {
+                self.blocks.push(ChatBlock::StatusNote {
+                    text: format!("Couldn't open document {}: {err}", local.display()),
+                    is_error: true,
+                });
+                self.scroll_if_following();
+                cx.notify();
+            }
+            return;
+        }
         let origin_gen = self.chat_gen;
         let rx = self.backend.open_knowledge_article(book, path, section);
         cx.spawn(async move |this, cx| {
@@ -3215,13 +3348,17 @@ impl ChatWindow {
             .and_then(|(_, rid)| turn.sources.iter().find(|s| s.ref_id == rid))
             .cloned();
 
+        let has_local_docs = turn.sources.iter().any(|s| s.local_file.is_some());
         let render_chip = |cite: superviser_backend::KnowledgeCitation,
                            chip_id: usize,
                            cx: &mut Context<Self>| {
             let is_open = self.expanded_citation == Some((msg_idx, cite.ref_id));
             let ref_id = cite.ref_id;
+            let is_doc = cite.local_file.is_some();
             let mut label = format!("[{}] {}", cite.ref_id, cite.article_title);
-            if let Some(sec) = &cite.section {
+            if !is_doc
+                && let Some(sec) = &cite.section
+            {
                 label.push_str(&format!(" § {sec}"));
             }
             let mut source_tag = cite.library_title.clone();
@@ -3231,6 +3368,7 @@ impl ChatWindow {
             let book_open = cite.book.clone();
             let path_open = cite.path.clone();
             let sec_open = cite.section.clone();
+            let local_open = cite.local_file.clone();
 
             h_flex()
                 .px_2()
@@ -3249,8 +3387,12 @@ impl ChatWindow {
                     Button::new(("kcite-pill", chip_id))
                         .ghost()
                         .xsmall()
-                        .label(format!("{label} ({source_tag})"))
-                        .tooltip("Click to preview contextual excerpt")
+                        .label(if is_doc {
+                            label
+                        } else {
+                            format!("{label} ({source_tag})")
+                        })
+                        .tooltip("Click to preview quoted page/article excerpt")
                         .on_click(cx.listener(move |this, _, _, cx| {
                             if this.expanded_citation == Some((msg_idx, ref_id)) {
                                 this.expanded_citation = None;
@@ -3265,12 +3407,17 @@ impl ChatWindow {
                         .ghost()
                         .xsmall()
                         .label("Open ↗")
-                        .tooltip("Open full offline article in default browser")
+                        .tooltip(if is_doc {
+                            "Open local document in default viewer"
+                        } else {
+                            "Open full offline article in default browser"
+                        })
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.open_knowledge_citation(
                                 book_open.clone(),
                                 path_open.clone(),
                                 sec_open.clone(),
+                                local_open.clone(),
                                 cx,
                             );
                         })),
@@ -3295,7 +3442,13 @@ impl ChatWindow {
                             .text_xs()
                             .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                             .text_color(p.accent)
-                            .child(if explicit {
+                            .child(if has_local_docs {
+                                if explicit {
+                                    "Document & reference sources"
+                                } else {
+                                    "Consulted documents & pages"
+                                }
+                            } else if explicit {
                                 "Offline sources"
                             } else {
                                 "Consulted offline pages"
@@ -3360,12 +3513,14 @@ impl ChatWindow {
                 let book_btn = cite.book.clone();
                 let path_btn = cite.path.clone();
                 let sec_btn = cite.section.clone();
+                let local_btn = cite.local_file.clone();
+                let is_doc = local_btn.is_some();
                 let mut meta = cite.library_title.clone();
                 if let Some(d) = &cite.release_date {
                     meta.push_str(&format!(" · {d}"));
                 }
                 if let Some(sec) = &cite.section {
-                    meta.push_str(&format!(" · Section: {sec}"));
+                    meta.push_str(&format!(" · {sec}"));
                 }
                 col.child(
                     v_flex()
@@ -3398,12 +3553,17 @@ impl ChatWindow {
                                     Button::new(("kcite-card-open", block_id))
                                         .primary()
                                         .xsmall()
-                                        .label("Open full article ↗")
+                                        .label(if is_doc {
+                                            "Open document ↗"
+                                        } else {
+                                            "Open full article ↗"
+                                        })
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             this.open_knowledge_citation(
                                                 book_btn.clone(),
                                                 path_btn.clone(),
                                                 sec_btn.clone(),
+                                                local_btn.clone(),
                                                 cx,
                                             );
                                         })),

@@ -1013,6 +1013,22 @@ pub const TOOL_AUDIO_GUIDE: ConceptGuide = ConceptGuide {
     related: &["agent-tools", "safety-guard", "memory-skills"],
 };
 
+pub const TOOL_DOCUMENTS_GUIDE: ConceptGuide = ConceptGuide {
+    id: "tool-documents-slides",
+    short_name: "Documents & Slides",
+    category: ConceptCategory::Core,
+    title: "Page-cited document reading & native presentations",
+    badge: "Pure Rust · Page citations",
+    summary: "Lets the agent inspect, search, and read PDF, Word (.docx), PowerPoint (.pptx), Excel/ODS, and CSV files inside the project with exact page/slide/sheet citations, create native GPUI slide decks (`create_presentation`) with 16:9 vector PDF export, and export Markdown to `.docx`.",
+    details: &[
+        "Page-accurate provenance: every page, slide, or worksheet read via `read_document` is recorded deterministically with its exact page/slide number and quoted excerpt so you can double-check every claim directly from chat.",
+        "Native Presentation Mode: decks created in `presentations/*.deck.json` reuse Agent Superviser's Metal GPUI KPI cards, charts, and tables for crisp full-screen presenting and instant 16:9 vector PDF export—without Python, Chromium, or LibreOffice.",
+        "Strictly sandboxed: document reads and exports are confined to this project's allowed folders.",
+    ],
+    tip: Some("Tip: Open the Desk drawer's Docs or Slides tabs to summarize PDFs with page numbers or launch presentations full-screen."),
+    related: &["agent-tools", "safety-guard", "offline-knowledge"],
+};
+
 pub const TOOL_GENERIC_GUIDE: ConceptGuide = ConceptGuide {
     id: "tool-generic",
     short_name: "Agent Tool",
@@ -1081,6 +1097,11 @@ pub fn resolve_tool_guide(
         }
         match lower.as_str() {
             "transcribe_audio" | "read_meeting_transcript" => Some(&TOOL_AUDIO_GUIDE),
+            "inspect_document"
+            | "read_document"
+            | "search_document"
+            | "create_presentation"
+            | "export_docx" => Some(&TOOL_DOCUMENTS_GUIDE),
             "web_search" | "websearch" | "search_web" => Some(&TOOL_WEB_SEARCH_GUIDE),
             "web_fetch" | "webfetch" | "fetch_url" | "read_url_content" => {
                 Some(&TOOL_WEB_FETCH_GUIDE)
@@ -1142,6 +1163,7 @@ pub fn tool_group_guide(key: &str) -> Option<&'static ConceptGuide> {
         "web" => Some(&WEB_SEARCH_CONCEPT),
         "knowledge" => Some(&OFFLINE_KNOWLEDGE_CONCEPT),
         "audio" => Some(&TOOL_AUDIO_GUIDE),
+        "documents" => Some(&TOOL_DOCUMENTS_GUIDE),
         "pr" => Some(&TOOL_PR_WATCH_GUIDE),
         "subagents" => Some(&SUBAGENTS_CONCEPT),
         _ => None,

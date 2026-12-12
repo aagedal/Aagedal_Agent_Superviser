@@ -81,6 +81,15 @@ pub(super) enum ChatMode {
     Desk,
 }
 
+/// Active tab inside the right-side Desk drawer.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum DeskDrawerTab {
+    #[default]
+    Meetings,
+    Documents,
+    Slides,
+}
+
 impl ChatMode {
     pub(super) fn label(self) -> &'static str {
         match self {

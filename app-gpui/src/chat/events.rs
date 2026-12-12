@@ -105,6 +105,10 @@ impl ChatWindow {
                 self.refresh_desk_files(cx);
                 cx.notify();
             }
+            AppEvent::Docs => {
+                self.refresh_desk_files(cx);
+                cx.notify();
+            }
             AppEvent::Projects => {
                 self.rebuild_project_select(window, cx);
                 self.refresh_post_edit_check();

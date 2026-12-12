@@ -560,6 +560,7 @@ impl SettingsWindow {
                     | AppEvent::Chat(_)
                     | AppEvent::Subagent(_)
                     | AppEvent::PrWatch(_)
+                    | AppEvent::Docs
                     | AppEvent::Thread(_) => {}
                 })
                 .is_err()
