@@ -680,7 +680,12 @@ impl StreamGuard {
             if let Some(held) = self.held.iter_mut().find(|h| h.index == index) {
                 if !held.overflowed {
                     let mut added = 0usize;
-                    if let Some(partial) = event.get("delta").and_then(|d| d.get("partial_json")).and_then(Value::as_str) {
+                    if let Some(partial) = event
+                        .get("delta")
+                        .and_then(|d| d.get("partial_json"))
+                        .filter(|v| !v.is_null())
+                        .map(|v| args_string(Some(v)))
+                    {
                         let start_len = held.start_input.as_ref().map_or(0, String::len);
                         if start_len.saturating_add(held.delta_input.len()).saturating_add(partial.len()) > max_buf
                             || agg_bytes.saturating_add(partial.len()) > max_buf
@@ -691,7 +696,7 @@ impl StreamGuard {
                             held.raw.clear();
                             held.raw_bytes = 0;
                         } else {
-                            held.delta_input.push_str(partial);
+                            held.delta_input.push_str(&partial);
                             added = added.saturating_add(partial.len());
                         }
                     }
@@ -865,7 +870,11 @@ impl StreamGuard {
                 };
                 if !held.overflowed {
                     let mut added = 0usize;
-                    if let Some(delta) = event.get("delta").and_then(Value::as_str) {
+                    if let Some(delta) = event
+                        .get("delta")
+                        .filter(|v| !v.is_null())
+                        .map(|v| args_string(Some(v)))
+                    {
                         if held.from_added {
                             held.from_added = false;
                             if !held.args.is_empty() {
@@ -879,7 +888,7 @@ impl StreamGuard {
                         {
                             held.mark_overflowed();
                         } else {
-                            held.args.push_str(delta);
+                            held.args.push_str(&delta);
                             added = added.saturating_add(delta.len());
                         }
                     }
@@ -910,7 +919,8 @@ impl StreamGuard {
                     let full = event
                         .get("arguments")
                         .or_else(|| event.get("input"))
-                        .and_then(Value::as_str);
+                        .filter(|v| !v.is_null())
+                        .map(|v| args_string(Some(v)));
                     if let Some(full) = full {
                         let extra_for_full = if !held.args.is_empty() && held.args != full {
                             held.name.len().saturating_add(full.len())
@@ -924,7 +934,7 @@ impl StreamGuard {
                                 held.mismatched = true;
                                 held.prior_variants.push((held.name.clone(), std::mem::take(&mut held.args)));
                             }
-                            held.args = full.to_string();
+                            held.args = full;
                             added = added.saturating_add(extra_for_full);
                         }
                     }
@@ -1552,6 +1562,10 @@ impl StreamGuard {
             if let Some(chunk) = self.release_calls(choice).await {
                 out.push(Item::Event(chunk));
             }
+        }
+        if self.dropped_oversized_frame && !self.oversized_frame_reported {
+            let _ = self.guard.record_blocked("tool", OVERFLOW_REASON).await;
+            self.oversized_frame_reported = true;
         }
         out
     }

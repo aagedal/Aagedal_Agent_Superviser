@@ -326,15 +326,18 @@ impl Guard {
         if let Some(reason) = self.project.as_ref().and_then(|p| p.check(name, args)) {
             return Review::blocked(reason);
         }
-        let Some(scanner) = self.config.scanner.clone() else { return Review::default() };
-        let request = self.request.clone();
-        let calls = self.calls.clone();
-        let mut signals = match tokio::task::spawn_blocking(move || scanner.signals(&request, &calls)).await {
-            Ok(signals) => signals,
-            Err(e) => {
-                tracing::warn!("guard scanner task failed: {e}");
-                return Review::blocked("scan: internal scanner error".to_string());
+        let mut signals = if let Some(scanner) = self.config.scanner.clone() {
+            let request = self.request.clone();
+            let calls = self.calls.clone();
+            match tokio::task::spawn_blocking(move || scanner.signals(&request, &calls)).await {
+                Ok(signals) => signals,
+                Err(e) => {
+                    tracing::warn!("guard scanner task failed: {e}");
+                    return Review::blocked("scan: internal scanner error".to_string());
+                }
             }
+        } else {
+            Vec::new()
         };
         if is_thread_orchestration_tool(name) {
             signals.push(Signal {

@@ -190,9 +190,8 @@ struct AppState {
     /// that can be loaded on demand).
     available_models: RwLock<Vec<String>>,
     reasoning: RwLock<ReasoningDefaults>,
-    judge: RwLock<Option<Judge>>,
-    /// Whether requests without a per-project override use `judge`.
-    judge_default_on: RwLock<bool>,
+    /// Running judge client and whether non-overridden requests use it by default.
+    judge: RwLock<(Option<Judge>, bool)>,
     /// Rules of the projects served at `/projects/<id>/`, by id.
     projects: RwLock<HashMap<String, Arc<ProjectRules>>>,
     stats: Arc<ProxyStats>,
@@ -238,8 +237,7 @@ impl GuardServer {
             .build()
             .map_err(std::io::Error::other)?;
         let api_key = RwLock::new(options.api_key.clone());
-        let judge_default_on = RwLock::new(options.judge.is_some());
-        let judge = RwLock::new(options.judge.clone());
+        let judge = RwLock::new((options.judge.clone(), options.judge.is_some()));
         let stats = Arc::new(ProxyStats::new(addr, options.on_stats_change.clone()));
         let state = Arc::new(AppState {
             config: Arc::new(config),
@@ -249,7 +247,6 @@ impl GuardServer {
             available_models: RwLock::new(Vec::new()),
             reasoning: RwLock::new(ReasoningDefaults::default()),
             judge,
-            judge_default_on,
             projects: RwLock::new(HashMap::new()),
             stats,
             client,
@@ -373,8 +370,7 @@ impl GuardServer {
     /// When `default_on` is `false` and `judge` is `Some`, only projects with `judge: Some(true)`
     /// consult it.
     pub fn set_judge_with_default(&self, judge: Option<Judge>, default_on: bool) {
-        *self.state.judge.write().unwrap_or_else(|e| e.into_inner()) = judge;
-        *self.state.judge_default_on.write().unwrap_or_else(|e| e.into_inner()) = default_on;
+        *self.state.judge.write().unwrap_or_else(|e| e.into_inner()) = (judge, default_on);
     }
 
     /// Where requests naming no loaded model go.
@@ -669,7 +665,7 @@ async fn forward_inner(state: &Arc<AppState>, request: Request) -> Response {
         return fail(
             tracker,
             StatusCode::NOT_FOUND,
-            "pull request MCP endpoint is not enabled",
+            "threads MCP endpoint is not enabled",
         );
     }
     // Advertise every available (or loaded) model on `/v1/models` so harnesses can discover and
@@ -871,11 +867,11 @@ async fn forward_inner(state: &Arc<AppState>, request: Request) -> Response {
         }
         req => (body, req),
     };
-    let judge_enabled = project
-        .as_ref()
-        .and_then(|p| p.judge)
-        .unwrap_or_else(|| *state.judge_default_on.read().unwrap_or_else(|e| e.into_inner()));
-    let judge = if judge_enabled { state.judge.read().unwrap_or_else(|e| e.into_inner()).clone() } else { None };
+    let judge = {
+        let guard = state.judge.read().unwrap_or_else(|e| e.into_inner());
+        let judge_enabled = project.as_ref().and_then(|p| p.judge).unwrap_or(guard.1);
+        if judge_enabled { guard.0.clone() } else { None }
+    };
     let guard = request_json.map(|r| {
         let mut guard = Guard::new(r, state.config.clone());
         if let Some(m) = &model {

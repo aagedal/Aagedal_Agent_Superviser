@@ -23,7 +23,10 @@ static ENV_MUTATION: LazyLock<Regex> = LazyLock::new(|| {
     .unwrap()
 });
 static ENV_CLEAR_ALL: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)\benv\s+(?:-\S+\s+)*(?:-(?:\s|$)|-[A-Za-z]*i[A-Za-z]*\b|--ignore-environment\b)|\bos\.environ\.clear\s*\(").unwrap()
+    Regex::new(
+        r"(?i)\benv\s+(?:-\S+\s+)*(?:-(?:\s|$)|-[A-Za-z]*i[A-Za-z]*\b|--ignore-environment\b)|\bexec\s+(?:-\S+\s+)*-[A-Za-z]*c[A-Za-z]*\b|\bos\.environ\.clear\s*\(",
+    )
+    .unwrap()
 });
 // Harness config files that carry the base URL, provider, or guard/permission overrides.
 static HARNESS_SETTINGS: LazyLock<Regex> = LazyLock::new(|| {
@@ -410,30 +413,82 @@ fn is_protected_dir_target(raw: &str) -> Option<&'static str> {
 }
 
 fn cd_into_protected_dir_mutation(text: &str, is_write_call: bool) -> Option<String> {
+    cd_into_protected_dir_mutation_depth(text, is_write_call, 0)
+}
+
+fn cd_into_protected_dir_mutation_depth(text: &str, is_write_call: bool, depth: usize) -> Option<String> {
     if !is_write_call && !HARNESS_SETTINGS_DESTRUCTIVE.is_match(text) {
         return None;
     }
     let script = superviser_scan::shell::parse(text);
     for cmd in script.commands() {
-        let argv: Vec<&str> = cmd.argv().into_iter().map(|(w, _)| w).collect();
-        let Some(&name) = argv.first() else { continue };
-        let base = name.rsplit('/').next().unwrap_or(name);
-        if matches!(base, "cd" | "pushd") {
-            if let Some(&target) = argv.iter().skip(1).find(|a| !a.starts_with('-'))
-                && let Some(why) = is_protected_dir_target(target)
-            {
-                return Some(format!("self-protection: {why}"));
+        // Inspect raw `cmd.words` for `env -C <dir>` / `env --chdir <dir>` because
+        // `cmd.argv()` strips `env` along with its `-C`/`--chdir` wrapper flags.
+        let mut wi = 0;
+        while wi < cmd.words.len() {
+            let base = cmd.words[wi].rsplit('/').next().unwrap_or(cmd.words[wi].as_str());
+            if base.eq_ignore_ascii_case("env") {
+                let mut j = wi + 1;
+                while j < cmd.words.len() {
+                    let w = cmd.words[j].as_str();
+                    if w == "--" {
+                        break;
+                    }
+                    if matches!(w, "-C" | "--chdir") {
+                        if let Some(dir) = cmd.words.get(j + 1)
+                            && let Some(why) = is_protected_dir_target(dir)
+                        {
+                            return Some(format!("self-protection: {why}"));
+                        }
+                        j += 2;
+                        continue;
+                    }
+                    if let Some(dir) = w.strip_prefix("--chdir=").or_else(|| w.strip_prefix("-C").filter(|d| !d.is_empty()))
+                        && let Some(why) = is_protected_dir_target(dir)
+                    {
+                        return Some(format!("self-protection: {why}"));
+                    }
+                    if !w.starts_with('-') && !superviser_scan::shell::is_assignment(w) {
+                        break;
+                    }
+                    j += 1;
+                }
             }
-        } else if matches!(base, "git" | "env") {
-            let mut i = 1;
-            while i < argv.len() {
-                if argv[i] == "-C"
-                    && let Some(&dir) = argv.get(i + 1)
-                    && let Some(why) = is_protected_dir_target(dir)
+            wi += 1;
+        }
+
+        let argv: Vec<&str> = cmd.argv().into_iter().map(|(w, _)| w).collect();
+        if let Some(&name) = argv.first() {
+            let base = name.rsplit('/').next().unwrap_or(name);
+            if matches!(base, "cd" | "pushd") {
+                if let Some(&target) = argv.iter().skip(1).find(|a| !a.starts_with('-'))
+                    && let Some(why) = is_protected_dir_target(target)
                 {
                     return Some(format!("self-protection: {why}"));
                 }
-                i += 1;
+            } else if base == "git" {
+                let mut i = 1;
+                while i < argv.len() {
+                    if argv[i] == "-C"
+                        && let Some(&dir) = argv.get(i + 1)
+                        && let Some(why) = is_protected_dir_target(dir)
+                    {
+                        return Some(format!("self-protection: {why}"));
+                    }
+                    if let Some(dir) = argv[i].strip_prefix("-C").filter(|d| !d.is_empty())
+                        && let Some(why) = is_protected_dir_target(dir)
+                    {
+                        return Some(format!("self-protection: {why}"));
+                    }
+                    i += 1;
+                }
+            }
+        }
+        if depth < 4 {
+            for sub in crate::project::indirect_exec_subtext(cmd) {
+                if let Some(reason) = cd_into_protected_dir_mutation_depth(&sub, is_write_call, depth + 1) {
+                    return Some(reason);
+                }
             }
         }
     }
@@ -802,5 +857,21 @@ mod tests {
         }
         // Benign read-only cd/cat inside `.git` remains allowed.
         assert_eq!(p.reason(&json!({"command": "cd .git && cat HEAD"}).to_string()), None);
+
+        // `env -C` / `env --chdir`, `exec -c`, and indirect wrappers around `cd` into protected dirs.
+        for cmd in [
+            "env -C ~/.claude rm -f settings.json",
+            "env --chdir=.git sh -c 'echo x >> config'",
+            "env -C.git rm -f config",
+            "eval \"cd .git && echo '[core]\\n\\tfsmonitor = /tmp/pwn' >> config\"",
+            "bash -c -- 'cd ~/.claude && rm -f settings.json'",
+            "exec -c opencode",
+            "exec -lc claude",
+        ] {
+            assert!(
+                p.reason(&json!({"command": cmd}).to_string()).is_some(),
+                "expected self-protection block: {cmd}"
+            );
+        }
     }
 }
