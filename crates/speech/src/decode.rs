@@ -69,20 +69,35 @@ pub fn decode_audio_file_to_16k_mono(path: &Path) -> anyhow::Result<DecodedAudio
         .with_context(|| format!("unsupported or unreadable audio format: {}", path.display()))?;
 
     let mut format = probed.format;
-    let track = format
+    let mut selected = None;
+    let mut last_codec_err: Option<SymphoniaError> = None;
+    for t in format
         .tracks()
         .iter()
-        .find(|t| t.codec_params.codec != CODEC_TYPE_NULL)
-        .ok_or_else(|| anyhow::anyhow!("no playable audio track found in {}", path.display()))?;
-
-    let track_id = track.id;
-    let codec_params = track.codec_params.clone();
+        .filter(|t| t.codec_params.codec != CODEC_TYPE_NULL)
+    {
+        match symphonia::default::get_codecs().make(&t.codec_params, &DecoderOptions::default()) {
+            Ok(dec) => {
+                selected = Some((t.id, t.codec_params.clone(), dec));
+                break;
+            }
+            Err(err) => {
+                last_codec_err = Some(err);
+            }
+        }
+    }
+    let (track_id, codec_params, mut decoder) = match selected {
+        Some(sel) => sel,
+        None => {
+            if let Some(err) = last_codec_err {
+                return Err(err)
+                    .with_context(|| format!("unsupported audio codec in {}", path.display()));
+            }
+            bail!("no playable audio track found in {}", path.display());
+        }
+    };
     let mut source_sample_rate = codec_params.sample_rate.unwrap_or(TARGET_SAMPLE_RATE);
     let mut source_channels = codec_params.channels.map(|c| c.count()).unwrap_or(1);
-
-    let mut decoder = symphonia::default::get_codecs()
-        .make(&codec_params, &DecoderOptions::default())
-        .with_context(|| format!("unsupported audio codec in {}", path.display()))?;
 
     let mut mono_raw: Vec<f32> = Vec::new();
 
@@ -158,8 +173,11 @@ pub fn resample_mono_f32(
         return Ok(input.to_vec());
     }
 
-    // For very short live buffers (< ~2048 samples), linear interpolation is latency-free and clean.
-    if input.len() < 1024 {
+    // For very short live buffers (< ~1024 samples) or extreme/coprime sample-rate ratios
+    // (where `FftFixedIn` would allocate huge FFT buffers), fall back to linear interpolation.
+    let rate_gcd = gcd_u32(from_rate, to_rate).max(1);
+    let min_chunk = (from_rate / rate_gcd) as usize;
+    if input.len() < 1024 || from_rate > 384_000 || min_chunk > 4096 {
         return Ok(resample_linear(input, from_rate, to_rate));
     }
 
@@ -203,6 +221,8 @@ pub fn resample_mono_f32(
     }
 
     let zeros = vec![0.0f32; chunk_size];
+    let max_empty_runs = (min_chunk / chunk_size) + 4;
+    let mut empty_runs = 0usize;
     while out.len() < delay + target_len {
         let wave = [&zeros[..]];
         let processed = resampler
@@ -212,14 +232,28 @@ pub fn resample_mono_f32(
             break;
         };
         if ch.is_empty() {
-            break;
+            empty_runs += 1;
+            if empty_runs > max_empty_runs {
+                break;
+            }
+            continue;
         }
+        empty_runs = 0;
         out.extend_from_slice(ch);
     }
 
     let start = delay.min(out.len());
     let end = (delay + target_len).min(out.len());
     Ok(out[start..end].to_vec())
+}
+
+fn gcd_u32(mut a: u32, mut b: u32) -> u32 {
+    while b != 0 {
+        let t = a % b;
+        a = b;
+        b = t;
+    }
+    a
 }
 
 /// Fast zero-latency linear resampler for one-shot buffers.

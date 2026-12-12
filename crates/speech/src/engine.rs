@@ -490,9 +490,15 @@ impl LoadedSpeechModel {
                 stream.emitted_segments += segs.len();
                 out.extend(segs);
             } else {
+                let raw_trimmed = res.text.trim();
+                if !raw_trimmed.is_empty() {
+                    // Always track raw trimmed chunks (including filtered artifacts like
+                    // `[BLANK_AUDIO]`) so `finish_live` can strip the exact already-processed
+                    // prefix from `VadChunked::finish`'s merged text.
+                    stream.emitted_text_chunks.push(raw_trimmed.to_string());
+                }
                 let text = clean_transcript_text(&res.text);
                 if !text.is_empty() {
-                    stream.emitted_text_chunks.push(text.clone());
                     out.push(TranscriptSegment {
                         start_secs: 0.0,
                         end_secs: 0.0,
@@ -545,19 +551,20 @@ fn extract_unemitted_live_tail(
         let all = convert_segments(final_res, speaker);
         return all.into_iter().skip(emitted_segments).collect();
     }
-    let full = clean_transcript_text(&final_res.text);
-    if full.is_empty() {
+    let raw_full = final_res.text.trim();
+    if raw_full.is_empty() {
         return Vec::new();
     }
-    let prefix = clean_transcript_text(&emitted_text_chunks.join(" "));
-    let tail = if prefix.is_empty() {
-        full.as_str()
-    } else if let Some(rest) = full.strip_prefix(&prefix) {
+    let raw_prefix = emitted_text_chunks.join(" ");
+    let raw_tail = if raw_prefix.is_empty() {
+        raw_full
+    } else if let Some(rest) = raw_full.strip_prefix(&raw_prefix) {
         rest.trim()
     } else {
         // Fallback: if merged text diverged slightly, avoid duplicating identical text.
-        if full == prefix { "" } else { full.as_str() }
+        if raw_full == raw_prefix { "" } else { raw_full }
     };
+    let tail = clean_transcript_text(raw_tail);
     if tail.is_empty() {
         Vec::new()
     } else {
@@ -565,7 +572,7 @@ fn extract_unemitted_live_tail(
             start_secs: 0.0,
             end_secs: 0.0,
             speaker,
-            text: tail.to_string(),
+            text: tail,
         }]
     }
 }
