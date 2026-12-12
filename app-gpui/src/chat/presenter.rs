@@ -55,37 +55,58 @@ pub(super) fn open_path_in_os(path: &std::path::Path) -> Result<(), String> {
 }
 
 impl ChatWindow {
-    /// Loads a `.deck.json` presentation file and opens it in full-window GPUI Presentation Mode.
+    /// Loads a `.deck.json` presentation file off the UI thread and opens it in full-window GPUI
+    /// Presentation Mode.
     pub(super) fn open_presentation_deck(
         &mut self,
         path: PathBuf,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let origin_project = self.selected_project.clone();
         let project_root = self
             .active_project()
             .map(|p| p.main().to_path_buf())
             .or_else(|| path.parent().and_then(|p| p.parent()).map(PathBuf::from))
             .unwrap_or_default();
-        match load_deck(&path) {
-            Ok(deck) => {
-                self.active_presentation = Some(ActivePresentation {
-                    path,
-                    project_root,
-                    deck,
-                    slide_idx: 0,
-                    show_notes: false,
-                    entered_fullscreen: false,
-                    status_msg: None,
-                });
-                self.desk_error = None;
-                self.focus_handle.focus(window, cx);
-            }
-            Err(e) => {
-                self.desk_error = Some(format!("Could not open presentation: {e:#}"));
-            }
-        }
-        cx.notify();
+        self.presentation_load_gen = self.presentation_load_gen.wrapping_add(1);
+        let req_gen = self.presentation_load_gen;
+        let path_bg = path.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.backend.tokio.spawn_blocking(move || {
+            let res = load_deck(&path_bg).map_err(|e| format!("{e:#}"));
+            let _ = tx.send(res);
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(result) = rx.await else {
+                return;
+            };
+            let _ = this.update_in(cx, |this, window, cx| {
+                if this.presentation_load_gen != req_gen || this.selected_project != origin_project {
+                    return;
+                }
+                match result {
+                    Ok(deck) => {
+                        this.active_presentation = Some(ActivePresentation {
+                            path,
+                            project_root,
+                            deck,
+                            slide_idx: 0,
+                            show_notes: false,
+                            entered_fullscreen: false,
+                            status_msg: None,
+                        });
+                        this.desk_error = None;
+                        this.focus_handle.focus(window, cx);
+                    }
+                    Err(e) => {
+                        this.desk_error = Some(format!("Could not open presentation: {e}"));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// Toggles OS full-screen while Presentation Mode is open and tracks whether Presentation Mode

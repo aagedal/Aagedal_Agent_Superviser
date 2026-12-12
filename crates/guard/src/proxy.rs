@@ -93,10 +93,15 @@ pub type McpHook = Arc<
         + Sync,
 >;
 
-/// See [`ProxyOptions::on_pr_mcp_request`]. Receives `(optional_project_id, path_and_query, request_body)`
-/// and returns `(http_status_code, optional_json_response_body)`.
+/// See [`ProxyOptions::on_pr_mcp_request`]. Receives `(optional_project_id, path_and_query,
+/// presented_token, request_body)` and returns `(http_status_code, optional_json_response_body)`.
 pub type PrMcpHook = Arc<
-    dyn Fn(Option<String>, String, Bytes) -> Pin<Box<dyn Future<Output = (u16, Option<Value>)> + Send>>
+    dyn Fn(
+            Option<String>,
+            String,
+            Option<String>,
+            Bytes,
+        ) -> Pin<Box<dyn Future<Output = (u16, Option<Value>)> + Send>>
         + Send
         + Sync,
 >;
@@ -416,6 +421,18 @@ fn presented_key(headers: &HeaderMap) -> Option<&str> {
     headers.get("x-api-key").and_then(|v| v.to_str().ok())
 }
 
+fn presented_mcp_token(headers: &HeaderMap) -> Option<&str> {
+    if let Some(tok) = headers
+        .get("x-superviser-mcp-token")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Some(tok);
+    }
+    presented_key(headers)
+}
+
 fn same(a: &str, b: &str) -> bool {
     let (a, b) = (a.as_bytes(), b.as_bytes());
     let max_len = a.len().max(b.len());
@@ -455,6 +472,140 @@ async fn forward_inner(state: &Arc<AppState>, request: Request) -> Response {
     let mut tracker = state
         .stats
         .begin_request(&parts.headers, parts.method.as_str(), raw_path);
+    let raw_path_and_query = parts.uri.path_and_query().map_or("/", |p| p.as_str());
+    let has_unsupported_encoding = parts.headers.get_all(header::CONTENT_ENCODING).iter().any(|v| {
+        match v.to_str() {
+            Ok(s) => !s.trim().is_empty() && !s.trim().eq_ignore_ascii_case("identity"),
+            Err(_) => true,
+        }
+    });
+
+    // Capability-authenticated host MCP endpoints (`/pr/mcp`, `/threads/mcp`, and their
+    // `/projects/<id>/...` variants) authenticate with per-engine/per-project capability tokens
+    // verified by the host hook — NEVER accepting the shared sandbox-readable `local_api_key`
+    // as sufficient authorization, and checking auth before project lookup to prevent ID probing.
+    let (split_pid, split_rest) = match split_path(raw_path_and_query) {
+        Some((id, rest)) => (Some(id.to_string()), rest),
+        None => (None, raw_path_and_query.to_string()),
+    };
+    let split_stripped = split_rest
+        .split('?')
+        .next()
+        .unwrap_or(&split_rest)
+        .trim_end_matches('/');
+    if split_stripped.eq_ignore_ascii_case("/pr/mcp")
+        || split_stripped.eq_ignore_ascii_case("/threads/mcp")
+    {
+        let is_threads = split_stripped.eq_ignore_ascii_case("/threads/mcp");
+        let hook_opt = if is_threads {
+            &state.options.on_threads_mcp_request
+        } else {
+            &state.options.on_pr_mcp_request
+        };
+        let Some(pr_hook) = hook_opt else {
+            return fail(
+                tracker,
+                StatusCode::NOT_FOUND,
+                if is_threads {
+                    "threads MCP endpoint is not enabled"
+                } else {
+                    "PR MCP endpoint is not enabled"
+                },
+            );
+        };
+        if parts.method == Method::OPTIONS {
+            tracker.set_status(StatusCode::NO_CONTENT.as_u16());
+            tracker.finish();
+            return (
+                StatusCode::NO_CONTENT,
+                [(header::ALLOW, "POST, DELETE, OPTIONS")],
+            )
+                .into_response();
+        }
+        let presented_token = presented_mcp_token(&parts.headers).map(str::to_string);
+        let auth_required = state.api_key.read().unwrap_or_else(|e| e.into_inner()).is_some();
+        if auth_required && presented_token.is_none() {
+            tracker.mark_unauthorized();
+            return fail(
+                tracker,
+                StatusCode::UNAUTHORIZED,
+                "missing MCP capability token",
+            );
+        }
+        if parts.method == Method::DELETE {
+            tracker.set_status(StatusCode::NO_CONTENT.as_u16());
+            tracker.finish();
+            return StatusCode::NO_CONTENT.into_response();
+        }
+        if parts.method != Method::POST {
+            tracker.set_status(StatusCode::METHOD_NOT_ALLOWED.as_u16());
+            tracker.finish();
+            return (
+                StatusCode::METHOD_NOT_ALLOWED,
+                [(header::ALLOW, "POST, DELETE, OPTIONS")],
+            )
+                .into_response();
+        }
+        if has_unsupported_encoding {
+            return fail(
+                tracker,
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                "compressed request bodies are not supported by the guard",
+            );
+        }
+        let bytes = match tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            axum::body::to_bytes(body, 1 << 20),
+        )
+        .await
+        {
+            Ok(Ok(b)) => b,
+            Ok(Err(e)) => {
+                let msg = e.to_string();
+                if msg.contains("length limit") {
+                    return fail(tracker, StatusCode::PAYLOAD_TOO_LARGE, "MCP request body too large");
+                }
+                return fail(
+                    tracker,
+                    StatusCode::BAD_REQUEST,
+                    &format!("failed to read MCP request body: {e}"),
+                );
+            }
+            Err(_) => {
+                return fail(
+                    tracker,
+                    StatusCode::REQUEST_TIMEOUT,
+                    "timed out reading MCP request body",
+                );
+            }
+        };
+        if let Some(pid) = split_pid.as_deref()
+            && let Some(rules) = state.projects.read().unwrap_or_else(|e| e.into_inner()).get(pid)
+        {
+            tracker.set_project(Some(rules.name.clone()));
+            tracker.set_endpoint(split_stripped.to_string());
+        }
+        tracker.set_bytes_in(bytes.len() as u64);
+        let (status_code, payload) = pr_hook(split_pid, split_rest, presented_token, bytes).await;
+        let status = StatusCode::from_u16(status_code).unwrap_or(StatusCode::OK);
+        if status == StatusCode::UNAUTHORIZED {
+            tracker.mark_unauthorized();
+        }
+        tracker.set_status(status.as_u16());
+        return match payload {
+            Some(val) => {
+                let text = val.to_string();
+                tracker.add_bytes_out(text.len() as u64);
+                tracker.finish();
+                (status, [(header::CONTENT_TYPE, "application/json")], text).into_response()
+            }
+            None => {
+                tracker.finish();
+                status.into_response()
+            }
+        };
+    }
+
     let expected = state.api_key.read().unwrap_or_else(|e| e.into_inner()).clone();
     if let Some(expected) = expected
         && !presented_key(&parts.headers).is_some_and(|k| same(k, &expected))
@@ -467,7 +618,7 @@ async fn forward_inner(state: &Arc<AppState>, request: Request) -> Response {
         );
     }
     // A project's requests come to `/projects/<id>/…` and go upstream without the prefix.
-    let path_and_query = parts.uri.path_and_query().map_or("/", |p| p.as_str());
+    let path_and_query = raw_path_and_query;
     let (project_id, project, path_and_query) = match split_path(path_and_query) {
         Some((id, rest)) => match state.projects.read().unwrap_or_else(|e| e.into_inner()).get(id) {
             Some(rules) => {
@@ -487,12 +638,6 @@ async fn forward_inner(state: &Arc<AppState>, request: Request) -> Response {
     };
     // Built-in stateless Streamable HTTP MCP endpoint for offline knowledge & agent guide packs
     // (`/knowledge/mcp` or `/projects/<id>/knowledge/mcp`). Authenticated above, never forwarded.
-    let has_unsupported_encoding = parts.headers.get_all(header::CONTENT_ENCODING).iter().any(|v| {
-        match v.to_str() {
-            Ok(s) => !s.trim().is_empty() && !s.trim().eq_ignore_ascii_case("identity"),
-            Err(_) => true,
-        }
-    });
     let stripped_path = path_and_query
         .split('?')
         .next()
@@ -577,95 +722,6 @@ async fn forward_inner(state: &Arc<AppState>, request: Request) -> Response {
             tracker,
             StatusCode::NOT_FOUND,
             "offline knowledge MCP endpoint is not enabled",
-        );
-    }
-    if stripped_path.eq_ignore_ascii_case("/pr/mcp")
-        || stripped_path.eq_ignore_ascii_case("/threads/mcp")
-    {
-        let is_threads = stripped_path.eq_ignore_ascii_case("/threads/mcp");
-        let hook_opt = if is_threads {
-            &state.options.on_threads_mcp_request
-        } else {
-            &state.options.on_pr_mcp_request
-        };
-        if let Some(pr_hook) = hook_opt {
-            if parts.method == Method::DELETE {
-                tracker.set_status(StatusCode::NO_CONTENT.as_u16());
-                tracker.finish();
-                return StatusCode::NO_CONTENT.into_response();
-            }
-            if parts.method == Method::OPTIONS {
-                tracker.set_status(StatusCode::NO_CONTENT.as_u16());
-                tracker.finish();
-                return (
-                    StatusCode::NO_CONTENT,
-                    [(header::ALLOW, "POST, DELETE, OPTIONS")],
-                )
-                    .into_response();
-            }
-            if parts.method != Method::POST {
-                tracker.set_status(StatusCode::METHOD_NOT_ALLOWED.as_u16());
-                tracker.finish();
-                return (
-                    StatusCode::METHOD_NOT_ALLOWED,
-                    [(header::ALLOW, "POST, DELETE, OPTIONS")],
-                )
-                    .into_response();
-            }
-            if has_unsupported_encoding {
-                return fail(
-                    tracker,
-                    StatusCode::UNSUPPORTED_MEDIA_TYPE,
-                    "compressed request bodies are not supported by the guard",
-                );
-            }
-            let bytes = match tokio::time::timeout(
-                std::time::Duration::from_secs(30),
-                axum::body::to_bytes(body, 1 << 20),
-            )
-            .await
-            {
-                Ok(Ok(b)) => b,
-                Ok(Err(e)) => {
-                    let msg = e.to_string();
-                    if msg.contains("length limit") {
-                        return fail(tracker, StatusCode::PAYLOAD_TOO_LARGE, "MCP request body too large");
-                    }
-                    return fail(
-                        tracker,
-                        StatusCode::BAD_REQUEST,
-                        &format!("failed to read MCP request body: {e}"),
-                    );
-                }
-                Err(_) => {
-                    return fail(
-                        tracker,
-                        StatusCode::REQUEST_TIMEOUT,
-                        "timed out reading MCP request body",
-                    );
-                }
-            };
-            tracker.set_bytes_in(bytes.len() as u64);
-            let (status_code, payload) = pr_hook(project_id, path_and_query, bytes).await;
-            let status = StatusCode::from_u16(status_code).unwrap_or(StatusCode::OK);
-            tracker.set_status(status.as_u16());
-            return match payload {
-                Some(val) => {
-                    let text = val.to_string();
-                    tracker.add_bytes_out(text.len() as u64);
-                    tracker.finish();
-                    (status, [(header::CONTENT_TYPE, "application/json")], text).into_response()
-                }
-                None => {
-                    tracker.finish();
-                    status.into_response()
-                }
-            };
-        }
-        return fail(
-            tracker,
-            StatusCode::NOT_FOUND,
-            "threads MCP endpoint is not enabled",
         );
     }
     // Advertise every available (or loaded) model on `/v1/models` so harnesses can discover and
@@ -2079,7 +2135,9 @@ mod tests {
 
     #[tokio::test]
     async fn routes_authenticated_pr_mcp_requests_with_query() {
-        let seen = Arc::new(std::sync::Mutex::new(Vec::<(Option<String>, String)>::new()));
+        let seen = Arc::new(std::sync::Mutex::new(
+            Vec::<(Option<String>, String, Option<String>)>::new(),
+        ));
         let seen_hook = seen.clone();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let server = GuardServer::start(
@@ -2087,10 +2145,13 @@ mod tests {
             Config::default(),
             ProxyOptions {
                 api_key: Some("secret-key".into()),
-                on_pr_mcp_request: Some(Arc::new(move |project_id, pq, _body| {
+                on_pr_mcp_request: Some(Arc::new(move |project_id, pq, token, _body| {
                     let seen_hook = seen_hook.clone();
                     Box::pin(async move {
-                        seen_hook.lock().unwrap().push((project_id, pq));
+                        if token.as_deref() != Some("cap-token-9") {
+                            return (401, Some(json!({"error": {"message": "invalid capability token"}})));
+                        }
+                        seen_hook.lock().unwrap().push((project_id, pq, token));
                         (200, Some(json!({"jsonrpc": "2.0", "id": 1, "result": {"ok": true}})))
                     })
                 })),
@@ -2108,12 +2169,42 @@ mod tests {
         )]));
 
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        // Missing token is rejected with 401 before hitting hook.
+        let unauth = client
+            .post(format!("http://{}/projects/proj9/pr/mcp", server.addr))
+            .json(&json!({"jsonrpc":"2.0","id":1,"method":"ping"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(unauth.status(), 401);
+
+        // Shared `local_api_key` alone is rejected by capability-checking hook (401).
+        let wrong_key = client
+            .post(format!("http://{}/projects/proj9/pr/mcp", server.addr))
+            .bearer_auth("secret-key")
+            .json(&json!({"jsonrpc":"2.0","id":1,"method":"ping"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(wrong_key.status(), 401);
+
+        // Unknown project with invalid token also returns 401 (no project ID enumeration).
+        let probe = client
+            .post(format!("http://{}/projects/unknown-proj/pr/mcp", server.addr))
+            .bearer_auth("secret-key")
+            .json(&json!({"jsonrpc":"2.0","id":1,"method":"ping"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(probe.status(), 401);
+
+        // Valid capability token succeeds and forwards project_id, query, and token.
         let resp = client
             .post(format!(
                 "http://{}/projects/proj9/pr/mcp?backend=claude&session=s42",
                 server.addr
             ))
-            .bearer_auth("secret-key")
+            .bearer_auth("cap-token-9")
             .json(&json!({"jsonrpc":"2.0","id":1,"method":"ping"}))
             .send()
             .await
@@ -2123,5 +2214,6 @@ mod tests {
         assert_eq!(captured.len(), 1);
         assert_eq!(captured[0].0.as_deref(), Some("proj9"));
         assert!(captured[0].1.contains("backend=claude&session=s42"));
+        assert_eq!(captured[0].2.as_deref(), Some("cap-token-9"));
     }
 }

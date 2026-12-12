@@ -448,7 +448,7 @@ impl MainWindow {
         }
         self.settings.update(cx, |view, cx| {
             let initialized_now = view.ensure_initialized(cx);
-            view.set_surface(surface, tab, cx);
+            view.set_surface(surface, tab, window, cx);
             if surface == SettingsSurface::Settings && !initialized_now {
                 view.refresh_subscription_providers(cx);
             }
@@ -479,7 +479,7 @@ impl MainWindow {
             }
             AppMode::Server => {
                 self.settings.update(cx, |view, cx| {
-                    view.set_surface(SettingsSurface::Server, None, cx);
+                    view.set_surface(SettingsSurface::Server, None, window, cx);
                     view.focus(window, cx);
                 });
             }
@@ -517,7 +517,7 @@ impl MainWindow {
         self.settings.update(cx, |view, cx| {
             view.on_mode_changed(mode, cx);
             if mode == AppMode::Server {
-                view.set_surface(SettingsSurface::Server, tab, cx);
+                view.set_surface(SettingsSurface::Server, tab, window, cx);
             }
         });
         match mode {

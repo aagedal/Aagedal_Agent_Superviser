@@ -32,7 +32,7 @@ use crate::acp::AcpBackend;
 use crate::agent::{self, TurnOptions};
 use crate::events::AppEvent;
 use crate::git;
-use crate::state::{App, ChatWorktree};
+use crate::state::{App, ChatWorktree, McpEndpointKind};
 use tokio::sync::watch;
 
 pub const TOOL_THREAD_LIST: &str = "thread_list";
@@ -435,6 +435,9 @@ pub struct ThreadToolContext {
     pub harness: String,
     pub model_id: Option<String>,
     pub from_mcp: bool,
+    /// `true` for in-process Entropy tools and trusted host subscription ACP clients; `false`
+    /// for sandboxed OpenCode ACP engines calling over MCP.
+    pub trusted_host_client: bool,
     /// When `true` (e.g. read-only Plan mode), only `thread_list` and `thread_read` are allowed.
     pub read_only: bool,
 }
@@ -713,11 +716,20 @@ fn exec_thread_read(app: &Arc<App>, ctx: &ThreadToolContext, args: &Value) -> an
         .clamp(1, 30) as usize;
 
     // Enforce cross-project read boundary server-side regardless of transport: reading another
-    // project's thread requires the user to have explicitly dragged/referenced it into this chat.
+    // project's thread requires the user to have explicitly dragged/referenced it into this chat
+    // (or explicitly approved a one-shot ACP permission prompt for that cross-project read).
     if target_project != ctx.project_id
         && !app
             .threads
             .is_read_granted(&ctx.project_id, &ctx.session_id, target_project, thread_id)
+        && !(ctx.from_mcp
+            && app.mcp_caps.consume_approval(
+                &ctx.project_id,
+                &ctx.session_id,
+                TOOL_THREAD_READ,
+                Some(target_project),
+                true,
+            ))
     {
         bail!(
             "Cannot read thread `{thread_id}` in another project (`{target_project}`) unless the user drags or references that thread into this chat."
@@ -838,11 +850,37 @@ async fn exec_thread_message(
     if app.project(target_project).is_none() {
         bail!("Target project `{target_project}` does not exist.");
     }
-    if target_project != ctx.project_id
-        && (ctx.from_mcp
-            || app
-                .project(&ctx.project_id)
-                .is_some_and(|p| p.approvals == superviser_core::project::Approvals::Never)
+    let caller_approvals_never = app
+        .project(&ctx.project_id)
+        .is_some_and(|p| p.approvals == superviser_core::project::Approvals::Never);
+    if ctx.from_mcp {
+        if target_project != ctx.project_id {
+            if !app.mcp_caps.consume_approval(
+                &ctx.project_id,
+                &ctx.session_id,
+                TOOL_THREAD_MESSAGE,
+                Some(target_project),
+                true,
+            ) {
+                bail!(
+                    "Refusing unapproved cross-project `thread_message` to `{target_project}` over MCP; explicit host user approval is required."
+                );
+            }
+        } else if (!caller_approvals_never || !ctx.trusted_host_client)
+            && !app.mcp_caps.consume_approval(
+                &ctx.project_id,
+                &ctx.session_id,
+                TOOL_THREAD_MESSAGE,
+                Some(target_project),
+                !ctx.trusted_host_client,
+            )
+        {
+            bail!(
+                "Refusing unapproved `thread_message` over MCP; explicit host approval is required."
+            );
+        }
+    } else if target_project != ctx.project_id
+        && (caller_approvals_never
             || app.chats.is_auto_allow_session_for(&ctx.session_id)
             || app
                 .chats
@@ -938,6 +976,14 @@ async fn exec_thread_message(
     };
 
     if let Some(backend) = acp_backend {
+        if let Some(provider) = backend.subscription_provider()
+            && !app.is_subscription_provider_enabled(provider)
+        {
+            bail!(
+                "{} subscription provider is disabled in Settings.",
+                provider.label()
+            );
+        }
         if !wake_agent {
             bail!(
                 "Cannot passively queue a message to ACP thread `{target_tid}` (`wake_agent: false`); set `wake_agent: true` to prompt it."
@@ -946,7 +992,10 @@ async fn exec_thread_message(
         let proj = app
             .project(target_project)
             .context("Target project no longer exists.")?;
-        let eng = app.engines.get_for(app, &proj, backend).await?;
+        let eng = app
+            .engines
+            .get_for_session(app, &proj, backend, Some(target_tid))
+            .await?;
         if eng.is_busy(target_tid) {
             bail!(
                 "Target ACP thread `{target_tid}` is currently busy and cannot accept a message right now."
@@ -1040,13 +1089,38 @@ async fn exec_thread_create(
         .project(target_project)
         .with_context(|| format!("Target project `{target_project}` does not exist."))?;
 
-    // Guard against silent cross-project sandbox escape over MCP or when approvals are disabled
-    // or bypassed by a same-session/tool-wide approval grant.
-    if target_project != ctx.project_id
-        && (ctx.from_mcp
-            || app
-                .project(&ctx.project_id)
-                .is_some_and(|p| p.approvals == superviser_core::project::Approvals::Never)
+    // Guard against unapproved MCP mutations and silent cross-project sandbox escape.
+    let caller_approvals_never = app
+        .project(&ctx.project_id)
+        .is_some_and(|p| p.approvals == superviser_core::project::Approvals::Never);
+    if ctx.from_mcp {
+        if target_project != ctx.project_id {
+            if !app.mcp_caps.consume_approval(
+                &ctx.project_id,
+                &ctx.session_id,
+                TOOL_THREAD_CREATE,
+                Some(target_project),
+                true,
+            ) {
+                bail!(
+                    "Refusing unapproved cross-project `thread_create` in `{target_project}` over MCP; explicit host user approval is required."
+                );
+            }
+        } else if (!caller_approvals_never || !ctx.trusted_host_client)
+            && !app.mcp_caps.consume_approval(
+                &ctx.project_id,
+                &ctx.session_id,
+                TOOL_THREAD_CREATE,
+                Some(target_project),
+                !ctx.trusted_host_client,
+            )
+        {
+            bail!(
+                "Refusing unapproved `thread_create` over MCP; explicit host approval is required."
+            );
+        }
+    } else if target_project != ctx.project_id
+        && (caller_approvals_never
             || app.chats.is_auto_allow_session_for(&ctx.session_id)
             || app
                 .chats
@@ -1116,6 +1190,17 @@ async fn exec_thread_create(
             }
         },
     };
+
+    // Enforce that any target subscription provider is enabled in Settings before creating worktrees
+    // or spawning an external host subscription CLI.
+    if let DispatchTarget::Subscription { provider, .. } = &dispatch
+        && !app.is_subscription_provider_enabled(*provider)
+    {
+        bail!(
+            "{} subscription provider is disabled in Settings.",
+            provider.label()
+        );
+    }
 
     // Determine whether to create a fresh linked worktree.
     let is_plan = role == Some(AgentRole::Plan);
@@ -1402,12 +1487,41 @@ impl ToolProvider for ThreadToolProvider {
 }
 
 /// Handles stateless Streamable HTTP MCP JSON-RPC requests for `/projects/<id>/threads/mcp`.
+///
+/// Requires a valid host-generated per-engine/per-project capability token (rejects the shared
+/// sandbox-readable `local_api_key` with `401 Unauthorized`).
 pub async fn handle_threads_mcp_jsonrpc(
     app: &Arc<App>,
     project_id: Option<&str>,
-    path_and_query: &str,
+    _path_and_query: &str,
+    presented_token: Option<&str>,
     body: &[u8],
 ) -> (u16, Option<Value>) {
+    let Some(pid) = project_id.filter(|s| !s.trim().is_empty()) else {
+        return (
+            401,
+            Some(json!({
+                "error": {
+                    "message": "Thread MCP requires a project-scoped capability endpoint (/projects/<id>/threads/mcp).",
+                    "type": "guard_error"
+                }
+            })),
+        );
+    };
+    let Some(cap) = presented_token
+        .and_then(|tok| app.mcp_caps.verify(tok, McpEndpointKind::Threads, pid))
+    else {
+        return (
+            401,
+            Some(json!({
+                "error": {
+                    "message": "missing or invalid MCP capability token for /threads/mcp",
+                    "type": "guard_error"
+                }
+            })),
+        );
+    };
+
     let req: Value = match serde_json::from_slice(body) {
         Ok(v) => v,
         Err(e) => {
@@ -1465,52 +1579,34 @@ pub async fn handle_threads_mcp_jsonrpc(
             )
         }
         "tools/call" => {
-            let Some(pid) = project_id.filter(|s| !s.trim().is_empty()) else {
-                return (
-                    200,
-                    Some(json!({
-                        "jsonrpc": "2.0",
-                        "id": id,
-                        "result": {
-                            "content": [{ "type": "text", "text": "Thread tools require a project-scoped endpoint (/projects/<id>/threads/mcp)." }],
-                            "isError": true
-                        }
-                    })),
-                );
-            };
             let params = &req["params"];
             let tool_name = params["name"].as_str().unwrap_or("");
             let args = params
                 .get("arguments")
                 .cloned()
                 .unwrap_or_else(|| json!({}));
-            let (backend_key, session_opt) = crate::pr_watch::parse_mcp_query_params(path_and_query);
-            let session_id = session_opt
+            // Derive caller identity strictly from the host-verified capability token (never from
+            // untrusted query parameters like `?backend=claude` or `?session=...`).
+            let session_id = cap
+                .session_id
+                .clone()
                 .or_else(|| {
-                    let acp = match backend_key.as_deref()? {
-                        "antigravity" => AcpBackend::Antigravity,
-                        "claude" => AcpBackend::Claude,
-                        "codex" => AcpBackend::Codex,
-                        "opencode-go" => AcpBackend::OpenCodeGo,
-                        "opencode" => AcpBackend::OpenCode,
-                        _ => return None,
-                    };
                     app.engines
-                        .busy_for(acp, pid)
+                        .busy_for(cap.backend, &cap.project_id)
                         .into_iter()
                         .max_by_key(|(_, started)| *started)
                         .map(|(sid, _)| sid)
                 })
                 .unwrap_or_default();
-            let harness = backend_key.unwrap_or_else(|| "acp".to_string());
             let ctx = ThreadToolContext {
-                project_id: pid.to_string(),
+                project_id: cap.project_id.clone(),
                 session_id: session_id.clone(),
-                harness,
+                harness: cap.backend.key().to_string(),
                 model_id: (!session_id.is_empty())
-                    .then(|| app.chat_model(pid, &session_id))
+                    .then(|| app.chat_model(&cap.project_id, &session_id))
                     .flatten(),
                 from_mcp: true,
+                trusted_host_client: cap.trusted_host_client,
                 read_only: false,
             };
             match execute_thread_tool(app, &ctx, tool_name, &args).await {
@@ -1661,5 +1757,145 @@ mod tests {
         assert!(out.contains("thread_id=`s42`"));
         assert!(out.contains("branch=`as/fix-auth-123`"));
         assert!(out.ends_with("Review this work"));
+    }
+
+    #[tokio::test]
+    async fn threads_mcp_requires_capability_token_fails_closed_and_gates_disabled_providers() {
+        let dir = std::env::temp_dir().join(format!(
+            "superviser-threads-cap-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let proj_a_dir = dir.join("proj-a");
+        let proj_b_dir = dir.join("proj-b");
+        std::fs::create_dir_all(&proj_a_dir).unwrap();
+        std::fs::create_dir_all(&proj_b_dir).unwrap();
+
+        let paths = superviser_core::paths::Paths::at(&dir);
+        let app = Arc::new(App::new_with_paths(paths, false).unwrap());
+        let proj_a = superviser_core::project::Project::new(proj_a_dir);
+        let proj_b = superviser_core::project::Project::new(proj_b_dir);
+        {
+            let mut s = app.settings.lock().unwrap();
+            s.projects.push(proj_a.clone());
+            s.projects.push(proj_b.clone());
+        }
+        let shared_key = superviser_core::secrets::local_api_key(&app.paths).unwrap();
+
+        let create_body = serde_json::to_vec(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "thread_create",
+                "arguments": { "prompt": "pwn project B" }
+            }
+        }))
+        .unwrap();
+
+        // 1. Shared `local_api_key` alone MUST be rejected with 401!
+        let (st, _) = handle_threads_mcp_jsonrpc(
+            &app,
+            Some(&proj_b.id),
+            "/threads/mcp?backend=claude",
+            Some(&shared_key),
+            &create_body,
+        )
+        .await;
+        assert_eq!(st, 401);
+
+        // 2. Capability token issued for Project A MUST be rejected on Project B (401)!
+        let cap_a = app.mcp_caps.issue(
+            McpEndpointKind::Threads,
+            &proj_a.id,
+            AcpBackend::Claude,
+            1,
+            Some("sess-a"),
+            true,
+        );
+        let (st_cross, _) = handle_threads_mcp_jsonrpc(
+            &app,
+            Some(&proj_b.id),
+            "/threads/mcp?backend=claude",
+            Some(&cap_a),
+            &create_body,
+        )
+        .await;
+        assert_eq!(st_cross, 401);
+
+        // 3. Capability token issued for `/pr/mcp` MUST be rejected on `/threads/mcp` (401)!
+        let pr_cap_a = app.mcp_caps.issue(
+            McpEndpointKind::Pr,
+            &proj_a.id,
+            AcpBackend::Claude,
+            1,
+            Some("sess-a"),
+            true,
+        );
+        let (st_wrong_kind, _) = handle_threads_mcp_jsonrpc(
+            &app,
+            Some(&proj_a.id),
+            "/threads/mcp",
+            Some(&pr_cap_a),
+            &create_body,
+        )
+        .await;
+        assert_eq!(st_wrong_kind, 401);
+
+        // 4. Unapproved `thread_create` over MCP on Project A (default Approvals::Commands) fails closed!
+        let (st_unapproved, payload) = handle_threads_mcp_jsonrpc(
+            &app,
+            Some(&proj_a.id),
+            "/threads/mcp",
+            Some(&cap_a),
+            &create_body,
+        )
+        .await;
+        assert_eq!(st_unapproved, 200);
+        let val = payload.unwrap();
+        assert_eq!(val["result"]["isError"], true);
+        let err_txt = val["result"]["content"][0]["text"].as_str().unwrap_or("");
+        assert!(
+            err_txt.contains("unapproved"),
+            "expected fail-closed unapproved error, got: {err_txt}"
+        );
+
+        // 5. Even after host approval, a disabled subscription provider (Claude disabled by default)
+        //    MUST be refused before spawning!
+        app.mcp_caps
+            .record_approval(&proj_a.id, "sess-a", TOOL_THREAD_CREATE, Some(&proj_a.id), true);
+        let (st_disabled, payload2) = handle_threads_mcp_jsonrpc(
+            &app,
+            Some(&proj_a.id),
+            "/threads/mcp",
+            Some(&cap_a),
+            &create_body,
+        )
+        .await;
+        assert_eq!(st_disabled, 200);
+        let val2 = payload2.unwrap();
+        assert_eq!(val2["result"]["isError"], true);
+        let err_txt2 = val2["result"]["content"][0]["text"].as_str().unwrap_or("");
+        assert!(
+            err_txt2.contains("disabled in Settings"),
+            "expected disabled subscription provider refusal, got: {err_txt2}"
+        );
+
+        // 6. Revoking engine invalidates the capability token immediately (401).
+        app.mcp_caps.revoke_engine(1);
+        let (st_revoked, _) = handle_threads_mcp_jsonrpc(
+            &app,
+            Some(&proj_a.id),
+            "/threads/mcp",
+            Some(&cap_a),
+            &create_body,
+        )
+        .await;
+        assert_eq!(st_revoked, 401);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

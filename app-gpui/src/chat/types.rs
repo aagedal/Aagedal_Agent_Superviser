@@ -113,6 +113,7 @@ pub(super) struct QueuedFollowup {
     pub(super) display_text: String,
     pub(super) prompt_text: String,
     pub(super) images: Vec<AttachedImage>,
+    pub(super) referenced_threads: Vec<ReferencedThread>,
     pub(super) model_id: String,
 }
 
@@ -641,6 +642,7 @@ pub(super) struct PendingSend {
     pub(super) display_text: String,
     pub(super) prompt_text: String,
     pub(super) images: Vec<AttachedImage>,
+    pub(super) referenced_threads: Vec<ReferencedThread>,
     pub(super) model_id: String,
     pub(super) model_name: String,
     pub(super) unload_ids: Vec<String>,

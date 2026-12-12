@@ -958,6 +958,9 @@ pub struct App {
     pub pr_watcher: Arc<crate::pr_watch::PrWatcher>,
     /// Host-side inter-thread reference, read-grant, transcript mirror, and thread creation coordinator.
     pub threads: Arc<crate::threads::ThreadCoordinator>,
+    /// In-memory host-only capability tokens and single-use mutation approval grants for
+    /// `/projects/<id>/pr/mcp` and `/projects/<id>/threads/mcp` (never written to disk).
+    pub mcp_caps: Arc<McpCapabilities>,
     /// The model each chat uses, by `project/chat`: switching a chat's model makes the next
     /// reply read the whole chat again, so each keeps its own.
     chat_models: Mutex<HashMap<String, String>>,
@@ -1001,6 +1004,213 @@ pub struct ChatWorktree {
     pub path: std::path::PathBuf,
     pub branch: String,
     pub base_branch: String,
+}
+
+/// Which host MCP endpoint a capability token authorizes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum McpEndpointKind {
+    Pr,
+    Threads,
+}
+
+/// Verified metadata bound to one host-generated MCP capability token.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct McpCapability {
+    pub endpoint: McpEndpointKind,
+    pub project_id: String,
+    pub backend: crate::acp::AcpBackend,
+    pub engine_id: u64,
+    pub session_id: Option<String>,
+    /// `true` for trusted host subscription ACP harnesses (`Antigravity`, `Claude`, `Codex`,
+    /// `OpenCodeGo`); `false` for sandboxed OpenCode ACP engines.
+    pub trusted_host_client: bool,
+}
+
+#[derive(Debug, Clone)]
+struct McpApprovalGrant {
+    project_id: String,
+    session_id: String,
+    tool_name: String,
+    target_project_id: Option<String>,
+    explicit_user: bool,
+    expires_at: Instant,
+}
+
+#[derive(Default)]
+struct McpCapabilitiesState {
+    tokens: HashMap<String, McpCapability>,
+    approvals: Vec<McpApprovalGrant>,
+}
+
+const MCP_APPROVAL_TTL: Duration = Duration::from_secs(180);
+
+/// Host-only in-memory registry of per-engine/per-project capability tokens and single-use
+/// approval grants for `/projects/<id>/pr/mcp` and `/projects/<id>/threads/mcp`.
+///
+/// Tokens are generated with OS CSPRNG entropy, never persisted to disk, and never exposed to
+/// sandbox-readable files or environment variables.
+#[derive(Default)]
+pub struct McpCapabilities {
+    inner: Mutex<McpCapabilitiesState>,
+}
+
+impl McpCapabilities {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Issues (or reuses when `session_id` is already bound on the same engine + endpoint) a
+    /// cryptographically random capability token scoped to `(endpoint, project_id, backend, engine_id)`.
+    pub fn issue(
+        &self,
+        endpoint: McpEndpointKind,
+        project_id: &str,
+        backend: crate::acp::AcpBackend,
+        engine_id: u64,
+        session_id: Option<&str>,
+        trusted_host_client: bool,
+    ) -> String {
+        let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(sid) = session_id.filter(|s| !s.is_empty())
+            && let Some((existing_tok, _)) = state.tokens.iter().find(|(_, cap)| {
+                cap.endpoint == endpoint
+                    && cap.engine_id == engine_id
+                    && cap.project_id == project_id
+                    && cap.backend == backend
+                    && cap.session_id.as_deref() == Some(sid)
+            })
+        {
+            return existing_tok.clone();
+        }
+        // 256-bit OS CSPRNG token (64 hex chars + prefix).
+        let a = secrets::generate_key("as-cap-");
+        let b = secrets::generate_key("");
+        let token = format!("{a}{}", &b[..16]);
+        state.tokens.insert(
+            token.clone(),
+            McpCapability {
+                endpoint,
+                project_id: project_id.to_string(),
+                backend,
+                engine_id,
+                session_id: session_id.filter(|s| !s.is_empty()).map(str::to_string),
+                trusted_host_client,
+            },
+        );
+        token
+    }
+
+    /// Binds a newly created ACP `session_id` onto a capability token issued during `session/new`.
+    pub fn bind_session(&self, token: &str, session_id: &str) {
+        if token.is_empty() || session_id.is_empty() {
+            return;
+        }
+        let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(cap) = state.tokens.get_mut(token)
+            && cap.session_id.is_none()
+        {
+            cap.session_id = Some(session_id.to_string());
+        }
+    }
+
+    /// Verifies that `token` is a valid, active capability for `(endpoint, project_id)`.
+    pub fn verify(
+        &self,
+        token: &str,
+        endpoint: McpEndpointKind,
+        project_id: &str,
+    ) -> Option<McpCapability> {
+        if token.is_empty() || project_id.is_empty() {
+            return None;
+        }
+        let state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let cap = state.tokens.get(token)?;
+        if cap.endpoint == endpoint && cap.project_id == project_id {
+            Some(cap.clone())
+        } else {
+            None
+        }
+    }
+
+    /// Revokes all capability tokens belonging to a stopped/restarted ACP engine.
+    pub fn revoke_engine(&self, engine_id: u64) {
+        let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        state.tokens.retain(|_, cap| cap.engine_id != engine_id);
+    }
+
+    /// Revokes capability tokens and pending approval grants bound to one deleted session.
+    pub fn revoke_session(&self, engine_id: u64, session_id: &str) {
+        let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        state
+            .tokens
+            .retain(|_, cap| !(cap.engine_id == engine_id && cap.session_id.as_deref() == Some(session_id)));
+        state.approvals.retain(|g| g.session_id != session_id);
+    }
+
+    /// Revokes all capability tokens and pending approval grants belonging to a deleted project.
+    pub fn revoke_project(&self, project_id: &str) {
+        let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        state.tokens.retain(|_, cap| cap.project_id != project_id);
+        state
+            .approvals
+            .retain(|g| g.project_id != project_id && g.target_project_id.as_deref() != Some(project_id));
+    }
+
+    /// Records a short-lived, single-use host-side approval grant after an ACP permission request
+    /// for an MCP mutating tool is approved (either explicitly by the user or by `Approvals::Never`).
+    pub fn record_approval(
+        &self,
+        project_id: &str,
+        session_id: &str,
+        tool_name: &str,
+        target_project_id: Option<&str>,
+        explicit_user: bool,
+    ) {
+        let now = Instant::now();
+        let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        state.approvals.retain(|g| g.expires_at > now);
+        state.approvals.push(McpApprovalGrant {
+            project_id: project_id.to_string(),
+            session_id: session_id.to_string(),
+            tool_name: tool_name.to_string(),
+            target_project_id: target_project_id
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
+            explicit_user,
+            expires_at: now + MCP_APPROVAL_TTL,
+        });
+    }
+
+    /// Atomically consumes one matching unexpired approval grant, returning `true` if authorized.
+    pub fn consume_approval(
+        &self,
+        project_id: &str,
+        session_id: &str,
+        tool_name: &str,
+        target_project_id: Option<&str>,
+        require_explicit_user: bool,
+    ) -> bool {
+        let now = Instant::now();
+        let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        state.approvals.retain(|g| g.expires_at > now);
+        let idx = state.approvals.iter().position(|g| {
+            g.project_id == project_id
+                && g.tool_name == tool_name
+                && (!require_explicit_user || g.explicit_user)
+                && (g.session_id.is_empty() || session_id.is_empty() || g.session_id == session_id)
+                && match (&g.target_project_id, target_project_id) {
+                    (Some(gt), Some(rt)) => gt == rt,
+                    (Some(_), None) => false,
+                    (None, _) => true,
+                }
+        });
+        if let Some(i) = idx {
+            state.approvals.remove(i);
+            true
+        } else {
+            false
+        }
+    }
 }
 
 impl App {
@@ -1096,6 +1306,7 @@ impl App {
             speech,
             pr_watcher,
             threads: Arc::new(crate::threads::ThreadCoordinator::new()),
+            mcp_caps: Arc::new(McpCapabilities::new()),
             chat_models: Mutex::new(load_json_or_backup(&paths.chat_models(), "chat_models.json")),
             archived_chats: Mutex::new(load_json_or_backup(&paths.archived_chats(), "archived_chats.json")),
             chat_worktrees: Mutex::new(load_json_or_backup(&paths.chat_worktrees(), "chat_worktrees.json")),
@@ -2172,8 +2383,8 @@ impl App {
                 })
             })),
             // Stateless Streamable HTTP MCP server exposing host-side PR watching & gated
-            // CI/merge tools across external ACP harnesses.
-            on_pr_mcp_request: Some(Arc::new(move |project_id, path_and_query, body| {
+            // CI/merge tools across external ACP harnesses (capability-token authenticated).
+            on_pr_mcp_request: Some(Arc::new(move |project_id, path_and_query, presented_token, body| {
                 let pr_mcp_app = pr_mcp_app.clone();
                 Box::pin(async move {
                     let Some(app) = pr_mcp_app.upgrade() else {
@@ -2183,13 +2394,15 @@ impl App {
                         &app,
                         project_id.as_deref(),
                         &path_and_query,
+                        presented_token.as_deref(),
                         &body,
                     )
                     .await
                 })
             })),
-            // Stateless Streamable HTTP MCP server exposing inter-thread read/message/create tools.
-            on_threads_mcp_request: Some(Arc::new(move |project_id, path_and_query, body| {
+            // Stateless Streamable HTTP MCP server exposing inter-thread read/message/create tools
+            // (capability-token authenticated).
+            on_threads_mcp_request: Some(Arc::new(move |project_id, path_and_query, presented_token, body| {
                 let threads_mcp_app = threads_mcp_app.clone();
                 Box::pin(async move {
                     let Some(app) = threads_mcp_app.upgrade() else {
@@ -2199,6 +2412,7 @@ impl App {
                         &app,
                         project_id.as_deref(),
                         &path_and_query,
+                        presented_token.as_deref(),
                         &body,
                     )
                     .await
@@ -5706,6 +5920,33 @@ impl App {
             .cloned()
     }
 
+    /// Returns all persisted `(session_id, ChatWorktree)` assignments for `project`.
+    pub fn project_chat_worktrees(&self, project: &str) -> Vec<(String, ChatWorktree)> {
+        let prefix = format!("{project}/");
+        self.chat_worktrees
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|(k, wt)| {
+                let sid = k.strip_prefix(&prefix)?;
+                Some((sid.to_string(), wt.clone()))
+            })
+            .collect()
+    }
+
+    /// Returns all persisted `(project_id, session_id, ChatWorktree)` assignments across all projects.
+    pub fn all_chat_worktrees(&self) -> Vec<(String, String, ChatWorktree)> {
+        self.chat_worktrees
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|(k, wt)| {
+                let (pid, sid) = k.split_once('/')?;
+                Some((pid.to_string(), sid.to_string(), wt.clone()))
+            })
+            .collect()
+    }
+
     /// Saves or clears a chat thread's linked Git worktree assignment.
     pub fn set_chat_worktree(
         &self,
@@ -5981,6 +6222,7 @@ impl App {
         self.checkpoints.delete_project(project_root.as_deref(), id);
         self.subagents.delete_project(id);
         self.threads.forget_project(id);
+        self.mcp_caps.revoke_project(id);
         self.knowledge.citations.delete_project(id);
         self.pr_watcher.remove_project(id);
         let sandbox_dir = self.paths.data.join("sandbox");
@@ -5990,12 +6232,15 @@ impl App {
             for stem in [format!("chat-{id}.sb"), format!("acp-{id}.sb"), format!("{id}.sb")] {
                 let _ = std::fs::remove_file(sandbox_dir.join(stem));
             }
-            let wt_prefix = format!("chat-{id}-");
+            let chat_wt_prefix = format!("chat-{id}-");
+            let acp_wt_prefix = format!("acp-{id}-");
             if let Ok(entries) = std::fs::read_dir(&sandbox_dir) {
                 for entry in entries.flatten() {
                     let name = entry.file_name();
                     let name = name.to_string_lossy();
-                    if name.starts_with(&wt_prefix) && name.ends_with(".sb") {
+                    if (name.starts_with(&chat_wt_prefix) || name.starts_with(&acp_wt_prefix))
+                        && name.ends_with(".sb")
+                    {
                         let _ = std::fs::remove_file(entry.path());
                     }
                 }

@@ -2128,6 +2128,7 @@ async fn run_project_turn(
             harness: "builtin".into(),
             model_id: app.chat_model(&project.id, &chat.id),
             from_mcp: false,
+            trusted_host_client: true,
             read_only: options.plan_mode,
         },
     ));

@@ -1,0 +1,1685 @@
+/*
+ * superviser-git-guard: kernel-enforced SECCOMP_RET_USER_NOTIF filesystem guard
+ * for Linux VMs sharing macOS case-insensitive APFS folders via VirtioFS.
+ *
+ * Prevents sandboxed processes inside the Linux VM from creating, modifying,
+ * renaming, unlinking, linking, or changing metadata on any `.git` entry
+ * (including ASCII case variants like `.GIT`/`.Git`, APFS Unicode default-ignorable
+ * spellings like `.\u200dgit`/`.git\ufeff`, newly created `.git` directories when
+ * none existed at VM start, and arbitrarily nested repos/submodules) under the
+ * protected VirtioFS mount roots (`/workspace`, `/folders`), while allowing normal
+ * read-only `git status` / `git diff` / `git log` and unrestricted `.git` usage in
+ * container-local paths (`/tmp`, `/home/agent`).
+ *
+ * Zero-TOCTOU design:
+ *  - Read-only `openat` / `open` calls are allowed directly in-kernel by BPF.
+ *  - `io_uring_setup` and `open_by_handle_at` are denied in-kernel with EPERM.
+ *  - Every mutating path syscall traps to the supervisor, which copies the path
+ *    from tracee memory, validates every path component and symlink target from
+ *    root/dirfd, and executes the syscall itself on the validated (parent_fd, leaf)
+ *    pair (never issuing SECCOMP_USER_NOTIF_FLAG_CONTINUE on mutating paths).
+ */
+
+#define _GNU_SOURCE
+#include <errno.h>
+#include <fcntl.h>
+#include <grp.h>
+#include <limits.h>
+#include <linux/audit.h>
+#include <linux/filter.h>
+#include <linux/openat2.h>
+#include <linux/seccomp.h>
+#include <poll.h>
+#include <pthread.h>
+#include <signal.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/fsuid.h>
+#include <sys/ioctl.h>
+#include <sys/prctl.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/syscall.h>
+#include <sys/types.h>
+#include <sys/uio.h>
+#include <sys/wait.h>
+#include <sys/xattr.h>
+#include <unistd.h>
+#include <utime.h>
+
+#if defined(__x86_64__)
+#define GUARD_AUDIT_ARCH AUDIT_ARCH_X86_64
+#elif defined(__aarch64__)
+#define GUARD_AUDIT_ARCH AUDIT_ARCH_AARCH64
+#else
+#error "superviser-git-guard supports x86_64 and aarch64"
+#endif
+
+#ifndef SECCOMP_FILTER_FLAG_NEW_LISTENER
+#define SECCOMP_FILTER_FLAG_NEW_LISTENER (1UL << 3)
+#endif
+#ifndef SECCOMP_ADDFD_FLAG_SEND
+#define SECCOMP_ADDFD_FLAG_SEND (1UL << 1)
+#endif
+#ifndef O_TMPFILE
+#define O_TMPFILE (020000000 | O_DIRECTORY)
+#endif
+#ifndef AT_EMPTY_PATH
+#define AT_EMPTY_PATH 0x1000
+#endif
+
+/* Use `(O_TMPFILE & ~O_DIRECTORY)` so `O_RDONLY | O_DIRECTORY` (e.g. `opendir(".git")`)
+ * stays on the zero-overhead in-kernel allow fast path. */
+#define PURE_TMPFILE_BIT (O_TMPFILE & ~O_DIRECTORY)
+#define WRITE_OPEN_MASK (O_WRONLY | O_RDWR | O_CREAT | O_TRUNC | O_APPEND | PURE_TMPFILE_BIT)
+#define MAX_PROTECT_ROOTS 32
+#define MAX_SYMLINKS 40
+#define WORKER_COUNT 8
+#define QUEUE_CAP 128
+
+static char *g_protect_roots[MAX_PROTECT_ROOTS];
+static size_t g_protect_root_lens[MAX_PROTECT_ROOTS];
+static size_t g_protect_root_count = 0;
+
+static uid_t g_target_uid = 0;
+static gid_t g_target_gid = 0;
+static bool g_have_target_id = false;
+static int g_notify_fd = -1;
+static volatile sig_atomic_t g_child_pid = 0;
+
+/* --- UTF-8 decoding & APFS default-ignorable + case-insensitive `.git` matcher --- */
+
+static bool is_apfs_ignorable_codepoint(uint32_t cp) {
+    if (cp <= 0x001F || cp == 0x007F) {
+        return true;
+    }
+    if (cp == 0x00AD || cp == 0x034F || cp == 0x061C || cp == 0x3164 || cp == 0xFEFF ||
+        cp == 0xFFA0) {
+        return true;
+    }
+    if ((cp >= 0x115F && cp <= 0x1160) || (cp >= 0x17B4 && cp <= 0x17B5) ||
+        (cp >= 0x180B && cp <= 0x180F) || (cp >= 0x200B && cp <= 0x200F) ||
+        (cp >= 0x202A && cp <= 0x202E) || (cp >= 0x2060 && cp <= 0x206F) ||
+        (cp >= 0xFE00 && cp <= 0xFE0F) || (cp >= 0xFFF0 && cp <= 0xFFF8) ||
+        (cp >= 0xE0000 && cp <= 0xE0FFF)) {
+        return true;
+    }
+    return false;
+}
+
+static size_t decode_utf8(const unsigned char *s, size_t len, uint32_t *out_cp) {
+    if (len == 0) {
+        *out_cp = 0;
+        return 0;
+    }
+    unsigned char b0 = s[0];
+    if (b0 < 0x80) {
+        *out_cp = b0;
+        return 1;
+    }
+    if ((b0 & 0xE0) == 0xC0 && len >= 2 && (s[1] & 0xC0) == 0x80) {
+        uint32_t cp = ((uint32_t)(b0 & 0x1F) << 6) | (uint32_t)(s[1] & 0x3F);
+        if (cp >= 0x80) {
+            *out_cp = cp;
+            return 2;
+        }
+    } else if ((b0 & 0xF0) == 0xE0 && len >= 3 && (s[1] & 0xC0) == 0x80 &&
+               (s[2] & 0xC0) == 0x80) {
+        uint32_t cp = ((uint32_t)(b0 & 0x0F) << 12) | ((uint32_t)(s[1] & 0x3F) << 6) |
+                      (uint32_t)(s[2] & 0x3F);
+        if (cp >= 0x800) {
+            *out_cp = cp;
+            return 3;
+        }
+    } else if ((b0 & 0xF8) == 0xF0 && len >= 4 && (s[1] & 0xC0) == 0x80 &&
+               (s[2] & 0xC0) == 0x80 && (s[3] & 0xC0) == 0x80) {
+        uint32_t cp = ((uint32_t)(b0 & 0x07) << 18) | ((uint32_t)(s[1] & 0x3F) << 12) |
+                      ((uint32_t)(s[2] & 0x3F) << 6) | (uint32_t)(s[3] & 0x3F);
+        if (cp >= 0x10000 && cp <= 0x10FFFF) {
+            *out_cp = cp;
+            return 4;
+        }
+    }
+    /* Invalid UTF-8 byte: preserve as distinct non-ASCII marker so it won't match `.git`. */
+    *out_cp = 0xFFFD;
+    return 1;
+}
+
+static bool is_git_component_n(const char *comp, size_t len) {
+    char folded[8];
+    size_t n = 0;
+    size_t i = 0;
+    while (i < len) {
+        uint32_t cp = 0;
+        size_t adv = decode_utf8((const unsigned char *)(comp + i), len - i, &cp);
+        if (adv == 0) {
+            break;
+        }
+        i += adv;
+        if (is_apfs_ignorable_codepoint(cp)) {
+            continue;
+        }
+        if (cp >= 'A' && cp <= 'Z') {
+            cp = cp - 'A' + 'a';
+        }
+        if (cp >= 0x80 || n >= 5) {
+            return false;
+        }
+        folded[n++] = (char)cp;
+    }
+    return n == 4 && memcmp(folded, ".git", 4) == 0;
+}
+
+static bool is_under_protect_root(const char *abs_path, size_t *out_root_len) {
+    if (!abs_path || abs_path[0] != '/') {
+        return false;
+    }
+    for (size_t i = 0; i < g_protect_root_count; i++) {
+        size_t rlen = g_protect_root_lens[i];
+        if (rlen == 1 && g_protect_roots[i][0] == '/') {
+            if (out_root_len) *out_root_len = 1;
+            return true;
+        }
+        if (strncmp(abs_path, g_protect_roots[i], rlen) == 0 &&
+            (abs_path[rlen] == '\0' || abs_path[rlen] == '/')) {
+            if (out_root_len) *out_root_len = rlen;
+            return true;
+        }
+    }
+    return false;
+}
+
+/* Returns true if `abs_path` is inside a protected root and contains any `.git` component. */
+static bool is_protected_git_path(const char *abs_path) {
+    size_t rlen = 0;
+    if (!is_under_protect_root(abs_path, &rlen)) {
+        return false;
+    }
+    const char *p = abs_path + rlen;
+    while (*p != '\0') {
+        while (*p == '/') p++;
+        if (*p == '\0') break;
+        const char *start = p;
+        while (*p != '\0' && *p != '/') p++;
+        if (is_git_component_n(start, (size_t)(p - start))) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* --- Tracee inspection helpers --- */
+
+static bool notif_valid(uint64_t id) {
+    return ioctl(g_notify_fd, SECCOMP_IOCTL_NOTIF_ID_VALID, &id) == 0;
+}
+
+static int read_tracee_mem(pid_t pid, uint64_t id, uint64_t remote_addr, void *buf, size_t len) {
+    if (remote_addr == 0) {
+        return -EFAULT;
+    }
+    struct iovec local = { .iov_base = buf, .iov_len = len };
+    struct iovec remote = { .iov_base = (void *)(uintptr_t)remote_addr, .iov_len = len };
+    ssize_t n = process_vm_readv(pid, &local, 1, &remote, 1, 0);
+    if (n < 0) {
+        return -errno;
+    }
+    if ((size_t)n != len) {
+        return -EFAULT;
+    }
+    if (!notif_valid(id)) {
+        return -ENOENT;
+    }
+    return 0;
+}
+
+static int read_tracee_path(pid_t pid, uint64_t id, uint64_t remote_addr, char *out, size_t cap) {
+    if (remote_addr == 0) {
+        return -EFAULT;
+    }
+    size_t offset = 0;
+    while (offset < cap) {
+        size_t page_rem = 4096 - ((remote_addr + offset) & 4095);
+        size_t chunk = cap - offset;
+        if (chunk > page_rem) chunk = page_rem;
+        if (chunk > 256) chunk = 256;
+        struct iovec local = { .iov_base = out + offset, .iov_len = chunk };
+        struct iovec remote = { .iov_base = (void *)(uintptr_t)(remote_addr + offset), .iov_len = chunk };
+        ssize_t n = process_vm_readv(pid, &local, 1, &remote, 1, 0);
+        if (n <= 0) {
+            if (offset > 0) {
+                /* Earlier bytes were readable; check if NUL already found. */
+                return -EFAULT;
+            }
+            return n < 0 ? -errno : -EFAULT;
+        }
+        void *nul = memchr(out + offset, '\0', (size_t)n);
+        if (nul != NULL) {
+            if (!notif_valid(id)) {
+                return -ENOENT;
+            }
+            return 0;
+        }
+        offset += (size_t)n;
+    }
+    return -ENAMETOOLONG;
+}
+
+static mode_t read_tracee_umask(pid_t pid) {
+    char proc_path[64];
+    snprintf(proc_path, sizeof(proc_path), "/proc/%d/status", pid);
+    FILE *f = fopen(proc_path, "r");
+    if (!f) {
+        return 0022;
+    }
+    mode_t mask = 0022;
+    char line[256];
+    while (fgets(line, sizeof(line), f)) {
+        if (strncmp(line, "Umask:", 6) == 0) {
+            unsigned int val = 0;
+            if (sscanf(line + 6, "%o", &val) == 1) {
+                mask = (mode_t)(val & 0777);
+            }
+            break;
+        }
+    }
+    fclose(f);
+    return mask;
+}
+
+static int read_fd_path(int fd, char *buf, size_t cap) {
+    char link_path[64];
+    snprintf(link_path, sizeof(link_path), "/proc/self/fd/%d", fd);
+    ssize_t n = readlink(link_path, buf, cap - 1);
+    if (n < 0) {
+        return -errno;
+    }
+    buf[n] = '\0';
+    return 0;
+}
+
+static int open_tracee_base_fd(pid_t pid, uint64_t id, int dirfd, bool allow_empty_non_dir) {
+    char proc_path[96];
+    if (dirfd == AT_FDCWD) {
+        snprintf(proc_path, sizeof(proc_path), "/proc/%d/cwd", pid);
+    } else if (dirfd >= 0) {
+        snprintf(proc_path, sizeof(proc_path), "/proc/%d/fd/%d", pid, dirfd);
+    } else {
+        return -EBADF;
+    }
+    int flags = O_PATH | O_CLOEXEC;
+    if (!allow_empty_non_dir) {
+        flags |= O_DIRECTORY;
+    }
+    int fd = open(proc_path, flags);
+    if (fd < 0) {
+        int e = errno;
+        if (e == ENOENT && dirfd >= 0) {
+            return -EBADF;
+        }
+        return -e;
+    }
+    if (!notif_valid(id)) {
+        close(fd);
+        return -ENOENT;
+    }
+    return fd;
+}
+
+/*
+ * Safe step-by-step path resolver.
+ *
+ * Resolves `raw_path` relative to `dirfd` (or `/`) in tracee `pid`, following
+ * symlinks in intermediate directories (and optionally in the leaf when
+ * `follow_leaf_symlink` is true). Rewrites `/proc/self` and `/proc/thread-self`
+ * to `/proc/<pid>` so `/dev/stdout`, `/dev/fd/N`, etc. resolve to the tracee.
+ *
+ * Returns 0 on success with:
+ *   - `*out_parent_fd`: open `O_PATH | O_DIRECTORY | O_CLOEXEC` fd for the parent directory
+ *   - `out_leaf`: single validated path component (no `/`, guaranteed not `.git` under protect_roots)
+ *   - `*out_is_self_dir`: true if the resolved target itself is a directory (e.g. `.` or `/`)
+ *                         in which case `*out_parent_fd` is the target dir and `out_leaf` is `"."`
+ *
+ * Returns `-EACCES` if ANY resolved prefix or final leaf enters or touches a `.git`
+ * component under any protected root.
+ */
+static int resolve_safe_target(
+    pid_t pid,
+    uint64_t id,
+    int dirfd,
+    const char *raw_path,
+    bool follow_leaf_symlink,
+    bool require_existing_leaf,
+    int *out_parent_fd,
+    char *out_leaf,
+    size_t leaf_cap,
+    bool *out_is_self_dir,
+    bool *out_is_proc_fd
+) {
+    if (out_is_proc_fd) *out_is_proc_fd = false;
+    if (!raw_path || raw_path[0] == '\0') {
+        return -ENOENT;
+    }
+
+    char remaining[PATH_MAX * 2];
+    if (strlen(raw_path) >= sizeof(remaining)) {
+        return -ENAMETOOLONG;
+    }
+    strcpy(remaining, raw_path);
+
+    int cur_fd = -1;
+    if (remaining[0] == '/') {
+        cur_fd = open("/", O_PATH | O_DIRECTORY | O_CLOEXEC);
+        if (cur_fd < 0) return -errno;
+    } else {
+        cur_fd = open_tracee_base_fd(pid, id, dirfd, false);
+        if (cur_fd < 0) return cur_fd;
+    }
+
+    int symlinks_followed = 0;
+    char cur_path[PATH_MAX];
+    if (read_fd_path(cur_fd, cur_path, sizeof(cur_path)) < 0) {
+        close(cur_fd);
+        return -EACCES;
+    }
+    if (is_protected_git_path(cur_path)) {
+        close(cur_fd);
+        return -EACCES;
+    }
+
+    char *cursor = remaining;
+    for (;;) {
+        while (*cursor == '/') cursor++;
+        if (*cursor == '\0') {
+            /* Resolved directly to `cur_fd` itself (e.g. `/` or `dir/.`). */
+            if (read_fd_path(cur_fd, cur_path, sizeof(cur_path)) < 0 ||
+                is_protected_git_path(cur_path)) {
+                close(cur_fd);
+                return -EACCES;
+            }
+            *out_parent_fd = cur_fd;
+            snprintf(out_leaf, leaf_cap, ".");
+            if (out_is_self_dir) *out_is_self_dir = true;
+            return 0;
+        }
+
+        char *sep = strchr(cursor, '/');
+        bool has_more = false;
+        size_t comp_len = 0;
+        if (sep) {
+            comp_len = (size_t)(sep - cursor);
+            char *after = sep;
+            while (*after == '/') after++;
+            has_more = (*after != '\0');
+        } else {
+            comp_len = strlen(cursor);
+        }
+
+        if (comp_len >= NAME_MAX + 1) {
+            close(cur_fd);
+            return -ENAMETOOLONG;
+        }
+
+        char comp[NAME_MAX + 1];
+        memcpy(comp, cursor, comp_len);
+        comp[comp_len] = '\0';
+
+        /* Check `cur_path` + `comp` before traversing or returning it. */
+        if (read_fd_path(cur_fd, cur_path, sizeof(cur_path)) < 0) {
+            close(cur_fd);
+            return -EACCES;
+        }
+        if (is_protected_git_path(cur_path)) {
+            close(cur_fd);
+            return -EACCES;
+        }
+        if (is_under_protect_root(cur_path, NULL) && is_git_component_n(comp, comp_len)) {
+            close(cur_fd);
+            return -EACCES;
+        }
+        /* Also check if `cur_path` is a parent of a protect root (e.g. `/` + `workspace`) —
+         * `comp` won't be `.git`, handled cleanly on next step. */
+
+        /* Rewrite `/proc/self` and `/proc/thread-self` to `/proc/<pid>`. */
+        if (strcmp(cur_path, "/proc") == 0 &&
+            (strcmp(comp, "self") == 0 || strcmp(comp, "thread-self") == 0)) {
+            snprintf(comp, sizeof(comp), "%d", pid);
+            comp_len = strlen(comp);
+        }
+
+        if (strcmp(comp, ".") == 0) {
+            if (!has_more) {
+                *out_parent_fd = cur_fd;
+                snprintf(out_leaf, leaf_cap, ".");
+                if (out_is_self_dir) *out_is_self_dir = true;
+                return 0;
+            }
+            cursor = sep + 1;
+            continue;
+        }
+
+        if (strcmp(comp, "..") == 0) {
+            int next_fd = openat(cur_fd, "..", O_PATH | O_DIRECTORY | O_CLOEXEC);
+            if (next_fd < 0) {
+                int e = errno;
+                close(cur_fd);
+                return -e;
+            }
+            close(cur_fd);
+            cur_fd = next_fd;
+            if (!has_more) {
+                if (read_fd_path(cur_fd, cur_path, sizeof(cur_path)) < 0 ||
+                    is_protected_git_path(cur_path)) {
+                    close(cur_fd);
+                    return -EACCES;
+                }
+                *out_parent_fd = cur_fd;
+                snprintf(out_leaf, leaf_cap, ".");
+                if (out_is_self_dir) *out_is_self_dir = true;
+                return 0;
+            }
+            cursor = sep + 1;
+            continue;
+        }
+
+        /* Handle Linux `/proc/<pid>/fd/<N>` magic symlinks (such as `/dev/stdout`, `/dev/fd/N`):
+         * check that the target is not a protected `.git` path, then return `(cur_fd, comp)`
+         * without splicing pseudo-paths like `pipe:[...]` or `socket:[...]`. */
+        if (!has_more) {
+            char proc_fd_prefix[64];
+            snprintf(proc_fd_prefix, sizeof(proc_fd_prefix), "/proc/%d/fd", pid);
+            if (strcmp(cur_path, proc_fd_prefix) == 0) {
+                char target[PATH_MAX];
+                ssize_t slen = readlinkat(cur_fd, comp, target, sizeof(target) - 1);
+                if (slen >= 0) {
+                    target[slen] = '\0';
+                    if (target[0] == '/' && is_protected_git_path(target)) {
+                        close(cur_fd);
+                        return -EACCES;
+                    }
+                    *out_parent_fd = cur_fd;
+                    if (comp_len >= leaf_cap) {
+                        close(cur_fd);
+                        return -ENAMETOOLONG;
+                    }
+                    memcpy(out_leaf, comp, comp_len + 1);
+                    if (out_is_self_dir) *out_is_self_dir = false;
+                    if (out_is_proc_fd) *out_is_proc_fd = true;
+                    return 0;
+                }
+            }
+        }
+
+        bool must_follow = has_more || follow_leaf_symlink;
+        if (must_follow) {
+            char target[PATH_MAX];
+            ssize_t slen = readlinkat(cur_fd, comp, target, sizeof(target) - 1);
+            if (slen >= 0) {
+                target[slen] = '\0';
+                if (++symlinks_followed > MAX_SYMLINKS) {
+                    close(cur_fd);
+                    return -ELOOP;
+                }
+                /* Splice symlink target + remaining tail into a new buffer. */
+                const char *tail = (sep != NULL) ? sep : "";
+                char next_buf[PATH_MAX * 2];
+                if (strlen(target) + strlen(tail) + 1 >= sizeof(next_buf)) {
+                    close(cur_fd);
+                    return -ENAMETOOLONG;
+                }
+                snprintf(next_buf, sizeof(next_buf), "%s%s", target, tail);
+                strcpy(remaining, next_buf);
+                cursor = remaining;
+                if (remaining[0] == '/') {
+                    int root_fd = open("/", O_PATH | O_DIRECTORY | O_CLOEXEC);
+                    if (root_fd < 0) {
+                        int e = errno;
+                        close(cur_fd);
+                        return -e;
+                    }
+                    close(cur_fd);
+                    cur_fd = root_fd;
+                }
+                continue;
+            }
+            if (errno != EINVAL && errno != ENOENT) {
+                int e = errno;
+                close(cur_fd);
+                return -e;
+            }
+            if (errno == ENOENT && (has_more || require_existing_leaf)) {
+                close(cur_fd);
+                return -ENOENT;
+            }
+        }
+
+        if (has_more) {
+            int next_fd = openat(cur_fd, comp, O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+            if (next_fd < 0) {
+                int e = errno;
+                close(cur_fd);
+                return -e;
+            }
+            close(cur_fd);
+            cur_fd = next_fd;
+            cursor = sep + 1;
+            continue;
+        }
+
+        /* Final leaf component! Verify `cur_fd` path one more time. */
+        if (read_fd_path(cur_fd, cur_path, sizeof(cur_path)) < 0) {
+            close(cur_fd);
+            return -EACCES;
+        }
+        if (is_protected_git_path(cur_path) ||
+            (is_under_protect_root(cur_path, NULL) && is_git_component_n(comp, comp_len))) {
+            close(cur_fd);
+            return -EACCES;
+        }
+        /* Handle trailing slash (e.g. `mkdir("foo/")`): strip trailing slashes already done,
+         * but if the raw path ended with `/` and leaf exists as a dir, return parent+leaf cleanly. */
+        *out_parent_fd = cur_fd;
+        if (comp_len >= leaf_cap) {
+            close(cur_fd);
+            return -ENAMETOOLONG;
+        }
+        memcpy(out_leaf, comp, comp_len + 1);
+        if (out_is_self_dir) *out_is_self_dir = false;
+        return 0;
+    }
+}
+
+/* --- Syscall handlers executed by worker threads under target fsuid/fsgid --- */
+
+static void set_worker_fs_ids(void) {
+    if (g_have_target_id) {
+        (void)setfsgid(g_target_gid);
+        (void)setfsuid(g_target_uid);
+    }
+}
+
+static void reply_notif(uint64_t id, int64_t val, int32_t err, uint32_t flags) {
+    struct seccomp_notif_resp resp;
+    memset(&resp, 0, sizeof(resp));
+    resp.id = id;
+    resp.val = val;
+    resp.error = err;
+    resp.flags = flags;
+    (void)ioctl(g_notify_fd, SECCOMP_IOCTL_NOTIF_SEND, &resp);
+}
+
+static void handle_open_common(
+    pid_t pid,
+    uint64_t id,
+    int dirfd,
+    uint64_t path_addr,
+    uint64_t flags,
+    uint64_t mode,
+    uint64_t resolve_flags
+) {
+    char raw_path[PATH_MAX];
+    int rc = read_tracee_path(pid, id, path_addr, raw_path, sizeof(raw_path));
+    if (rc < 0) {
+        reply_notif(id, 0, rc, 0);
+        return;
+    }
+
+    bool follow_leaf = ((flags & O_NOFOLLOW) == 0) &&
+                       !((flags & O_CREAT) && (flags & O_EXCL));
+    int parent_fd = -1;
+    char leaf[NAME_MAX + 1];
+    bool is_self = false;
+    bool is_proc_fd = false;
+    rc = resolve_safe_target(pid, id, dirfd, raw_path, follow_leaf, false, &parent_fd, leaf, sizeof(leaf), &is_self, &is_proc_fd);
+    if (rc < 0) {
+        reply_notif(id, 0, rc, 0);
+        return;
+    }
+
+    /* Check if raw_path ended with `/` (caller requires directory). */
+    size_t rlen = strlen(raw_path);
+    int open_flags = (int)(flags & ~(uint64_t)O_CLOEXEC);
+    if (rlen > 0 && raw_path[rlen - 1] == '/') {
+        open_flags |= O_DIRECTORY;
+    }
+    /* Because we already resolved symlinks up to the final component (unless O_NOFOLLOW or
+     * O_CREAT|O_EXCL), force O_NOFOLLOW on the actual openat so a racing symlink swap to `.git`
+     * fails with ELOOP instead of escaping! (Skip O_NOFOLLOW for `/proc/<pid>/fd/<N>` magic links.) */
+    if (!is_proc_fd) {
+        open_flags |= O_NOFOLLOW;
+    }
+    open_flags |= O_CLOEXEC;
+
+    mode_t eff_mode = 0;
+    if (open_flags & (O_CREAT | O_TMPFILE)) {
+        mode_t um = read_tracee_umask(pid);
+        eff_mode = (mode_t)(mode & 07777) & ~um;
+    }
+
+    int opened_fd = -1;
+    if (resolve_flags != 0) {
+        struct open_how how;
+        memset(&how, 0, sizeof(how));
+        how.flags = (uint64_t)(unsigned int)open_flags;
+        how.mode = (open_flags & (O_CREAT | O_TMPFILE)) ? (uint64_t)eff_mode : 0;
+        how.resolve = resolve_flags;
+        opened_fd = (int)syscall(SYS_openat2, parent_fd, leaf, &how, sizeof(how));
+    } else {
+        opened_fd = openat(parent_fd, leaf, open_flags, eff_mode);
+    }
+    int saved_errno = errno;
+    close(parent_fd);
+
+    if (opened_fd < 0) {
+        reply_notif(id, 0, -saved_errno, 0);
+        return;
+    }
+
+    /* Double-check the opened fd's real path via /proc/self/fd before injecting into tracee. */
+    char final_path[PATH_MAX];
+    if (read_fd_path(opened_fd, final_path, sizeof(final_path)) == 0 &&
+        is_protected_git_path(final_path)) {
+        close(opened_fd);
+        reply_notif(id, 0, -EACCES, 0);
+        return;
+    }
+
+    struct seccomp_notif_addfd addfd;
+    memset(&addfd, 0, sizeof(addfd));
+    addfd.id = id;
+    addfd.flags = SECCOMP_ADDFD_FLAG_SEND;
+    addfd.srcfd = (uint32_t)opened_fd;
+    addfd.newfd_flags = (flags & O_CLOEXEC) ? O_CLOEXEC : 0;
+    int injected = ioctl(g_notify_fd, SECCOMP_IOCTL_NOTIF_ADDFD, &addfd);
+    int add_err = errno;
+    close(opened_fd);
+    if (injected < 0 && add_err != ENOENT) {
+        reply_notif(id, 0, -add_err, 0);
+    }
+}
+
+static void handle_mkdir(pid_t pid, uint64_t id, int dirfd, uint64_t path_addr, uint64_t mode) {
+    char raw_path[PATH_MAX];
+    int rc = read_tracee_path(pid, id, path_addr, raw_path, sizeof(raw_path));
+    if (rc < 0) { reply_notif(id, 0, rc, 0); return; }
+
+    int parent_fd = -1;
+    char leaf[NAME_MAX + 1];
+    bool is_self = false;
+    rc = resolve_safe_target(pid, id, dirfd, raw_path, false, false, &parent_fd, leaf, sizeof(leaf), &is_self, NULL);
+    if (rc < 0) { reply_notif(id, 0, rc, 0); return; }
+    if (is_self) {
+        close(parent_fd);
+        reply_notif(id, 0, -EEXIST, 0);
+        return;
+    }
+    mode_t um = read_tracee_umask(pid);
+    mode_t eff_mode = (mode_t)(mode & 07777) & ~um;
+    int r = mkdirat(parent_fd, leaf, eff_mode);
+    int e = errno;
+    close(parent_fd);
+    reply_notif(id, r == 0 ? 0 : 0, r == 0 ? 0 : -e, 0);
+}
+
+static void handle_mknod(pid_t pid, uint64_t id, int dirfd, uint64_t path_addr, uint64_t mode, uint64_t dev) {
+    char raw_path[PATH_MAX];
+    int rc = read_tracee_path(pid, id, path_addr, raw_path, sizeof(raw_path));
+    if (rc < 0) { reply_notif(id, 0, rc, 0); return; }
+
+    int parent_fd = -1;
+    char leaf[NAME_MAX + 1];
+    bool is_self = false;
+    rc = resolve_safe_target(pid, id, dirfd, raw_path, false, false, &parent_fd, leaf, sizeof(leaf), &is_self, NULL);
+    if (rc < 0) { reply_notif(id, 0, rc, 0); return; }
+    if (is_self) {
+        close(parent_fd);
+        reply_notif(id, 0, -EEXIST, 0);
+        return;
+    }
+    mode_t um = read_tracee_umask(pid);
+    mode_t eff_mode = ((mode_t)mode & ~07777) | (((mode_t)mode & 07777) & ~um);
+    int r = mknodat(parent_fd, leaf, eff_mode, (dev_t)dev);
+    int e = errno;
+    close(parent_fd);
+    reply_notif(id, 0, r == 0 ? 0 : -e, 0);
+}
+
+static void handle_unlink(pid_t pid, uint64_t id, int dirfd, uint64_t path_addr, int flags) {
+    char raw_path[PATH_MAX];
+    int rc = read_tracee_path(pid, id, path_addr, raw_path, sizeof(raw_path));
+    if (rc < 0) { reply_notif(id, 0, rc, 0); return; }
+
+    int parent_fd = -1;
+    char leaf[NAME_MAX + 1];
+    bool is_self = false;
+    rc = resolve_safe_target(pid, id, dirfd, raw_path, false, false, &parent_fd, leaf, sizeof(leaf), &is_self, NULL);
+    if (rc < 0) { reply_notif(id, 0, rc, 0); return; }
+    if (is_self) {
+        close(parent_fd);
+        reply_notif(id, 0, (flags & AT_REMOVEDIR) ? -EBUSY : -EISDIR, 0);
+        return;
+    }
+    int r = unlinkat(parent_fd, leaf, flags);
+    int e = errno;
+    close(parent_fd);
+    reply_notif(id, 0, r == 0 ? 0 : -e, 0);
+}
+
+static void handle_rename(
+    pid_t pid,
+    uint64_t id,
+    int olddirfd,
+    uint64_t oldpath_addr,
+    int newdirfd,
+    uint64_t newpath_addr,
+    unsigned int flags
+) {
+    char old_raw[PATH_MAX], new_raw[PATH_MAX];
+    int rc = read_tracee_path(pid, id, oldpath_addr, old_raw, sizeof(old_raw));
+    if (rc < 0) { reply_notif(id, 0, rc, 0); return; }
+    rc = read_tracee_path(pid, id, newpath_addr, new_raw, sizeof(new_raw));
+    if (rc < 0) { reply_notif(id, 0, rc, 0); return; }
+
+    int old_parent = -1, new_parent = -1;
+    char old_leaf[NAME_MAX + 1], new_leaf[NAME_MAX + 1];
+    bool old_self = false, new_self = false;
+    rc = resolve_safe_target(pid, id, olddirfd, old_raw, false, true, &old_parent, old_leaf, sizeof(old_leaf), &old_self, NULL);
+    if (rc < 0) { reply_notif(id, 0, rc, 0); return; }
+    rc = resolve_safe_target(pid, id, newdirfd, new_raw, false, false, &new_parent, new_leaf, sizeof(new_leaf), &new_self, NULL);
+    if (rc < 0) {
+        close(old_parent);
+        reply_notif(id, 0, rc, 0);
+        return;
+    }
+    if (old_self || new_self) {
+        close(old_parent);
+        close(new_parent);
+        reply_notif(id, 0, -EBUSY, 0);
+        return;
+    }
+    int r = (int)syscall(SYS_renameat2, old_parent, old_leaf, new_parent, new_leaf, flags);
+    int e = errno;
+    close(old_parent);
+    close(new_parent);
+    reply_notif(id, 0, r == 0 ? 0 : -e, 0);
+}
+
+static void handle_link(
+    pid_t pid,
+    uint64_t id,
+    int olddirfd,
+    uint64_t oldpath_addr,
+    int newdirfd,
+    uint64_t newpath_addr,
+    int flags
+) {
+    char old_raw[PATH_MAX], new_raw[PATH_MAX];
+    int rc = read_tracee_path(pid, id, oldpath_addr, old_raw, sizeof(old_raw));
+    if (rc < 0) { reply_notif(id, 0, rc, 0); return; }
+    rc = read_tracee_path(pid, id, newpath_addr, new_raw, sizeof(new_raw));
+    if (rc < 0) { reply_notif(id, 0, rc, 0); return; }
+
+    bool follow_old = (flags & AT_SYMLINK_FOLLOW) != 0;
+    int old_parent = -1, new_parent = -1;
+    char old_leaf[NAME_MAX + 1], new_leaf[NAME_MAX + 1];
+    bool old_self = false, new_self = false;
+
+    if ((flags & AT_EMPTY_PATH) && old_raw[0] == '\0') {
+        int fd = open_tracee_base_fd(pid, id, olddirfd, true);
+        if (fd < 0) { reply_notif(id, 0, fd, 0); return; }
+        char fd_path[PATH_MAX];
+        if (read_fd_path(fd, fd_path, sizeof(fd_path)) < 0 || is_protected_git_path(fd_path)) {
+            close(fd);
+            reply_notif(id, 0, -EACCES, 0);
+            return;
+        }
+        rc = resolve_safe_target(pid, id, newdirfd, new_raw, false, false, &new_parent, new_leaf, sizeof(new_leaf), &new_self, NULL);
+        if (rc < 0) {
+            close(fd);
+            reply_notif(id, 0, rc, 0);
+            return;
+        }
+        int r = linkat(fd, "", new_parent, new_leaf, flags);
+        int e = errno;
+        close(fd);
+        close(new_parent);
+        reply_notif(id, 0, r == 0 ? 0 : -e, 0);
+        return;
+    }
+
+    rc = resolve_safe_target(pid, id, olddirfd, old_raw, follow_old, true, &old_parent, old_leaf, sizeof(old_leaf), &old_self, NULL);
+    if (rc < 0) { reply_notif(id, 0, rc, 0); return; }
+    rc = resolve_safe_target(pid, id, newdirfd, new_raw, false, false, &new_parent, new_leaf, sizeof(new_leaf), &new_self, NULL);
+    if (rc < 0) {
+        close(old_parent);
+        reply_notif(id, 0, rc, 0);
+        return;
+    }
+    int r = linkat(old_parent, old_leaf, new_parent, new_leaf, flags & ~AT_SYMLINK_FOLLOW);
+    int e = errno;
+    close(old_parent);
+    close(new_parent);
+    reply_notif(id, 0, r == 0 ? 0 : -e, 0);
+}
+
+static void handle_symlink(pid_t pid, uint64_t id, uint64_t target_addr, int newdirfd, uint64_t linkpath_addr) {
+    char target[PATH_MAX], link_raw[PATH_MAX];
+    int rc = read_tracee_path(pid, id, target_addr, target, sizeof(target));
+    if (rc < 0) { reply_notif(id, 0, rc, 0); return; }
+    rc = read_tracee_path(pid, id, linkpath_addr, link_raw, sizeof(link_raw));
+    if (rc < 0) { reply_notif(id, 0, rc, 0); return; }
+
+    int parent_fd = -1;
+    char leaf[NAME_MAX + 1];
+    bool is_self = false;
+    rc = resolve_safe_target(pid, id, newdirfd, link_raw, false, false, &parent_fd, leaf, sizeof(leaf), &is_self, NULL);
+    if (rc < 0) { reply_notif(id, 0, rc, 0); return; }
+    if (is_self) {
+        close(parent_fd);
+        reply_notif(id, 0, -EEXIST, 0);
+        return;
+    }
+    int r = symlinkat(target, parent_fd, leaf);
+    int e = errno;
+    close(parent_fd);
+    reply_notif(id, 0, r == 0 ? 0 : -e, 0);
+}
+
+static void handle_truncate(pid_t pid, uint64_t id, uint64_t path_addr, off_t length) {
+    char raw_path[PATH_MAX];
+    int rc = read_tracee_path(pid, id, path_addr, raw_path, sizeof(raw_path));
+    if (rc < 0) { reply_notif(id, 0, rc, 0); return; }
+
+    int parent_fd = -1;
+    char leaf[NAME_MAX + 1];
+    bool is_self = false;
+    rc = resolve_safe_target(pid, id, AT_FDCWD, raw_path, true, true, &parent_fd, leaf, sizeof(leaf), &is_self, NULL);
+    if (rc < 0) { reply_notif(id, 0, rc, 0); return; }
+    int fd = openat(parent_fd, leaf, O_WRONLY | O_NOFOLLOW | O_CLOEXEC);
+    int e = errno;
+    close(parent_fd);
+    if (fd < 0) { reply_notif(id, 0, -e, 0); return; }
+    int r = ftruncate(fd, length);
+    e = errno;
+    close(fd);
+    reply_notif(id, 0, r == 0 ? 0 : -e, 0);
+}
+
+static void handle_chmod(pid_t pid, uint64_t id, int dirfd, uint64_t path_addr, mode_t mode, int flags) {
+    char raw_path[PATH_MAX];
+    int rc = read_tracee_path(pid, id, path_addr, raw_path, sizeof(raw_path));
+    if (rc < 0) { reply_notif(id, 0, rc, 0); return; }
+
+    bool follow = (flags & AT_SYMLINK_NOFOLLOW) == 0;
+    int parent_fd = -1;
+    char leaf[NAME_MAX + 1];
+    bool is_self = false;
+    rc = resolve_safe_target(pid, id, dirfd, raw_path, follow, true, &parent_fd, leaf, sizeof(leaf), &is_self, NULL);
+    if (rc < 0) { reply_notif(id, 0, rc, 0); return; }
+    int r = fchmodat(parent_fd, leaf, mode, flags & AT_SYMLINK_NOFOLLOW);
+    int e = errno;
+    close(parent_fd);
+    reply_notif(id, 0, r == 0 ? 0 : -e, 0);
+}
+
+static void handle_chown(pid_t pid, uint64_t id, int dirfd, uint64_t path_addr, uid_t owner, gid_t group, int flags) {
+    char raw_path[PATH_MAX];
+    int rc = read_tracee_path(pid, id, path_addr, raw_path, sizeof(raw_path));
+    if (rc < 0) { reply_notif(id, 0, rc, 0); return; }
+
+    if ((flags & AT_EMPTY_PATH) && raw_path[0] == '\0') {
+        int fd = open_tracee_base_fd(pid, id, dirfd, true);
+        if (fd < 0) { reply_notif(id, 0, fd, 0); return; }
+        char fd_path[PATH_MAX];
+        if (read_fd_path(fd, fd_path, sizeof(fd_path)) < 0 || is_protected_git_path(fd_path)) {
+            close(fd);
+            reply_notif(id, 0, -EACCES, 0);
+            return;
+        }
+        int r = fchownat(fd, "", owner, group, flags);
+        int e = errno;
+        close(fd);
+        reply_notif(id, 0, r == 0 ? 0 : -e, 0);
+        return;
+    }
+
+    bool follow = (flags & AT_SYMLINK_NOFOLLOW) == 0;
+    int parent_fd = -1;
+    char leaf[NAME_MAX + 1];
+    bool is_self = false;
+    rc = resolve_safe_target(pid, id, dirfd, raw_path, follow, true, &parent_fd, leaf, sizeof(leaf), &is_self, NULL);
+    if (rc < 0) { reply_notif(id, 0, rc, 0); return; }
+    int r = fchownat(parent_fd, leaf, owner, group, AT_SYMLINK_NOFOLLOW);
+    int e = errno;
+    close(parent_fd);
+    reply_notif(id, 0, r == 0 ? 0 : -e, 0);
+}
+
+static void handle_utimensat(pid_t pid, uint64_t id, int dirfd, uint64_t path_addr, uint64_t times_addr, int flags) {
+    struct timespec ts[2];
+    struct timespec *ts_ptr = NULL;
+    if (times_addr != 0) {
+        int rc = read_tracee_mem(pid, id, times_addr, ts, sizeof(ts));
+        if (rc < 0) { reply_notif(id, 0, rc, 0); return; }
+        ts_ptr = ts;
+    }
+    if (path_addr == 0) {
+        /* Operating directly on `dirfd` itself. */
+        int fd = open_tracee_base_fd(pid, id, dirfd, true);
+        if (fd < 0) { reply_notif(id, 0, fd, 0); return; }
+        char fd_path[PATH_MAX];
+        if (read_fd_path(fd, fd_path, sizeof(fd_path)) < 0 || is_protected_git_path(fd_path)) {
+            close(fd);
+            reply_notif(id, 0, -EACCES, 0);
+            return;
+        }
+        int r = (int)syscall(SYS_utimensat, fd, NULL, ts_ptr, flags);
+        int e = errno;
+        close(fd);
+        reply_notif(id, 0, r == 0 ? 0 : -e, 0);
+        return;
+    }
+    char raw_path[PATH_MAX];
+    int rc = read_tracee_path(pid, id, path_addr, raw_path, sizeof(raw_path));
+    if (rc < 0) { reply_notif(id, 0, rc, 0); return; }
+    bool follow = (flags & AT_SYMLINK_NOFOLLOW) == 0;
+    int parent_fd = -1;
+    char leaf[NAME_MAX + 1];
+    bool is_self = false;
+    rc = resolve_safe_target(pid, id, dirfd, raw_path, follow, true, &parent_fd, leaf, sizeof(leaf), &is_self, NULL);
+    if (rc < 0) { reply_notif(id, 0, rc, 0); return; }
+    int r = utimensat(parent_fd, leaf, ts_ptr, AT_SYMLINK_NOFOLLOW);
+    int e = errno;
+    close(parent_fd);
+    reply_notif(id, 0, r == 0 ? 0 : -e, 0);
+}
+
+static void handle_xattr(pid_t pid, uint64_t id, int nr, const __u64 *args) {
+    char raw_path[PATH_MAX];
+    int rc = read_tracee_path(pid, id, args[0], raw_path, sizeof(raw_path));
+    if (rc < 0) { reply_notif(id, 0, rc, 0); return; }
+    bool follow = (nr == SYS_setxattr || nr == SYS_removexattr);
+    int parent_fd = -1;
+    char leaf[NAME_MAX + 1];
+    bool is_self = false;
+    rc = resolve_safe_target(pid, id, AT_FDCWD, raw_path, follow, true, &parent_fd, leaf, sizeof(leaf), &is_self, NULL);
+    if (rc < 0) { reply_notif(id, 0, rc, 0); return; }
+    char parent_path[PATH_MAX];
+    char full_path[PATH_MAX + NAME_MAX + 2];
+    if (read_fd_path(parent_fd, parent_path, sizeof(parent_path)) < 0) {
+        close(parent_fd);
+        reply_notif(id, 0, -EACCES, 0);
+        return;
+    }
+    close(parent_fd);
+    int written = 0;
+    if (strcmp(leaf, ".") == 0) {
+        written = snprintf(full_path, sizeof(full_path), "%s", parent_path);
+    } else if (strcmp(parent_path, "/") == 0) {
+        written = snprintf(full_path, sizeof(full_path), "/%s", leaf);
+    } else {
+        written = snprintf(full_path, sizeof(full_path), "%s/%s", parent_path, leaf);
+    }
+    if (written < 0 || (size_t)written >= sizeof(full_path)) {
+        reply_notif(id, 0, -ENAMETOOLONG, 0);
+        return;
+    }
+    if (is_protected_git_path(full_path)) {
+        reply_notif(id, 0, -EACCES, 0);
+        return;
+    }
+    char name[XATTR_NAME_MAX + 1];
+    rc = read_tracee_path(pid, id, args[1], name, sizeof(name));
+    if (rc < 0) { reply_notif(id, 0, rc, 0); return; }
+    if (nr == SYS_removexattr || nr == SYS_lremovexattr) {
+        int r = lremovexattr(full_path, name);
+        reply_notif(id, 0, r == 0 ? 0 : -errno, 0);
+        return;
+    }
+    size_t sz = (size_t)args[3];
+    if (sz > 65536) { reply_notif(id, 0, -E2BIG, 0); return; }
+    void *val = sz > 0 ? malloc(sz) : NULL;
+    if (sz > 0 && !val) { reply_notif(id, 0, -ENOMEM, 0); return; }
+    if (sz > 0) {
+        rc = read_tracee_mem(pid, id, args[2], val, sz);
+        if (rc < 0) { free(val); reply_notif(id, 0, rc, 0); return; }
+    }
+    int r = lsetxattr(full_path, name, val, sz, (int)args[4]);
+    int e = errno;
+    free(val);
+    reply_notif(id, 0, r == 0 ? 0 : -e, 0);
+}
+
+static void dispatch_notif(const struct seccomp_notif *req) {
+    pid_t pid = (pid_t)req->pid;
+    uint64_t id = req->id;
+    int nr = req->data.nr;
+    const __u64 *a = req->data.args;
+
+    switch (nr) {
+        case SYS_openat:
+            handle_open_common(pid, id, (int)a[0], a[1], a[2], a[3], 0);
+            break;
+#ifdef SYS_openat2
+        case SYS_openat2: {
+            struct open_how how;
+            memset(&how, 0, sizeof(how));
+            size_t sz = (size_t)a[3];
+            if (sz < sizeof(how) || sz > 4096) {
+                reply_notif(id, 0, -EINVAL, 0);
+                break;
+            }
+            int rc = read_tracee_mem(pid, id, a[2], &how, sizeof(how));
+            if (rc < 0) { reply_notif(id, 0, rc, 0); break; }
+            if ((how.flags & WRITE_OPEN_MASK) == 0) {
+                /* Read-only `openat2`: execute directly in supervisor with copied `how` so
+                 * read-only `.git` reads work with zero TOCTOU on tracee's `open_how`. */
+                char raw_path[PATH_MAX];
+                rc = read_tracee_path(pid, id, a[1], raw_path, sizeof(raw_path));
+                if (rc < 0) { reply_notif(id, 0, rc, 0); break; }
+                int base_fd = -1;
+                if (raw_path[0] == '/') {
+                    base_fd = open("/", O_PATH | O_DIRECTORY | O_CLOEXEC);
+                    if (base_fd < 0) { reply_notif(id, 0, -errno, 0); break; }
+                } else {
+                    base_fd = open_tracee_base_fd(pid, id, (int)a[0], false);
+                    if (base_fd < 0) { reply_notif(id, 0, base_fd, 0); break; }
+                }
+                struct open_how ro_how = how;
+                ro_how.flags = (ro_how.flags & ~(uint64_t)O_CLOEXEC) | O_CLOEXEC;
+                int opened_fd = (int)syscall(SYS_openat2, base_fd, raw_path, &ro_how, sizeof(ro_how));
+                int saved_e = errno;
+                close(base_fd);
+                if (opened_fd < 0) { reply_notif(id, 0, -saved_e, 0); break; }
+                struct seccomp_notif_addfd addfd;
+                memset(&addfd, 0, sizeof(addfd));
+                addfd.id = id;
+                addfd.flags = SECCOMP_ADDFD_FLAG_SEND;
+                addfd.srcfd = (uint32_t)opened_fd;
+                addfd.newfd_flags = (how.flags & O_CLOEXEC) ? O_CLOEXEC : 0;
+                int inj = ioctl(g_notify_fd, SECCOMP_IOCTL_NOTIF_ADDFD, &addfd);
+                int add_e = errno;
+                close(opened_fd);
+                if (inj < 0 && add_e != ENOENT) { reply_notif(id, 0, -add_e, 0); }
+                break;
+            }
+            handle_open_common(pid, id, (int)a[0], a[1], how.flags, how.mode, how.resolve);
+            break;
+        }
+#endif
+        case SYS_mkdirat:
+            handle_mkdir(pid, id, (int)a[0], a[1], a[2]);
+            break;
+        case SYS_mknodat:
+            handle_mknod(pid, id, (int)a[0], a[1], a[2], a[3]);
+            break;
+        case SYS_unlinkat:
+            handle_unlink(pid, id, (int)a[0], a[1], (int)a[2]);
+            break;
+        case SYS_renameat2:
+            handle_rename(pid, id, (int)a[0], a[1], (int)a[2], a[3], (unsigned int)a[4]);
+            break;
+#ifdef SYS_renameat
+        case SYS_renameat:
+            handle_rename(pid, id, (int)a[0], a[1], (int)a[2], a[3], 0);
+            break;
+#endif
+        case SYS_linkat:
+            handle_link(pid, id, (int)a[0], a[1], (int)a[2], a[3], (int)a[4]);
+            break;
+        case SYS_symlinkat:
+            handle_symlink(pid, id, a[0], (int)a[1], a[2]);
+            break;
+        case SYS_truncate:
+            handle_truncate(pid, id, a[0], (off_t)a[1]);
+            break;
+        case SYS_fchmodat:
+            handle_chmod(pid, id, (int)a[0], a[1], (mode_t)a[2], 0);
+            break;
+#ifdef SYS_fchmodat2
+        case SYS_fchmodat2:
+            handle_chmod(pid, id, (int)a[0], a[1], (mode_t)a[2], (int)a[3]);
+            break;
+#endif
+        case SYS_fchownat:
+            handle_chown(pid, id, (int)a[0], a[1], (uid_t)a[2], (gid_t)a[3], (int)a[4]);
+            break;
+        case SYS_utimensat:
+            handle_utimensat(pid, id, (int)a[0], a[1], a[2], (int)a[3]);
+            break;
+        case SYS_setxattr:
+        case SYS_lsetxattr:
+        case SYS_removexattr:
+        case SYS_lremovexattr:
+            handle_xattr(pid, id, nr, a);
+            break;
+#ifdef SYS_open
+        case SYS_open:
+            handle_open_common(pid, id, AT_FDCWD, a[0], a[1], a[2], 0);
+            break;
+#endif
+#ifdef SYS_creat
+        case SYS_creat:
+            handle_open_common(pid, id, AT_FDCWD, a[0], O_CREAT | O_WRONLY | O_TRUNC, a[1], 0);
+            break;
+#endif
+#ifdef SYS_mkdir
+        case SYS_mkdir:
+            handle_mkdir(pid, id, AT_FDCWD, a[0], a[1]);
+            break;
+#endif
+#ifdef SYS_mknod
+        case SYS_mknod:
+            handle_mknod(pid, id, AT_FDCWD, a[0], a[1], a[2]);
+            break;
+#endif
+#ifdef SYS_unlink
+        case SYS_unlink:
+            handle_unlink(pid, id, AT_FDCWD, a[0], 0);
+            break;
+#endif
+#ifdef SYS_rmdir
+        case SYS_rmdir:
+            handle_unlink(pid, id, AT_FDCWD, a[0], AT_REMOVEDIR);
+            break;
+#endif
+#ifdef SYS_rename
+        case SYS_rename:
+            handle_rename(pid, id, AT_FDCWD, a[0], AT_FDCWD, a[1], 0);
+            break;
+#endif
+#ifdef SYS_link
+        case SYS_link:
+            handle_link(pid, id, AT_FDCWD, a[0], AT_FDCWD, a[1], 0);
+            break;
+#endif
+#ifdef SYS_symlink
+        case SYS_symlink:
+            handle_symlink(pid, id, a[0], AT_FDCWD, a[1]);
+            break;
+#endif
+#ifdef SYS_chmod
+        case SYS_chmod:
+            handle_chmod(pid, id, AT_FDCWD, a[0], (mode_t)a[1], 0);
+            break;
+#endif
+#ifdef SYS_chown
+        case SYS_chown:
+            handle_chown(pid, id, AT_FDCWD, a[0], (uid_t)a[1], (gid_t)a[2], 0);
+            break;
+#endif
+#ifdef SYS_lchown
+        case SYS_lchown:
+            handle_chown(pid, id, AT_FDCWD, a[0], (uid_t)a[1], (gid_t)a[2], AT_SYMLINK_NOFOLLOW);
+            break;
+#endif
+        default:
+            reply_notif(id, 0, -EPERM, 0);
+            break;
+    }
+}
+
+/* --- Worker pool so blocking FIFO/device opens cannot deadlock other processes --- */
+
+static struct seccomp_notif g_queue[QUEUE_CAP];
+static size_t g_q_head = 0, g_q_tail = 0, g_q_count = 0;
+static bool g_q_shutdown = false;
+static pthread_mutex_t g_q_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_q_not_empty = PTHREAD_COND_INITIALIZER;
+static pthread_cond_t g_q_not_full = PTHREAD_COND_INITIALIZER;
+
+static void *worker_main(void *arg) {
+    (void)arg;
+    set_worker_fs_ids();
+    for (;;) {
+        struct seccomp_notif req;
+        pthread_mutex_lock(&g_q_mu);
+        while (g_q_count == 0 && !g_q_shutdown) {
+            pthread_cond_wait(&g_q_not_empty, &g_q_mu);
+        }
+        if (g_q_count == 0 && g_q_shutdown) {
+            pthread_mutex_unlock(&g_q_mu);
+            return NULL;
+        }
+        req = g_queue[g_q_head];
+        g_q_head = (g_q_head + 1) % QUEUE_CAP;
+        g_q_count--;
+        pthread_cond_signal(&g_q_not_full);
+        pthread_mutex_unlock(&g_q_mu);
+
+        dispatch_notif(&req);
+    }
+}
+
+static void enqueue_notif(const struct seccomp_notif *req) {
+    pthread_mutex_lock(&g_q_mu);
+    while (g_q_count == QUEUE_CAP) {
+        pthread_cond_wait(&g_q_not_full, &g_q_mu);
+    }
+    g_queue[g_q_tail] = *req;
+    g_q_tail = (g_q_tail + 1) % QUEUE_CAP;
+    g_q_count++;
+    pthread_cond_signal(&g_q_not_empty);
+    pthread_mutex_unlock(&g_q_mu);
+}
+
+/* --- BPF filter construction --- */
+
+struct bpf_buf {
+    struct sock_filter insns[256];
+    size_t len;
+};
+
+static void bpf_emit(struct bpf_buf *b, uint16_t code, uint8_t jt, uint8_t jf, uint32_t k) {
+    if (b->len >= 256) {
+        fprintf(stderr, "superviser-git-guard: BPF buffer overflow\n");
+        _exit(126);
+    }
+    b->insns[b->len++] = (struct sock_filter){ code, jt, jf, k };
+}
+
+static void bpf_notify_syscall(struct bpf_buf *b, uint32_t nr) {
+    bpf_emit(b, BPF_JMP | BPF_JEQ | BPF_K, 0, 1, nr);
+    bpf_emit(b, BPF_RET | BPF_K, 0, 0, SECCOMP_RET_USER_NOTIF);
+}
+
+static void bpf_deny_syscall(struct bpf_buf *b, uint32_t nr, uint32_t err) {
+    bpf_emit(b, BPF_JMP | BPF_JEQ | BPF_K, 0, 1, nr);
+    bpf_emit(b, BPF_RET | BPF_K, 0, 0, SECCOMP_RET_ERRNO | (err & SECCOMP_RET_DATA));
+}
+
+/* Notify `nr` only when argument `arg_idx` (low 32 bits) has any bit in `WRITE_OPEN_MASK`. */
+static void bpf_notify_if_write_open(struct bpf_buf *b, uint32_t nr, uint32_t arg_idx) {
+    uint32_t arg_off = (uint32_t)(offsetof(struct seccomp_data, args) + arg_idx * sizeof(uint64_t));
+    /* If nr != current syscall, skip 5 instructions (to next rule). */
+    bpf_emit(b, BPF_JMP | BPF_JEQ | BPF_K, 0, 5, nr);
+    bpf_emit(b, BPF_LD | BPF_W | BPF_ABS, 0, 0, arg_off);
+    bpf_emit(b, BPF_JMP | BPF_JSET | BPF_K, 0, 1, (uint32_t)WRITE_OPEN_MASK);
+    bpf_emit(b, BPF_RET | BPF_K, 0, 0, SECCOMP_RET_USER_NOTIF);
+    bpf_emit(b, BPF_RET | BPF_K, 0, 0, SECCOMP_RET_ALLOW);
+    /* Reload nr for subsequent checks (unreachable here, kept safe). */
+    bpf_emit(b, BPF_LD | BPF_W | BPF_ABS, 0, 0, (uint32_t)offsetof(struct seccomp_data, nr));
+}
+
+static int install_seccomp_filter(void) {
+    if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0) {
+        perror("superviser-git-guard: prctl(PR_SET_NO_NEW_PRIVS)");
+        return -1;
+    }
+
+    struct bpf_buf b = { .len = 0 };
+    /* Verify architecture strictly (blocks x32/compat syscall tables). */
+    bpf_emit(&b, BPF_LD | BPF_W | BPF_ABS, 0, 0, (uint32_t)offsetof(struct seccomp_data, arch));
+    bpf_emit(&b, BPF_JMP | BPF_JEQ | BPF_K, 1, 0, GUARD_AUDIT_ARCH);
+    bpf_emit(&b, BPF_RET | BPF_K, 0, 0, SECCOMP_RET_KILL_PROCESS);
+
+    /* Load syscall number. */
+    bpf_emit(&b, BPF_LD | BPF_W | BPF_ABS, 0, 0, (uint32_t)offsetof(struct seccomp_data, nr));
+
+    /* Block io_uring and file-handle opens so tracee cannot bypass path checks. */
+#ifdef SYS_io_uring_setup
+    bpf_deny_syscall(&b, SYS_io_uring_setup, EPERM);
+#endif
+#ifdef SYS_open_by_handle_at
+    bpf_deny_syscall(&b, SYS_open_by_handle_at, EPERM);
+#endif
+
+    /* Fast-path openat/open: only trap to userspace on write/create/trunc/append/tmpfile. */
+    bpf_notify_if_write_open(&b, SYS_openat, 2);
+#ifdef SYS_open
+    bpf_notify_if_write_open(&b, SYS_open, 1);
+#endif
+#ifdef SYS_openat2
+    bpf_notify_syscall(&b, SYS_openat2);
+#endif
+#ifdef SYS_creat
+    bpf_notify_syscall(&b, SYS_creat);
+#endif
+
+    /* Path-mutating syscalls. */
+    bpf_notify_syscall(&b, SYS_mkdirat);
+    bpf_notify_syscall(&b, SYS_mknodat);
+    bpf_notify_syscall(&b, SYS_unlinkat);
+    bpf_notify_syscall(&b, SYS_renameat2);
+#ifdef SYS_renameat
+    bpf_notify_syscall(&b, SYS_renameat);
+#endif
+    bpf_notify_syscall(&b, SYS_linkat);
+    bpf_notify_syscall(&b, SYS_symlinkat);
+    bpf_notify_syscall(&b, SYS_truncate);
+    bpf_notify_syscall(&b, SYS_fchmodat);
+#ifdef SYS_fchmodat2
+    bpf_notify_syscall(&b, SYS_fchmodat2);
+#endif
+    bpf_notify_syscall(&b, SYS_fchownat);
+    bpf_notify_syscall(&b, SYS_utimensat);
+    bpf_notify_syscall(&b, SYS_setxattr);
+    bpf_notify_syscall(&b, SYS_lsetxattr);
+    bpf_notify_syscall(&b, SYS_removexattr);
+    bpf_notify_syscall(&b, SYS_lremovexattr);
+
+#ifdef SYS_mkdir
+    bpf_notify_syscall(&b, SYS_mkdir);
+#endif
+#ifdef SYS_mknod
+    bpf_notify_syscall(&b, SYS_mknod);
+#endif
+#ifdef SYS_unlink
+    bpf_notify_syscall(&b, SYS_unlink);
+#endif
+#ifdef SYS_rmdir
+    bpf_notify_syscall(&b, SYS_rmdir);
+#endif
+#ifdef SYS_rename
+    bpf_notify_syscall(&b, SYS_rename);
+#endif
+#ifdef SYS_link
+    bpf_notify_syscall(&b, SYS_link);
+#endif
+#ifdef SYS_symlink
+    bpf_notify_syscall(&b, SYS_symlink);
+#endif
+#ifdef SYS_chmod
+    bpf_notify_syscall(&b, SYS_chmod);
+#endif
+#ifdef SYS_chown
+    bpf_notify_syscall(&b, SYS_chown);
+#endif
+#ifdef SYS_lchown
+    bpf_notify_syscall(&b, SYS_lchown);
+#endif
+
+    bpf_emit(&b, BPF_RET | BPF_K, 0, 0, SECCOMP_RET_ALLOW);
+
+    struct sock_fprog prog = {
+        .len = (unsigned short)b.len,
+        .filter = b.insns,
+    };
+    int fd = (int)syscall(SYS_seccomp, SECCOMP_SET_MODE_FILTER, SECCOMP_FILTER_FLAG_NEW_LISTENER, &prog);
+    if (fd < 0) {
+        perror("superviser-git-guard: seccomp(SECCOMP_FILTER_FLAG_NEW_LISTENER)");
+        return -1;
+    }
+    return fd;
+}
+
+static int send_fd(int sock, int fd) {
+    char dummy = 'G';
+    struct iovec iov = { .iov_base = &dummy, .iov_len = 1 };
+    union {
+        char buf[CMSG_SPACE(sizeof(int))];
+        struct cmsghdr align;
+    } u;
+    memset(&u, 0, sizeof(u));
+    struct msghdr msg;
+    memset(&msg, 0, sizeof(msg));
+    msg.msg_iov = &iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = u.buf;
+    msg.msg_controllen = sizeof(u.buf);
+    struct cmsghdr *cmsg = CMSG_FIRSTHDR(&msg);
+    cmsg->cmsg_level = SOL_SOCKET;
+    cmsg->cmsg_type = SCM_RIGHTS;
+    cmsg->cmsg_len = CMSG_LEN(sizeof(int));
+    memcpy(CMSG_DATA(cmsg), &fd, sizeof(int));
+    return sendmsg(sock, &msg, 0) == 1 ? 0 : -1;
+}
+
+static int recv_fd(int sock) {
+    char dummy = 0;
+    struct iovec iov = { .iov_base = &dummy, .iov_len = 1 };
+    union {
+        char buf[CMSG_SPACE(sizeof(int))];
+        struct cmsghdr align;
+    } u;
+    memset(&u, 0, sizeof(u));
+    struct msghdr msg;
+    memset(&msg, 0, sizeof(msg));
+    msg.msg_iov = &iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = u.buf;
+    msg.msg_controllen = sizeof(u.buf);
+    if (recvmsg(sock, &msg, 0) <= 0) {
+        return -1;
+    }
+    struct cmsghdr *cmsg = CMSG_FIRSTHDR(&msg);
+    if (!cmsg || cmsg->cmsg_level != SOL_SOCKET || cmsg->cmsg_type != SCM_RIGHTS) {
+        return -1;
+    }
+    int fd = -1;
+    memcpy(&fd, CMSG_DATA(cmsg), sizeof(int));
+    return fd;
+}
+
+static void forward_signal(int sig) {
+    pid_t pid = (pid_t)g_child_pid;
+    if (pid > 0) {
+        (void)kill(pid, sig);
+    }
+}
+
+static void add_protect_root(const char *raw) {
+    if (!raw || raw[0] != '/' || g_protect_root_count >= MAX_PROTECT_ROOTS) {
+        return;
+    }
+    char resolved[PATH_MAX];
+    const char *src = raw;
+    if (realpath(raw, resolved) != NULL) {
+        src = resolved;
+    }
+    size_t len = strlen(src);
+    while (len > 1 && src[len - 1] == '/') {
+        len--;
+    }
+    char *copy = malloc(len + 1);
+    if (!copy) {
+        perror("malloc");
+        _exit(126);
+    }
+    memcpy(copy, src, len);
+    copy[len] = '\0';
+    g_protect_roots[g_protect_root_count] = copy;
+    g_protect_root_lens[g_protect_root_count] = len;
+    g_protect_root_count++;
+}
+
+static int run_self_test(void) {
+    /* Verify component matcher across ASCII case variants, APFS default-ignorable code points,
+     * and non-.git names. */
+    const char *must_match[] = {
+        ".git", ".GIT", ".Git", ".gIt", ".giT", ".GIt", ".GiT", ".gIT",
+        ".\xE2\x80\x8Dgit",        /* U+200D ZWJ */
+        ".git\xEF\xBB\xBF",        /* U+FEFF BOM */
+        ".\xC2\xADGiT",            /* U+00AD soft hyphen */
+        "\xE2\x80\x8B.g\xE2\x80\x8C""i\xE2\x81\xA0t", /* ZWSP + ZWNJ + WJ */
+    };
+    for (size_t i = 0; i < sizeof(must_match) / sizeof(must_match[0]); i++) {
+        if (!is_git_component_n(must_match[i], strlen(must_match[i]))) {
+            fprintf(stderr, "self-test failed: expected match for index %zu\n", i);
+            return 1;
+        }
+    }
+    const char *must_not_match[] = {
+        "", ".", "..", "git", ".gitignore", ".github", ".gitmodules", ".gitattributes", ".git2", "a.git"
+    };
+    for (size_t i = 0; i < sizeof(must_not_match) / sizeof(must_not_match[0]); i++) {
+        if (is_git_component_n(must_not_match[i], strlen(must_not_match[i]))) {
+            fprintf(stderr, "self-test failed: unexpected match for %s\n", must_not_match[i]);
+            return 1;
+        }
+    }
+    g_protect_root_count = 0;
+    add_protect_root("/workspace");
+    add_protect_root("/folders");
+    if (!is_protected_git_path("/workspace/.git") ||
+        !is_protected_git_path("/workspace/.GIT/config") ||
+        !is_protected_git_path("/workspace/.\xE2\x80\x8Dgit/hooks/pre-commit") ||
+        !is_protected_git_path("/workspace/sub/pkg/.Git/config") ||
+        !is_protected_git_path("/folders/extra/.GIT/commondir") ||
+        is_protected_git_path("/workspace/.gitignore") ||
+        is_protected_git_path("/workspace/src/main.rs") ||
+        is_protected_git_path("/tmp/scratch/.git/config") ||
+        is_protected_git_path("/home/agent/.cargo/git/db")) {
+        fprintf(stderr, "self-test failed: path protection check mismatch\n");
+        return 1;
+    }
+    return 0;
+}
+
+int main(int argc, char **argv) {
+    if (argc == 2 && strcmp(argv[1], "--self-test") == 0) {
+        return run_self_test();
+    }
+    int cmd_idx = 1;
+    while (cmd_idx < argc) {
+        if (strcmp(argv[cmd_idx], "--") == 0) {
+            cmd_idx++;
+            break;
+        } else if (strcmp(argv[cmd_idx], "--uid") == 0 && cmd_idx + 1 < argc) {
+            g_target_uid = (uid_t)strtoul(argv[cmd_idx + 1], NULL, 10);
+            g_have_target_id = true;
+            cmd_idx += 2;
+        } else if (strcmp(argv[cmd_idx], "--gid") == 0 && cmd_idx + 1 < argc) {
+            g_target_gid = (gid_t)strtoul(argv[cmd_idx + 1], NULL, 10);
+            g_have_target_id = true;
+            cmd_idx += 2;
+        } else if (strcmp(argv[cmd_idx], "--protect-root") == 0 && cmd_idx + 1 < argc) {
+            add_protect_root(argv[cmd_idx + 1]);
+            cmd_idx += 2;
+        } else {
+            break;
+        }
+    }
+
+    if (cmd_idx >= argc) {
+        fprintf(stderr, "Usage: superviser-git-guard [--uid U --gid G] [--protect-root PATH]... -- CMD [ARGS...]\n");
+        return 2;
+    }
+    if (g_protect_root_count == 0) {
+        add_protect_root("/workspace");
+        add_protect_root("/folders");
+    }
+
+    int sv[2];
+    if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv) != 0) {
+        perror("superviser-git-guard: socketpair");
+        return 126;
+    }
+
+    pid_t pid = fork();
+    if (pid < 0) {
+        perror("superviser-git-guard: fork");
+        return 126;
+    }
+
+    if (pid == 0) {
+        close(sv[0]);
+        /* Drop to target unprivileged UID/GID when started as root. */
+        if (g_have_target_id && geteuid() == 0) {
+            if (setgroups(0, NULL) != 0 || setgid(g_target_gid) != 0 || setuid(g_target_uid) != 0) {
+                perror("superviser-git-guard: dropping privileges");
+                _exit(126);
+            }
+        }
+        int listener_fd = install_seccomp_filter();
+        if (listener_fd < 0) {
+            _exit(126);
+        }
+        if (send_fd(sv[1], listener_fd) != 0) {
+            perror("superviser-git-guard: send_fd");
+            _exit(126);
+        }
+        close(listener_fd);
+        /* Wait for parent acknowledgement that workers are ready before exec. */
+        char ack = 0;
+        if (read(sv[1], &ack, 1) != 1 || ack != 'R') {
+            _exit(126);
+        }
+        close(sv[1]);
+        execvp(argv[cmd_idx], &argv[cmd_idx]);
+        perror("superviser-git-guard: execvp");
+        _exit(errno == ENOENT ? 127 : 126);
+    }
+
+    close(sv[1]);
+    g_child_pid = pid;
+
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = forward_signal;
+    sigaction(SIGTERM, &sa, NULL);
+    sigaction(SIGINT, &sa, NULL);
+    sigaction(SIGHUP, &sa, NULL);
+
+    g_notify_fd = recv_fd(sv[0]);
+    if (g_notify_fd < 0) {
+        fprintf(stderr, "superviser-git-guard: failed to receive seccomp listener fd\n");
+        close(sv[0]);
+        int st = 0;
+        (void)waitpid(pid, &st, 0);
+        return 126;
+    }
+
+    /* Prevent unprivileged child from inspecting/ptracing supervisor even if same UID. */
+    (void)prctl(PR_SET_DUMPABLE, 0, 0, 0, 0);
+
+    pthread_t workers[WORKER_COUNT];
+    for (int i = 0; i < WORKER_COUNT; i++) {
+        if (pthread_create(&workers[i], NULL, worker_main, NULL) != 0) {
+            perror("superviser-git-guard: pthread_create");
+            kill(pid, SIGKILL);
+            return 126;
+        }
+    }
+
+    /* Signal child to proceed with execvp. */
+    char ready = 'R';
+    if (write(sv[0], &ready, 1) != 1) {
+        kill(pid, SIGKILL);
+    }
+    close(sv[0]);
+
+    /* Notification receive loop until all traced processes exit (POLLHUP with no POLLIN). */
+    struct seccomp_notif req;
+    for (;;) {
+        struct pollfd pfd = { .fd = g_notify_fd, .events = POLLIN };
+        int prc = poll(&pfd, 1, -1);
+        if (prc < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            break;
+        }
+        if (pfd.revents & POLLIN) {
+            memset(&req, 0, sizeof(req));
+            if (ioctl(g_notify_fd, SECCOMP_IOCTL_NOTIF_RECV, &req) == 0) {
+                enqueue_notif(&req);
+            } else if (errno != EINTR && errno != ENOENT) {
+                break;
+            }
+            continue;
+        }
+        if (pfd.revents & (POLLHUP | POLLERR | POLLNVAL)) {
+            break;
+        }
+    }
+
+    pthread_mutex_lock(&g_q_mu);
+    g_q_shutdown = true;
+    pthread_cond_broadcast(&g_q_not_empty);
+    pthread_mutex_unlock(&g_q_mu);
+    for (int i = 0; i < WORKER_COUNT; i++) {
+        pthread_join(workers[i], NULL);
+    }
+    close(g_notify_fd);
+
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+    if (WIFEXITED(status)) return WEXITSTATUS(status);
+    if (WIFSIGNALED(status)) return 128 + WTERMSIG(status);
+    return 1;
+}

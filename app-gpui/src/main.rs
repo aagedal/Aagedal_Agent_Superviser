@@ -516,7 +516,31 @@ fn main() {
                             }
                             TrayAction::StopMeeting => {
                                 let backend = cx.global::<AppGlobals>().backend.clone();
-                                drop(backend.stop_meeting());
+                                let rx = backend.stop_meeting();
+                                cx.spawn(async move |cx| {
+                                    let err_msg = match rx.await {
+                                        Ok(Ok(_)) => None,
+                                        Ok(Err(err)) => {
+                                            tracing::warn!("failed to stop meeting from tray: {err}");
+                                            Some(format!("Could not stop meeting: {err}"))
+                                        }
+                                        Err(_) => {
+                                            tracing::warn!("stop meeting task from tray ended unexpectedly");
+                                            Some("Could not stop meeting: background task ended unexpectedly.".into())
+                                        }
+                                    };
+                                    if let Some(msg) = err_msg {
+                                        cx.update(|cx| {
+                                            crate::windows::open_settings_with_notice(
+                                                crate::settings::SettingsTab::Speech,
+                                                msg,
+                                                true,
+                                                cx,
+                                            );
+                                        });
+                                    }
+                                })
+                                .detach();
                             }
                             TrayAction::Quit => {
                                 cx.quit();

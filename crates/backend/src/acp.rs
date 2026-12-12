@@ -28,8 +28,10 @@ use tokio::process::ChildStdin;
 use tokio::sync::oneshot;
 
 use crate::events::{AcpEvent, AppEvent, EventBus};
-use crate::state::App;
+use crate::state::{App, McpEndpointKind};
 use crate::subagents::SubagentTracker;
+
+static NEXT_ENGINE_ID: AtomicU64 = AtomicU64::new(1);
 
 /// How long requests other than prompts may take (first start takes a few seconds).
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
@@ -142,8 +144,26 @@ fn is_method_not_supported_error(err: &str) -> bool {
         || lower.contains("-32601")
 }
 
-type EngineKey = (AcpBackend, String);
+/// Unique engine slot key: `(backend, project_id, optional_worktree_root)`.
+///
+/// The third component is `Some(canonical_worktree_path)` only for `AcpBackend::OpenCode`
+/// under `Isolation::MacosSandbox` when running inside a linked Git worktree, so each worktree
+/// gets its own `sandbox-exec` Seatbelt profile (aligned with Entropy's per-worktree profiles).
+type EngineKey = (AcpBackend, String, Option<PathBuf>);
 type StartGate = Arc<tokio::sync::Mutex<()>>;
+
+/// Pending permission request waiting for a user click in Chat.
+#[derive(Debug, Clone)]
+struct PendingAsk {
+    id: Value,
+    session: String,
+    /// When the ask authorizes a host MCP tool (`superviser-threads` or `superviser-pr`),
+    /// stores `(tool_name, optional_target_project_id)` so `Engine::answer` records a
+    /// single-use host-side approval grant when the user picks an allow option.
+    mcp_approval: Option<(String, Option<String>)>,
+    /// Option IDs from `params.options` that represent an allow/approve choice.
+    allow_option_ids: Vec<String>,
+}
 
 /// Synchronized engine table + invalidation generations so `stop` / `stop_backend` / `stop_all`
 /// and `get_for` commit checks execute atomically under a single mutex without race windows.
@@ -184,6 +204,7 @@ struct PendingRequests {
 }
 
 pub struct Engine {
+    engine_id: u64,
     backend: AcpBackend,
     project: String,
     app: Option<Weak<App>>,
@@ -192,8 +213,8 @@ pub struct Engine {
     stdin: tokio::sync::Mutex<ChildStdin>,
     next_id: AtomicU64,
     pending: Mutex<PendingRequests>,
-    /// Permission requests waiting for the user: our id → (the JSON-RPC id to answer, session).
-    asks: Mutex<HashMap<String, (Value, String)>>,
+    /// Permission requests waiting for the user: our id → [`PendingAsk`].
+    asks: Mutex<HashMap<String, PendingAsk>>,
     /// Sessions with a prompt in flight, mapped to when the turn started.
     busy: Mutex<HashMap<String, Instant>>,
     /// Monotonic generation counter per session (bumped on prompt start and cancel) so
@@ -231,11 +252,11 @@ pub struct Engine {
 }
 
 impl Engines {
-    fn gate(&self, backend: AcpBackend, project: &str) -> Arc<tokio::sync::Mutex<()>> {
+    fn gate(&self, key: &EngineKey) -> Arc<tokio::sync::Mutex<()>> {
         self.starting
             .lock()
             .unwrap()
-            .entry((backend, project.to_string()))
+            .entry(key.clone())
             .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
             .clone()
     }
@@ -247,7 +268,7 @@ impl Engines {
             .unwrap()
             .running
             .iter()
-            .any(|((b, _), e)| *b == backend && e.alive.load(Ordering::SeqCst))
+            .any(|((b, _, _), e)| *b == backend && e.alive.load(Ordering::SeqCst))
     }
 
     /// True if at least one alive external subscription ACP engine is currently running.
@@ -257,21 +278,24 @@ impl Engines {
             .unwrap()
             .running
             .iter()
-            .any(|((b, _), e)| b.is_subscription() && e.alive.load(Ordering::SeqCst))
+            .any(|((b, _, _), e)| b.is_subscription() && e.alive.load(Ordering::SeqCst))
     }
 
     /// True if an active ACP engine for `(backend, project_id)` currently has an in-flight prompt
     /// on `session_id`.
     pub fn is_session_busy(&self, project_id: &str, backend: AcpBackend, session_id: &str) -> bool {
-        let engine = {
+        let engines: Vec<Arc<Engine>> = {
             let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             state
                 .running
-                .get(&(backend, project_id.to_string()))
-                .filter(|e| e.alive.load(Ordering::SeqCst))
-                .cloned()
+                .iter()
+                .filter(|((b, p, _), e)| {
+                    *b == backend && p == project_id && e.alive.load(Ordering::SeqCst)
+                })
+                .map(|(_, e)| e.clone())
+                .collect()
         };
-        engine.is_some_and(|e| e.is_busy(session_id))
+        engines.iter().any(|e| e.is_busy(session_id))
     }
 
     /// Cached `(models, current_model_id)` discovered from any running engine for `backend`.
@@ -282,16 +306,17 @@ impl Engines {
     ) -> (Vec<AcpModelOption>, Option<String>) {
         let state = self.state.lock().unwrap();
         let running = &state.running;
-        if let Some(pid) = project
-            && let Some(eng) = running.get(&(backend, pid.to_string()))
-            && eng.alive.load(Ordering::SeqCst)
-        {
-            let res = eng.available_models();
-            if !res.0.is_empty() {
-                return res;
+        if let Some(pid) = project {
+            for ((b, p, _), eng) in running.iter() {
+                if *b == backend && p == pid && eng.alive.load(Ordering::SeqCst) {
+                    let res = eng.available_models();
+                    if !res.0.is_empty() {
+                        return res;
+                    }
+                }
             }
         }
-        for ((b, _), eng) in running.iter() {
+        for ((b, _, _), eng) in running.iter() {
             if *b == backend && eng.alive.load(Ordering::SeqCst) {
                 let res = eng.available_models();
                 if !res.0.is_empty() {
@@ -310,14 +335,18 @@ impl Engines {
     ) -> Option<superviser_core::model_families::AcpReasoningConfig> {
         let state = self.state.lock().unwrap();
         let running = &state.running;
-        if let Some(pid) = project
-            && let Some(eng) = running.get(&(backend, pid.to_string()))
-            && eng.alive.load(Ordering::SeqCst)
-            && let Some(cfg) = eng.reasoning_config()
-        {
-            return Some(cfg);
+        if let Some(pid) = project {
+            for ((b, p, _), eng) in running.iter() {
+                if *b == backend
+                    && p == pid
+                    && eng.alive.load(Ordering::SeqCst)
+                    && let Some(cfg) = eng.reasoning_config()
+                {
+                    return Some(cfg);
+                }
+            }
         }
-        for ((b, _), eng) in running.iter() {
+        for ((b, _, _), eng) in running.iter() {
             if *b == backend
                 && eng.alive.load(Ordering::SeqCst)
                 && let Some(cfg) = eng.reasoning_config()
@@ -330,7 +359,7 @@ impl Engines {
 
     /// The OpenCode ACP engine for `project`, started (or restarted when settings changed) as needed.
     pub async fn get(&self, app: &Arc<App>, project: &Project) -> anyhow::Result<Arc<Engine>> {
-        self.get_for(app, project, AcpBackend::OpenCode).await
+        self.get_for_root(app, project, AcpBackend::OpenCode, None).await
     }
 
     /// The ACP engine for `(backend, project)`, started (or restarted when its fingerprint changed
@@ -341,17 +370,57 @@ impl Engines {
         project: &Project,
         backend: AcpBackend,
     ) -> anyhow::Result<Arc<Engine>> {
-        let launch = Launch::new(app, project, backend)?;
-        let key = (backend, project.id.clone());
+        self.get_for_root(app, project, backend, None).await
+    }
+
+    /// The ACP engine for `(backend, project)` scoped to `session_id`'s linked Git worktree when
+    /// one is attached (giving macOS Seatbelt OpenCode sessions their own per-worktree profile).
+    pub async fn get_for_session(
+        &self,
+        app: &Arc<App>,
+        project: &Project,
+        backend: AcpBackend,
+        session_id: Option<&str>,
+    ) -> anyhow::Result<Arc<Engine>> {
+        let wt_path = session_id
+            .and_then(|sid| app.chat_worktree(&project.id, sid))
+            .map(|w| w.path)
+            .filter(|p| p.is_dir());
+        self.get_for_root(app, project, backend, wt_path.as_deref())
+            .await
+    }
+
+    /// The ACP engine for `(backend, project)` optionally rooted in a linked Git worktree
+    /// `worktree_root`. Enforces `app.is_subscription_provider_enabled` before starting any
+    /// subscription CLI, and uses dedicated per-worktree Seatbelt profiles for macOS Sandbox
+    /// OpenCode engines.
+    pub async fn get_for_root(
+        &self,
+        app: &Arc<App>,
+        project: &Project,
+        backend: AcpBackend,
+        worktree_root: Option<&Path>,
+    ) -> anyhow::Result<Arc<Engine>> {
+        if let Some(provider) = backend.subscription_provider()
+            && !app.is_subscription_provider_enabled(provider)
+        {
+            bail!(
+                "{} subscription provider is disabled in Settings.",
+                provider.label()
+            );
+        }
+        let wt_override = effective_seatbelt_worktree_root(project, backend, worktree_root);
+        let launch = Launch::new_for_root(app, project, backend, wt_override.as_deref())?;
+        let key: EngineKey = (backend, project.id.clone(), wt_override);
         if let Some(engine) = self.state.lock().unwrap().running.get(&key).cloned()
             && engine.alive.load(Ordering::SeqCst)
             && (engine.fingerprint == launch.fingerprint || !engine.busy.lock().unwrap().is_empty())
         {
             return Ok(engine);
         }
-        let gate = self.gate(backend, &project.id);
+        let gate = self.gate(&key);
         let _guard = gate.lock().await;
-        // Re-check after acquiring this project's startup gate.
+        // Re-check after acquiring this project/worktree's startup gate.
         let (old, start_gen) = {
             let mut state = self.state.lock().unwrap();
             if let Some(engine) = state.running.get(&key).cloned()
@@ -406,15 +475,97 @@ impl Engines {
         self.running_for(AcpBackend::OpenCode, project).await
     }
 
-    /// The engine for `(backend, project)` if one runs.
+    /// The engine for `(backend, project)` if one runs (preferring the main checkout engine).
     pub async fn running_for(&self, backend: AcpBackend, project: &str) -> Option<Arc<Engine>> {
-        self.state
-            .lock()
-            .unwrap()
+        let state = self.state.lock().unwrap();
+        state
             .running
-            .get(&(backend, project.to_string()))
+            .get(&(backend, project.to_string(), None))
             .filter(|e| e.alive.load(Ordering::SeqCst))
             .cloned()
+            .or_else(|| {
+                state
+                    .running
+                    .iter()
+                    .find(|((b, p, _), e)| {
+                        *b == backend && p == project && e.alive.load(Ordering::SeqCst)
+                    })
+                    .map(|(_, e)| e.clone())
+            })
+    }
+
+    /// The running engine owning `session_id` (falling back to the worktree-specific engine or
+    /// main checkout engine for `(backend, project)`).
+    pub async fn running_for_session(
+        &self,
+        app: &App,
+        backend: AcpBackend,
+        project: &str,
+        session_id: Option<&str>,
+    ) -> Option<Arc<Engine>> {
+        let state = self.state.lock().unwrap();
+        if let Some(sid) = session_id {
+            if let Some((_, eng)) = state.running.iter().find(|((b, p, _), e)| {
+                *b == backend
+                    && p == project
+                    && e.alive.load(Ordering::SeqCst)
+                    && (e.busy.lock().unwrap().contains_key(sid)
+                        || e.open.lock().unwrap().contains(sid))
+            }) {
+                return Some(eng.clone());
+            }
+            if let Some(wt) = app.chat_worktree(project, sid) {
+                let canonical = std::fs::canonicalize(&wt.path).unwrap_or(wt.path);
+                if let Some(eng) = state
+                    .running
+                    .get(&(backend, project.to_string(), Some(canonical)))
+                    .filter(|e| e.alive.load(Ordering::SeqCst))
+                {
+                    return Some(eng.clone());
+                }
+            }
+        }
+        state
+            .running
+            .get(&(backend, project.to_string(), None))
+            .filter(|e| e.alive.load(Ordering::SeqCst))
+            .cloned()
+            .or_else(|| {
+                state
+                    .running
+                    .iter()
+                    .find(|((b, p, _), e)| {
+                        *b == backend && p == project && e.alive.load(Ordering::SeqCst)
+                    })
+                    .map(|(_, e)| e.clone())
+            })
+    }
+
+    /// The running engine holding pending permission request `request_id`.
+    pub async fn running_for_ask(
+        &self,
+        backend: AcpBackend,
+        project: &str,
+        request_id: &str,
+    ) -> Option<Arc<Engine>> {
+        let state = self.state.lock().unwrap();
+        state
+            .running
+            .iter()
+            .find(|((b, p, _), e)| {
+                *b == backend
+                    && p == project
+                    && e.alive.load(Ordering::SeqCst)
+                    && e.asks.lock().unwrap().contains_key(request_id)
+            })
+            .map(|(_, e)| e.clone())
+            .or_else(|| {
+                state
+                    .running
+                    .get(&(backend, project.to_string(), None))
+                    .filter(|e| e.alive.load(Ordering::SeqCst))
+                    .cloned()
+            })
     }
 
     /// Every session currently busy across all running engines, mapped to when the turn started.
@@ -439,16 +590,17 @@ impl Engines {
 
     /// Every session currently busy for one ACP backend and project, mapped to when the turn started.
     pub fn busy_for(&self, backend: AcpBackend, project: &str) -> HashMap<String, Instant> {
-        let engine = self
+        let engines: Vec<Arc<Engine>> = self
             .state
             .lock()
             .unwrap()
             .running
-            .get(&(backend, project.to_string()))
-            .filter(|e| e.alive.load(Ordering::SeqCst))
-            .cloned();
+            .iter()
+            .filter(|((b, p, _), e)| *b == backend && p == project && e.alive.load(Ordering::SeqCst))
+            .map(|(_, e)| e.clone())
+            .collect();
         let mut out = HashMap::new();
-        if let Some(eng) = engine {
+        for eng in engines {
             for (sid, since) in eng.busy.lock().unwrap().iter() {
                 out.insert(sid.clone(), *since);
             }
@@ -464,7 +616,7 @@ impl Engines {
             .unwrap()
             .running
             .iter()
-            .filter(|((b, _), e)| *b == backend && e.alive.load(Ordering::SeqCst))
+            .filter(|((b, _, _), e)| *b == backend && e.alive.load(Ordering::SeqCst))
             .map(|(_, e)| e.clone())
             .collect();
         let mut out = HashMap::new();
@@ -500,13 +652,13 @@ impl Engines {
                 let state = self.state.lock().unwrap();
                 let running = &state.running;
                 active_project
-                    .and_then(|id| running.get(&(backend, id.to_string())))
+                    .and_then(|id| running.get(&(backend, id.to_string(), None)))
                     .filter(|e| e.alive.load(Ordering::SeqCst))
                     .cloned()
                     .or_else(|| {
                         running
                             .iter()
-                            .find(|((b, _), e)| *b == backend && e.alive.load(Ordering::SeqCst))
+                            .find(|((b, _, _), e)| *b == backend && e.alive.load(Ordering::SeqCst))
                             .map(|(_, e)| e.clone())
                     })
             };
@@ -527,39 +679,32 @@ impl Engines {
                 return Vec::new();
             };
             if backend == AcpBackend::OpenCodeGo {
-                // OpenCode filters `session/list` by `cwd` natively.
+                // OpenCode filters `session/list` by `cwd` natively; query main + persisted worktrees.
                 let mut results = Vec::with_capacity(projects.len());
                 for proj in projects {
-                    let cwd = std::fs::canonicalize(proj.main())
-                        .unwrap_or_else(|_| proj.main().to_path_buf())
-                        .display()
-                        .to_string();
-                    let res = match eng.sessions_for_cwd(&cwd).await {
-                        Ok(raw) => Ok(raw),
-                        Err(e) => {
-                            let msg = format!("{e:#}");
-                            if is_method_not_supported_error(&msg) {
-                                Ok(Value::Array(Vec::new()))
-                            } else {
-                                if is_auth_required_error(&msg) {
-                                    self.stop_backend(backend);
-                                }
-                                Err(msg)
-                            }
-                        }
-                    };
+                    let cwds = collect_project_session_cwds(app, proj);
+                    let res = query_sessions_across_cwds(&eng, &cwds, || {
+                        self.stop_backend(backend);
+                    })
+                    .await;
                     results.push((proj.id.clone(), res));
                 }
                 return results;
             }
             // Subscription ACP harnesses (Antigravity, Claude, Codex): query once and route each
-            // session to its matching project by `cwd` (falling back gracefully if `session/list`
-            // is unimplemented by a particular adapter version).
+            // session to its matching project by persisted worktree session ID / `cwd` (including
+            // both `project.main()` and linked Git worktree paths).
+            let worktrees: Vec<(String, String, PathBuf)> = app
+                .all_chat_worktrees()
+                .into_iter()
+                .map(|(pid, sid, wt)| (pid, sid, wt.path))
+                .collect();
             return match eng.sessions_all().await {
                 Ok(raw) => group_sessions_by_project_with_fallback(
                     projects,
                     &raw,
                     active_project,
+                    &worktrees,
                 ),
                 Err(e) => {
                     let msg = format!("{e:#}");
@@ -591,9 +736,19 @@ impl Engines {
                 .filter(|p| p.isolation == Isolation::MacosSandbox)
                 .find_map(|p| {
                     running
-                        .get(&(AcpBackend::OpenCode, p.id.clone()))
+                        .get(&(AcpBackend::OpenCode, p.id.clone(), None))
                         .filter(|e| e.alive.load(Ordering::SeqCst))
                         .cloned()
+                        .or_else(|| {
+                            running
+                                .iter()
+                                .find(|((b, pid, _), e)| {
+                                    *b == AcpBackend::OpenCode
+                                        && pid == &p.id
+                                        && e.alive.load(Ordering::SeqCst)
+                                })
+                                .map(|(_, e)| e.clone())
+                        })
                 })
         };
         if shared_macos.is_none() {
@@ -617,15 +772,12 @@ impl Engines {
         for proj in projects {
             match proj.isolation {
                 Isolation::MacosSandbox => {
-                    let cwd = std::fs::canonicalize(proj.main())
-                        .unwrap_or_else(|_| proj.main().to_path_buf())
-                        .display()
-                        .to_string();
+                    let cwds = collect_project_session_cwds(app, proj);
                     let res = if let Some(eng) = &shared_macos {
-                        match eng.sessions_for_cwd(&cwd).await {
+                        match query_sessions_across_cwds(eng, &cwds, || {}).await {
                             Ok(val) => Ok(val),
                             Err(_) => match self.get_for(app, proj, AcpBackend::OpenCode).await {
-                                Ok(own) => own.sessions().await.map_err(|e| format!("{e:#}")),
+                                Ok(own) => query_sessions_across_cwds(&own, &cwds, || {}).await,
                                 Err(e) => Err(format!("{e:#}")),
                             },
                         }
@@ -633,7 +785,7 @@ impl Engines {
                         match self.get_for(app, proj, AcpBackend::OpenCode).await {
                             Ok(own) => {
                                 shared_macos = Some(own.clone());
-                                own.sessions().await.map_err(|e| format!("{e:#}"))
+                                query_sessions_across_cwds(&own, &cwds, || {}).await
                             }
                             Err(e) => Err(format!("{e:#}")),
                         }
@@ -658,30 +810,35 @@ impl Engines {
         results
     }
 
-    /// Stops all ACP engines for `project` (e.g. when the project is deleted).
+    /// Stops all ACP engines (main and per-worktree) for `project` (e.g. when the project is deleted).
     pub fn stop(&self, project: &str) {
         let mut to_stop = Vec::new();
         {
             let mut state = self.state.lock().unwrap();
-            for &backend in AcpBackend::ALL {
-                let key = (backend, project.to_string());
+            let keys: Vec<EngineKey> = state
+                .running
+                .keys()
+                .filter(|(_, p, _)| p == project)
+                .cloned()
+                .collect();
+            for key in keys {
                 let generation = state.key_gens.entry(key.clone()).or_insert(0);
                 *generation = generation.wrapping_add(1);
                 if let Some(engine) = state.running.remove(&key) {
                     to_stop.push(engine);
                 }
             }
+            for &backend in AcpBackend::ALL {
+                let main_key = (backend, project.to_string(), None);
+                let generation = state.key_gens.entry(main_key).or_insert(0);
+                *generation = generation.wrapping_add(1);
+            }
         }
         // Only prune idle startup gates that no in-flight `get_for` holds, so concurrent
         // startups for the same key still serialize on the same gate.
         {
             let mut starting = self.starting.lock().unwrap();
-            for &backend in AcpBackend::ALL {
-                let key = (backend, project.to_string());
-                if starting.get(&key).is_some_and(|g| Arc::strong_count(g) == 1) {
-                    starting.remove(&key);
-                }
-            }
+            starting.retain(|(_, p, _), g| p != project || Arc::strong_count(g) > 1);
         }
         for engine in to_stop {
             let _ = engine.stop();
@@ -697,7 +854,7 @@ impl Engines {
             let keys: Vec<EngineKey> = state
                 .running
                 .keys()
-                .filter(|(b, _)| *b == backend)
+                .filter(|(b, _, _)| *b == backend)
                 .cloned()
                 .collect();
             keys.into_iter()
@@ -706,7 +863,7 @@ impl Engines {
         };
         {
             let mut starting = self.starting.lock().unwrap();
-            starting.retain(|(b, _), g| *b != backend || Arc::strong_count(g) > 1);
+            starting.retain(|(b, _, _), g| *b != backend || Arc::strong_count(g) > 1);
         }
         for engine in to_stop {
             let _ = engine.stop();
@@ -727,6 +884,110 @@ impl Engines {
     }
 }
 
+/// Computes the per-worktree Seatbelt root when an OpenCode macOS-sandbox session runs inside a
+/// linked Git worktree (distinct from `project.main()`).
+fn effective_seatbelt_worktree_root(
+    project: &Project,
+    backend: AcpBackend,
+    worktree_root: Option<&Path>,
+) -> Option<PathBuf> {
+    if backend != AcpBackend::OpenCode || project.isolation != Isolation::MacosSandbox {
+        return None;
+    }
+    let wt = worktree_root?;
+    if !wt.is_dir() {
+        return None;
+    }
+    let canonical_wt = std::fs::canonicalize(wt).unwrap_or_else(|_| wt.to_path_buf());
+    let canonical_main =
+        std::fs::canonicalize(project.main()).unwrap_or_else(|_| project.main().to_path_buf());
+    (canonical_wt != canonical_main).then_some(canonical_wt)
+}
+
+/// Deterministic Seatbelt profile stem for an OpenCode ACP engine:
+/// `acp-<project_id>` for the main checkout, or `acp-<project_id>-wt-<hash>` for a linked worktree.
+fn acp_seatbelt_profile_stem(project_id: &str, worktree_root: Option<&Path>) -> String {
+    match worktree_root {
+        None => format!("acp-{project_id}"),
+        Some(wt) => {
+            let hash = sandbox::stem(project_id, wt);
+            format!("acp-{project_id}-wt-{hash}")
+        }
+    }
+}
+
+/// Collects all unique `cwd` strings to query for `proj`'s saved ACP sessions: its canonical main
+/// folder plus every persisted linked worktree path in `chat_worktrees`.
+fn collect_project_session_cwds(app: &App, proj: &Project) -> Vec<String> {
+    let mut cwds = Vec::new();
+    let main_cwd = std::fs::canonicalize(proj.main())
+        .unwrap_or_else(|_| proj.main().to_path_buf())
+        .display()
+        .to_string();
+    cwds.push(main_cwd);
+    for (_, wt) in app.project_chat_worktrees(&proj.id) {
+        let canonical = std::fs::canonicalize(&wt.path)
+            .unwrap_or_else(|_| wt.path.clone())
+            .display()
+            .to_string();
+        if !cwds.contains(&canonical) {
+            cwds.push(canonical);
+        }
+        let raw = wt.path.display().to_string();
+        if !cwds.contains(&raw) {
+            cwds.push(raw);
+        }
+    }
+    cwds
+}
+
+/// Merges multiple ACP `session/list` JSON arrays, deduplicating by `sessionId`.
+fn merge_session_lists(lists: Vec<Value>) -> Value {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for list in lists {
+        for item in list.as_array().into_iter().flatten() {
+            let Some(sid) = item["sessionId"].as_str() else {
+                continue;
+            };
+            if seen.insert(sid.to_string()) {
+                out.push(item.clone());
+            }
+        }
+    }
+    Value::Array(out)
+}
+
+async fn query_sessions_across_cwds(
+    eng: &Engine,
+    cwds: &[String],
+    on_auth_required: impl FnOnce(),
+) -> Result<Value, String> {
+    let mut lists = Vec::with_capacity(cwds.len());
+    let mut auth_cb = Some(on_auth_required);
+    for (idx, cwd) in cwds.iter().enumerate() {
+        match eng.sessions_for_cwd(cwd).await {
+            Ok(raw) => lists.push(raw),
+            Err(e) => {
+                let msg = format!("{e:#}");
+                if is_method_not_supported_error(&msg) {
+                    return Ok(Value::Array(Vec::new()));
+                }
+                if is_auth_required_error(&msg) {
+                    if let Some(cb) = auth_cb.take() {
+                        cb();
+                    }
+                    return Err(msg);
+                }
+                if idx == 0 {
+                    return Err(msg);
+                }
+            }
+        }
+    }
+    Ok(merge_session_lists(lists))
+}
+
 /// How to start an ACP server for a project. Cheap to make: what takes time happens in [`Launch::command`].
 struct Launch {
     backend: AcpBackend,
@@ -735,17 +996,26 @@ struct Launch {
     fingerprint: String,
     main: PathBuf,
     related: Vec<Folder>,
+    /// Per-worktree Seatbelt root override when OpenCode runs in a linked Git worktree.
+    worktree_root: Option<PathBuf>,
 }
 
 impl Launch {
-    fn new(app: &App, project: &Project, backend: AcpBackend) -> anyhow::Result<Self> {
-        let main = std::fs::canonicalize(project.main())
-            .with_context(|| format!("{} is gone", project.main().display()))?;
+    fn new_for_root(
+        app: &App,
+        project: &Project,
+        backend: AcpBackend,
+        worktree_root: Option<&Path>,
+    ) -> anyhow::Result<Self> {
+        let effective_main = worktree_root.unwrap_or_else(|| project.main());
+        let main = std::fs::canonicalize(effective_main)
+            .with_context(|| format!("{} is gone", effective_main.display()))?;
         let related: Vec<Folder> = project
             .related()
             .iter()
             .filter_map(|f| Some(Folder { path: std::fs::canonicalize(&f.path).ok()?, writable: f.writable }))
             .collect();
+        let wt_root_owned = worktree_root.map(|_| main.clone());
 
         match backend {
             AcpBackend::Antigravity | AcpBackend::Claude | AcpBackend::Codex => {
@@ -764,6 +1034,7 @@ impl Launch {
                     fingerprint,
                     main,
                     related,
+                    worktree_root: None,
                 })
             }
             AcpBackend::OpenCodeGo => {
@@ -808,6 +1079,7 @@ impl Launch {
                     fingerprint,
                     main,
                     related,
+                    worktree_root: None,
                 })
             }
             AcpBackend::OpenCode => {
@@ -869,6 +1141,7 @@ impl Launch {
                 let fingerprint = json!({
                     "backend": "opencode",
                     "project": project,
+                    "main": main,
                     "config": config,
                     "binary": binary,
                     "key": api_key
@@ -880,6 +1153,7 @@ impl Launch {
                     fingerprint,
                     main,
                     related,
+                    worktree_root: wt_root_owned,
                 })
             }
         }
@@ -941,6 +1215,8 @@ impl Launch {
                 Isolation::MacosSandbox => {
                     let binary = opencode::binary()
                         .context("OpenCode isn't bundled with this build and isn't installed")?;
+                    let profile_stem =
+                        acp_seatbelt_profile_stem(&project.id, self.worktree_root.as_deref());
                     let profile = seatbelt::write_project_profile_with_options(
                         &app.paths,
                         &self.main,
@@ -949,7 +1225,7 @@ impl Launch {
                         &project.blocked_programs,
                         project.allow_common_dirs,
                         &[],
-                        &format!("acp-{}", project.id),
+                        &profile_stem,
                     )?;
                     let mut command = seatbelt::sandboxed(&profile, &self.main, &binary, &["acp"]);
                     command.env("OPENCODE_CONFIG_CONTENT", self.config.to_string());
@@ -1061,6 +1337,7 @@ impl Engine {
         let stdin = child.stdin.take().expect("piped");
         let stdout = child.stdout.take().expect("piped");
         let engine = Arc::new(Self {
+            engine_id: NEXT_ENGINE_ID.fetch_add(1, Ordering::Relaxed),
             backend,
             project: project.id.clone(),
             app: Some(Arc::downgrade(app)),
@@ -1229,9 +1506,13 @@ impl Engine {
         }
     }
 
-    /// Stops the harness process, and its VM in the background (join to wait for it).
+    /// Stops the harness process, revokes its host MCP capability tokens, and stops its VM in
+    /// the background (join to wait for it).
     fn stop(&self) -> Option<std::thread::JoinHandle<()>> {
         self.alive.store(false, Ordering::SeqCst);
+        if let Some(app) = self.app.as_ref().and_then(Weak::upgrade) {
+            app.mcp_caps.revoke_engine(self.engine_id);
+        }
         let pid = self.pid.swap(0, Ordering::SeqCst);
         if pid != 0 {
             let pgid = format!("-{pid}");
@@ -1511,9 +1792,17 @@ impl Engine {
         params: &Value,
         expected_gen: Option<u64>,
     ) -> bool {
-        let request = format!("{}-{}", self.project, id);
+        let request = format!("{}-{}-{}", self.project, self.engine_id, id);
         let raw_session = params["sessionId"].as_str().unwrap_or("");
         let session = self.root_session_id(raw_session);
+        let mcp_approval = extract_mcp_approval_target(&params["toolCall"], &self.project);
+        let allow_option_ids = extract_allow_option_ids(&params["options"]);
+        let pending_ask = PendingAsk {
+            id,
+            session: session.clone(),
+            mcp_approval,
+            allow_option_ids,
+        };
         if let Some(want_gen) = expected_gen {
             let gens = self.session_gens.lock().unwrap();
             let current = gens.get(&session).copied().unwrap_or(0);
@@ -1523,10 +1812,10 @@ impl Engine {
             {
                 return false;
             }
-            self.asks.lock().unwrap().insert(request.clone(), (id, session.clone()));
+            self.asks.lock().unwrap().insert(request.clone(), pending_ask);
             drop(gens);
         } else {
-            self.asks.lock().unwrap().insert(request.clone(), (id, session.clone()));
+            self.asks.lock().unwrap().insert(request.clone(), pending_ask);
         }
         bus.emit(AppEvent::Acp(AcpEvent::Permission {
             project: self.project.clone(),
@@ -1729,6 +2018,21 @@ impl Engine {
                     return;
                 }
                 if let Some(opt_id) = pick_allow_option(options) {
+                    // When Model 2 supervision auto-allows a same-project `superviser-threads`
+                    // mutating tool (only possible under `Approvals::Never`), record a single-use
+                    // non-user host approval grant so `/threads/mcp` stays fail-closed for
+                    // unapproved callers.
+                    if let Some((mcp_tool, target_proj)) =
+                        extract_mcp_approval_target(tool_call, &self.project)
+                    {
+                        app.mcp_caps.record_approval(
+                            &self.project,
+                            &session,
+                            &mcp_tool,
+                            target_proj.as_deref(),
+                            false,
+                        );
+                    }
                     let _ = self
                         .send(json!({
                             "jsonrpc": "2.0",
@@ -1791,26 +2095,29 @@ impl Engine {
         Ok(result["sessions"].clone())
     }
 
-    /// Builds the ACP `mcpServers` list for a session. Automatically attaches Agent Superviser's
-    /// local Streamable HTTP MCP servers (`superviser-knowledge` when offline libraries are active,
-    /// and `superviser-pr` when `"pr"` is enabled in a Git repo with `gh` available) whenever the
-    /// ACP harness supports HTTP MCP servers.
-    fn builtin_mcp_servers(&self, session: Option<&str>) -> Vec<Value> {
+    /// Builds the ACP `mcpServers` list for a session and returns `(mcp_servers, issued_cap_tokens)`.
+    ///
+    /// Automatically attaches:
+    /// - `superviser-knowledge` (read-only offline libraries, authenticated with `local_api_key`),
+    /// - `superviser-pr` and `superviser-threads` (authenticated with host-generated, in-memory
+    ///   per-engine/per-project capability tokens — NEVER `local_api_key`, and NEVER written to
+    ///   disk or sandbox-readable environment variables).
+    fn builtin_mcp_servers(&self, session: Option<&str>) -> (Vec<Value>, Vec<String>) {
         if !self.mcp_http_supported.load(Ordering::Relaxed) {
-            return Vec::new();
+            return (Vec::new(), Vec::new());
         }
         let Some(app) = self.app.as_ref().and_then(Weak::upgrade) else {
-            return Vec::new();
+            return (Vec::new(), Vec::new());
         };
         let Some(project) = app.project(&self.project) else {
-            return Vec::new();
+            return (Vec::new(), Vec::new());
         };
-        let Ok(api_key) = secrets::local_api_key(&app.paths) else {
-            return Vec::new();
-        };
+        let trusted_host_client = self.backend.is_subscription();
         let mut servers = Vec::new();
+        let mut issued_tokens = Vec::new();
         if project.allows("knowledge")
             && app.knowledge.has_active_libraries()
+            && let Ok(api_key) = secrets::local_api_key(&app.paths)
             && let Some(url) = app.knowledge_mcp_url(Some(&project.id), self.vm.is_some())
         {
             servers.push(json!({
@@ -1836,14 +2143,23 @@ impl Engine {
                 self.vm.is_some(),
             )
         {
+            let cap_token = app.mcp_caps.issue(
+                McpEndpointKind::Pr,
+                &project.id,
+                self.backend,
+                self.engine_id,
+                session,
+                trusted_host_client,
+            );
             servers.push(json!({
                 "type": "http",
                 "name": "superviser-pr",
                 "url": url,
                 "headers": [
-                    { "name": "Authorization", "value": format!("Bearer {api_key}") }
+                    { "name": "Authorization", "value": format!("Bearer {cap_token}") }
                 ]
             }));
+            issued_tokens.push(cap_token);
         }
         if let Some(url) = app.threads_mcp_url(
             &project.id,
@@ -1851,16 +2167,25 @@ impl Engine {
             session,
             self.vm.is_some(),
         ) {
+            let cap_token = app.mcp_caps.issue(
+                McpEndpointKind::Threads,
+                &project.id,
+                self.backend,
+                self.engine_id,
+                session,
+                trusted_host_client,
+            );
             servers.push(json!({
                 "type": "http",
                 "name": "superviser-threads",
                 "url": url,
                 "headers": [
-                    { "name": "Authorization", "value": format!("Bearer {api_key}") }
+                    { "name": "Authorization", "value": format!("Bearer {cap_token}") }
                 ]
             }));
+            issued_tokens.push(cap_token);
         }
-        servers
+        (servers, issued_tokens)
     }
 
     fn effective_cwd_for_session(&self, session: Option<&str>) -> String {
@@ -1890,7 +2215,7 @@ impl Engine {
 
     /// A new session optionally rooted in a linked Git worktree `cwd_override`; returns its id.
     pub async fn new_session_in(&self, cwd_override: Option<&Path>) -> anyhow::Result<String> {
-        let mcp_servers = self.builtin_mcp_servers(None);
+        let (mcp_servers, issued_tokens) = self.builtin_mcp_servers(None);
         let (cwd, mut additional_dirs) = match cwd_override {
             Some(wt_path) => {
                 let mut dirs = self.folders.clone();
@@ -1904,12 +2229,18 @@ impl Engine {
         additional_dirs.retain(|d| d != &cwd);
         let params = json!({ "cwd": cwd, "mcpServers": mcp_servers, "additionalDirectories": additional_dirs });
         let result = self.request("session/new", params, Some(REQUEST_TIMEOUT)).await?;
-        let bus = self.app.as_ref().and_then(Weak::upgrade).map(|a| a.bus.clone());
+        let app_opt = self.app.as_ref().and_then(Weak::upgrade);
+        let bus = app_opt.as_ref().map(|a| a.bus.clone());
         self.record_models(bus.as_ref(), &result);
         let session = result["sessionId"]
             .as_str()
             .map(str::to_string)
             .with_context(|| format!("{} didn't name the session", self.backend.label()))?;
+        if let Some(app) = &app_opt {
+            for tok in &issued_tokens {
+                app.mcp_caps.bind_session(tok, &session);
+            }
+        }
         if cwd_override.is_some() {
             self.session_cwds.lock().unwrap().insert(session.clone(), cwd);
         }
@@ -1919,7 +2250,7 @@ impl Engine {
 
     /// Opens a saved session; the server replays it as updates.
     pub async fn load_session(&self, session: &str) -> anyhow::Result<()> {
-        let mcp_servers = self.builtin_mcp_servers(Some(session));
+        let (mcp_servers, _) = self.builtin_mcp_servers(Some(session));
         let cwd = self.effective_cwd_for_session(Some(session));
         let params = json!({ "sessionId": session, "cwd": cwd, "mcpServers": mcp_servers });
         let result = self.request("session/load", params, Some(REQUEST_TIMEOUT)).await?;
@@ -1949,7 +2280,7 @@ impl Engine {
             quiet: &self.quiet,
             session: session.to_string(),
         };
-        let mcp_servers = self.builtin_mcp_servers(Some(session));
+        let (mcp_servers, _) = self.builtin_mcp_servers(Some(session));
         let cwd = self.effective_cwd_for_session(Some(session));
         let params = json!({ "sessionId": session, "cwd": cwd, "mcpServers": mcp_servers });
         let result = self.request("session/load", params, Some(REQUEST_TIMEOUT)).await?;
@@ -1967,7 +2298,10 @@ impl Engine {
         self.session_models.lock().unwrap_or_else(|e| e.into_inner()).remove(session);
         self.session_tasks.lock().unwrap_or_else(|e| e.into_inner()).remove(session);
         self.session_cwds.lock().unwrap_or_else(|e| e.into_inner()).remove(session);
-        self.asks.lock().unwrap_or_else(|e| e.into_inner()).retain(|_, ask| ask.1 != session);
+        self.asks.lock().unwrap_or_else(|e| e.into_inner()).retain(|_, ask| ask.session != session);
+        if let Some(app) = self.app.as_ref().and_then(Weak::upgrade) {
+            app.mcp_caps.revoke_session(self.engine_id, session);
+        }
         Ok(())
     }
 
@@ -2226,10 +2560,10 @@ impl Engine {
             let mut asks = self.asks.lock().unwrap();
             let keys: Vec<String> = asks
                 .iter()
-                .filter(|(_, (_, s))| s == session)
+                .filter(|(_, ask)| ask.session == session)
                 .map(|(k, _)| k.clone())
                 .collect();
-            keys.into_iter().filter_map(|k| asks.remove(&k)).map(|(id, _)| id).collect()
+            keys.into_iter().filter_map(|k| asks.remove(&k)).map(|ask| ask.id).collect()
         };
         for id in open {
             self.send(json!({ "jsonrpc": "2.0", "id": id, "result": { "outcome": { "outcome": "cancelled" } } }))
@@ -2240,19 +2574,84 @@ impl Engine {
 
     /// Answers a permission request with one of its options, or `None` to cancel it.
     pub async fn answer(&self, request: &str, option: Option<&str>) -> anyhow::Result<()> {
-        let (id, _) = self
+        let ask = self
             .asks
             .lock()
             .unwrap()
             .remove(request)
             .context("that question was already answered")?;
+        if let Some(chosen) = option
+            && let Some((mcp_tool, target_proj)) = &ask.mcp_approval
+            && ask.allow_option_ids.iter().any(|id| id == chosen)
+            && let Some(app) = self.app.as_ref().and_then(Weak::upgrade)
+        {
+            app.mcp_caps.record_approval(
+                &self.project,
+                &ask.session,
+                mcp_tool,
+                target_proj.as_deref(),
+                true,
+            );
+        }
         let outcome = match option {
             Some(option) => json!({ "outcome": "selected", "optionId": option }),
             None => json!({ "outcome": "cancelled" }),
         };
-        self.send(json!({ "jsonrpc": "2.0", "id": id, "result": { "outcome": outcome } }))
+        self.send(json!({ "jsonrpc": "2.0", "id": ask.id, "result": { "outcome": outcome } }))
             .await
     }
+}
+
+impl Drop for Engine {
+    fn drop(&mut self) {
+        if let Some(app) = self.app.as_ref().and_then(Weak::upgrade) {
+            app.mcp_caps.revoke_engine(self.engine_id);
+        }
+    }
+}
+
+fn extract_allow_option_ids(options: &Value) -> Vec<String> {
+    options
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|o| {
+            o["kind"]
+                .as_str()
+                .is_some_and(|k| k.starts_with("allow"))
+        })
+        .filter_map(|o| o["optionId"].as_str().map(str::to_string))
+        .collect()
+}
+
+fn extract_mcp_approval_target(
+    tool_call: &Value,
+    caller_project_id: &str,
+) -> Option<(String, Option<String>)> {
+    let explicit_name = tool_call["name"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    let normalized = normalize_acp_tool_call(tool_call);
+    if let Some(thread_tool) = strip_superviser_threads_prefix(explicit_name) {
+        let parsed: Value =
+            serde_json::from_str(&normalized.args_json).unwrap_or_else(|_| json!({}));
+        let target_proj = parsed
+            .get("project_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(caller_project_id)
+            .to_string();
+        return Some((thread_tool.to_string(), Some(target_proj)));
+    }
+    let lower = explicit_name.to_ascii_lowercase();
+    if let Some(pr_tool) = strip_superviser_pr_prefix(&lower)
+        && matches!(pr_tool, "pr_push_fix" | "pr_merge")
+    {
+        return Some((pr_tool.to_string(), Some(caller_project_id.to_string())));
+    }
+    None
 }
 
 /// Normalized representation of an ACP `toolCall` object for `superviser-guard` and `ApprovalRules`.
@@ -3704,56 +4103,74 @@ fn normalize_session_cwd(raw: &str) -> PathBuf {
 }
 
 /// Routes a flat ACP `session/list` array into per-project session lists by matching each
-/// session's normalized `cwd` against each project's main folder (preferring exact matches,
-/// then the deepest containing project directory). Deduplicates by `sessionId` per project.
+/// session's persisted `chat_worktrees` session ID or normalized `cwd` against each project's
+/// main folder and persisted linked worktree folders (preferring exact matches, then the deepest
+/// containing folder). Deduplicates by `sessionId` per project.
 #[cfg(test)]
 fn group_sessions_by_project(
     projects: &[Project],
     raw_sessions: &Value,
 ) -> Vec<(String, Result<Value, String>)> {
-    group_sessions_by_project_with_fallback(projects, raw_sessions, None)
+    group_sessions_by_project_with_fallback(projects, raw_sessions, None, &[])
 }
 
 fn group_sessions_by_project_with_fallback(
     projects: &[Project],
     raw_sessions: &Value,
     fallback_project: Option<&str>,
+    worktrees: &[(String, String, PathBuf)],
 ) -> Vec<(String, Result<Value, String>)> {
-    let project_roots: Vec<(String, PathBuf)> = projects
+    let mut per_project: HashMap<String, Vec<Value>> = projects
+        .iter()
+        .map(|p| (p.id.clone(), Vec::new()))
+        .collect();
+    let mut project_roots: Vec<(String, PathBuf)> = projects
         .iter()
         .map(|p| {
             let root = std::fs::canonicalize(p.main()).unwrap_or_else(|_| p.main().to_path_buf());
             (p.id.clone(), root)
         })
         .collect();
-
-    let mut per_project: HashMap<String, Vec<Value>> = projects
-        .iter()
-        .map(|p| (p.id.clone(), Vec::new()))
-        .collect();
+    let mut session_to_project: HashMap<&str, &str> = HashMap::new();
+    for (pid, sid, wt_path) in worktrees {
+        if !per_project.contains_key(pid.as_str()) {
+            continue;
+        }
+        session_to_project.insert(sid.as_str(), pid.as_str());
+        let wt_root = std::fs::canonicalize(wt_path).unwrap_or_else(|_| wt_path.clone());
+        if !project_roots
+            .iter()
+            .any(|(existing_pid, existing_root)| existing_pid == pid && existing_root == &wt_root)
+        {
+            project_roots.push((pid.clone(), wt_root));
+        }
+    }
     let mut seen_ids: HashMap<String, HashSet<String>> = HashMap::new();
 
     for session in raw_sessions.as_array().into_iter().flatten() {
         let Some(sid) = session["sessionId"].as_str() else {
             continue;
         };
-        let matched_pid: Option<&str> = match session["cwd"].as_str().filter(|s| !s.is_empty()) {
-            Some(raw_cwd) => {
-                let session_cwd = normalize_session_cwd(raw_cwd);
-                // Prefer an exact folder match, then the most specific ancestor project folder.
-                project_roots
-                    .iter()
-                    .find(|(_, root)| *root == session_cwd)
-                    .or_else(|| {
-                        project_roots
-                            .iter()
-                            .filter(|(_, root)| session_cwd.starts_with(root))
-                            .max_by_key(|(_, root)| root.as_os_str().len())
-                    })
-                    .map(|(pid, _)| pid.as_str())
+        let matched_pid: Option<&str> = session_to_project.get(sid).copied().or_else(|| {
+            match session["cwd"].as_str().filter(|s| !s.is_empty()) {
+                Some(raw_cwd) => {
+                    let session_cwd = normalize_session_cwd(raw_cwd);
+                    // Prefer an exact folder match (main or linked worktree), then the most
+                    // specific ancestor folder.
+                    project_roots
+                        .iter()
+                        .find(|(_, root)| *root == session_cwd)
+                        .or_else(|| {
+                            project_roots
+                                .iter()
+                                .filter(|(_, root)| session_cwd.starts_with(root))
+                                .max_by_key(|(_, root)| root.as_os_str().len())
+                        })
+                        .map(|(pid, _)| pid.as_str())
+                }
+                None => fallback_project.filter(|pid| per_project.contains_key(*pid)),
             }
-            None => fallback_project.filter(|pid| per_project.contains_key(*pid)),
-        };
+        });
 
         if let Some(pid) = matched_pid
             && seen_ids
@@ -3883,6 +4300,7 @@ mod tests {
                 path: PathBuf::from("/Users/dev/docs"),
                 writable: false,
             }],
+            worktree_root: None,
         };
         let mut proj = Project::new(PathBuf::from("/Users/dev/app"));
         proj.isolation = Isolation::MacosSandbox;
@@ -3914,6 +4332,7 @@ mod tests {
                     path: PathBuf::from("/Users/dev/docs"),
                     writable: false,
                 }],
+                worktree_root: None,
             };
             assert_eq!(
                 sub_launch.folders(&proj),
@@ -4076,6 +4495,7 @@ mod tests {
             .unwrap();
         let stdin = child.stdin.take().unwrap();
         let engine = Arc::new(Engine {
+            engine_id: 42,
             backend: AcpBackend::OpenCode,
             project: "proj1".into(),
             app: None,
@@ -4162,8 +4582,8 @@ mod tests {
                 }),
             )
             .await;
-        assert!(engine.asks.lock().unwrap().contains_key("proj1-9"));
-        assert!(matches!(rx.try_recv(), Ok(AppEvent::Acp(AcpEvent::Permission { request, .. })) if request == "proj1-9"));
+        assert!(engine.asks.lock().unwrap().contains_key("proj1-42-9"));
+        assert!(matches!(rx.try_recv(), Ok(AppEvent::Acp(AcpEvent::Permission { request, .. })) if request == "proj1-42-9"));
 
         let _ = child.kill().await;
     }
@@ -4419,22 +4839,22 @@ mod tests {
     #[test]
     fn engines_stop_and_stop_backend_bump_generations_and_keep_active_gates() {
         let engines = Engines::default();
-        let key = (AcpBackend::Antigravity, "proj-race".to_string());
-        let gate_before = engines.gate(AcpBackend::Antigravity, "proj-race");
+        let key: EngineKey = (AcpBackend::Antigravity, "proj-race".to_string(), None);
+        let gate_before = engines.gate(&key);
         let gen0 = engines.state.lock().unwrap().generation(&key);
 
         // Stopping while a caller holds `gate_before` bumps the generation and preserves the shared gate.
         engines.stop("proj-race");
         let gen1 = engines.state.lock().unwrap().generation(&key);
         assert_ne!(gen0, gen1);
-        let gate_after_stop = engines.gate(AcpBackend::Antigravity, "proj-race");
+        let gate_after_stop = engines.gate(&key);
         assert!(Arc::ptr_eq(&gate_before, &gate_after_stop));
 
         // `stop_backend` also bumps the generation and preserves active gates.
         engines.stop_backend(AcpBackend::Antigravity);
         let gen2 = engines.state.lock().unwrap().generation(&key);
         assert_ne!(gen1, gen2);
-        let gate_after_backend_stop = engines.gate(AcpBackend::Antigravity, "proj-race");
+        let gate_after_backend_stop = engines.gate(&key);
         assert!(Arc::ptr_eq(&gate_before, &gate_after_backend_stop));
 
         // Once all callers release the gate, `stop` prunes the idle entry.
@@ -4715,6 +5135,167 @@ mod tests {
             strip_superviser_threads_prefix("MCP__SUPERVISER-THREADS__thread_create"),
             Some("thread_create")
         );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn group_sessions_includes_persisted_worktree_paths_and_ids() {
+        let root = std::env::temp_dir().join(format!(
+            "superviser-acp-wt-group-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let proj_a_main = root.join("proj-a");
+        let proj_b_main = root.join("proj-b");
+        let wt_a_1 = root.join("worktrees/proj-a/feat-1");
+        let wt_a_2 = root.join("worktrees/proj-a/feat-deleted");
+        std::fs::create_dir_all(&proj_a_main).unwrap();
+        std::fs::create_dir_all(&proj_b_main).unwrap();
+        std::fs::create_dir_all(&wt_a_1).unwrap();
+
+        let proj_a = Project::new(proj_a_main.clone());
+        let proj_b = Project::new(proj_b_main.clone());
+        let projects = vec![proj_a.clone(), proj_b.clone()];
+        let worktrees = vec![
+            (proj_a.id.clone(), "s-wt-by-path".to_string(), wt_a_1.clone()),
+            (proj_a.id.clone(), "s-wt-by-id".to_string(), wt_a_2.clone()),
+        ];
+
+        let raw = json!([
+            { "sessionId": "s-main", "cwd": proj_a_main.display().to_string() },
+            // Matched by worktree path (even for another session created in that worktree).
+            { "sessionId": "s-wt-extra", "cwd": wt_a_1.display().to_string() },
+            // Matched by persisted `(project_id, session_id)` even when `cwd` is absent/moved.
+            { "sessionId": "s-wt-by-id", "cwd": "" },
+            // Unrelated directory is not matched.
+            { "sessionId": "s-other", "cwd": "/tmp/unrelated-repo-xyz" },
+            // Duplicate sessionId is deduplicated.
+            { "sessionId": "s-wt-extra", "cwd": wt_a_1.display().to_string() },
+        ]);
+
+        let grouped = group_sessions_by_project_with_fallback(&projects, &raw, None, &worktrees);
+        let by_id: HashMap<String, Vec<String>> = grouped
+            .into_iter()
+            .map(|(pid, res)| {
+                let ids = res
+                    .unwrap()
+                    .as_array()
+                    .cloned()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter_map(|v| v["sessionId"].as_str().map(str::to_string))
+                    .collect();
+                (pid, ids)
+            })
+            .collect();
+
+        assert_eq!(
+            by_id[&proj_a.id],
+            vec!["s-main", "s-wt-extra", "s-wt-by-id"]
+        );
+        assert!(by_id[&proj_b.id].is_empty());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn opencode_seatbelt_worktree_profile_scopes_writes_to_worktree_root() {
+        let root = std::env::temp_dir().join(format!(
+            "superviser-acp-wt-seatbelt-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let main_dir = root.join("repo");
+        let wt_dir = root.join("worktrees/repo/branch-1");
+        std::fs::create_dir_all(&main_dir).unwrap();
+        std::fs::create_dir_all(&wt_dir).unwrap();
+
+        let mut project = Project::new(main_dir.clone());
+        project.isolation = Isolation::MacosSandbox;
+
+        // OpenCode MacosSandbox gets a distinct worktree root and Seatbelt stem.
+        let wt_root = effective_seatbelt_worktree_root(&project, AcpBackend::OpenCode, Some(&wt_dir))
+            .expect("expected worktree root override");
+        let canonical_wt = std::fs::canonicalize(&wt_dir).unwrap();
+        let canonical_main = std::fs::canonicalize(&main_dir).unwrap();
+        assert_eq!(wt_root, canonical_wt);
+
+        let main_stem = acp_seatbelt_profile_stem(&project.id, None);
+        let wt_stem = acp_seatbelt_profile_stem(&project.id, Some(&wt_root));
+        assert_eq!(main_stem, format!("acp-{}", project.id));
+        assert!(wt_stem.starts_with(&format!("acp-{}-wt-", project.id)));
+        assert_ne!(main_stem, wt_stem);
+
+        // Subscription backends do not spawn per-worktree Seatbelt processes.
+        assert!(
+            effective_seatbelt_worktree_root(&project, AcpBackend::Claude, Some(&wt_dir)).is_none()
+        );
+        // Main checkout path does not trigger a separate worktree override.
+        assert!(
+            effective_seatbelt_worktree_root(&project, AcpBackend::OpenCode, Some(&main_dir))
+                .is_none()
+        );
+
+        let paths = superviser_core::paths::Paths::at(root.join("data"));
+        let profile_path = seatbelt::write_project_profile_with_options(
+            &paths,
+            &wt_root,
+            &[],
+            project.network,
+            &project.blocked_programs,
+            project.allow_common_dirs,
+            &[],
+            &wt_stem,
+        )
+        .unwrap();
+        let profile = std::fs::read_to_string(&profile_path).unwrap();
+        assert!(
+            profile.contains(&canonical_wt.display().to_string()),
+            "expected worktree root writable in profile:\n{profile}"
+        );
+        assert!(
+            !profile.contains(&format!("(subpath \"{}\")", canonical_main.display())),
+            "main checkout must not be writable in per-worktree profile:\n{profile}"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn engines_get_for_refuses_disabled_subscription_provider() {
+        let root = std::env::temp_dir().join(format!(
+            "superviser-acp-sub-gate-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let repo = root.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let app = Arc::new(
+            App::new_with_paths(superviser_core::paths::Paths::at(root.join("data")), false)
+                .unwrap(),
+        );
+        let proj = Project::new(repo);
+        app.settings.lock().unwrap().projects.push(proj.clone());
+        assert!(!app.is_subscription_provider_enabled(SubscriptionProvider::Claude));
+
+        let err = app
+            .engines
+            .get_for(&app, &proj, AcpBackend::Claude)
+            .await
+            .err()
+            .expect("expected disabled subscription provider to fail closed")
+            .to_string();
+        assert!(err.contains("disabled in Settings"), "got: {err}");
 
         let _ = std::fs::remove_dir_all(&root);
     }

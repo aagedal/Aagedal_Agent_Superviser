@@ -26,7 +26,7 @@ use crate::acp::AcpBackend;
 use crate::agent::{self, TurnOptions};
 use crate::events::{AppEvent, EventBus};
 use crate::git::{self, CiSummary, PrMergeMethod, PrSnapshot};
-use crate::state::App;
+use crate::state::{App, McpEndpointKind};
 
 pub const TOOL_PR_STATUS: &str = "pr_status";
 pub const TOOL_PR_CI_LOGS: &str = "pr_ci_logs";
@@ -1965,19 +1965,27 @@ async fn dispatch_prompt_to_thread(
                     .unwrap_or_default();
                 (model.clone(), model)
             };
-            let engine = app.engines.get_for(app, &project, backend).await?;
+            let inherited_wt = if !watch.session_id.is_empty() {
+                app.chat_worktree(&watch.project_id, &watch.session_id)
+            } else {
+                None
+            };
+            let wt_root = inherited_wt
+                .as_ref()
+                .map(|w| w.path.clone())
+                .or_else(|| watch.worktree_path.clone())
+                .filter(|p| p.is_dir());
+            let engine = app
+                .engines
+                .get_for_root(app, &project, backend, wt_root.as_deref())
+                .await?;
             let session_id = match target {
                 PrFixTarget::CurrentThread if !watch.session_id.is_empty() => {
                     watch.session_id.clone()
                 }
                 _ => {
-                    let inherited_wt = if !watch.session_id.is_empty() {
-                        app.chat_worktree(&watch.project_id, &watch.session_id)
-                    } else {
-                        None
-                    };
                     let sid = engine
-                        .new_session_in(inherited_wt.as_ref().map(|w| w.path.as_path()))
+                        .new_session_in(wt_root.as_deref())
                         .await?;
                     if let Some(wt) = inherited_wt {
                         let _ = app.set_chat_worktree(&watch.project_id, &sid, Some(wt));
@@ -2479,9 +2487,16 @@ pub async fn execute_pr_tool(
                             && !current_branch.is_empty()
                             && current_branch != w.base_ref
                     });
-                    if !allowed_by_watch {
+                    let allowed_by_user = app.mcp_caps.consume_approval(
+                        &ctx.project_id,
+                        &ctx.session_id,
+                        TOOL_PR_PUSH_FIX,
+                        Some(&ctx.project_id),
+                        true,
+                    );
+                    if !allowed_by_watch && !allowed_by_user {
                         return (
-                            "Refusing `pr_push_fix` over MCP without explicit opt-in: enable `Auto-push agent fixes` on the active PR watch for this branch (or set project approvals to Never)."
+                            "Refusing `pr_push_fix` over MCP without explicit opt-in: enable `Auto-push agent fixes` on the active PR watch for this branch (or approve the host permission prompt)."
                                 .into(),
                             true,
                         );
@@ -2569,10 +2584,17 @@ pub async fn execute_pr_tool(
                             && w.policy.on_ci_pass == PrSuccessAction::AutoMerge
                             && snap.is_ready_to_merge(w.policy.require_approval_for_merge)
                     });
-                    if !allowed_by_watch {
+                    let allowed_by_user = app.mcp_caps.consume_approval(
+                        &ctx.project_id,
+                        &ctx.session_id,
+                        TOOL_PR_MERGE,
+                        Some(&ctx.project_id),
+                        true,
+                    );
+                    if !allowed_by_watch && !allowed_by_user {
                         return (
                             format!(
-                                "Refusing `pr_merge` for PR #{} over MCP: an active PR watch with `Auto-merge` enabled and all required CI/review checks passing is required (or set project approvals to Never).",
+                                "Refusing `pr_merge` for PR #{} over MCP: an active PR watch with `Auto-merge` enabled and all required CI/review checks passing is required (or approve the host permission prompt).",
                                 snap.number
                             ),
                             true,
@@ -2765,6 +2787,7 @@ impl ToolProvider for PrWatchToolProvider {
 }
 
 /// Parses query parameters from `/projects/<id>/pr/mcp?backend=...&session=...`.
+#[cfg(test)]
 pub(crate) fn parse_mcp_query_params(path_and_query: &str) -> (Option<String>, Option<String>) {
     let Some((_, query)) = path_and_query.split_once('?') else {
         return (None, None);
@@ -2784,6 +2807,7 @@ pub(crate) fn parse_mcp_query_params(path_and_query: &str) -> (Option<String>, O
     (backend, session)
 }
 
+#[cfg(test)]
 fn percent_decode_simple(s: &str) -> String {
     let bytes = s.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
@@ -2807,12 +2831,41 @@ fn percent_decode_simple(s: &str) -> String {
 /// Handles stateless Streamable HTTP MCP JSON-RPC requests for `/projects/<id>/pr/mcp` (and `/pr/mcp`)
 /// so external ACP harnesses (OpenCode, Claude, Codex, Antigravity) share the exact same host-side
 /// PR watching & gated merge/push tools as the built-in Entropy harness.
+///
+/// Requires a valid host-generated per-engine/per-project capability token (rejects the shared
+/// sandbox-readable `local_api_key` with `401 Unauthorized`).
 pub async fn handle_pr_mcp_jsonrpc(
     app: &Arc<App>,
     project_id: Option<&str>,
-    path_and_query: &str,
+    _path_and_query: &str,
+    presented_token: Option<&str>,
     body: &[u8],
 ) -> (u16, Option<Value>) {
+    let Some(pid) = project_id.filter(|s| !s.trim().is_empty()) else {
+        return (
+            401,
+            Some(json!({
+                "error": {
+                    "message": "PR MCP requires a project-scoped capability endpoint (/projects/<id>/pr/mcp).",
+                    "type": "guard_error"
+                }
+            })),
+        );
+    };
+    let Some(cap) = presented_token
+        .and_then(|tok| app.mcp_caps.verify(tok, McpEndpointKind::Pr, pid))
+    else {
+        return (
+            401,
+            Some(json!({
+                "error": {
+                    "message": "missing or invalid MCP capability token for /pr/mcp",
+                    "type": "guard_error"
+                }
+            })),
+        );
+    };
+
     let msg: Value = match serde_json::from_slice(body) {
         Ok(v) => v,
         Err(e) => {
@@ -2905,21 +2958,21 @@ pub async fn handle_pr_mcp_jsonrpc(
                 return err(-32602, format!("Unknown tool: {tool_name}"));
             }
             let args = &msg["params"]["arguments"];
-            let (backend_key, query_session) = parse_mcp_query_params(path_and_query);
-            let harness = backend_key
-                .as_deref()
-                .map(PrWatchHarness::from_acp_key)
-                .unwrap_or(PrWatchHarness::Builtin);
-            // Resolve calling ACP session: query parameter -> currently busy session on that backend
-            // scoped strictly to this project -> empty.
-            let session_id = query_session.or_else(|| {
-                let backend = harness.acp_backend()?;
-                app.engines
-                    .busy_for(backend, pid)
-                    .into_iter()
-                    .max_by_key(|(_, started)| *started)
-                    .map(|(sid, _)| sid)
-            }).unwrap_or_default();
+            let harness = PrWatchHarness::Acp { backend: cap.backend };
+            // Derive calling ACP session strictly from the host-verified capability token
+            // (falling back to the currently busy session on that backend scoped to this project
+            // only if the token hasn't been bound to a session yet).
+            let session_id = cap
+                .session_id
+                .clone()
+                .or_else(|| {
+                    app.engines
+                        .busy_for(cap.backend, pid)
+                        .into_iter()
+                        .max_by_key(|(_, started)| *started)
+                        .map(|(sid, _)| sid)
+                })
+                .unwrap_or_default();
             let model_id = if !session_id.is_empty() {
                 app.chat_model(pid, &session_id)
             } else {
@@ -3210,6 +3263,81 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("already running"), "got {err}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn pr_mcp_rejects_shared_local_api_key_and_cross_project_capability() {
+        let dir = std::env::temp_dir().join(format!(
+            "superviser-pr-cap-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let proj_a_dir = dir.join("proj-a");
+        let proj_b_dir = dir.join("proj-b");
+        std::fs::create_dir_all(&proj_a_dir).unwrap();
+        std::fs::create_dir_all(&proj_b_dir).unwrap();
+
+        let app = Arc::new(
+            App::new_with_paths(superviser_core::paths::Paths::at(&dir), false).unwrap(),
+        );
+        let proj_a = superviser_core::project::Project::new(proj_a_dir);
+        let proj_b = superviser_core::project::Project::new(proj_b_dir);
+        {
+            let mut s = app.settings.lock().unwrap();
+            s.projects.push(proj_a.clone());
+            s.projects.push(proj_b.clone());
+        }
+        let shared_key = superviser_core::secrets::local_api_key(&app.paths).unwrap();
+        let ping_body = serde_json::to_vec(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "ping"
+        }))
+        .unwrap();
+
+        // Shared local_api_key is rejected with 401.
+        let (st_shared, _) = handle_pr_mcp_jsonrpc(
+            &app,
+            Some(&proj_a.id),
+            "/pr/mcp",
+            Some(&shared_key),
+            &ping_body,
+        )
+        .await;
+        assert_eq!(st_shared, 401);
+
+        // Capability for proj_a is accepted on proj_a, rejected on proj_b.
+        let cap_a = app.mcp_caps.issue(
+            McpEndpointKind::Pr,
+            &proj_a.id,
+            AcpBackend::Claude,
+            7,
+            Some("s1"),
+            true,
+        );
+        let (st_ok, _) = handle_pr_mcp_jsonrpc(
+            &app,
+            Some(&proj_a.id),
+            "/pr/mcp",
+            Some(&cap_a),
+            &ping_body,
+        )
+        .await;
+        assert_eq!(st_ok, 200);
+        let (st_cross, _) = handle_pr_mcp_jsonrpc(
+            &app,
+            Some(&proj_b.id),
+            "/pr/mcp",
+            Some(&cap_a),
+            &ping_body,
+        )
+        .await;
+        assert_eq!(st_cross, 401);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

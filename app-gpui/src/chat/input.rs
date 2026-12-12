@@ -923,12 +923,14 @@ impl ChatWindow {
                 if pending.from_composer {
                     self.composer.update(cx, |s, cx| s.set_value("", window, cx));
                     self.pending_images.clear();
+                    self.pending_referenced_threads.clear();
                     self.attach_notice = None;
                 }
                 self.dispatch_send(
                     pending.display_text,
                     pending.prompt_text,
                     pending.images,
+                    pending.referenced_threads,
                     pending.model_id,
                     pending.unload_ids,
                     window,
