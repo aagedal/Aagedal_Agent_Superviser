@@ -11,7 +11,7 @@ use cpal::{SampleFormat, StreamConfig};
 use tokio::sync::mpsc;
 
 use super::{CaptureMeters, CapturedChunk, InputDeviceInfo, chunk_rms};
-use crate::decode::{TARGET_SAMPLE_RATE, downmix_interleaved_to_mono, resample_linear};
+use crate::decode::{StreamingLinearResampler, TARGET_SAMPLE_RATE, downmix_interleaved_to_mono};
 use crate::engine::SpeakerChannel;
 
 pub fn list_input_devices() -> Vec<InputDeviceInfo> {
@@ -104,6 +104,7 @@ impl MicCapture {
                 let tx_cb = tx.clone();
                 let stop_cb = worker_stop.clone();
                 let meters_cb = meters.clone();
+                let mut resampler = StreamingLinearResampler::new(sample_rate, TARGET_SAMPLE_RATE);
 
                 let build_res = match sample_format {
                     SampleFormat::F32 => device.build_input_stream(
@@ -112,7 +113,7 @@ impl MicCapture {
                             if stop_cb.load(Ordering::Relaxed) {
                                 return;
                             }
-                            emit_mic_chunk(data, channels, sample_rate, &tx_cb, &meters_cb);
+                            emit_mic_chunk(data, channels, &mut resampler, &tx_cb, &meters_cb);
                         },
                         err_fn,
                         None,
@@ -125,7 +126,7 @@ impl MicCapture {
                             }
                             let f32s: Vec<f32> =
                                 data.iter().map(|&s| s as f32 / i16::MAX as f32).collect();
-                            emit_mic_chunk(&f32s, channels, sample_rate, &tx_cb, &meters_cb);
+                            emit_mic_chunk(&f32s, channels, &mut resampler, &tx_cb, &meters_cb);
                         },
                         err_fn,
                         None,
@@ -140,7 +141,7 @@ impl MicCapture {
                                 .iter()
                                 .map(|&s| (s as f32 - 32768.0) / 32768.0)
                                 .collect();
-                            emit_mic_chunk(&f32s, channels, sample_rate, &tx_cb, &meters_cb);
+                            emit_mic_chunk(&f32s, channels, &mut resampler, &tx_cb, &meters_cb);
                         },
                         err_fn,
                         None,
@@ -209,12 +210,15 @@ impl Drop for MicCapture {
 fn emit_mic_chunk(
     interleaved: &[f32],
     channels: usize,
-    sample_rate: u32,
+    resampler: &mut StreamingLinearResampler,
     tx: &mpsc::UnboundedSender<CapturedChunk>,
     meters: &CaptureMeters,
 ) {
     let mono = downmix_interleaved_to_mono(interleaved, channels);
-    let resampled = resample_linear(&mono, sample_rate, TARGET_SAMPLE_RATE);
+    let resampled = resampler.process(&mono);
+    if resampled.is_empty() {
+        return;
+    }
     meters.set(SpeakerChannel::You, chunk_rms(&resampled));
     let _ = tx.send(CapturedChunk {
         channel: SpeakerChannel::You,

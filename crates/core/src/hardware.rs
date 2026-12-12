@@ -91,12 +91,16 @@ impl Hardware {
     }
 
     /// Returns a copy of `self` with at least `reserve_gb` GiB of host RAM kept free for the OS
-    /// and other applications. Passing `None` preserves the system-default budget.
+    /// and other applications. Passing `None` preserves the system-default budget. Values above
+    /// [`Self::max_reserve_gb`] are clamped so migrated settings never zero out the local model
+    /// budget on a machine with less RAM.
     pub fn with_reserved_ram(&self, reserve_gb: Option<u32>) -> Self {
         let Some(gb) = reserve_gb else {
             return self.clone();
         };
-        let reserve_bytes = (gb as u64).saturating_mul(GIB);
+        let max_gb = self.max_reserve_gb();
+        let clamped_gb = if max_gb > 0 { gb.min(max_gb) } else { gb };
+        let reserve_bytes = (clamped_gb as u64).saturating_mul(GIB);
         let allowed_ram = self.total_memory.saturating_sub(reserve_bytes);
         let ram_budget = self.ram_budget.min(allowed_ram);
         let model_budget = if self.has_discrete_gpu() {
@@ -117,7 +121,7 @@ impl Hardware {
         if total_gb == 0 {
             return 0;
         }
-        let os_floor = if total_gb <= 16 { 4 } else { 6 };
+        let os_floor = 4;
         let unwired_bytes = if self.has_discrete_gpu() {
             self.total_memory.saturating_sub(self.ram_budget)
         } else {
@@ -125,6 +129,26 @@ impl Hardware {
         };
         let unwired_gb = (unwired_bytes as f64 / GIB as f64).round() as u32;
         unwired_gb.max(os_floor).min(total_gb.saturating_sub(2).max(1))
+    }
+
+    /// Maximum whole-GiB host RAM reserve allowed by the UI and clamping logic, leaving a usable
+    /// AI memory floor for local models on this machine.
+    pub fn max_reserve_gb(&self) -> u32 {
+        let total_gb = (self.total_memory as f64 / GIB as f64).round() as u32;
+        if total_gb < 4 {
+            return 0;
+        }
+        let min_gb = self.min_reserve_gb();
+        let min_ai_gb = match total_gb {
+            0..=8 => 4,
+            9..=16 => 6,
+            17..=32 => 8,
+            33..=48 => 12,
+            49..=64 => 16,
+            65..=96 => 24,
+            _ => (total_gb / 4).max(32),
+        };
+        total_gb.saturating_sub(min_ai_gb).max(min_gb)
     }
 
     /// Stepped "Reserve for other apps" presets tailored to this machine's RAM and GPU budget.
@@ -138,16 +162,7 @@ impl Hardware {
             return Vec::new();
         }
         let min_gb = self.min_reserve_gb();
-        let min_ai_gb = match total_gb {
-            0..=8 => 4,
-            9..=16 => 6,
-            17..=32 => 8,
-            33..=48 => 12,
-            49..=64 => 16,
-            65..=96 => 24,
-            _ => (total_gb / 4).max(32),
-        };
-        let max_gb = total_gb.saturating_sub(min_ai_gb).max(min_gb);
+        let max_gb = self.max_reserve_gb();
         let snap: u32 = if total_gb <= 24 {
             2
         } else if total_gb <= 96 {
@@ -975,8 +990,24 @@ Pages occupied by compressor:                 205050.
         assert_eq!(pc_reserved.ram_budget, 32 * GIB);
         let pc_opts = pc.reserve_options();
         assert_eq!(pc_opts.len(), 4);
+        assert_eq!(pc_opts[0].reserve_gb, 4);
         for pair in pc_opts.windows(2) {
             assert!(pair[0].ram_budget > pair[1].ram_budget);
         }
+
+        // Oversized migrated reserve (e.g. 48 GB from a 64 GB Mac applied to a 16 GB Mac)
+        // is clamped to max_reserve_gb() rather than zeroing out local model budget.
+        let mac16 = Hardware {
+            total_memory: 16 * GIB,
+            vram_total: None,
+            model_budget: model_budget(16 * GIB, true, None),
+            ram_budget: ram_budget(16 * GIB, true),
+            unified_memory: true,
+            splash_supported: false,
+            os: "macos",
+            arch: "aarch64",
+        };
+        let clamped = mac16.with_reserved_ram(Some(48));
+        assert_eq!(clamped.model_budget, 6 * GIB);
     }
 }

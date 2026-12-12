@@ -331,6 +331,7 @@ pub struct SettingsWindow {
     show_all_speech_languages: bool,
     speech_input_devices: Vec<superviser_speech::InputDeviceInfo>,
     speech_devices_loaded: bool,
+    speech_refresh_gen: u64,
     pending_core_folder_warning: Option<(std::path::PathBuf, String)>,
     _new_project_name_sub: Subscription,
     confirm_clear_convs: bool,
@@ -650,6 +651,7 @@ impl SettingsWindow {
             show_all_speech_languages: false,
             speech_input_devices: Vec::new(),
             speech_devices_loaded: false,
+            speech_refresh_gen: 0,
             pending_core_folder_warning: None,
             _new_project_name_sub: new_project_name_sub,
             confirm_clear_convs: false,
@@ -723,6 +725,9 @@ impl SettingsWindow {
         self.refresh_local_storage_info(cx);
         self.refresh_subscription_providers(cx);
         self.ensure_live_stats_ticker(cx);
+        if self.active_tab == SettingsTab::Speech && !self.speech_devices_loaded {
+            self.refresh_speech_tab_data(false, cx);
+        }
         if self.backend.app.knowledge.settings().auto_check_updates
             && (!self.backend.app.knowledge.libraries().is_empty()
                 || !self.backend.app.knowledge.packs().is_empty())
@@ -1193,9 +1198,12 @@ impl SettingsWindow {
         if switched_to_status || switched_to_connect {
             self.refresh_connect_info(cx);
             self.ensure_live_stats_ticker(cx);
+        if self.active_tab == SettingsTab::Speech && !self.speech_devices_loaded {
+            self.refresh_speech_tab_data(false, cx);
+        }
         }
         if switched_to_speech || (next == SettingsTab::Speech && !self.speech_devices_loaded) {
-            self.refresh_speech_tab_data(cx);
+            self.refresh_speech_tab_data(false, cx);
         }
         if switched_to_knowledge
             && !self.knowledge_auto_checked

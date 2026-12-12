@@ -61,25 +61,26 @@ pub fn read_document(
     let summary = build_summary(path, kind, &all_units);
     let max_chars = max_chars.clamp(1_000, 120_000);
 
+    let max_index = all_units.iter().map(|u| u.index).max().unwrap_or(0);
     let selected: Vec<DocumentUnit> = match selector.map(str::trim).filter(|s| !s.is_empty()) {
         None => all_units,
         Some(sel) if sel.eq_ignore_ascii_case("all") => all_units,
         Some(sel) => {
-            if let Some(indices) = parse_page_selector(sel, all_units.len()) {
+            if let Some(indices) = parse_page_selector(sel, max_index) {
                 all_units
                     .into_iter()
                     .filter(|u| indices.contains(&u.index))
                     .collect()
             } else {
                 // Match by worksheet / slide title (case-insensitive substring).
-                let needle = sel.to_ascii_lowercase();
+                let needle = sel.to_lowercase();
                 let matched: Vec<DocumentUnit> = all_units
                     .into_iter()
                     .filter(|u| {
                         u.title
                             .as_deref()
-                            .is_some_and(|t| t.to_ascii_lowercase().contains(&needle))
-                            || u.label.to_ascii_lowercase().contains(&needle)
+                            .is_some_and(|t| t.to_lowercase().contains(&needle))
+                            || u.label.to_lowercase().contains(&needle)
                     })
                     .collect();
                 if matched.is_empty() {
@@ -104,15 +105,23 @@ pub fn read_document(
             break;
         }
         let remaining = max_chars - used;
-        let notes_len = unit.notes.as_ref().map(|n| n.len()).unwrap_or(0);
-        if unit.text.len() + notes_len > remaining {
-            unit.text = truncate_str_chars(&unit.text, remaining.saturating_sub(notes_len.min(400)));
+        let text_chars = unit.text.chars().count();
+        let notes_chars = unit.notes.as_ref().map(|n| n.chars().count()).unwrap_or(0);
+        if text_chars + notes_chars > remaining {
+            let notes_budget = notes_chars.min(400).min(remaining);
+            if let Some(notes) = unit.notes.take()
+                && notes_budget > 0
+            {
+                unit.notes = Some(truncate_str_chars(&notes, notes_budget));
+            }
+            let kept_notes_chars = unit.notes.as_ref().map(|n| n.chars().count()).unwrap_or(0);
+            unit.text = truncate_str_chars(&unit.text, remaining.saturating_sub(kept_notes_chars));
             unit.char_count = unit.text.chars().count();
             out_units.push(unit);
             truncated = true;
             break;
         }
-        used += unit.text.len() + notes_len;
+        used += text_chars + notes_chars;
         out_units.push(unit);
     }
 
@@ -136,7 +145,7 @@ pub fn search_document(
     }
     let (kind, units) = extract_all_units(path)?;
     let summary = build_summary(path, kind, &units);
-    let needle = trimmed.to_ascii_lowercase();
+    let needle = trimmed.to_lowercase();
     let limit = max_hits.clamp(1, 50);
 
     let mut hits = Vec::new();
@@ -148,7 +157,7 @@ pub fn search_document(
             combined.push_str("\n[Notes] ");
             combined.push_str(notes);
         }
-        let lower = combined.to_ascii_lowercase();
+        let lower = combined.to_lowercase();
         let match_count = lower.matches(&needle).count();
         if match_count == 0 {
             continue;
@@ -287,11 +296,12 @@ fn extract_docx_pages(path: &Path) -> anyhow::Result<Vec<DocumentUnit>> {
 
     let doc_xml = read_zip_entry_string(&mut archive, "word/document.xml")?
         .ok_or_else(|| anyhow::anyhow!("DOCX archive is missing word/document.xml"))?;
-    let footnotes = read_zip_entry_string(&mut archive, "word/footnotes.xml")?
-        .map(|xml| extract_docx_footnotes(&xml))
-        .unwrap_or_default();
+    let footnotes = match read_zip_entry_string(&mut archive, "word/footnotes.xml")? {
+        Some(xml) => extract_docx_footnotes(&xml)?,
+        None => Vec::new(),
+    };
 
-    let raw_pages = parse_docx_document_xml(&doc_xml);
+    let raw_pages = parse_docx_document_xml(&doc_xml)?;
     let mut units = Vec::with_capacity(raw_pages.len().max(1));
     let total = raw_pages.len();
     for (idx, body) in raw_pages.into_iter().enumerate() {
@@ -328,34 +338,39 @@ fn extract_docx_pages(path: &Path) -> anyhow::Result<Vec<DocumentUnit>> {
     Ok(units)
 }
 
-fn parse_docx_document_xml(xml: &str) -> Vec<String> {
+fn parse_docx_document_xml(xml: &str) -> anyhow::Result<Vec<String>> {
     let mut reader = XmlReader::from_str(xml);
     let mut buf = Vec::new();
     let mut pages: Vec<String> = vec![String::new()];
 
     let mut in_text = false;
-    let mut in_table = false;
+    let mut table_depth = 0usize;
+    let mut cell_depth = 0usize;
     let mut cur_para = String::new();
     let mut cur_style: Option<String> = None;
     let mut cur_row: Vec<String> = Vec::new();
     let mut cur_cell = String::new();
-    let mut in_cell = false;
 
     loop {
+        let in_cell = cell_depth > 0;
         match reader.read_event_into(&mut buf) {
             Ok(Event::Start(e)) => {
                 let name = local_xml_name(e.name().as_ref());
                 match name.as_str() {
-                    "t" | "delText" => in_text = true,
+                    "t" => in_text = true,
                     "tbl" => {
-                        in_table = true;
+                        table_depth += 1;
                     }
-                    "tr" if in_table => {
+                    "tr" if table_depth == 1 => {
                         cur_row.clear();
                     }
-                    "tc" if in_table => {
-                        in_cell = true;
-                        cur_cell.clear();
+                    "tc" if table_depth > 0 => {
+                        cell_depth += 1;
+                        if cell_depth == 1 {
+                            cur_cell.clear();
+                        } else if !cur_cell.is_empty() && !cur_cell.ends_with(' ') {
+                            cur_cell.push(' ');
+                        }
                     }
                     "p" => {
                         cur_para.clear();
@@ -467,10 +482,23 @@ fn parse_docx_document_xml(xml: &str) -> Vec<String> {
                     }
                 }
             }
+            Ok(Event::GeneralRef(e)) if in_text => {
+                let target = if in_cell { &mut cur_cell } else { &mut cur_para };
+                append_xml_general_ref(&e, target);
+            }
+            Ok(Event::CData(e)) if in_text => {
+                if let Ok(t) = std::str::from_utf8(e.as_ref()) {
+                    if in_cell {
+                        cur_cell.push_str(t);
+                    } else {
+                        cur_para.push_str(t);
+                    }
+                }
+            }
             Ok(Event::End(e)) => {
                 let name = local_xml_name(e.name().as_ref());
                 match name.as_str() {
-                    "t" | "delText" => in_text = false,
+                    "t" => in_text = false,
                     "p" => {
                         if in_cell {
                             if !cur_cell.is_empty() && !cur_cell.ends_with(' ') {
@@ -482,12 +510,16 @@ fn parse_docx_document_xml(xml: &str) -> Vec<String> {
                         cur_para.clear();
                         cur_style = None;
                     }
-                    "tc" if in_table => {
-                        in_cell = false;
-                        cur_row.push(cur_cell.trim().replace('|', "\\|"));
-                        cur_cell.clear();
+                    "tc" if cell_depth > 0 => {
+                        cell_depth -= 1;
+                        if cell_depth == 0 {
+                            cur_row.push(cur_cell.trim().replace('|', "\\|"));
+                            cur_cell.clear();
+                        } else if !cur_cell.is_empty() && !cur_cell.ends_with(' ') {
+                            cur_cell.push(' ');
+                        }
                     }
-                    "tr" if in_table => {
+                    "tr" if table_depth == 1 => {
                         if !cur_row.is_empty() {
                             let page = pages.last_mut().unwrap();
                             page.push_str("| ");
@@ -496,15 +528,17 @@ fn parse_docx_document_xml(xml: &str) -> Vec<String> {
                         }
                         cur_row.clear();
                     }
-                    "tbl" => {
-                        in_table = false;
-                        pages.last_mut().unwrap().push('\n');
+                    "tbl" if table_depth > 0 => {
+                        table_depth -= 1;
+                        if table_depth == 0 {
+                            pages.last_mut().unwrap().push('\n');
+                        }
                     }
                     _ => {}
                 }
             }
             Ok(Event::Eof) => break,
-            Err(_) => break,
+            Err(e) => bail!("malformed DOCX XML: {e}"),
             _ => {}
         }
         buf.clear();
@@ -514,7 +548,7 @@ fn parse_docx_document_xml(xml: &str) -> Vec<String> {
     while pages.len() > 1 && pages.last().is_some_and(|p| p.trim().is_empty()) {
         pages.pop();
     }
-    pages
+    Ok(pages)
 }
 
 fn push_docx_paragraph(out: &mut String, text: &str, style: Option<&str>) {
@@ -536,7 +570,7 @@ fn push_docx_paragraph(out: &mut String, text: &str, style: Option<&str>) {
     out.push_str("\n\n");
 }
 
-fn extract_docx_footnotes(xml: &str) -> Vec<String> {
+fn extract_docx_footnotes(xml: &str) -> anyhow::Result<Vec<String>> {
     let mut reader = XmlReader::from_str(xml);
     let mut buf = Vec::new();
     let mut out = Vec::new();
@@ -567,6 +601,14 @@ fn extract_docx_footnotes(xml: &str) -> Vec<String> {
                     cur.push_str(&t);
                 }
             }
+            Ok(Event::GeneralRef(e)) if in_fn && in_t => {
+                append_xml_general_ref(&e, &mut cur);
+            }
+            Ok(Event::CData(e)) if in_fn && in_t => {
+                if let Ok(t) = std::str::from_utf8(e.as_ref()) {
+                    cur.push_str(t);
+                }
+            }
             Ok(Event::End(e)) => {
                 let name = local_xml_name(e.name().as_ref());
                 if name == "t" {
@@ -579,12 +621,13 @@ fn extract_docx_footnotes(xml: &str) -> Vec<String> {
                     }
                 }
             }
-            Ok(Event::Eof) | Err(_) => break,
+            Ok(Event::Eof) => break,
+            Err(e) => bail!("malformed DOCX footnotes XML: {e}"),
             _ => {}
         }
         buf.clear();
     }
-    out
+    Ok(out)
 }
 
 // ---------------------------------------------------------------------------
@@ -597,36 +640,42 @@ fn extract_pptx_slides(path: &Path) -> anyhow::Result<Vec<DocumentUnit>> {
     let mut archive = zip::ZipArchive::new(file)
         .with_context(|| format!("reading PPTX zip archive {}", path.display()))?;
 
-    let mut slide_entries: Vec<(usize, String)> = Vec::new();
-    for i in 0..archive.len() {
-        let Ok(entry) = archive.by_index(i) else {
-            continue;
-        };
-        let Ok(name) = entry.name() else {
-            continue;
-        };
-        let name = name.to_string();
-        if let Some(rest) = name.strip_prefix("ppt/slides/slide")
-            && let Some(num_str) = rest.strip_suffix(".xml")
-            && let Ok(num) = num_str.parse::<usize>()
-        {
-            slide_entries.push((num, name));
-        }
-    }
-    slide_entries.sort_by_key(|(num, _)| *num);
+    let slide_plan = resolve_pptx_slide_plan(&mut archive)?;
 
-    let mut units = Vec::with_capacity(slide_entries.len());
-    for (idx, (slide_id, entry_name)) in slide_entries.into_iter().enumerate() {
+    let mut units = Vec::with_capacity(slide_plan.len());
+    let mut total_bytes = 0usize;
+    for (idx, (entry_name, notes_name)) in slide_plan.into_iter().enumerate() {
         let slide_num = idx + 1;
         let xml = read_zip_entry_string(&mut archive, &entry_name)?.unwrap_or_default();
-        let paragraphs = extract_drawingml_paragraphs(&xml);
+        total_bytes = total_bytes.saturating_add(xml.len());
+        if total_bytes > MAX_ARCHIVE_TOTAL_BYTES {
+            bail!(
+                "PPTX archive decompressed XML exceeded safety limit ({} MiB)",
+                MAX_ARCHIVE_TOTAL_BYTES / (1024 * 1024)
+            );
+        }
+        let paragraphs = extract_drawingml_paragraphs(&xml)?;
         let title = paragraphs.first().cloned();
         let text = normalize_extracted_text(&paragraphs.join("\n"));
 
-        let notes_name = format!("ppt/notesSlides/notesSlide{slide_id}.xml");
-        let notes = read_zip_entry_string(&mut archive, &notes_name)?
-            .map(|nxml| normalize_extracted_text(&extract_drawingml_paragraphs(&nxml).join("\n")))
-            .filter(|s| !s.is_empty());
+        let notes = match notes_name {
+            Some(ref npath) => match read_zip_entry_string(&mut archive, npath)? {
+                Some(nxml) => {
+                    total_bytes = total_bytes.saturating_add(nxml.len());
+                    if total_bytes > MAX_ARCHIVE_TOTAL_BYTES {
+                        bail!(
+                            "PPTX archive decompressed XML exceeded safety limit ({} MiB)",
+                            MAX_ARCHIVE_TOTAL_BYTES / (1024 * 1024)
+                        );
+                    }
+                    let joined = extract_drawingml_paragraphs(&nxml)?.join("\n");
+                    let cleaned = normalize_extracted_text(&joined);
+                    (!cleaned.is_empty()).then_some(cleaned)
+                }
+                None => None,
+            },
+            None => None,
+        };
 
         let char_count = text.chars().count();
         units.push(DocumentUnit {
@@ -642,7 +691,185 @@ fn extract_pptx_slides(path: &Path) -> anyhow::Result<Vec<DocumentUnit>> {
     Ok(units)
 }
 
-fn extract_drawingml_paragraphs(xml: &str) -> Vec<String> {
+/// Resolves PPTX slides in presentation order (`ppt/presentation.xml` +
+/// `ppt/_rels/presentation.xml.rels`) and pairs each slide with its linked speaker notes part
+/// (`ppt/slides/_rels/<slide>.rels`), falling back to numeric filename order only when OOXML
+/// relationship files are absent.
+fn resolve_pptx_slide_plan(
+    archive: &mut zip::ZipArchive<File>,
+) -> anyhow::Result<Vec<(String, Option<String>)>> {
+    let mut ordered_slides: Vec<String> = Vec::new();
+    if let (Some(pres_xml), Some(pres_rels_xml)) = (
+        read_zip_entry_string(archive, "ppt/presentation.xml")?,
+        read_zip_entry_string(archive, "ppt/_rels/presentation.xml.rels")?,
+    ) {
+        let rels = parse_ooxml_rels(&pres_rels_xml);
+        let rids = parse_pptx_slide_rids(&pres_xml);
+        for rid in rids {
+            if let Some((_, _, target)) = rels.iter().find(|(id, _, _)| id == &rid) {
+                let resolved = resolve_ooxml_target("ppt/presentation.xml", target);
+                if archive.by_name(&resolved).is_ok() && !ordered_slides.contains(&resolved) {
+                    ordered_slides.push(resolved);
+                }
+            }
+        }
+    }
+
+    if ordered_slides.is_empty() {
+        let mut fallback: Vec<(usize, String)> = Vec::new();
+        for i in 0..archive.len() {
+            let Ok(entry) = archive.by_index(i) else {
+                continue;
+            };
+            let Ok(name) = entry.name() else {
+                continue;
+            };
+            let name = name.to_string();
+            if let Some(rest) = name.strip_prefix("ppt/slides/slide")
+                && let Some(num_str) = rest.strip_suffix(".xml")
+                && let Ok(num) = num_str.parse::<usize>()
+            {
+                fallback.push((num, name));
+            }
+        }
+        fallback.sort_by_key(|(num, _)| *num);
+        ordered_slides = fallback.into_iter().map(|(_, name)| name).collect();
+    }
+
+    let mut plan = Vec::with_capacity(ordered_slides.len());
+    for slide_path in ordered_slides {
+        let rels_path = ooxml_rels_path_for(&slide_path);
+        let notes_path = match read_zip_entry_string(archive, &rels_path)? {
+            Some(rels_xml) => parse_ooxml_rels(&rels_xml)
+                .into_iter()
+                .find(|(_, rel_type, _)| rel_type.ends_with("/notesSlide"))
+                .map(|(_, _, target)| resolve_ooxml_target(&slide_path, &target)),
+            None => slide_path
+                .strip_prefix("ppt/slides/slide")
+                .and_then(|rest| rest.strip_suffix(".xml"))
+                .and_then(|num| num.parse::<usize>().ok())
+                .map(|num| format!("ppt/notesSlides/notesSlide{num}.xml")),
+        };
+        plan.push((slide_path, notes_path));
+    }
+    Ok(plan)
+}
+
+fn ooxml_rels_path_for(part_path: &str) -> String {
+    match part_path.rsplit_once('/') {
+        Some((dir, file)) => format!("{dir}/_rels/{file}.rels"),
+        None => format!("_rels/{part_path}.rels"),
+    }
+}
+
+fn resolve_ooxml_target(base_part: &str, target: &str) -> String {
+    let combined = if let Some(abs) = target.strip_prefix('/') {
+        abs.to_string()
+    } else if let Some((dir, _)) = base_part.rsplit_once('/') {
+        format!("{dir}/{target}")
+    } else {
+        target.to_string()
+    };
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in combined.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            other => parts.push(other),
+        }
+    }
+    parts.join("/")
+}
+
+fn parse_ooxml_rels(xml: &str) -> Vec<(String, String, String)> {
+    let mut reader = XmlReader::from_str(xml);
+    let mut buf = Vec::new();
+    let mut out = Vec::new();
+    loop {
+        match reader.read_event_into(&mut buf) {
+            Ok(Event::Start(ref e)) | Ok(Event::Empty(ref e))
+                if local_xml_name(e.name().as_ref()) == "Relationship" =>
+            {
+                let mut id = None;
+                let mut rel_type = None;
+                let mut target = None;
+                let mut external = false;
+                for attr in e.attributes().flatten() {
+                    let Ok(val) = std::str::from_utf8(&attr.value) else {
+                        continue;
+                    };
+                    match local_xml_name(attr.key.as_ref()).as_str() {
+                        "Id" => id = Some(val.to_string()),
+                        "Type" => rel_type = Some(val.to_string()),
+                        "Target" => target = Some(val.to_string()),
+                        "TargetMode" if val.eq_ignore_ascii_case("External") => external = true,
+                        _ => {}
+                    }
+                }
+                if !external
+                    && let (Some(id), Some(rel_type), Some(target)) = (id, rel_type, target)
+                {
+                    out.push((id, rel_type, target));
+                }
+            }
+            Ok(Event::Eof) | Err(_) => break,
+            _ => {}
+        }
+        buf.clear();
+    }
+    out
+}
+
+fn parse_pptx_slide_rids(xml: &str) -> Vec<String> {
+    let mut reader = XmlReader::from_str(xml);
+    let mut buf = Vec::new();
+    let mut out = Vec::new();
+    let mut in_sld_id_lst = false;
+    loop {
+        match reader.read_event_into(&mut buf) {
+            Ok(Event::Start(ref e)) => {
+                let name = local_xml_name(e.name().as_ref());
+                if name == "sldIdLst" {
+                    in_sld_id_lst = true;
+                } else if in_sld_id_lst && name == "sldId" {
+                    for attr in e.attributes().flatten() {
+                        if local_xml_name(attr.key.as_ref()) == "id"
+                            && attr.key.as_ref() != b"id"
+                            && let Ok(val) = std::str::from_utf8(&attr.value)
+                        {
+                            out.push(val.to_string());
+                        }
+                    }
+                }
+            }
+            Ok(Event::Empty(ref e)) => {
+                if in_sld_id_lst && local_xml_name(e.name().as_ref()) == "sldId" {
+                    for attr in e.attributes().flatten() {
+                        if local_xml_name(attr.key.as_ref()) == "id"
+                            && attr.key.as_ref() != b"id"
+                            && let Ok(val) = std::str::from_utf8(&attr.value)
+                        {
+                            out.push(val.to_string());
+                        }
+                    }
+                }
+            }
+            Ok(Event::End(ref e)) => {
+                if local_xml_name(e.name().as_ref()) == "sldIdLst" {
+                    in_sld_id_lst = false;
+                }
+            }
+            Ok(Event::Eof) | Err(_) => break,
+            _ => {}
+        }
+        buf.clear();
+    }
+    out
+}
+
+fn extract_drawingml_paragraphs(xml: &str) -> anyhow::Result<Vec<String>> {
     let mut reader = XmlReader::from_str(xml);
     let mut buf = Vec::new();
     let mut out = Vec::new();
@@ -670,6 +897,14 @@ fn extract_drawingml_paragraphs(xml: &str) -> Vec<String> {
                     cur.push_str(&t);
                 }
             }
+            Ok(Event::GeneralRef(e)) if in_p && in_t => {
+                append_xml_general_ref(&e, &mut cur);
+            }
+            Ok(Event::CData(e)) if in_p && in_t => {
+                if let Ok(t) = std::str::from_utf8(e.as_ref()) {
+                    cur.push_str(t);
+                }
+            }
             Ok(Event::End(e)) => {
                 let name = local_xml_name(e.name().as_ref());
                 if name == "t" {
@@ -682,12 +917,13 @@ fn extract_drawingml_paragraphs(xml: &str) -> Vec<String> {
                     }
                 }
             }
-            Ok(Event::Eof) | Err(_) => break,
+            Ok(Event::Eof) => break,
+            Err(e) => bail!("malformed PPTX XML: {e}"),
             _ => {}
         }
         buf.clear();
     }
-    out
+    Ok(out)
 }
 
 // ---------------------------------------------------------------------------
@@ -707,13 +943,14 @@ fn extract_spreadsheet_sheets(path: &Path) -> anyhow::Result<Vec<DocumentUnit>> 
             continue;
         };
         let (total_rows, total_cols) = range.get_size();
+        let row_offset = range.start().map(|(r, _)| r as usize).unwrap_or(0);
         let mut out = format!("Sheet `{name}` ({total_rows} rows × {total_cols} cols)\n\n");
         let mut row_count = 0usize;
         for (r_idx, row) in range.rows().enumerate() {
             if row_count >= MAX_ROWS_PER_SHEET {
                 out.push_str(&format!(
                     "\n_… {} more rows omitted from preview (sheet has {total_rows} total rows)._\n",
-                    total_rows.saturating_sub(MAX_ROWS_PER_SHEET)
+                    total_rows.saturating_sub(r_idx)
                 ));
                 break;
             }
@@ -724,7 +961,11 @@ fn extract_spreadsheet_sheets(path: &Path) -> anyhow::Result<Vec<DocumentUnit>> 
                 .iter()
                 .map(|c| format_calamine_cell(c).replace('|', "\\|"))
                 .collect();
-            out.push_str(&format!("| {} | {} |\n", r_idx + 1, cells.join(" | ")));
+            out.push_str(&format!(
+                "| {} | {} |\n",
+                row_offset + r_idx + 1,
+                cells.join(" | ")
+            ));
             if row_count == 0 {
                 let seps = vec!["---"; cells.len() + 1];
                 out.push_str(&format!("| {} |\n", seps.join(" | ")));
@@ -748,7 +989,11 @@ fn extract_spreadsheet_sheets(path: &Path) -> anyhow::Result<Vec<DocumentUnit>> 
 fn format_calamine_cell(cell: &Data) -> String {
     match cell {
         Data::Empty => String::new(),
-        Data::String(s) => s.trim().to_string(),
+        Data::String(s) => s
+            .replace("\r\n", " ")
+            .replace(['\r', '\n'], " ")
+            .trim()
+            .to_string(),
         Data::Float(f) => {
             if (f.fract()).abs() < 1e-9 && f.abs() < 1e15 {
                 format!("{:.0}", f)
@@ -769,8 +1014,18 @@ fn format_calamine_cell(cell: &Data) -> String {
 // ---------------------------------------------------------------------------
 
 fn extract_csv_sections(path: &Path) -> anyhow::Result<Vec<DocumentUnit>> {
+    let meta = std::fs::metadata(path)
+        .with_context(|| format!("inspecting CSV file {}", path.display()))?;
+    if meta.len() > MAX_CSV_FILE_BYTES {
+        bail!(
+            "CSV file {} exceeds safety limit ({} MiB)",
+            path.display(),
+            MAX_CSV_FILE_BYTES / (1024 * 1024)
+        );
+    }
     let raw = std::fs::read_to_string(path)
         .with_context(|| format!("reading CSV file {}", path.display()))?;
+    let raw = raw.strip_prefix('\u{FEFF}').unwrap_or(&raw);
     let delim = if path
         .extension()
         .and_then(|e| e.to_str())
@@ -781,10 +1036,9 @@ fn extract_csv_sections(path: &Path) -> anyhow::Result<Vec<DocumentUnit>> {
         ','
     };
 
-    let rows: Vec<Vec<String>> = raw
-        .lines()
-        .filter(|l| !l.trim().is_empty())
-        .map(|l| parse_csv_line(l, delim))
+    let rows: Vec<Vec<String>> = parse_csv_records(raw, delim)
+        .into_iter()
+        .filter(|row| row.iter().any(|c| !c.trim().is_empty()))
         .collect();
     if rows.is_empty() {
         return Ok(vec![DocumentUnit {
@@ -810,18 +1064,22 @@ fn extract_csv_sections(path: &Path) -> anyhow::Result<Vec<DocumentUnit>> {
 
     for (c_idx, chunk) in chunks.into_iter().enumerate() {
         let start_row = c_idx * CHUNK_ROWS + 1;
-        let end_row = start_row + chunk.len().saturating_sub(1);
+        let end_row = if chunk.is_empty() {
+            0
+        } else {
+            start_row + chunk.len() - 1
+        };
         let mut md = format!(
             "| Row | {} |\n| --- | {} |\n",
             header
                 .iter()
-                .map(|c| c.replace('|', "\\|"))
+                .map(|c| sanitize_md_table_cell(c))
                 .collect::<Vec<_>>()
                 .join(" | "),
             vec!["---"; header.len()].join(" | ")
         );
         for (i, r) in chunk.iter().enumerate() {
-            let cells: Vec<String> = r.iter().map(|c| c.replace('|', "\\|")).collect();
+            let cells: Vec<String> = r.iter().map(|c| sanitize_md_table_cell(c)).collect();
             md.push_str(&format!("| {} | {} |\n", start_row + i, cells.join(" | ")));
         }
         let char_count = md.chars().count();
@@ -838,11 +1096,18 @@ fn extract_csv_sections(path: &Path) -> anyhow::Result<Vec<DocumentUnit>> {
     Ok(units)
 }
 
-fn parse_csv_line(line: &str, delim: char) -> Vec<String> {
+fn sanitize_md_table_cell(s: &str) -> String {
+    s.replace("\r\n", " ")
+        .replace(['\r', '\n'], " ")
+        .replace('|', "\\|")
+}
+
+fn parse_csv_records(raw: &str, delim: char) -> Vec<Vec<String>> {
+    let mut rows = Vec::new();
     let mut cells = Vec::new();
     let mut cur = String::new();
     let mut in_quotes = false;
-    let mut chars = line.chars().peekable();
+    let mut chars = raw.chars().peekable();
     while let Some(c) = chars.next() {
         if in_quotes {
             if c == '"' {
@@ -860,26 +1125,59 @@ fn parse_csv_line(line: &str, delim: char) -> Vec<String> {
         } else if c == delim {
             cells.push(cur.trim().to_string());
             cur.clear();
+        } else if c == '\r' || c == '\n' {
+            if c == '\r' && chars.peek() == Some(&'\n') {
+                chars.next();
+            }
+            cells.push(cur.trim().to_string());
+            cur.clear();
+            rows.push(std::mem::take(&mut cells));
         } else {
             cur.push(c);
         }
     }
-    cells.push(cur.trim().to_string());
-    cells
+    if !cur.is_empty() || !cells.is_empty() {
+        cells.push(cur.trim().to_string());
+        rows.push(cells);
+    }
+    rows
 }
 
 // ---------------------------------------------------------------------------
 // Shared utilities
 // ---------------------------------------------------------------------------
 
+const MAX_ZIP_ENTRY_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_ARCHIVE_TOTAL_BYTES: usize = 128 * 1024 * 1024;
+const MAX_CSV_FILE_BYTES: u64 = 32 * 1024 * 1024;
+
+fn append_xml_general_ref(e: &quick_xml::events::BytesRef<'_>, out: &mut String) {
+    if let Ok(Some(ch)) = e.resolve_char_ref() {
+        out.push(ch);
+    } else if let Ok(name) = e.decode()
+        && let Some(resolved) = quick_xml::escape::resolve_predefined_entity(&name)
+    {
+        out.push_str(resolved);
+    }
+}
+
 fn read_zip_entry_string(
     archive: &mut zip::ZipArchive<File>,
     name: &str,
 ) -> anyhow::Result<Option<String>> {
     match archive.by_name(name) {
-        Ok(mut entry) => {
-            let mut s = String::new();
-            entry.read_to_string(&mut s)?;
+        Ok(entry) => {
+            let mut limited = entry.take(MAX_ZIP_ENTRY_BYTES + 1);
+            let mut bytes = Vec::new();
+            limited.read_to_end(&mut bytes)?;
+            if bytes.len() as u64 > MAX_ZIP_ENTRY_BYTES {
+                bail!(
+                    "Archive entry '{name}' exceeds safety decompression limit ({} MiB)",
+                    MAX_ZIP_ENTRY_BYTES / (1024 * 1024)
+                );
+            }
+            let s = String::from_utf8(bytes)
+                .with_context(|| format!("decoding UTF-8 archive entry '{name}'"))?;
             Ok(Some(s))
         }
         Err(zip::result::ZipError::FileNotFound) => Ok(None),
@@ -918,6 +1216,9 @@ fn first_meaningful_line(text: &str) -> Option<String> {
 }
 
 fn truncate_str_chars(s: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
     if s.chars().count() <= max_chars {
         s.to_string()
     } else {
@@ -960,12 +1261,12 @@ fn parse_page_selector(spec: &str, max_index: usize) -> Option<Vec<usize>> {
 }
 
 fn extract_snippet(text: &str, lower_needle: &str, max_chars: usize) -> String {
-    let lower = text.to_ascii_lowercase();
+    let lower = text.to_lowercase();
     let Some(byte_pos) = lower.find(lower_needle) else {
         return truncate_str_chars(text, max_chars);
     };
-    let char_pos = lower[..byte_pos].chars().count();
     let chars: Vec<char> = text.chars().collect();
+    let char_pos = lower[..byte_pos].chars().count().min(chars.len());
     let half = max_chars / 2;
     let start = char_pos.saturating_sub(half);
     let end = (start + max_chars).min(chars.len());
@@ -1151,6 +1452,211 @@ mod tests {
         assert!(read.units[0].text.contains("Oslo, NO"));
         assert!(read.units[0].text.contains("Bergen"));
         assert_eq!(parse_page_selector("1-3, 5", 10), Some(vec![1, 2, 3, 5]));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn round_trips_docx_xml_entities_italics_and_escaped_table_pipes() {
+        let dir = std::env::temp_dir().join(format!(
+            "superviser-docs-entities-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("entities.docx");
+
+        let md = "# R&D \"Q4\" Review\n\n\
+                  Growth was *strong* where x < 5 & y > 2 in 'Oslo'.\n\n\
+                  | Formula | Note |\n\
+                  | --- | --- |\n\
+                  | A \\| B | OK |\n";
+        export_markdown_to_docx(&path, None, md).unwrap();
+
+        let read = read_document(&path, Some("1"), 20_000).unwrap();
+        let text = &read.units[0].text;
+        assert!(text.contains("R&D \"Q4\" Review"), "got: {text}");
+        assert!(text.contains("x < 5 & y > 2 in 'Oslo'"), "got: {text}");
+        assert!(text.contains("strong"), "got: {text}");
+        assert!(!text.contains("*strong*"), "italic markers should be stripped: {text}");
+        assert!(text.contains("A \\| B"), "escaped pipe preserved: {text}");
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn docx_excludes_del_text_and_handles_nested_tables() {
+        let xml = r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>
+            <w:p><w:r><w:t>Budget: </w:t></w:r><w:del><w:r><w:delText>$10M</w:delText></w:r></w:del><w:r><w:t>$12M &amp; growing</w:t></w:r></w:p>
+            <w:tbl><w:tr><w:tc><w:p><w:r><w:t>Outer</w:t></w:r></w:p><w:tbl><w:tr><w:tc><w:p><w:r><w:t>Inner</w:t></w:r></w:p></w:tc></w:tr></w:tbl></w:tc><w:tc><w:p><w:r><w:t>Right</w:t></w:r></w:p></w:tc></w:tr></w:tbl>
+        </w:body></w:document>"#;
+        let pages = parse_docx_document_xml(xml).unwrap();
+        assert_eq!(pages.len(), 1);
+        assert!(pages[0].contains("Budget: $12M & growing"), "got: {}", pages[0]);
+        assert!(!pages[0].contains("$10M"), "delText leaked: {}", pages[0]);
+        assert!(pages[0].contains("| Outer Inner | Right |"), "got: {}", pages[0]);
+    }
+
+    #[test]
+    fn pdf_export_handles_long_unbroken_line_labels_and_rejects_non_finite() {
+        let dir = std::env::temp_dir().join(format!("superviser-docs-line-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let pdf_path = dir.join("edge.pdf");
+
+        let long_label = "A".repeat(120);
+        let deck = PresentationDeck {
+            title: "Euro € — Growth ÆØÅ".to_string(),
+            subtitle: None,
+            author: None,
+            date: None,
+            theme: DeckTheme::Light,
+            slides: vec![SlideSpec {
+                layout: SlideLayout::TwoColumn,
+                title: "Line Chart Stress".to_string(),
+                charts: vec![DeckChart {
+                    kind: DeckChartKind::Line,
+                    title: Some("Trend".to_string()),
+                    subtitle: None,
+                    unit: None,
+                    items: vec![
+                        DeckDatum {
+                            label: long_label.clone(),
+                            value: 10.0,
+                            display: None,
+                            badge: None,
+                            color: None,
+                        },
+                        DeckDatum {
+                            label: long_label,
+                            value: 20.0,
+                            display: None,
+                            badge: None,
+                            color: None,
+                        },
+                    ],
+                }],
+                ..Default::default()
+            }],
+        };
+        export_deck_to_pdf(&pdf_path, &deck).unwrap();
+        assert!(pdf_path.is_file());
+
+        let mut bad_deck = deck;
+        bad_deck.slides[0].charts[0].items[0].value = f64::NAN;
+        assert!(export_deck_to_pdf(&pdf_path, &bad_deck).is_err());
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn csv_handles_bom_multiline_quotes_and_header_only() {
+        let dir = std::env::temp_dir().join(format!("superviser-docs-csv2-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let multiline = dir.join("multi.csv");
+        std::fs::write(&multiline, "\u{FEFF}Name,Notes\n\"Alice\",\"Line 1\nLine 2\"\n").unwrap();
+        let res = read_document(&multiline, None, 10_000).unwrap();
+        assert!(res.units[0].text.contains("| Row | Name | Notes |"));
+        assert!(res.units[0].text.contains("Line 1 Line 2"));
+
+        let header_only = dir.join("header.csv");
+        std::fs::write(&header_only, "ColA,ColB\n").unwrap();
+        let res2 = read_document(&header_only, None, 10_000).unwrap();
+        assert_eq!(res2.units[0].label, "Rows 1–0");
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn pptx_follows_presentation_order_and_slide_notes_relationships() {
+        use std::io::Write;
+        use zip::write::SimpleFileOptions;
+
+        let dir = std::env::temp_dir().join(format!("superviser-docs-pptx-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let pptx_path = dir.join("reordered.pptx");
+
+        let file = File::create(&pptx_path).unwrap();
+        let mut zw = zip::ZipWriter::new(file);
+        let opts = SimpleFileOptions::default();
+
+        // Presentation orders slide2.xml BEFORE slide1.xml.
+        zw.start_file("ppt/presentation.xml", opts).unwrap();
+        zw.write_all(
+            br#"<?xml version="1.0" encoding="UTF-8"?>
+            <p:presentation xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"
+                            xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+              <p:sldIdLst>
+                <p:sldId id="257" r:id="rId2"/>
+                <p:sldId id="256" r:id="rId1"/>
+              </p:sldIdLst>
+            </p:presentation>"#,
+        )
+        .unwrap();
+
+        zw.start_file("ppt/_rels/presentation.xml.rels", opts).unwrap();
+        zw.write_all(
+            br#"<?xml version="1.0" encoding="UTF-8"?>
+            <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+              <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide1.xml"/>
+              <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide2.xml"/>
+            </Relationships>"#,
+        )
+        .unwrap();
+
+        // slide2.xml is Slide 1 in presentation order and has NO notes.
+        zw.start_file("ppt/slides/slide2.xml", opts).unwrap();
+        zw.write_all(
+            br#"<p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
+              <a:p><a:r><a:t>Executive Summary</a:t></a:r></a:p>
+            </p:sld>"#,
+        )
+        .unwrap();
+        zw.start_file("ppt/slides/_rels/slide2.xml.rels", opts).unwrap();
+        zw.write_all(
+            br#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"></Relationships>"#,
+        )
+        .unwrap();
+
+        // slide1.xml is Slide 2 in presentation order and links to notesSlide1.xml.
+        zw.start_file("ppt/slides/slide1.xml", opts).unwrap();
+        zw.write_all(
+            br#"<p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
+              <a:p><a:r><a:t>Q4 R&amp;D Financials</a:t></a:r></a:p>
+            </p:sld>"#,
+        )
+        .unwrap();
+        zw.start_file("ppt/slides/_rels/slide1.xml.rels", opts).unwrap();
+        zw.write_all(
+            br#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+              <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/notesSlide" Target="../notesSlides/notesSlide1.xml"/>
+            </Relationships>"#,
+        )
+        .unwrap();
+
+        zw.start_file("ppt/notesSlides/notesSlide1.xml", opts).unwrap();
+        zw.write_all(
+            br#"<p:notes xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
+              <a:p><a:r><a:t>Highlight margin &gt; 20% &amp; cash flow</a:t></a:r></a:p>
+            </p:notes>"#,
+        )
+        .unwrap();
+        zw.finish().unwrap();
+
+        let read = read_document(&pptx_path, None, 20_000).unwrap();
+        assert_eq!(read.units.len(), 2);
+        assert_eq!(read.units[0].index, 1);
+        assert_eq!(read.units[0].text, "Executive Summary");
+        assert_eq!(read.units[0].notes, None);
+        assert_eq!(read.units[1].index, 2);
+        assert_eq!(read.units[1].text, "Q4 R&D Financials");
+        assert_eq!(
+            read.units[1].notes.as_deref(),
+            Some("Highlight margin > 20% & cash flow")
+        );
+
         std::fs::remove_dir_all(&dir).ok();
     }
 }

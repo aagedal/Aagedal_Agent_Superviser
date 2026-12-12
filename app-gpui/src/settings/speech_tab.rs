@@ -86,8 +86,10 @@ fn format_size(bytes: u64) -> String {
 impl SettingsWindow {
     /// Refreshes microphone device list and rescans managed + external (Handy) speech models on
     /// a background thread so `render_speech_tab()` never blocks scrolling with CoreAudio/disk I/O.
-    pub(super) fn refresh_speech_tab_data(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn refresh_speech_tab_data(&mut self, notify_user: bool, cx: &mut Context<Self>) {
         self.speech_devices_loaded = true;
+        self.speech_refresh_gen = self.speech_refresh_gen.wrapping_add(1);
+        let refresh_gen = self.speech_refresh_gen;
         let app = self.backend.app.clone();
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.backend.tokio.spawn_blocking(move || {
@@ -98,7 +100,17 @@ impl SettingsWindow {
         cx.spawn(async move |this, cx| {
             if let Ok(devices) = rx.await {
                 let _ = this.update(cx, |this, cx| {
+                    if this.speech_refresh_gen != refresh_gen {
+                        return;
+                    }
                     this.speech_input_devices = devices;
+                    if notify_user {
+                        this.set_notice(
+                            "Rescanned Handy models and audio input devices.",
+                            false,
+                            cx,
+                        );
+                    }
                     cx.notify();
                 });
             }
@@ -659,12 +671,7 @@ impl SettingsWindow {
                             .small()
                             .label("Rescan Handy & Mics")
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.refresh_speech_tab_data(cx);
-                                this.set_notice(
-                                    "Rescanned Handy models and audio input devices.",
-                                    false,
-                                    cx,
-                                );
+                                this.refresh_speech_tab_data(true, cx);
                             })),
                     ),
             )

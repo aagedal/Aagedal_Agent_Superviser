@@ -135,6 +135,7 @@ pub struct SpeechModelLoadTarget {
     pub backend: SpeechBackend,
     pub load_path: PathBuf,
     pub is_fp32: bool,
+    pub is_int4: bool,
     pub supports_language_hint: bool,
 }
 
@@ -146,6 +147,7 @@ impl SpeechModelLoadTarget {
             backend: d.backend,
             load_path: d.load_path.clone(),
             is_fp32: d.is_fp32,
+            is_int4: d.is_int4,
             supports_language_hint: d.supports_language_hint,
         }
     }
@@ -281,6 +283,7 @@ impl LoadedSpeechModel {
             backend: spec.backend,
             load_path: resolved.load_path,
             is_fp32: false,
+            is_int4: false,
             supports_language_hint: spec.supports_language_hint,
         })
     }
@@ -289,6 +292,8 @@ impl LoadedSpeechModel {
     pub fn load_target(target: &SpeechModelLoadTarget) -> anyhow::Result<Self> {
         let quant = if target.is_fp32 {
             Quantization::FP32
+        } else if target.is_int4 {
+            Quantization::Int4
         } else {
             Quantization::Int8
         };
@@ -357,7 +362,7 @@ impl LoadedSpeechModel {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_string);
-            *slot.lock().unwrap() = cleaned;
+            *slot.lock().unwrap_or_else(|e| e.into_inner()) = cleaned;
         }
     }
 
@@ -459,6 +464,8 @@ impl LoadedSpeechModel {
             speaker,
             vad_label,
             chunker: VadChunked::new(vad, chunk_cfg, opts),
+            emitted_segments: 0,
+            emitted_text_chunks: Vec::new(),
         }
     }
 
@@ -478,12 +485,14 @@ impl LoadedSpeechModel {
             .map_err(|e| anyhow::anyhow!("live transcription failed: {e}"))?;
         let mut out = Vec::new();
         for res in completed {
-            let segs = convert_segments(&res, stream.speaker);
-            if !segs.is_empty() {
+            if res.segments.is_some() {
+                let segs = convert_segments(&res, stream.speaker);
+                stream.emitted_segments += segs.len();
                 out.extend(segs);
             } else {
                 let text = clean_transcript_text(&res.text);
                 if !text.is_empty() {
+                    stream.emitted_text_chunks.push(text.clone());
                     out.push(TranscriptSegment {
                         start_secs: 0.0,
                         end_secs: 0.0,
@@ -496,7 +505,8 @@ impl LoadedSpeechModel {
         Ok(out)
     }
 
-    /// Flushes any trailing buffered speech at the end of a live recording session.
+    /// Flushes any trailing buffered speech at the end of a live recording session, returning only
+    /// segments that were not already emitted by [`Self::feed_live`].
     pub fn finish_live(
         &mut self,
         stream: &mut LiveChannelStream,
@@ -505,7 +515,14 @@ impl LoadedSpeechModel {
             .chunker
             .finish(self.model.as_mut())
             .map_err(|e| anyhow::anyhow!("finalizing live transcription: {e}"))?;
-        Ok(convert_segments(&final_res, stream.speaker))
+        let emitted_segments = std::mem::take(&mut stream.emitted_segments);
+        let emitted_text_chunks = std::mem::take(&mut stream.emitted_text_chunks);
+        Ok(extract_unemitted_live_tail(
+            &final_res,
+            stream.speaker,
+            emitted_segments,
+            &emitted_text_chunks,
+        ))
     }
 }
 
@@ -514,6 +531,43 @@ pub struct LiveChannelStream {
     pub speaker: SpeakerChannel,
     pub vad_label: String,
     chunker: VadChunked,
+    emitted_segments: usize,
+    emitted_text_chunks: Vec<String>,
+}
+
+fn extract_unemitted_live_tail(
+    final_res: &transcribe_rs::TranscriptionResult,
+    speaker: SpeakerChannel,
+    emitted_segments: usize,
+    emitted_text_chunks: &[String],
+) -> Vec<TranscriptSegment> {
+    if final_res.segments.is_some() {
+        let all = convert_segments(final_res, speaker);
+        return all.into_iter().skip(emitted_segments).collect();
+    }
+    let full = clean_transcript_text(&final_res.text);
+    if full.is_empty() {
+        return Vec::new();
+    }
+    let prefix = clean_transcript_text(&emitted_text_chunks.join(" "));
+    let tail = if prefix.is_empty() {
+        full.as_str()
+    } else if let Some(rest) = full.strip_prefix(&prefix) {
+        rest.trim()
+    } else {
+        // Fallback: if merged text diverged slightly, avoid duplicating identical text.
+        if full == prefix { "" } else { full.as_str() }
+    };
+    if tail.is_empty() {
+        Vec::new()
+    } else {
+        vec![TranscriptSegment {
+            start_secs: 0.0,
+            end_secs: 0.0,
+            speaker,
+            text: tail.to_string(),
+        }]
+    }
 }
 
 /// Builds a smoothed Silero VAD from the bundled `silero_vad_v4.onnx` weights (materializing
@@ -678,5 +732,48 @@ mod tests {
         let silence = vec![0.0f32; 480];
         assert!(!vad.is_speech(&silence).unwrap());
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn extract_unemitted_live_tail_skips_already_emitted_segments_and_text() {
+        let res_with_segs = TranscriptionResult {
+            text: "one two three".into(),
+            segments: Some(vec![
+                TranscriptionSegment {
+                    start: 0.0,
+                    end: 1.0,
+                    text: "one".into(),
+                },
+                TranscriptionSegment {
+                    start: 1.0,
+                    end: 2.0,
+                    text: "two".into(),
+                },
+                TranscriptionSegment {
+                    start: 2.0,
+                    end: 3.0,
+                    text: "three".into(),
+                },
+            ]),
+        };
+        let tail = extract_unemitted_live_tail(&res_with_segs, SpeakerChannel::You, 2, &[]);
+        assert_eq!(tail.len(), 1);
+        assert_eq!(tail[0].text, "three");
+        assert!(extract_unemitted_live_tail(&res_with_segs, SpeakerChannel::You, 3, &[]).is_empty());
+
+        let text_only = TranscriptionResult {
+            text: "hello world goodbye".into(),
+            segments: None,
+        };
+        let emitted = vec!["hello".to_string(), "world".to_string()];
+        let tail2 = extract_unemitted_live_tail(&text_only, SpeakerChannel::Other, 0, &emitted);
+        assert_eq!(tail2.len(), 1);
+        assert_eq!(tail2[0].text, "goodbye");
+
+        let exact = TranscriptionResult {
+            text: "hello world".into(),
+            segments: None,
+        };
+        assert!(extract_unemitted_live_tail(&exact, SpeakerChannel::Other, 0, &emitted).is_empty());
     }
 }

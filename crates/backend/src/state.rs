@@ -3350,7 +3350,10 @@ impl App {
 
     /// Persists the "Reserve for other apps" memory reserve and refreshes offered/available fits.
     pub fn set_reserved_ram_gb(&self, reserve_gb: Option<u32>) -> anyhow::Result<()> {
-        let normalized = reserve_gb.filter(|&gb| gb > self.hardware.min_reserve_gb());
+        let max_gb = self.hardware.max_reserve_gb();
+        let normalized = reserve_gb
+            .map(|gb| if max_gb > 0 { gb.min(max_gb) } else { gb })
+            .filter(|&gb| gb > self.hardware.min_reserve_gb());
         self.settings.lock().unwrap().reserved_ram_gb = normalized;
         self.save_settings()?;
         self.sync_available_models();
@@ -5972,6 +5975,7 @@ impl App {
         let project_root = self.project(id).map(|p| p.main().to_path_buf());
         self.engines.stop(id);
         self.chats.stop_project(id);
+        self.speech.stop_for_project(id, project_root.as_deref());
         self.settings.lock().unwrap().projects.retain(|p| p.id != id);
         entropy::Chat::delete_all_in(&self.paths.data, id);
         self.checkpoints.delete_project(project_root.as_deref(), id);
@@ -6076,7 +6080,15 @@ impl App {
         folder: &std::path::Path,
         kind: superviser_core::project::ProjectKind,
     ) -> anyhow::Result<Project> {
-        let existing = self.settings.lock().unwrap().projects.iter().find(|p| p.main() == folder).cloned();
+        let _guard = self.project_update_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let existing = self
+            .settings
+            .lock()
+            .unwrap()
+            .projects
+            .iter()
+            .find(|p| p.main() == folder)
+            .cloned();
         match existing {
             Some(project) => Ok(project),
             None => {
@@ -6085,7 +6097,11 @@ impl App {
                 if backend.available().and_then(|()| backend.suits(folder)).is_err() {
                     defaults.isolation = Isolation::default();
                 }
-                self.save_project(Project::new_with_kind(folder.to_path_buf(), kind, defaults))
+                self.save_project_locked(Project::new_with_kind(
+                    folder.to_path_buf(),
+                    kind,
+                    defaults,
+                ))
             }
         }
     }

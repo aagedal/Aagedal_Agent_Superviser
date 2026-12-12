@@ -3,8 +3,8 @@
 
 use std::ffi::c_void;
 use std::ptr::NonNull;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 use anyhow::bail;
 use objc2::AnyThread;
@@ -25,11 +25,11 @@ use objc2_foundation::{NSArray, NSNumber};
 use tokio::sync::mpsc;
 
 use super::{CaptureMeters, CapturedChunk, chunk_rms};
-use crate::decode::{TARGET_SAMPLE_RATE, resample_linear};
+use crate::decode::{StreamingLinearResampler, TARGET_SAMPLE_RATE};
 use crate::engine::SpeakerChannel;
 
 struct TapContext {
-    sample_rate: u32,
+    resampler: Mutex<StreamingLinearResampler>,
     stop_flag: Arc<AtomicBool>,
     meters: Arc<CaptureMeters>,
     tx: mpsc::UnboundedSender<CapturedChunk>,
@@ -70,7 +70,10 @@ impl MacSystemCapture {
             }
 
             let tap_uuid_str = tap_desc.UUID().UUIDString().to_string();
-            let agg_uid = format!("me.aagedal.AgentSuperviser.tap.{}", std::process::id());
+            let agg_uid = format!(
+                "me.aagedal.AgentSuperviser.tap.{}.{tap_uuid_str}",
+                std::process::id()
+            );
 
             let dict = build_aggregate_device_dict(&agg_uid, &tap_uuid_str);
             let mut aggregate_device_id: AudioObjectID = 0;
@@ -88,7 +91,10 @@ impl MacSystemCapture {
             let sample_rate = query_nominal_sample_rate(aggregate_device_id).unwrap_or(48_000);
 
             let ctx = Box::new(TapContext {
-                sample_rate,
+                resampler: Mutex::new(StreamingLinearResampler::new(
+                    sample_rate,
+                    TARGET_SAMPLE_RATE,
+                )),
                 stop_flag,
                 meters: meters.clone(),
                 tx,
@@ -156,42 +162,54 @@ unsafe extern "C-unwind" fn coreaudio_tap_io_proc(
     _in_output_time: NonNull<AudioTimeStamp>,
     in_client_data: *mut c_void,
 ) -> i32 {
-    if in_client_data.is_null() {
-        return 0;
-    }
-    let ctx = unsafe { &*(in_client_data as *const TapContext) };
-    if ctx.stop_flag.load(Ordering::Relaxed) {
-        return 0;
-    }
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if in_client_data.is_null() {
+            return;
+        }
+        let ctx = unsafe { &*(in_client_data as *const TapContext) };
+        if ctx.stop_flag.load(Ordering::Relaxed) {
+            return;
+        }
 
-    let list = unsafe { in_input_data.as_ref() };
-    if list.mNumberBuffers == 0 {
-        return 0;
-    }
+        let list = unsafe { in_input_data.as_ref() };
+        if list.mNumberBuffers == 0 {
+            return;
+        }
 
-    let buf = list.mBuffers[0];
-    if buf.mData.is_null() || buf.mDataByteSize == 0 {
-        return 0;
-    }
+        let buf = list.mBuffers[0];
+        if buf.mData.is_null() || buf.mDataByteSize == 0 {
+            return;
+        }
+        if !(buf.mData as usize).is_multiple_of(std::mem::align_of::<f32>()) {
+            return;
+        }
 
-    let float_count = (buf.mDataByteSize as usize) / std::mem::size_of::<f32>();
-    if float_count == 0 {
-        return 0;
-    }
-    let raw = unsafe { std::slice::from_raw_parts(buf.mData as *const f32, float_count) };
-    let channels = (buf.mNumberChannels as usize).max(1);
-    let mono = if channels == 1 {
-        raw.to_vec()
-    } else {
-        crate::decode::downmix_interleaved_to_mono(raw, channels)
-    };
+        let float_count = (buf.mDataByteSize as usize) / std::mem::size_of::<f32>();
+        if float_count == 0 {
+            return;
+        }
+        let raw = unsafe { std::slice::from_raw_parts(buf.mData as *const f32, float_count) };
+        let channels = (buf.mNumberChannels as usize).max(1);
+        let mono = if channels == 1 {
+            raw.to_vec()
+        } else {
+            crate::decode::downmix_interleaved_to_mono(raw, channels)
+        };
 
-    let resampled = resample_linear(&mono, ctx.sample_rate, TARGET_SAMPLE_RATE);
-    ctx.meters.set(SpeakerChannel::Other, chunk_rms(&resampled));
-    let _ = ctx.tx.send(CapturedChunk {
-        channel: SpeakerChannel::Other,
-        samples_16k: resampled,
-    });
+        let resampled = ctx
+            .resampler
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .process(&mono);
+        if resampled.is_empty() {
+            return;
+        }
+        ctx.meters.set(SpeakerChannel::Other, chunk_rms(&resampled));
+        let _ = ctx.tx.send(CapturedChunk {
+            channel: SpeakerChannel::Other,
+            samples_16k: resampled,
+        });
+    }));
     0
 }
 

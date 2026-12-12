@@ -162,6 +162,9 @@ pub struct ChatWindow {
     desk_notice: Option<String>,
     desk_ticker_active: bool,
     desk_playback_ticker_active: bool,
+    desk_files_gen: u64,
+    desk_op_gen: u64,
+    desk_audio_gen: u64,
     dictation_ticker_active: bool,
     dictating_busy: bool,
     desk_meetings: Vec<superviser_backend::MeetingFileSummary>,
@@ -448,7 +451,11 @@ impl ChatWindow {
             |this, entity, event: &InputEvent, _, cx| {
                 if matches!(event, InputEvent::Change) {
                     let notes = entity.read(cx).value().to_string();
-                    this.backend.app.speech.update_meeting_notes(&notes);
+                    this.backend.app.speech.set_live_notes_memory(&notes);
+                    let app = this.backend.app.clone();
+                    this.backend.tokio.spawn_blocking(move || {
+                        app.speech.flush_live_notes_disk();
+                    });
                 }
             },
         );
@@ -485,19 +492,6 @@ impl ChatWindow {
             .as_deref()
             .and_then(|pid| backend.app.project(pid))
             .is_some_and(|pr| pr.prefers_desk_mode());
-        let (initial_desk_meetings, initial_desk_audio, initial_desk_docs, initial_desk_decks) =
-            selected_project
-                .as_deref()
-                .and_then(|pid| backend.app.project(pid))
-                .map(|pr| {
-                    (
-                        superviser_backend::list_project_meetings(pr.main()),
-                        superviser_backend::list_project_audio_files(pr.main()),
-                        superviser_backend::list_project_documents(pr.main()),
-                        superviser_backend::list_project_presentations(pr.main()),
-                    )
-                })
-                .unwrap_or_default();
 
         let selected_model = Self::default_model(&backend);
 
@@ -832,12 +826,15 @@ impl ChatWindow {
             desk_notice: None,
             desk_ticker_active: false,
             desk_playback_ticker_active: false,
+            desk_files_gen: 0,
+            desk_op_gen: 0,
+            desk_audio_gen: 0,
             dictation_ticker_active: false,
             dictating_busy: false,
-            desk_meetings: initial_desk_meetings,
-            desk_audio_files: initial_desk_audio,
-            desk_documents: initial_desk_docs,
-            desk_presentations: initial_desk_decks,
+            desk_meetings: Vec::new(),
+            desk_audio_files: Vec::new(),
+            desk_documents: Vec::new(),
+            desk_presentations: Vec::new(),
             desk_selected_meeting: None,
             desk_confirm_delete_meeting: None,
             desk_confirm_delete_deck: None,
@@ -1024,6 +1021,7 @@ impl ChatWindow {
         self.probe_subscription_providers(cx);
         self.start_system_metrics_polling(cx);
         if self.selected_project.is_some() {
+            self.refresh_desk_files(cx);
             self.refresh_workspace_files(cx);
             self.refresh_isolation_choices(cx);
             self.refresh_sessions(cx);
@@ -5569,27 +5567,51 @@ impl Render for ChatWindow {
                 this.attach_referenced_thread(dragged.clone(), cx);
             }))
             .on_action(cx.listener(|this, _: &NewChat, window, cx| {
+                if this.active_presentation.is_some() {
+                    return;
+                }
                 this.open_new_chat_modal(window, cx);
             }))
             .on_action(cx.listener(|this, _: &AddProject, window, cx| {
+                if this.active_presentation.is_some() {
+                    return;
+                }
                 this.open_new_project_modal(window, cx);
             }))
             .on_action(cx.listener(|this, _: &AttachImage, window, cx| {
+                if this.active_presentation.is_some() {
+                    return;
+                }
                 this.choose_images(window, cx);
             }))
             .on_action(cx.listener(|this, _: &FocusChatSearch, window, cx| {
+                if this.active_presentation.is_some() {
+                    return;
+                }
                 this.sidebar_search.update(cx, |s, cx| s.focus(window, cx));
             }))
             .on_action(cx.listener(|this, _: &FocusComposer, window, cx| {
+                if this.active_presentation.is_some() {
+                    return;
+                }
                 this.focus_composer(window, cx);
             }))
             .on_action(cx.listener(|this, _: &PrevChat, window, cx| {
+                if this.active_presentation.is_some() {
+                    return;
+                }
                 this.switch_adjacent_chat(-1, window, cx);
             }))
             .on_action(cx.listener(|this, _: &NextChat, window, cx| {
+                if this.active_presentation.is_some() {
+                    return;
+                }
                 this.switch_adjacent_chat(1, window, cx);
             }))
             .on_action(cx.listener(|this, _: &FocusProjectPicker, window, cx| {
+                if this.active_presentation.is_some() {
+                    return;
+                }
                 if this.show_projects_popout {
                     this.close_projects_popout(window, cx);
                 } else {
@@ -5597,6 +5619,9 @@ impl Render for ChatWindow {
                 }
             }))
             .on_action(cx.listener(|this, _: &FocusModelPicker, _, cx| {
+                if this.active_presentation.is_some() {
+                    return;
+                }
                 this.show_model_popover = !this.show_model_popover;
                 if this.show_model_popover {
                     this.show_context_popover = false;
@@ -5604,6 +5629,9 @@ impl Render for ChatWindow {
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &FocusReasoningPicker, _, cx| {
+                if this.active_presentation.is_some() {
+                    return;
+                }
                 this.show_model_popover = !this.show_model_popover;
                 if this.show_model_popover {
                     this.show_context_popover = false;
@@ -5611,6 +5639,9 @@ impl Render for ChatWindow {
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &ArchiveActiveChat, window, cx| {
+                if this.active_presentation.is_some() {
+                    return;
+                }
                 if let (Some(pid), Some(sid)) =
                     (this.selected_project.clone(), this.active_session.clone())
                     && !this.is_archived(&pid, &sid)
@@ -5619,6 +5650,9 @@ impl Render for ChatWindow {
                 }
             }))
             .on_action(cx.listener(|this, _: &ToggleGitCommit, window, cx| {
+                if this.active_presentation.is_some() {
+                    return;
+                }
                 if this
                     .git_status
                     .as_ref()
@@ -5631,11 +5665,17 @@ impl Render for ChatWindow {
                 }
             }))
             .on_action(cx.listener(|this, _: &StopGeneration, _, cx| {
+                if this.active_presentation.is_some() {
+                    return;
+                }
                 if this.busy {
                     this.stop_current(cx);
                 }
             }))
             .on_action(cx.listener(|this, _: &ToggleShortcutsHelp, _, cx| {
+                if this.active_presentation.is_some() {
+                    return;
+                }
                 this.show_shortcuts_help = !this.show_shortcuts_help;
                 cx.notify();
             }))

@@ -454,6 +454,31 @@ impl ChatWindow {
                 .read(cx)
                 .focus_handle(cx)
                 .is_focused(window)
+            || self
+                .diff_filter_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+            || self
+                .desk_meeting_title_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+            || self
+                .desk_meeting_notes_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+            || self
+                .desk_detail_title_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+            || self
+                .desk_detail_notes_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
         {
             return true;
         }
@@ -597,7 +622,7 @@ impl ChatWindow {
                         return true;
                     }
                     "f" => {
-                        window.toggle_fullscreen();
+                        self.toggle_presentation_fullscreen(window, cx);
                         return true;
                     }
                     _ => {}
@@ -930,6 +955,10 @@ impl ChatWindow {
     }
 
     pub(super) fn handle_dismiss(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.active_presentation.is_some() {
+            self.close_presentation(window, cx);
+            return;
+        }
         if self.inspected_image.is_some() {
             self.inspected_image = None;
             self.focus_composer(window, cx);
@@ -1007,6 +1036,24 @@ impl ChatWindow {
             cx.notify();
         } else if self.show_diff_drawer {
             self.show_diff_drawer = false;
+            self.focus_composer(window, cx);
+            cx.notify();
+        } else if self.desk_editing_title {
+            self.desk_editing_title = false;
+            if let Some(title) = self.desk_selected_meeting.as_ref().map(|m| m.title.clone()) {
+                self.desk_detail_title_input
+                    .update(cx, |s, cx| s.set_value(title, window, cx));
+            }
+            cx.notify();
+        } else if self.desk_confirm_delete_meeting.take().is_some()
+            || self.desk_confirm_delete_deck.take().is_some()
+        {
+            cx.notify();
+        } else if self.desk_selected_meeting.is_some() {
+            self.close_desk_meeting(cx);
+        } else if self.show_desk_drawer {
+            self.show_desk_drawer = false;
+            self.pause_desk_audio();
             self.focus_composer(window, cx);
             cx.notify();
         } else if self.subagent_full_view {
@@ -1181,6 +1228,21 @@ impl ChatWindow {
     }
 
     pub(super) fn open_new_project_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let default_kind = if self.chat_mode.is_desk() {
+            superviser_core::project::ProjectKind::Office
+        } else {
+            superviser_core::project::ProjectKind::Develop
+        };
+        self.open_new_project_modal_with_kind(default_kind, window, cx);
+    }
+
+    pub(super) fn open_new_project_modal_with_kind(
+        &mut self,
+        kind: superviser_core::project::ProjectKind,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.new_project_kind = kind;
         self.show_projects_popout = false;
         self.show_new_chat_modal = false;
         self.show_new_project_modal = true;

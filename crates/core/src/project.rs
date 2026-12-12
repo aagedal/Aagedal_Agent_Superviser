@@ -403,8 +403,18 @@ pub fn ensure_git_exclude_meetings(project_root: &Path) -> anyhow::Result<bool> 
         return Ok(false);
     };
     let info_dir = git_dir.join("info");
+    if let Ok(meta) = std::fs::symlink_metadata(&info_dir)
+        && (meta.file_type().is_symlink() || !meta.is_dir())
+    {
+        return Ok(false);
+    }
     std::fs::create_dir_all(&info_dir)?;
     let exclude_path = info_dir.join("exclude");
+    if let Ok(meta) = std::fs::symlink_metadata(&exclude_path)
+        && meta.file_type().is_symlink()
+    {
+        return Ok(false);
+    }
     let existing = std::fs::read_to_string(&exclude_path).unwrap_or_default();
     if existing
         .lines()
@@ -417,17 +427,50 @@ pub fn ensure_git_exclude_meetings(project_root: &Path) -> anyhow::Result<bool> 
         updated.push('\n');
     }
     updated.push_str("# Agent Superviser local meeting recordings & transcripts\nmeetings/\n");
-    std::fs::write(&exclude_path, updated)?;
+    let tmp = info_dir.join(format!(".exclude.superviser.{}.tmp", std::process::id()));
+    if let Err(err) = std::fs::write(&tmp, updated) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err.into());
+    }
+    if let Err(err) = std::fs::rename(&tmp, &exclude_path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err.into());
+    }
     Ok(true)
+}
+
+fn is_valid_git_dir(dir: &Path) -> bool {
+    let Ok(meta) = std::fs::symlink_metadata(dir) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return false;
+    }
+    let has_head = std::fs::symlink_metadata(dir.join("HEAD"))
+        .map(|m| !m.file_type().is_symlink() && m.is_file())
+        .unwrap_or(false);
+    let has_objects_or_config = std::fs::symlink_metadata(dir.join("objects"))
+        .map(|m| !m.file_type().is_symlink() && m.is_dir())
+        .unwrap_or(false)
+        || std::fs::symlink_metadata(dir.join("config"))
+            .map(|m| !m.file_type().is_symlink() && m.is_file())
+            .unwrap_or(false);
+    has_head && has_objects_or_config
 }
 
 fn resolve_git_dir(start: &Path) -> Option<PathBuf> {
     for ancestor in start.ancestors() {
         let dot_git = ancestor.join(".git");
-        if dot_git.is_dir() {
+        let Ok(meta) = std::fs::symlink_metadata(&dot_git) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.is_dir() {
             return Some(dot_git);
         }
-        if dot_git.is_file()
+        if meta.is_file()
             && let Ok(text) = std::fs::read_to_string(&dot_git)
             && let Some(raw) = text.trim().strip_prefix("gitdir:")
         {
@@ -437,17 +480,32 @@ fn resolve_git_dir(start: &Path) -> Option<PathBuf> {
             } else {
                 ancestor.join(p)
             };
+            let Ok(canon_resolved) = std::fs::canonicalize(&resolved) else {
+                return None;
+            };
+            // Verify `resolved` looks like a real git dir or linked worktree admin dir (`HEAD` +
+            // either `gitdir`/`commondir` or `objects`/`config`).
+            let has_head = std::fs::symlink_metadata(canon_resolved.join("HEAD"))
+                .map(|m| !m.file_type().is_symlink() && m.is_file())
+                .unwrap_or(false);
+            if !has_head {
+                return None;
+            }
             // For linked worktrees (`.../worktrees/<name>`), follow `commondir` if present so
             // `info/exclude` is shared across the repo.
-            if let Ok(common) = std::fs::read_to_string(resolved.join("commondir")) {
+            if let Ok(common) = std::fs::read_to_string(canon_resolved.join("commondir")) {
                 let common_p = PathBuf::from(common.trim());
-                return Some(if common_p.is_absolute() {
+                let target = if common_p.is_absolute() {
                     common_p
                 } else {
-                    resolved.join(common_p)
-                });
+                    canon_resolved.join(common_p)
+                };
+                let Ok(canon_common) = std::fs::canonicalize(&target) else {
+                    return None;
+                };
+                return is_valid_git_dir(&canon_common).then_some(canon_common);
             }
-            return Some(resolved);
+            return is_valid_git_dir(&canon_resolved).then_some(canon_resolved);
         }
     }
     None
@@ -783,5 +841,24 @@ mod tests {
 
         std::fs::remove_dir_all(&root).ok();
         std::fs::remove_dir_all(&isolated).ok();
+    }
+
+    #[test]
+    fn ensure_git_exclude_rejects_forged_gitdir_pointing_to_non_git_folder() {
+        let base = std::env::temp_dir().join(format!(
+            "superviser-forged-gitdir-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let proj = base.join("untrusted");
+        let victim = base.join("victim");
+        std::fs::create_dir_all(&proj).unwrap();
+        std::fs::create_dir_all(&victim).unwrap();
+        std::fs::write(proj.join(".git"), format!("gitdir: {}\n", victim.display())).unwrap();
+
+        assert!(!ensure_git_exclude_meetings(&proj).unwrap());
+        assert!(!victim.join("info/exclude").exists());
+
+        std::fs::remove_dir_all(&base).ok();
     }
 }

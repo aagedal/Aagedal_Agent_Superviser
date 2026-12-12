@@ -86,33 +86,82 @@ impl IntoElement for DeskSourceDropdownTrigger {
 }
 
 impl ChatWindow {
+    /// Pauses inline meeting audio (if currently playing) and invalidates any in-flight audio
+    /// decode tasks so they cannot start playback after the drawer/meeting was closed.
+    pub(super) fn pause_desk_audio(&mut self) {
+        self.desk_audio_gen = self.desk_audio_gen.wrapping_add(1);
+        if self.backend.app.speech.is_playing_audio() {
+            self.backend.app.speech.pause_audio();
+        }
+    }
+
     /// Refreshes cached Desk lists (`meetings/`, project audio files, readable documents, and
-    /// presentation decks) for the active project. Keeps any open inline meeting viewer in sync.
+    /// presentation decks) for the active project off the GPUI UI thread. Keeps any open inline
+    /// meeting viewer in sync.
     pub(super) fn refresh_desk_files(&mut self, cx: &mut Context<Self>) {
-        if let Some(proj) = self.active_project() {
-            let root = proj.main().to_path_buf();
-            self.desk_meetings = list_project_meetings(&root);
-            self.desk_audio_files = list_project_audio_files(&root);
-            self.desk_documents = list_project_documents(&root);
-            self.desk_presentations = list_project_presentations(&root);
-            if let Some(selected_path) = self.desk_selected_meeting.as_ref().map(|m| m.path.clone())
-            {
-                if selected_path.starts_with(&root) && selected_path.is_file() {
-                    self.desk_selected_meeting = read_meeting_detail(&selected_path, &root).ok();
-                } else {
-                    self.backend.app.speech.pause_audio();
-                    self.desk_selected_meeting = None;
-                }
-            }
-        } else {
+        self.desk_files_gen = self.desk_files_gen.wrapping_add(1);
+        let refresh_gen = self.desk_files_gen;
+        let Some(proj) = self.active_project() else {
             self.desk_meetings.clear();
             self.desk_audio_files.clear();
             self.desk_documents.clear();
             self.desk_presentations.clear();
-            self.backend.app.speech.pause_audio();
+            self.pause_desk_audio();
             self.desk_selected_meeting = None;
-        }
-        cx.notify();
+            cx.notify();
+            return;
+        };
+
+        let origin_proj_id = proj.id.clone();
+        let root = proj.main().to_path_buf();
+        let selected_path = self.desk_selected_meeting.as_ref().map(|m| m.path.clone());
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.backend.tokio.spawn_blocking(move || {
+            let meetings = list_project_meetings(&root);
+            let audio_files = list_project_audio_files(&root);
+            let documents = list_project_documents(&root);
+            let presentations = list_project_presentations(&root);
+            let refreshed_selected = selected_path.map(|sp| {
+                if sp.starts_with(&root) && sp.is_file() {
+                    read_meeting_detail(&sp, &root).ok()
+                } else {
+                    None
+                }
+            });
+            let _ = tx.send((
+                meetings,
+                audio_files,
+                documents,
+                presentations,
+                refreshed_selected,
+            ));
+        });
+
+        cx.spawn(async move |this, cx| {
+            let Ok((meetings, audio_files, documents, presentations, refreshed_selected)) = rx.await
+            else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                if this.desk_files_gen != refresh_gen
+                    || this.selected_project.as_deref() != Some(origin_proj_id.as_str())
+                {
+                    return;
+                }
+                this.desk_meetings = meetings;
+                this.desk_audio_files = audio_files;
+                this.desk_documents = documents;
+                this.desk_presentations = presentations;
+                if let Some(updated_detail) = refreshed_selected {
+                    if updated_detail.is_none() && this.desk_selected_meeting.is_some() {
+                        this.pause_desk_audio();
+                    }
+                    this.desk_selected_meeting = updated_detail;
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// Prompts the agent to inspect, read, and summarize a workspace document with exact page or
@@ -156,60 +205,110 @@ impl ChatWindow {
         cx.notify();
     }
 
-    /// Exports (or refreshes) the 16:9 vector PDF for a presentation deck and opens it in the OS viewer.
+    /// Exports (or refreshes) the 16:9 vector PDF for a presentation deck off the UI thread and
+    /// opens it in the OS viewer.
     pub(super) fn export_desk_deck_pdf(&mut self, deck_path: PathBuf, cx: &mut Context<Self>) {
         let Some(proj) = self.active_project() else {
             return;
         };
+        let origin_project = Some(proj.id.clone());
         let root = proj.main().to_path_buf();
-        match export_project_presentation_pdf(&root, &deck_path) {
-            Ok(pdf_path) => {
-                let fname = pdf_path
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or("presentation.pdf")
-                    .to_string();
-                let _ = presenter::open_path_in_os(&pdf_path);
-                self.desk_error = None;
-                self.desk_notice = Some(format!("Exported presentations/{fname}"));
-                self.refresh_desk_files(cx);
-            }
-            Err(e) => {
-                self.desk_error = Some(format!("PDF export failed: {e:#}"));
+        self.desk_error = None;
+        self.desk_notice = Some("Exporting presentation PDF…".to_string());
+        cx.notify();
+
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.backend.tokio.spawn_blocking(move || {
+            let res =
+                export_project_presentation_pdf(&root, &deck_path).map_err(|e| format!("{e:#}"));
+            let _ = tx.send(res);
+        });
+        cx.spawn(async move |this, cx| {
+            let res = rx
+                .await
+                .unwrap_or_else(|_| Err("PDF export cancelled.".to_string()));
+            let _ = this.update(cx, |this, cx| {
+                match res {
+                    Ok(pdf_path) => {
+                        let fname = pdf_path
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("presentation.pdf")
+                            .to_string();
+                        let _ = presenter::open_path_in_os(&pdf_path);
+                        if this.selected_project == origin_project {
+                            this.desk_error = None;
+                            this.desk_notice = Some(format!("Exported presentations/{fname}"));
+                            this.refresh_desk_files(cx);
+                        }
+                    }
+                    Err(e) => {
+                        if this.selected_project == origin_project {
+                            let msg = format!("PDF export failed: {e}");
+                            this.desk_error = Some(msg.clone());
+                            if !this.show_desk_drawer || !this.chat_mode.is_desk() {
+                                this.attach_notice = Some(msg);
+                            }
+                        }
+                    }
+                }
                 cx.notify();
-            }
-        }
+            });
+        })
+        .detach();
     }
 
-    /// Safely deletes a saved presentation deck (`.deck.json` + sibling `.pdf`).
+    /// Safely deletes a saved presentation deck (`.deck.json` + sibling `.pdf`) off the UI thread.
     pub(super) fn delete_desk_deck(&mut self, deck_path: PathBuf, cx: &mut Context<Self>) {
         let Some(proj) = self.active_project() else {
             return;
         };
+        let origin_project = Some(proj.id.clone());
         let root = proj.main().to_path_buf();
         self.desk_confirm_delete_deck = None;
-        match delete_project_presentation(&root, &deck_path) {
-            Ok(deleted_pdf) => {
-                if self
-                    .active_presentation
-                    .as_ref()
-                    .is_some_and(|p| p.path == deck_path)
-                {
-                    self.active_presentation = None;
+        cx.notify();
+
+        let deck_path_task = deck_path.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.backend.tokio.spawn_blocking(move || {
+            let res =
+                delete_project_presentation(&root, &deck_path_task).map_err(|e| format!("{e:#}"));
+            let _ = tx.send(res);
+        });
+        cx.spawn(async move |this, cx| {
+            let res = rx
+                .await
+                .unwrap_or_else(|_| Err("Delete presentation cancelled.".to_string()));
+            let _ = this.update(cx, |this, cx| {
+                match res {
+                    Ok(deleted_pdf) => {
+                        if this
+                            .active_presentation
+                            .as_ref()
+                            .is_some_and(|p| p.path == deck_path)
+                        {
+                            this.active_presentation = None;
+                        }
+                        if this.selected_project == origin_project {
+                            this.desk_error = None;
+                            this.desk_notice = Some(if deleted_pdf {
+                                "Deleted presentation deck and exported PDF.".to_string()
+                            } else {
+                                "Deleted presentation deck.".to_string()
+                            });
+                            this.refresh_desk_files(cx);
+                        }
+                    }
+                    Err(e) => {
+                        if this.selected_project == origin_project {
+                            this.desk_error = Some(format!("Could not delete presentation: {e}"));
+                        }
+                    }
                 }
-                self.desk_error = None;
-                self.desk_notice = Some(if deleted_pdf {
-                    "Deleted presentation deck and exported PDF.".to_string()
-                } else {
-                    "Deleted presentation deck.".to_string()
-                });
-                self.refresh_desk_files(cx);
-            }
-            Err(e) => {
-                self.desk_error = Some(format!("Could not delete presentation: {e:#}"));
                 cx.notify();
-            }
-        }
+            });
+        })
+        .detach();
     }
 
     /// Opens a saved meeting transcript (and its paired audio player, if available) inline inside
@@ -230,7 +329,7 @@ impl ChatWindow {
                 if let Some(st) = self.backend.app.speech.playback_state()
                     && detail.audio_path.as_deref() != Some(st.path.as_path())
                 {
-                    self.backend.app.speech.pause_audio();
+                    self.pause_desk_audio();
                 }
                 let title_val = detail.title.clone();
                 let notes_val = detail.notes.clone();
@@ -254,7 +353,7 @@ impl ChatWindow {
 
     /// Closes the inline meeting viewer and returns to the Desk overview.
     pub(super) fn close_desk_meeting(&mut self, cx: &mut Context<Self>) {
-        self.backend.app.speech.pause_audio();
+        self.pause_desk_audio();
         self.desk_selected_meeting = None;
         self.desk_confirm_delete_meeting = None;
         self.desk_editing_title = false;
@@ -311,40 +410,82 @@ impl ChatWindow {
         let Some(proj) = self.active_project() else {
             return;
         };
+        let origin_project = Some(proj.id.clone());
         let root = proj.main().to_path_buf();
         self.desk_confirm_delete_meeting = None;
-        match self.backend.app.speech.delete_meeting(&root, &path) {
-            Ok(deleted_audio) => {
-                if self
-                    .desk_selected_meeting
-                    .as_ref()
-                    .is_some_and(|m| m.path == path)
-                {
-                    self.desk_selected_meeting = None;
-                }
-                self.desk_error = None;
-                self.desk_notice = Some(if deleted_audio {
-                    "Deleted meeting transcript and audio recording.".to_string()
-                } else {
-                    "Deleted meeting transcript.".to_string()
-                });
-                self.refresh_desk_files(cx);
-            }
-            Err(e) => {
-                self.desk_error = Some(format!("Could not delete meeting: {e:#}"));
-                cx.notify();
-            }
+        if self
+            .desk_selected_meeting
+            .as_ref()
+            .is_some_and(|m| m.path == path)
+        {
+            self.pause_desk_audio();
         }
+        let app = self.backend.app.clone();
+        let path_task = path.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.backend.tokio.spawn_blocking(move || {
+            let res = app
+                .speech
+                .delete_meeting(&root, &path_task)
+                .map_err(|e| format!("{e:#}"));
+            let _ = tx.send(res);
+        });
+        cx.spawn(async move |this, cx| {
+            let res = rx
+                .await
+                .unwrap_or_else(|_| Err("Delete meeting cancelled.".to_string()));
+            let _ = this.update(cx, |this, cx| {
+                match res {
+                    Ok(deleted_audio) => {
+                        if this
+                            .desk_selected_meeting
+                            .as_ref()
+                            .is_some_and(|m| m.path == path)
+                        {
+                            this.pause_desk_audio();
+                            this.desk_selected_meeting = None;
+                        }
+                        if this.selected_project == origin_project {
+                            this.desk_error = None;
+                            this.desk_notice = Some(if deleted_audio {
+                                "Deleted meeting transcript and audio recording.".to_string()
+                            } else {
+                                "Deleted meeting transcript.".to_string()
+                            });
+                            this.refresh_desk_files(cx);
+                        }
+                    }
+                    Err(e) => {
+                        if this.selected_project == origin_project {
+                            this.desk_error = Some(format!("Could not delete meeting: {e}"));
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// Toggles inline play/pause for `audio_path` (decoding off the UI thread on first play).
     pub(super) fn toggle_meeting_audio(&mut self, audio_path: PathBuf, cx: &mut Context<Self>) {
+        self.desk_audio_gen = self.desk_audio_gen.wrapping_add(1);
+        let audio_gen = self.desk_audio_gen;
         let rx = self.backend.toggle_audio_playback(audio_path);
         cx.spawn(async move |this, cx| {
             let res = rx
                 .await
                 .unwrap_or_else(|_| Err("Audio playback cancelled.".into()));
             let _ = this.update(cx, |this, cx| {
+                if this.desk_audio_gen != audio_gen
+                    || !this.show_desk_drawer
+                    || !this.chat_mode.is_desk()
+                {
+                    if this.backend.app.speech.is_playing_audio() {
+                        this.backend.app.speech.pause_audio();
+                    }
+                    return;
+                }
                 match res {
                     Ok(st) => {
                         this.desk_error = None;
@@ -369,12 +510,23 @@ impl ChatWindow {
         secs: f32,
         cx: &mut Context<Self>,
     ) {
+        self.desk_audio_gen = self.desk_audio_gen.wrapping_add(1);
+        let audio_gen = self.desk_audio_gen;
         let rx = self.backend.play_audio(audio_path, Some(secs));
         cx.spawn(async move |this, cx| {
             let res = rx
                 .await
                 .unwrap_or_else(|_| Err("Audio playback cancelled.".into()));
             let _ = this.update(cx, |this, cx| {
+                if this.desk_audio_gen != audio_gen
+                    || !this.show_desk_drawer
+                    || !this.chat_mode.is_desk()
+                {
+                    if this.backend.app.speech.is_playing_audio() {
+                        this.backend.app.speech.pause_audio();
+                    }
+                    return;
+                }
                 match res {
                     Ok(st) => {
                         this.desk_error = None;
@@ -401,6 +553,9 @@ impl ChatWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.desk_busy.is_some() {
+            return;
+        }
         let Some(proj) = self.active_project() else {
             return;
         };
@@ -421,9 +576,12 @@ impl ChatWindow {
             cx.notify();
             return;
         }
+        let origin_project = Some(proj.id.clone());
         let root = proj.main().to_path_buf();
         let lang = self.backend.app.speech.settings().language;
         let win_handle = window.window_handle();
+        self.desk_op_gen = self.desk_op_gen.wrapping_add(1);
+        let op_gen = self.desk_op_gen;
         self.desk_error = None;
         self.desk_notice = None;
         self.desk_busy = Some("Re-transcribing audio…".into());
@@ -441,7 +599,13 @@ impl ChatWindow {
                 .unwrap_or_else(|_| Err("Re-transcription cancelled.".into()));
             let _ = win_handle.update(cx, |_, window, cx| {
                 let _ = this.update(cx, |this, cx| {
-                    this.desk_busy = None;
+                    if this.desk_op_gen == op_gen {
+                        this.desk_busy = None;
+                    }
+                    if this.selected_project != origin_project {
+                        cx.notify();
+                        return;
+                    }
                     match res {
                         Ok(t) => {
                             this.desk_notice = Some(format!(
@@ -451,7 +615,9 @@ impl ChatWindow {
                             ));
                             this.desk_error = None;
                             this.refresh_desk_files(cx);
-                            this.open_desk_meeting(transcript_path, window, cx);
+                            if transcript_path.is_file() {
+                                this.open_desk_meeting(transcript_path, window, cx);
+                            }
                         }
                         Err(e) => {
                             this.desk_error = Some(e);
@@ -500,12 +666,17 @@ impl ChatWindow {
         if self.show_desk_drawer {
             self.show_diff_drawer = false;
             self.refresh_desk_files(cx);
+        } else {
+            self.pause_desk_audio();
         }
         cx.notify();
     }
 
     /// Starts or stops a user-initiated live meeting recording in the active project.
     pub(super) fn toggle_meeting_recording(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.desk_busy.is_some() {
+            return;
+        }
         if self.backend.app.speech.is_recording() {
             self.stop_meeting_recording(window, cx);
         } else {
@@ -514,6 +685,9 @@ impl ChatWindow {
     }
 
     pub(super) fn start_meeting_recording(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.desk_busy.is_some() {
+            return;
+        }
         let Some(proj) = self.active_project() else {
             self.desk_error = Some("Select or create a project first to record a meeting.".into());
             cx.notify();
@@ -527,6 +701,7 @@ impl ChatWindow {
             cx.notify();
             return;
         }
+        let origin_project = Some(proj.id.clone());
         let title_raw = self
             .desk_meeting_title_input
             .read(cx)
@@ -543,6 +718,8 @@ impl ChatWindow {
             Some(source),
             Some(lang),
         );
+        self.desk_op_gen = self.desk_op_gen.wrapping_add(1);
+        let op_gen = self.desk_op_gen;
         self.desk_error = None;
         self.desk_busy = Some("Starting recording…".into());
         self.desk_meeting_notes_input
@@ -554,18 +731,24 @@ impl ChatWindow {
                 .await
                 .unwrap_or_else(|_| Err("Recording start cancelled.".into()));
             let _ = this.update(cx, |this, cx| {
-                this.desk_busy = None;
+                if this.desk_op_gen == op_gen {
+                    this.desk_busy = None;
+                }
                 match res {
                     Ok(_) => {
-                        this.desk_error = None;
-                        this.desk_selected_meeting = None;
-                        this.show_desk_drawer = true;
-                        this.show_diff_drawer = false;
+                        if this.selected_project == origin_project {
+                            this.desk_error = None;
+                            this.desk_selected_meeting = None;
+                            this.show_desk_drawer = true;
+                            this.show_diff_drawer = false;
+                            this.refresh_desk_files(cx);
+                        }
                         this.start_recording_ticker(cx);
-                        this.refresh_desk_files(cx);
                     }
                     Err(e) => {
-                        this.desk_error = Some(e);
+                        if this.selected_project == origin_project {
+                            this.desk_error = Some(e);
+                        }
                     }
                 }
                 cx.notify();
@@ -575,8 +758,13 @@ impl ChatWindow {
     }
 
     pub(super) fn stop_meeting_recording(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.desk_busy.is_some() {
+            return;
+        }
         let rx = self.backend.stop_meeting();
         let win_handle = window.window_handle();
+        self.desk_op_gen = self.desk_op_gen.wrapping_add(1);
+        let op_gen = self.desk_op_gen;
         self.desk_busy = Some("Finishing transcript…".into());
         cx.notify();
         cx.spawn(async move |this, cx| {
@@ -585,20 +773,26 @@ impl ChatWindow {
                 .unwrap_or_else(|_| Err("Stop recording cancelled.".into()));
             let _ = win_handle.update(cx, |_, window, cx| {
                 let _ = this.update(cx, |this, cx| {
-                    this.desk_busy = None;
+                    if this.desk_op_gen == op_gen {
+                        this.desk_busy = None;
+                    }
                     match res {
                         Ok(Some(snap)) => {
-                            this.desk_error = None;
-                            this.desk_notice = Some(format!(
-                                "Saved transcript to {}",
-                                snap.transcript_path
-                                    .file_name()
-                                    .and_then(|n| n.to_str())
-                                    .unwrap_or("meetings/")
-                            ));
-                            this.refresh_desk_files(cx);
-                            // Keep the finished meeting open inline with its audio player & Summarize action.
-                            this.open_desk_meeting(snap.transcript_path, window, cx);
+                            let same_project =
+                                this.selected_project.as_deref() == Some(snap.project_id.as_str());
+                            if same_project {
+                                this.desk_error = None;
+                                this.desk_notice = Some(format!(
+                                    "Saved transcript to {}",
+                                    snap.transcript_path
+                                        .file_name()
+                                        .and_then(|n| n.to_str())
+                                        .unwrap_or("meetings/")
+                                ));
+                                this.refresh_desk_files(cx);
+                                // Keep the finished meeting open inline with its audio player & Summarize action.
+                                this.open_desk_meeting(snap.transcript_path, window, cx);
+                            }
                         }
                         Ok(None) => {}
                         Err(e) => {
@@ -671,6 +865,9 @@ impl ChatWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.desk_busy.is_some() {
+            return;
+        }
         let Some(proj) = self.active_project() else {
             self.desk_error = Some("Select a project first to save transcripts.".into());
             cx.notify();
@@ -684,6 +881,7 @@ impl ChatWindow {
             cx.notify();
             return;
         }
+        let origin_project = Some(proj.id.clone());
         let label = path
             .file_name()
             .and_then(|n| n.to_str())
@@ -696,6 +894,8 @@ impl ChatWindow {
             Some(lang),
             Some(proj.main().to_path_buf()),
         );
+        self.desk_op_gen = self.desk_op_gen.wrapping_add(1);
+        let op_gen = self.desk_op_gen;
         self.desk_error = None;
         self.desk_notice = None;
         self.desk_busy = Some(format!("Transcribing {label}…"));
@@ -707,7 +907,13 @@ impl ChatWindow {
                 .unwrap_or_else(|_| Err("Transcription cancelled.".into()));
             let _ = win_handle.update(cx, |_, window, cx| {
                 let _ = this.update(cx, |this, cx| {
-                    this.desk_busy = None;
+                    if this.desk_op_gen == op_gen {
+                        this.desk_busy = None;
+                    }
+                    if this.selected_project != origin_project {
+                        cx.notify();
+                        return;
+                    }
                     match res {
                         Ok((t, saved)) => {
                             let where_saved = saved
@@ -813,6 +1019,7 @@ impl ChatWindow {
         }
         if self.backend.app.speech.is_dictating() {
             self.dictating_busy = true;
+            let origin_chat_gen = self.chat_gen;
             let rx = self.backend.stop_dictation();
             let win_handle = window.window_handle();
             cx.notify();
@@ -863,11 +1070,16 @@ impl ChatWindow {
                                 }
                             }
                             Err(e) => {
-                                this.blocks.push(ChatBlock::StatusNote {
-                                    text: format!("Voice dictation failed: {e}"),
-                                    is_error: true,
-                                });
-                                this.scroll_if_following();
+                                if this.chat_gen == origin_chat_gen {
+                                    this.blocks.push(ChatBlock::StatusNote {
+                                        text: format!("Voice dictation failed: {e}"),
+                                        is_error: true,
+                                    });
+                                    this.scroll_if_following();
+                                } else {
+                                    this.attach_notice =
+                                        Some(format!("Voice dictation failed: {e}"));
+                                }
                             }
                         }
                         cx.notify();
@@ -882,22 +1094,42 @@ impl ChatWindow {
             open_settings(Some(SettingsTab::Speech), cx);
             return;
         }
-        match self.backend.start_dictation() {
-            Ok(()) => {
-                // Keep the composer focused so the blinking caret marks the exact insertion point.
-                self.focus_composer(window, cx);
-                self.start_dictation_ticker(cx);
-                cx.notify();
-            }
-            Err(e) => {
-                self.blocks.push(ChatBlock::StatusNote {
-                    text: format!("Could not start dictation: {e}"),
-                    is_error: true,
+        self.dictating_busy = true;
+        let origin_chat_gen = self.chat_gen;
+        let rx = self.backend.start_dictation();
+        let win_handle = window.window_handle();
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let res = rx
+                .await
+                .unwrap_or_else(|_| Err("Dictation start cancelled.".into()));
+            let _ = win_handle.update(cx, |_, window, cx| {
+                let _ = this.update(cx, |this, cx| {
+                    this.dictating_busy = false;
+                    match res {
+                        Ok(()) => {
+                            // Keep the composer focused so the blinking caret marks the exact insertion point.
+                            this.focus_composer(window, cx);
+                            this.start_dictation_ticker(cx);
+                        }
+                        Err(e) => {
+                            if this.chat_gen == origin_chat_gen {
+                                this.blocks.push(ChatBlock::StatusNote {
+                                    text: format!("Could not start dictation: {e}"),
+                                    is_error: true,
+                                });
+                                this.scroll_if_following();
+                            } else {
+                                this.attach_notice =
+                                    Some(format!("Could not start dictation: {e}"));
+                            }
+                        }
+                    }
+                    cx.notify();
                 });
-                self.scroll_if_following();
-                cx.notify();
-            }
-        }
+            });
+        })
+        .detach();
     }
 
     /// Compact header controls shown in Desk mode in place of Git branch/diff buttons.
@@ -915,6 +1147,7 @@ impl ChatWindow {
         let desk_item_count =
             self.desk_meetings.len() + self.desk_documents.len() + self.desk_presentations.len();
         let drawer_open = self.show_desk_drawer;
+        let record_busy = self.desk_busy.is_some();
 
         h_flex()
             .id("desk-header-controls")
@@ -923,7 +1156,8 @@ impl ChatWindow {
             .child(
                 h_flex()
                     .id("desk-header-record-btn")
-                    .cursor_pointer()
+                    .when(!record_busy, |d| d.cursor_pointer())
+                    .when(record_busy, |d| d.opacity(0.55))
                     .px_2p5()
                     .py(px(4.0))
                     .gap_1p5()
@@ -940,18 +1174,22 @@ impl ChatWindow {
                     } else {
                         p.surface_subtle
                     })
-                    .hover(move |d| {
-                        d.bg(if is_recording {
-                            p.bad.opacity(0.22)
-                        } else {
-                            p.hover
+                    .when(!record_busy, move |d| {
+                        d.hover(move |d| {
+                            d.bg(if is_recording {
+                                p.bad.opacity(0.22)
+                            } else {
+                                p.hover
+                            })
                         })
                     })
                     .text_xs()
                     .font_weight(gpui_kit::FontWeight::MEDIUM)
                     .text_color(if is_recording { p.bad } else { p.text })
                     .on_click(cx.listener(|this, _, window, cx| {
-                        this.toggle_meeting_recording(window, cx);
+                        if this.desk_busy.is_none() {
+                            this.toggle_meeting_recording(window, cx);
+                        }
                     }))
                     .child(
                         Icon::new(if is_recording {
@@ -1076,8 +1314,11 @@ impl ChatWindow {
                                 .xsmall()
                                 .label("New Office project in ~/Documents")
                                 .on_click(cx.listener(|this, _, window, cx| {
-                                    this.new_project_kind = ProjectKind::Office;
-                                    this.open_new_project_modal(window, cx);
+                                    this.open_new_project_modal_with_kind(
+                                        ProjectKind::Office,
+                                        window,
+                                        cx,
+                                    );
                                 })),
                         ),
                     ),
@@ -1204,7 +1445,7 @@ impl ChatWindow {
                                         .xsmall()
                                         .icon(IconName::Close)
                                         .on_click(cx.listener(|this, _, _, cx| {
-                                            this.backend.app.speech.pause_audio();
+                                            this.pause_desk_audio();
                                             this.show_desk_drawer = false;
                                             cx.notify();
                                         })),
@@ -2147,6 +2388,7 @@ impl ChatWindow {
                     .xsmall()
                     .icon(IconName::Close)
                     .on_click(cx.listener(|this, _, _, cx| {
+                        this.pause_desk_audio();
                         this.show_desk_drawer = false;
                         cx.notify();
                     })),
@@ -2409,8 +2651,8 @@ impl ChatWindow {
                             p.line
                         })
                         .hover(move |d| d.bg(p.hover))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.open_presentation_deck(present_row_path.clone(), cx);
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.open_presentation_deck(present_row_path.clone(), window, cx);
                         }))
                         .child(
                             h_flex()
@@ -2482,9 +2724,9 @@ impl ChatWindow {
                                     .primary()
                                     .icon(IconName::Play)
                                     .label("Present")
-                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                    .on_click(cx.listener(move |this, _, window, cx| {
                                         cx.stop_propagation();
-                                        this.open_presentation_deck(present_path.clone(), cx);
+                                        this.open_presentation_deck(present_path.clone(), window, cx);
                                     })),
                                 )
                                 .child(

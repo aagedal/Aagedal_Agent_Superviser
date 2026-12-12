@@ -1374,7 +1374,9 @@ pub(crate) fn run_with_timeout(mut cmd: Command, timeout: Duration) -> Option<st
     // wait up to the remaining deadline without signaling a possibly-recycled PID after `try_wait`
     // has already reaped the direct child.
     let recv_bounded = |rx: std::sync::mpsc::Receiver<Vec<u8>>| -> Vec<u8> {
-        let rem = deadline.saturating_duration_since(Instant::now());
+        let rem = deadline
+            .saturating_duration_since(Instant::now())
+            .max(Duration::from_millis(100));
         rx.recv_timeout(rem).unwrap_or_default()
     };
     let stdout = recv_bounded(stdout_rx);
@@ -1477,13 +1479,22 @@ fn classify_codex_auth(
 
 fn classify_opencode_go_auth(success: bool, stdout: &str, stderr: &str) -> AuthState {
     let combined = format!("{stdout}\n{stderr}").to_ascii_lowercase();
-    if combined.contains("opencode-go") || combined.contains("opencode go") {
-        return AuthState::SignedIn;
+    if combined.contains("not logged in")
+        || combined.contains("logged out")
+        || combined.contains("not authenticated")
+        || combined.contains("unauthenticated")
+        || combined.contains("expired")
+    {
+        return AuthState::SignedOut;
     }
-    if success {
-        AuthState::SignedOut
+    if !success {
+        return AuthState::Unknown;
+    }
+    let out_lower = stdout.to_ascii_lowercase();
+    if out_lower.contains("opencode-go") || out_lower.contains("opencode go") {
+        AuthState::SignedIn
     } else {
-        AuthState::Unknown
+        AuthState::SignedOut
     }
 }
 
@@ -1683,15 +1694,21 @@ fn probe_opencode_go_models_with_binary(bin: &Path) -> Vec<DiscoveredModel> {
         (&["models", "--standalone"], true),
         (&["models", "opencode-go"], false),
     ];
+    let overall_deadline = Instant::now() + PROBE_TIMEOUT;
     for &(args, with_config) in ATTEMPTS {
+        let remaining = overall_deadline.saturating_duration_since(Instant::now());
+        if remaining < Duration::from_millis(200) {
+            break;
+        }
         let mut cmd = Command::new(bin);
         cmd.args(args);
         sanitize_command_env(SubscriptionProvider::OpenCodeGo, &mut cmd);
         if with_config {
             cmd.env("OPENCODE_CONFIG_CONTENT", OPENCODE_GO_MODELS_CONFIG);
         }
-        let Some(out) = run_with_timeout(cmd, PROBE_TIMEOUT) else {
-            continue;
+        let Some(out) = run_with_timeout(cmd, remaining) else {
+            // Timed out — don't stall another 20s retrying a hung CLI.
+            break;
         };
         if !out.status.success() {
             continue;
@@ -2245,5 +2262,25 @@ mod tests {
             assert!(String::from_utf8_lossy(&out.stdout).contains("Signed in."));
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn classify_opencode_go_auth_rejects_errors_and_negative_messages() {
+        assert_eq!(
+            classify_opencode_go_auth(false, "", "error: opencode-go auth expired"),
+            AuthState::SignedOut
+        );
+        assert_eq!(
+            classify_opencode_go_auth(false, "", "failed to read opencode-go config"),
+            AuthState::Unknown
+        );
+        assert_eq!(
+            classify_opencode_go_auth(true, "not logged in to opencode-go", ""),
+            AuthState::SignedOut
+        );
+        assert_eq!(
+            classify_opencode_go_auth(true, "opencode-go  active", ""),
+            AuthState::SignedIn
+        );
     }
 }

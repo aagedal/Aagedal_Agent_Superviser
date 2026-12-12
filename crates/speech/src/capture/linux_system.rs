@@ -32,7 +32,7 @@ impl LinuxSystemCapture {
             .name("superviser-pw-system-capture".into())
             .spawn(move || {
                 pw::init();
-                let mainloop = match pw::main_loop::MainLoop::new(None) {
+                let mainloop = match pw::main_loop::MainLoopBox::new(None) {
                     Ok(ml) => ml,
                     Err(e) => {
                         let _ = ready_tx.send(Err(anyhow::anyhow!(
@@ -41,7 +41,7 @@ impl LinuxSystemCapture {
                         return;
                     }
                 };
-                let context = match pw::context::Context::new(&mainloop) {
+                let context = match pw::context::ContextBox::new(mainloop.loop_(), None) {
                     Ok(c) => c,
                     Err(e) => {
                         let _ = ready_tx.send(Err(anyhow::anyhow!(
@@ -67,7 +67,7 @@ impl LinuxSystemCapture {
                     *pw::keys::STREAM_CAPTURE_SINK => "true",
                 };
 
-                let stream = match pw::stream::Stream::new(
+                let stream = match pw::stream::StreamBox::new(
                     &core,
                     "agent-superviser-system-audio",
                     props,
@@ -84,7 +84,7 @@ impl LinuxSystemCapture {
                 let tx_cb = tx.clone();
                 let stop_cb = worker_stop.clone();
                 let meters_cb = meters.clone();
-                let _listener = stream
+                let _listener = match stream
                     .add_local_listener_with_user_data(())
                     .process(move |stream, _| {
                         if stop_cb.load(Ordering::Relaxed) {
@@ -93,9 +93,12 @@ impl LinuxSystemCapture {
                         if let Some(mut buf) = stream.dequeue_buffer() {
                             let datas = buf.datas_mut();
                             if let Some(data) = datas.first_mut() {
+                                let offset = data.chunk().offset() as usize;
                                 let size = data.chunk().size() as usize;
                                 if let Some(slice) = data.data() {
-                                    let bytes = &slice[..size.min(slice.len())];
+                                    let start = offset.min(slice.len());
+                                    let end = offset.saturating_add(size).min(slice.len());
+                                    let bytes = &slice[start..end];
                                     let samples: Vec<f32> = bytes
                                         .chunks_exact(4)
                                         .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
@@ -111,7 +114,16 @@ impl LinuxSystemCapture {
                             }
                         }
                     })
-                    .register();
+                    .register()
+                {
+                    Ok(listener) => listener,
+                    Err(e) => {
+                        let _ = ready_tx.send(Err(anyhow::anyhow!(
+                            "Could not register PipeWire stream listener: {e}"
+                        )));
+                        return;
+                    }
+                };
 
                 let mut audio_info = spa::param::audio::AudioInfoRaw::new();
                 audio_info.set_format(spa::param::audio::AudioFormat::F32LE);
