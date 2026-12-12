@@ -109,8 +109,13 @@ impl ChatWindow {
     }
 
     /// Opens a saved meeting transcript (and its paired audio player, if available) inline inside
-    /// the Desk drawer.
-    pub(super) fn open_desk_meeting(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+    /// the Desk drawer and hydrates the inline title & notes editors.
+    pub(super) fn open_desk_meeting(
+        &mut self,
+        path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(proj) = self.active_project() else {
             return;
         };
@@ -123,7 +128,15 @@ impl ChatWindow {
                 {
                     self.backend.app.speech.pause_audio();
                 }
+                let title_val = detail.title.clone();
+                let notes_val = detail.notes.clone();
+                self.desk_detail_title_input
+                    .update(cx, |s, cx| s.set_value(title_val, window, cx));
+                self.desk_detail_notes_input
+                    .update(cx, |s, cx| s.set_value(notes_val, window, cx));
                 self.desk_selected_meeting = Some(detail);
+                self.desk_confirm_delete_meeting = None;
+                self.desk_editing_title = false;
                 self.show_desk_drawer = true;
                 self.show_diff_drawer = false;
                 self.desk_error = None;
@@ -139,7 +152,85 @@ impl ChatWindow {
     pub(super) fn close_desk_meeting(&mut self, cx: &mut Context<Self>) {
         self.backend.app.speech.pause_audio();
         self.desk_selected_meeting = None;
+        self.desk_confirm_delete_meeting = None;
+        self.desk_editing_title = false;
         cx.notify();
+    }
+
+    /// Persists edited title and notes from the inline meeting detail inputs back to the
+    /// meeting's `meetings/*.md` file and refreshes the Meetings list.
+    pub(super) fn save_desk_meeting_metadata(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(proj) = self.active_project() else {
+            return;
+        };
+        let Some(current) = self.desk_selected_meeting.as_ref() else {
+            return;
+        };
+        let root = proj.main().to_path_buf();
+        let path = current.path.clone();
+        let new_title = self.desk_detail_title_input.read(cx).value().to_string();
+        let new_notes = self.desk_detail_notes_input.read(cx).value().to_string();
+
+        match self
+            .backend
+            .app
+            .speech
+            .update_meeting_metadata(&root, &path, &new_title, &new_notes)
+        {
+            Ok(updated) => {
+                let title_val = updated.title.clone();
+                let notes_val = updated.notes.clone();
+                self.desk_detail_title_input
+                    .update(cx, |s, cx| s.set_value(title_val, window, cx));
+                self.desk_detail_notes_input
+                    .update(cx, |s, cx| s.set_value(notes_val, window, cx));
+                self.desk_selected_meeting = Some(updated);
+                self.desk_editing_title = false;
+                self.desk_error = None;
+                self.desk_notice = Some("Saved meeting title and notes.".to_string());
+                self.refresh_desk_files(cx);
+            }
+            Err(e) => {
+                self.desk_error = Some(format!("Could not save meeting details: {e:#}"));
+                cx.notify();
+            }
+        }
+    }
+
+    /// Deletes a saved meeting transcript (`meetings/*.md`) and its paired in-app audio recording
+    /// inside `meetings/` (if any), closing the inline viewer if it was open.
+    pub(super) fn delete_desk_meeting(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        let Some(proj) = self.active_project() else {
+            return;
+        };
+        let root = proj.main().to_path_buf();
+        self.desk_confirm_delete_meeting = None;
+        match self.backend.app.speech.delete_meeting(&root, &path) {
+            Ok(deleted_audio) => {
+                if self
+                    .desk_selected_meeting
+                    .as_ref()
+                    .is_some_and(|m| m.path == path)
+                {
+                    self.desk_selected_meeting = None;
+                }
+                self.desk_error = None;
+                self.desk_notice = Some(if deleted_audio {
+                    "Deleted meeting transcript and audio recording.".to_string()
+                } else {
+                    "Deleted meeting transcript.".to_string()
+                });
+                self.refresh_desk_files(cx);
+            }
+            Err(e) => {
+                self.desk_error = Some(format!("Could not delete meeting: {e:#}"));
+                cx.notify();
+            }
+        }
     }
 
     /// Toggles inline play/pause for `audio_path` (decoding off the UI thread on first play).
@@ -203,11 +294,21 @@ impl ChatWindow {
         &mut self,
         transcript_path: PathBuf,
         audio_path: PathBuf,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let Some(proj) = self.active_project() else {
             return;
         };
+        if let Some(detail) = self.desk_selected_meeting.as_ref()
+            && detail.path == transcript_path
+        {
+            let title_draft = self.desk_detail_title_input.read(cx).value().trim().to_string();
+            let notes_draft = self.desk_detail_notes_input.read(cx).value().trim().to_string();
+            if title_draft != detail.title.trim() || notes_draft != detail.notes.trim() {
+                self.save_desk_meeting_metadata(window, cx);
+            }
+        }
         if !self.backend.app.speech.has_installed_model() {
             self.desk_error = Some(
                 "No local speech model installed yet. Open Settings → Speech to pick or download a model."
@@ -218,6 +319,7 @@ impl ChatWindow {
         }
         let root = proj.main().to_path_buf();
         let lang = self.backend.app.speech.settings().language;
+        let win_handle = window.window_handle();
         self.desk_error = None;
         self.desk_notice = None;
         self.desk_busy = Some("Re-transcribing audio…".into());
@@ -233,24 +335,26 @@ impl ChatWindow {
             let res = rx
                 .await
                 .unwrap_or_else(|_| Err("Re-transcription cancelled.".into()));
-            let _ = this.update(cx, |this, cx| {
-                this.desk_busy = None;
-                match res {
-                    Ok(t) => {
-                        this.desk_notice = Some(format!(
-                            "Re-transcribed with {} ({})",
-                            t.model_name,
-                            language_label(&t.language)
-                        ));
-                        this.desk_error = None;
-                        this.refresh_desk_files(cx);
-                        this.open_desk_meeting(transcript_path, cx);
+            let _ = win_handle.update(cx, |_, window, cx| {
+                let _ = this.update(cx, |this, cx| {
+                    this.desk_busy = None;
+                    match res {
+                        Ok(t) => {
+                            this.desk_notice = Some(format!(
+                                "Re-transcribed with {} ({})",
+                                t.model_name,
+                                language_label(&t.language)
+                            ));
+                            this.desk_error = None;
+                            this.refresh_desk_files(cx);
+                            this.open_desk_meeting(transcript_path, window, cx);
+                        }
+                        Err(e) => {
+                            this.desk_error = Some(e);
+                        }
                     }
-                    Err(e) => {
-                        this.desk_error = Some(e);
-                    }
-                }
-                cx.notify();
+                    cx.notify();
+                });
             });
         })
         .detach();
@@ -299,7 +403,7 @@ impl ChatWindow {
     /// Starts or stops a user-initiated live meeting recording in the active project.
     pub(super) fn toggle_meeting_recording(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.backend.app.speech.is_recording() {
-            self.stop_meeting_recording(cx);
+            self.stop_meeting_recording(window, cx);
         } else {
             self.start_meeting_recording(window, cx);
         }
@@ -366,36 +470,39 @@ impl ChatWindow {
         .detach();
     }
 
-    pub(super) fn stop_meeting_recording(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn stop_meeting_recording(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let rx = self.backend.stop_meeting();
+        let win_handle = window.window_handle();
         self.desk_busy = Some("Finishing transcript…".into());
         cx.notify();
         cx.spawn(async move |this, cx| {
             let res = rx
                 .await
                 .unwrap_or_else(|_| Err("Stop recording cancelled.".into()));
-            let _ = this.update(cx, |this, cx| {
-                this.desk_busy = None;
-                match res {
-                    Ok(Some(snap)) => {
-                        this.desk_error = None;
-                        this.desk_notice = Some(format!(
-                            "Saved transcript to {}",
-                            snap.transcript_path
-                                .file_name()
-                                .and_then(|n| n.to_str())
-                                .unwrap_or("meetings/")
-                        ));
-                        this.refresh_desk_files(cx);
-                        // Keep the finished meeting open inline with its audio player & Summarize action.
-                        this.open_desk_meeting(snap.transcript_path, cx);
+            let _ = win_handle.update(cx, |_, window, cx| {
+                let _ = this.update(cx, |this, cx| {
+                    this.desk_busy = None;
+                    match res {
+                        Ok(Some(snap)) => {
+                            this.desk_error = None;
+                            this.desk_notice = Some(format!(
+                                "Saved transcript to {}",
+                                snap.transcript_path
+                                    .file_name()
+                                    .and_then(|n| n.to_str())
+                                    .unwrap_or("meetings/")
+                            ));
+                            this.refresh_desk_files(cx);
+                            // Keep the finished meeting open inline with its audio player & Summarize action.
+                            this.open_desk_meeting(snap.transcript_path, window, cx);
+                        }
+                        Ok(None) => {}
+                        Err(e) => {
+                            this.desk_error = Some(e);
+                        }
                     }
-                    Ok(None) => {}
-                    Err(e) => {
-                        this.desk_error = Some(e);
-                    }
-                }
-                cx.notify();
+                    cx.notify();
+                });
             });
         })
         .detach();
@@ -432,13 +539,20 @@ impl ChatWindow {
     }
 
     /// Opens the OS file picker to choose an audio file and transcribe it into `meetings/`.
-    pub(super) fn choose_and_transcribe_audio(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn choose_and_transcribe_audio(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let entity = cx.entity().downgrade();
+        let win_handle = window.window_handle();
         choose_file(
             "Choose an audio file to transcribe",
             move |path, cx| {
-                let _ = entity.update(cx, |this, cx| {
-                    this.transcribe_audio_path(path, cx);
+                let _ = win_handle.update(cx, |_, window, cx| {
+                    let _ = entity.update(cx, |this, cx| {
+                        this.transcribe_audio_path(path, window, cx);
+                    });
                 });
             },
             cx,
@@ -447,7 +561,12 @@ impl ChatWindow {
 
     /// Transcribes `path` using the active local Whisper/Parakeet model and saves a Markdown
     /// transcript into `<project>/meetings/`.
-    pub(super) fn transcribe_audio_path(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+    pub(super) fn transcribe_audio_path(
+        &mut self,
+        path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(proj) = self.active_project() else {
             self.desk_error = Some("Select a project first to save transcripts.".into());
             cx.notify();
@@ -467,6 +586,7 @@ impl ChatWindow {
             .unwrap_or("audio")
             .to_string();
         let lang = self.backend.app.speech.settings().language;
+        let win_handle = window.window_handle();
         let rx = self.backend.transcribe_audio_file(
             path,
             Some(lang),
@@ -481,45 +601,57 @@ impl ChatWindow {
             let res = rx
                 .await
                 .unwrap_or_else(|_| Err("Transcription cancelled.".into()));
-            let _ = this.update(cx, |this, cx| {
-                this.desk_busy = None;
-                match res {
-                    Ok((t, saved)) => {
-                        let where_saved = saved
-                            .as_ref()
-                            .and_then(|p| p.file_name().map(|n| n.to_string_lossy().to_string()))
-                            .map(|f| format!(" → meetings/{f}"))
-                            .unwrap_or_default();
-                        this.desk_notice = Some(format!(
-                            "Transcribed {} ({} · {}){where_saved}",
-                            label,
-                            format_timestamp(t.duration_secs),
-                            t.model_name
-                        ));
-                        this.desk_error = None;
-                        this.refresh_desk_files(cx);
-                        if let Some(saved_path) = saved {
-                            this.open_desk_meeting(saved_path, cx);
+            let _ = win_handle.update(cx, |_, window, cx| {
+                let _ = this.update(cx, |this, cx| {
+                    this.desk_busy = None;
+                    match res {
+                        Ok((t, saved)) => {
+                            let where_saved = saved
+                                .as_ref()
+                                .and_then(|p| p.file_name().map(|n| n.to_string_lossy().to_string()))
+                                .map(|f| format!(" → meetings/{f}"))
+                                .unwrap_or_default();
+                            this.desk_notice = Some(format!(
+                                "Transcribed {} ({} · {}){where_saved}",
+                                label,
+                                format_timestamp(t.duration_secs),
+                                t.model_name
+                            ));
+                            this.desk_error = None;
+                            this.refresh_desk_files(cx);
+                            if let Some(saved_path) = saved {
+                                this.open_desk_meeting(saved_path, window, cx);
+                            }
+                        }
+                        Err(e) => {
+                            this.desk_error = Some(e);
                         }
                     }
-                    Err(e) => {
-                        this.desk_error = Some(e);
-                    }
-                }
-                cx.notify();
+                    cx.notify();
+                });
             });
         })
         .detach();
     }
 
     /// Inserts a `/meeting-notes` prompt for the live or selected meeting right into the composer
-    /// (and sends it if idle).
+    /// (and sends it if idle). Automatically saves any unsaved inline title/notes edits first so
+    /// the summary always includes the user's latest notes.
     pub(super) fn trigger_meeting_summary(
         &mut self,
         filename: Option<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if let Some(detail) = self.desk_selected_meeting.as_ref()
+            && filename.as_deref() == Some(detail.filename.as_str())
+        {
+            let title_draft = self.desk_detail_title_input.read(cx).value().trim().to_string();
+            let notes_draft = self.desk_detail_notes_input.read(cx).value().trim().to_string();
+            if title_draft != detail.title.trim() || notes_draft != detail.notes.trim() {
+                self.save_desk_meeting_metadata(window, cx);
+            }
+        }
         let prompt = match filename {
             Some(name) => format!(
                 "/meeting-notes Summarize the meeting transcript `meetings/{name}` into key decisions, action items, and open questions."
@@ -1283,30 +1415,59 @@ impl ChatWindow {
                         }),
                 );
             }
+        }
 
-            // Live scratchpad notes merged into the transcript file
-            recorder_card = recorder_card.child(
-                v_flex()
-                    .gap_1()
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_weight(gpui_kit::FontWeight::MEDIUM)
-                            .text_color(p.muted)
-                            .child("Your notes (merged with transcript)"),
-                    )
-                    .child(
-                        div()
-                            .h(px(72.0))
-                            .child(Textarea::new(&self.desk_meeting_notes_input)),
+        body = body.child(recorder_card);
+
+        // Separate, spacious Meeting Notes & Terms card + Live Transcript card while recording
+        // so user notes never feel cramped or mixed into the transcription stream.
+        if let Some(live) = active_meeting.as_ref() {
+            let notes_card = v_flex()
+                .p_3()
+                .gap_2()
+                .rounded(crate::design::radius::MD)
+                .bg(p.surface_subtle)
+                .border_1()
+                .border_color(p.line)
+                .child(
+                    h_flex()
+                        .justify_between()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                .text_color(p.text)
+                                .child("Meeting notes & terms"),
+                        )
+                        .child(
+                            div()
+                                .px_1p5()
+                                .py(px(1.5))
+                                .rounded_full()
+                                .bg(p.accent.opacity(0.12))
+                                .text_size(px(10.0))
+                                .text_color(p.accent)
+                                .child("Guides spelling & summary"),
+                        ),
+                )
+                .child(
+                    div().text_size(px(11.0)).text_color(p.muted).child(
+                        "Names, acronyms, and notes written here are fed live into the speech & summary models to self-correct spelling.",
                     ),
-            );
+                )
+                .child(
+                    div()
+                        .h(px(160.0))
+                        .child(Textarea::new(&self.desk_meeting_notes_input)),
+                );
+            body = body.child(notes_card);
 
-            // Live transcript tail
             let mut seg_list = v_flex()
-                .p_2()
+                .p_2p5()
                 .gap_1p5()
-                .max_h(px(190.0))
+                .max_h(px(210.0))
                 .overflow_y_scrollbar()
                 .rounded(crate::design::radius::SM)
                 .bg(p.bg)
@@ -1334,10 +1495,34 @@ impl ChatWindow {
                     );
                 }
             }
-            recorder_card = recorder_card.child(seg_list);
+            let live_transcript_card = v_flex()
+                .p_3()
+                .gap_2()
+                .rounded(crate::design::radius::MD)
+                .bg(p.surface_subtle)
+                .border_1()
+                .border_color(p.line)
+                .child(
+                    h_flex()
+                        .justify_between()
+                        .items_center()
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                .text_color(p.text)
+                                .child("Live transcript"),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(10.5))
+                                .text_color(p.muted)
+                                .child(format!("{} segments", live.segments.len())),
+                        ),
+                )
+                .child(seg_list);
+            body = body.child(live_transcript_card);
         }
-
-        body = body.child(recorder_card);
 
         // 4. Connected Meetings & Transcripts list (`meetings/*.md` + paired `.wav`/audio)
         let mut meetings_card = v_flex()
@@ -1380,7 +1565,15 @@ impl ChatWindow {
             for (idx, m) in self.desk_meetings.iter().take(20).enumerate() {
                 let fname = m.filename.clone();
                 let open_inline_path = m.path.clone();
+                let delete_path_arm = m.path.clone();
+                let delete_path_confirm = m.path.clone();
+                let is_confirming_del =
+                    self.desk_confirm_delete_meeting.as_ref() == Some(&m.path);
                 let has_audio = m.audio_path.is_some();
+                let deletes_in_meetings_audio = m
+                    .audio_path
+                    .as_ref()
+                    .is_some_and(|ap| ap.parent() == m.path.parent());
                 let mut meta_parts: Vec<String> = Vec::new();
                 if let Some(dur) = &m.duration_label {
                     meta_parts.push(dur.clone());
@@ -1399,10 +1592,14 @@ impl ChatWindow {
                         .rounded(crate::design::radius::SM)
                         .bg(p.bg)
                         .border_1()
-                        .border_color(p.line)
+                        .border_color(if is_confirming_del {
+                            p.bad.opacity(0.55)
+                        } else {
+                            p.line
+                        })
                         .hover(move |d| d.bg(p.hover))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.open_desk_meeting(open_inline_path.clone(), cx);
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.open_desk_meeting(open_inline_path.clone(), window, cx);
                         }))
                         .child(
                             h_flex()
@@ -1482,6 +1679,42 @@ impl ChatWindow {
                                                         },
                                                     )),
                                                 ),
+                                        )
+                                        .child(
+                                            div()
+                                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                    cx.stop_propagation();
+                                                })
+                                                .child(
+                                                    Button::new(SharedString::from(format!(
+                                                        "desk-del-arm-{idx}"
+                                                    )))
+                                                    .ghost()
+                                                    .xsmall()
+                                                    .icon(IconName::Trash)
+                                                    .tooltip(if deletes_in_meetings_audio {
+                                                        "Delete transcript and recording"
+                                                    } else {
+                                                        "Delete transcript"
+                                                    })
+                                                    .on_click(cx.listener(
+                                                        move |this, _, _, cx| {
+                                                            cx.stop_propagation();
+                                                            if this
+                                                                .desk_confirm_delete_meeting
+                                                                .as_ref()
+                                                                == Some(&delete_path_arm)
+                                                            {
+                                                                this.desk_confirm_delete_meeting =
+                                                                    None;
+                                                            } else {
+                                                                this.desk_confirm_delete_meeting =
+                                                                    Some(delete_path_arm.clone());
+                                                            }
+                                                            cx.notify();
+                                                        },
+                                                    )),
+                                                ),
                                         ),
                                 ),
                         )
@@ -1501,6 +1734,69 @@ impl ChatWindow {
                                     .text_color(p.muted)
                                     .truncate()
                                     .child(m.preview.clone()),
+                            )
+                        })
+                        .when(is_confirming_del, |col| {
+                            col.child(
+                                h_flex()
+                                    .mt_1()
+                                    .px_2()
+                                    .py_1()
+                                    .gap_2()
+                                    .items_center()
+                                    .justify_between()
+                                    .rounded(crate::design::radius::SM)
+                                    .bg(p.bad.opacity(0.10))
+                                    .border_1()
+                                    .border_color(p.bad.opacity(0.35))
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation();
+                                    })
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .text_size(px(11.0))
+                                            .text_color(p.bad)
+                                            .child(if deletes_in_meetings_audio {
+                                                "Delete transcript & recording?"
+                                            } else {
+                                                "Delete transcript?"
+                                            }),
+                                    )
+                                    .child(
+                                        h_flex()
+                                            .gap_1()
+                                            .flex_shrink_0()
+                                            .child(
+                                                Button::new(SharedString::from(format!(
+                                                    "desk-del-confirm-{idx}"
+                                                )))
+                                                .xsmall()
+                                                .danger()
+                                                .label("Delete")
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    this.delete_desk_meeting(
+                                                        delete_path_confirm.clone(),
+                                                        cx,
+                                                    );
+                                                })),
+                                            )
+                                            .child(
+                                                Button::new(SharedString::from(format!(
+                                                    "desk-del-cancel-{idx}"
+                                                )))
+                                                .xsmall()
+                                                .ghost()
+                                                .label("Cancel")
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    this.desk_confirm_delete_meeting = None;
+                                                    cx.notify();
+                                                })),
+                                            ),
+                                    ),
                             )
                         }),
                 );
@@ -1533,8 +1829,8 @@ impl ChatWindow {
                             .xsmall()
                             .disabled(active_model.is_none() || busy_msg.is_some())
                             .label("Choose file…")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.choose_and_transcribe_audio(cx);
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.choose_and_transcribe_audio(window, cx);
                             })),
                     ),
             );
@@ -1575,8 +1871,8 @@ impl ChatWindow {
                                 .xsmall()
                                 .disabled(active_model.is_none() || busy_msg.is_some())
                                 .label("Transcribe")
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.transcribe_audio_path(path.clone(), cx);
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.transcribe_audio_path(path.clone(), window, cx);
                                 })),
                         ),
                 );
@@ -1678,21 +1974,110 @@ impl ChatWindow {
 
         let mut col = v_flex().w_full().gap_3();
 
-        // 1. Header + primary actions card
+        // 1. Header + inline editable title + primary actions card
+        let title_draft = self
+            .desk_detail_title_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        let notes_draft = self
+            .desk_detail_notes_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        let notes_dirty = notes_draft != detail.notes.trim();
+        let title_for_reset = detail.title.clone();
+
         let mut header_card = v_flex()
             .p_3()
             .gap_2()
             .rounded(crate::design::radius::MD)
             .bg(p.surface_subtle)
             .border_1()
-            .border_color(p.line)
-            .child(
-                div()
-                    .text_sm()
-                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                    .text_color(p.text)
-                    .child(detail.title.clone()),
+            .border_color(p.line);
+
+        if self.desk_editing_title {
+            header_card = header_card.child(
+                v_flex()
+                    .gap_1p5()
+                    .child(Input::new(&self.desk_detail_title_input))
+                    .child(
+                        h_flex()
+                            .gap_1p5()
+                            .items_center()
+                            .child(
+                                Button::new("desk-detail-title-save")
+                                    .xsmall()
+                                    .primary()
+                                    .disabled(title_draft.is_empty())
+                                    .icon(IconName::Check)
+                                    .label("Save title")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.save_desk_meeting_metadata(window, cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("desk-detail-title-cancel")
+                                    .xsmall()
+                                    .ghost()
+                                    .label("Cancel")
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.desk_detail_title_input.update(cx, |s, cx| {
+                                            s.set_value(title_for_reset.clone(), window, cx);
+                                        });
+                                        this.desk_editing_title = false;
+                                        cx.notify();
+                                    })),
+                            ),
+                    ),
             );
+        } else {
+            let title_for_edit = detail.title.clone();
+            header_card = header_card.child(
+                h_flex()
+                    .justify_between()
+                    .items_start()
+                    .gap_1p5()
+                    .child(
+                        div()
+                            .id("desk-detail-title-display")
+                            .flex_1()
+                            .min_w_0()
+                            .cursor_pointer()
+                            .text_sm()
+                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                            .text_color(p.text)
+                            .tooltip(|w, cx| Tooltip::new("Click to rename recording").build(w, cx))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.desk_detail_title_input.update(cx, |s, cx| {
+                                    s.set_value(title_for_edit.clone(), window, cx);
+                                    s.focus(window, cx);
+                                });
+                                this.desk_editing_title = true;
+                                cx.notify();
+                            }))
+                            .child(detail.title.clone()),
+                    )
+                    .child({
+                        let title_for_btn = detail.title.clone();
+                        Button::new("desk-detail-title-edit-btn")
+                            .ghost()
+                            .xsmall()
+                            .icon(IconName::Pencil)
+                            .tooltip("Rename recording")
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.desk_detail_title_input.update(cx, |s, cx| {
+                                    s.set_value(title_for_btn.clone(), window, cx);
+                                    s.focus(window, cx);
+                                });
+                                this.desk_editing_title = true;
+                                cx.notify();
+                            }))
+                    }),
+            );
+        }
 
         if !meta_line.is_empty() {
             header_card = header_card.child(
@@ -1714,6 +2099,15 @@ impl ChatWindow {
                 })),
         );
 
+        let is_confirming_detail_del =
+            self.desk_confirm_delete_meeting.as_ref() == Some(&detail.path);
+        let detail_deletes_audio = detail
+            .audio_path
+            .as_ref()
+            .is_some_and(|ap| ap.parent() == detail.path.parent());
+        let detail_del_arm_path = detail.path.clone();
+        let detail_del_confirm_path = detail.path.clone();
+
         if let Some(audio_path) = detail.audio_path.clone() {
             let transcript_path = detail.path.clone();
             actions = actions.child(
@@ -1722,16 +2116,91 @@ impl ChatWindow {
                     .disabled(!has_model || busy)
                     .icon(IconName::RefreshCw)
                     .label("Re-transcribe")
-                    .on_click(cx.listener(move |this, _, _, cx| {
+                    .on_click(cx.listener(move |this, _, window, cx| {
                         this.retranscribe_selected_meeting(
                             transcript_path.clone(),
                             audio_path.clone(),
+                            window,
                             cx,
                         );
                     })),
             );
         }
+        actions = actions.child(
+            Button::new("desk-detail-delete-arm")
+                .small()
+                .ghost()
+                .disabled(busy)
+                .icon(IconName::Trash)
+                .tooltip(if detail_deletes_audio {
+                    "Delete transcript and recording"
+                } else {
+                    "Delete transcript"
+                })
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if this.desk_confirm_delete_meeting.as_ref() == Some(&detail_del_arm_path) {
+                        this.desk_confirm_delete_meeting = None;
+                    } else {
+                        this.desk_confirm_delete_meeting = Some(detail_del_arm_path.clone());
+                    }
+                    cx.notify();
+                })),
+        );
         header_card = header_card.child(actions);
+
+        if is_confirming_detail_del {
+            header_card = header_card.child(
+                h_flex()
+                    .px_2p5()
+                    .py_1p5()
+                    .gap_2()
+                    .items_center()
+                    .justify_between()
+                    .rounded(crate::design::radius::SM)
+                    .bg(p.bad.opacity(0.10))
+                    .border_1()
+                    .border_color(p.bad.opacity(0.35))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_xs()
+                            .text_color(p.bad)
+                            .child(if detail_deletes_audio {
+                                "Permanently delete transcript and audio recording?"
+                            } else {
+                                "Permanently delete this transcript?"
+                            }),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_1()
+                            .flex_shrink_0()
+                            .child(
+                                Button::new("desk-detail-delete-confirm")
+                                    .xsmall()
+                                    .danger()
+                                    .label("Delete")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.delete_desk_meeting(
+                                            detail_del_confirm_path.clone(),
+                                            cx,
+                                        );
+                                    })),
+                            )
+                            .child(
+                                Button::new("desk-detail-delete-cancel")
+                                    .xsmall()
+                                    .ghost()
+                                    .label("Cancel")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.desk_confirm_delete_meeting = None;
+                                        cx.notify();
+                                    })),
+                            ),
+                    ),
+            );
+        }
         col = col.child(header_card);
 
         // 2. Inline Audio Player card (whenever a paired recording or source audio file exists)
@@ -1879,31 +2348,66 @@ impl ChatWindow {
             col = col.child(player_card);
         }
 
-        // 3. Notes card (when present)
-        if !detail.notes.is_empty() {
-            col = col.child(
-                v_flex()
-                    .p_3()
-                    .gap_1p5()
-                    .rounded(crate::design::radius::MD)
-                    .bg(p.surface_subtle)
-                    .border_1()
-                    .border_color(p.line)
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                            .text_color(p.text)
-                            .child("Notes"),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(p.text.opacity(0.9))
-                            .child(detail.notes.clone()),
+        // 3. Spacious, dedicated Meeting Notes & Terms card (visually separate from Transcript;
+        //    used by both Re-transcribe and Summarize to self-correct names, acronyms, and terms)
+        col = col.child(
+            v_flex()
+                .p_3()
+                .gap_2()
+                .rounded(crate::design::radius::MD)
+                .bg(p.surface_subtle)
+                .border_1()
+                .border_color(if notes_dirty {
+                    p.accent.opacity(0.55)
+                } else {
+                    p.line
+                })
+                .child(
+                    h_flex()
+                        .justify_between()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            h_flex()
+                                .gap_1p5()
+                                .items_center()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                        .text_color(p.text)
+                                        .child("Meeting notes & terms"),
+                                )
+                                .when(notes_dirty, |row| {
+                                    row.child(
+                                        div()
+                                            .text_size(px(10.0))
+                                            .text_color(p.accent)
+                                            .child("Unsaved"),
+                                    )
+                                }),
+                        )
+                        .child(
+                            Button::new("desk-detail-notes-save")
+                                .xsmall()
+                                .disabled(!notes_dirty)
+                                .label(if notes_dirty { "Save note" } else { "Saved" })
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.save_desk_meeting_metadata(window, cx);
+                                })),
+                        ),
+                )
+                .child(
+                    div().text_size(px(11.0)).text_color(p.muted).child(
+                        "Add attendee names, acronyms, or notes — Re-transcribe and Summarize use them to self-correct spelling.",
                     ),
-            );
-        }
+                )
+                .child(
+                    div()
+                        .h(px(150.0))
+                        .child(Textarea::new(&self.desk_detail_notes_input)),
+                ),
+        );
 
         // 4. Inline Timestamped Transcript Viewer
         let mut transcript_card = v_flex()

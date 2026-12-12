@@ -165,9 +165,15 @@ pub struct ChatWindow {
     desk_meetings: Vec<superviser_backend::MeetingFileSummary>,
     desk_audio_files: Vec<superviser_backend::ProjectAudioFile>,
     desk_selected_meeting: Option<superviser_backend::MeetingDetail>,
+    desk_confirm_delete_meeting: Option<PathBuf>,
+    desk_editing_title: bool,
     desk_meeting_title_input: Entity<InputState>,
     desk_meeting_notes_input: Entity<TextareaState>,
     _desk_meeting_notes_sub: Subscription,
+    desk_detail_title_input: Entity<InputState>,
+    _desk_detail_title_sub: Subscription,
+    desk_detail_notes_input: Entity<TextareaState>,
+    _desk_detail_notes_sub: Subscription,
     post_edit_check_override: Option<String>,
     cached_post_edit_configured: Option<String>,
     cached_post_edit_detected: Option<String>,
@@ -426,8 +432,9 @@ impl ChatWindow {
         let desk_meeting_title_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("Meeting title (optional)"));
         let desk_meeting_notes_input = cx.new(|cx| {
-            TextareaState::new(window, cx)
-                .placeholder("Jot down quick highlights or action items during the call…")
+            TextareaState::new(window, cx).placeholder(
+                "Jot down attendee names, acronyms, technical terms, or highlights — guides speech spelling and summaries…",
+            )
         });
         let desk_meeting_notes_sub = cx.subscribe_in(
             &desk_meeting_notes_input,
@@ -436,6 +443,35 @@ impl ChatWindow {
                 if matches!(event, InputEvent::Change) {
                     let notes = entity.read(cx).value().to_string();
                     this.backend.app.speech.update_meeting_notes(&notes);
+                }
+            },
+        );
+        let desk_detail_title_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Meeting title"));
+        let desk_detail_title_sub = cx.subscribe_in(
+            &desk_detail_title_input,
+            window,
+            |this, _, event: &InputEvent, window, cx| match event {
+                InputEvent::PressEnter { .. } => {
+                    this.save_desk_meeting_metadata(window, cx);
+                }
+                InputEvent::Change => {
+                    cx.notify();
+                }
+                _ => {}
+            },
+        );
+        let desk_detail_notes_input = cx.new(|cx| {
+            TextareaState::new(window, cx).placeholder(
+                "Add attendee names, acronyms, terms, or context — used by Summarize and Re-transcribe to self-correct spelling…",
+            )
+        });
+        let desk_detail_notes_sub = cx.subscribe_in(
+            &desk_detail_notes_input,
+            window,
+            |_this, _, event: &InputEvent, _, cx| {
+                if matches!(event, InputEvent::Change) {
+                    cx.notify();
                 }
             },
         );
@@ -791,9 +827,15 @@ impl ChatWindow {
             desk_meetings: initial_desk_meetings,
             desk_audio_files: initial_desk_audio,
             desk_selected_meeting: None,
+            desk_confirm_delete_meeting: None,
+            desk_editing_title: false,
             desk_meeting_title_input,
             desk_meeting_notes_input,
             _desk_meeting_notes_sub: desk_meeting_notes_sub,
+            desk_detail_title_input,
+            _desk_detail_title_sub: desk_detail_title_sub,
+            desk_detail_notes_input,
+            _desk_detail_notes_sub: desk_detail_notes_sub,
             post_edit_check_override: None,
             cached_post_edit_configured: None,
             cached_post_edit_detected: None,

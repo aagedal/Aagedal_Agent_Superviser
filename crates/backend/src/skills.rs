@@ -56,8 +56,8 @@ fn builtin_skills(data_dir: &Path) -> Vec<Skill> {
     let instructions = "\
 Turn a recorded or ongoing meeting into clear, actionable meeting notes.\n\
 \n\
-1. Call `read_meeting_transcript` (or `transcribe_audio` if the user named an audio file) to read the transcript and any user scratchpad notes.\n\
-2. Blend the user's scratchpad notes (treat them as high-priority highlights) with the timestamped transcript.\n\
+1. Call `read_meeting_transcript` (or `transcribe_audio` if the user named an audio file) to read the transcript and any user meeting notes.\n\
+2. Treat the user's `## Notes` (attendee names, acronyms, domain terms, agenda, and highlights) as authoritative ground truth: use them to self-correct any speech-to-text misspellings of proper nouns or technical terms in the transcript.\n\
 3. Produce a concise Markdown summary with:\n\
    - **Summary** (3–5 crisp bullets capturing the purpose and outcome)\n\
    - **Key Decisions** (explicit decisions agreed upon, with timestamps if helpful)\n\
@@ -66,14 +66,14 @@ Turn a recorded or ongoing meeting into clear, actionable meeting notes.\n\
 4. Match the language of the meeting unless the user asked for a different language.\n\
 5. If the user asks to save the notes, write them to a clean Markdown file in the workspace (e.g. alongside the transcript in `meetings/`).";
 
-    // Materialize the tiny SKILL.md on disk so `allowed_read_files` and Edit/View work seamlessly.
-    if !meeting_notes_path.is_file() {
+    // Materialize/refresh the managed SKILL.md on disk so `allowed_read_files` and Edit/View stay in sync.
+    let body = format!(
+        "---\nname: meeting-notes\ndescription: Summarize a recorded or live meeting transcript into decisions, action items, and open questions.\n---\n\n{instructions}\n"
+    );
+    if std::fs::read_to_string(&meeting_notes_path).ok().as_deref() != Some(body.as_str()) {
         if let Some(parent) = meeting_notes_path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
-        let body = format!(
-            "---\nname: meeting-notes\ndescription: Summarize a recorded or live meeting transcript into decisions, action items, and open questions.\n---\n\n{instructions}\n"
-        );
         let _ = std::fs::write(&meeting_notes_path, body);
     }
 

@@ -35,8 +35,8 @@ pub use pr_watch::{
 };
 pub use speech::{
     ActiveMeetingSnapshot, MeetingDetail, MeetingFileSummary, ParsedTranscriptLine,
-    ProjectAudioFile, SpeechManager, SpeechSettings, SpeechToolProvider, list_project_audio_files,
-    list_project_meetings, read_meeting_detail,
+    ProjectAudioFile, SpeechManager, SpeechSettings, SpeechToolProvider, delete_project_meeting,
+    list_project_audio_files, list_project_meetings, read_meeting_detail, update_meeting_metadata,
 };
 pub use state::{
     AcpReasoningConfig, App, AppMode, ChatWorktree, CloudModelFamily, CloudModelSelection,
