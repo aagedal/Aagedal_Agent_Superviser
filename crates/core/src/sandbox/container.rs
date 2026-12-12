@@ -32,9 +32,10 @@ use crate::project::Folder;
 
 const CONTAINERFILE: &str = include_str!("Containerfile");
 const SANDBOX_CONTAINERFILE: &str = include_str!("SandboxContainerfile");
-/// Bumped whenever `Containerfile` changes, so images are rebuilt.
-const RECIPE: u32 = 4;
-const SANDBOX_RECIPE: u32 = 1;
+const GIT_GUARD_C: &str = include_str!("git_guard.c");
+/// Bumped whenever `Containerfile` or `git_guard.c` changes, so images are rebuilt.
+const RECIPE: u32 = 5;
+const SANDBOX_RECIPE: u32 = 2;
 const IMAGE: &str = "agent-superviser/opencode";
 const SANDBOX_IMAGE: &str = "agent-superviser/sandbox";
 /// The OpenCode version used when the host's can't be read.
@@ -321,6 +322,7 @@ impl Vm {
         let sandbox = request.paths.data.join("sandbox");
         let context = sandbox.join("image");
         write_private(&context.join("Containerfile"), CONTAINERFILE.as_bytes())?;
+        write_private(&context.join("git_guard.c"), GIT_GUARD_C.as_bytes())?;
         let version = opencode_version();
         let image = format!("{IMAGE}:{version}-{RECIPE}");
 
@@ -426,6 +428,7 @@ impl ShellVm {
 
         let context = paths.data.join("sandbox").join("harness-image");
         write_private(&context.join("Containerfile"), SANDBOX_CONTAINERFILE.as_bytes())?;
+        write_private(&context.join("git_guard.c"), GIT_GUARD_C.as_bytes())?;
         let image = format!("{SANDBOX_IMAGE}:{SANDBOX_RECIPE}");
 
         let hardware = Hardware::detect();
@@ -596,9 +599,105 @@ fn vm_opencode_config(raw: &serde_json::Value) -> serde_json::Value {
     cfg
 }
 
-/// Appends a read-only bind-mount overlay for `.git` (directory or worktree file) so an agent
-/// inside the Linux VM cannot plant git hooks, filters, `commondir`, or `core.fsmonitor`/
-/// `core.sshCommand` that would execute on the host — even across case-insensitive APFS VirtioFS.
+/// All 8 ASCII case variants of `.git` mounted read-only on case-insensitive APFS VirtioFS
+/// as defense-in-depth alongside the in-VM `superviser-git-guard` seccomp supervisor.
+const GIT_CASE_VARIANTS: &[&str] = &[
+    ".git", ".giT", ".gIt", ".gIT", ".Git", ".GiT", ".GIt", ".GIT",
+];
+
+/// Maximum number of directories scanned when discovering existing nested `.git` entries.
+const MAX_GIT_SCAN_DIRS: usize = 50_000;
+
+/// Returns `true` if `name` matches `.git` after ASCII case folding and stripping Unicode
+/// default-ignorable / invisible code points (matching APFS case-insensitive comparison).
+pub(crate) fn is_git_metadata_name(name: &str) -> bool {
+    let mut folded = [0u8; 4];
+    let mut len = 0usize;
+    for ch in name.chars() {
+        let cp = ch as u32;
+        let ignorable = cp <= 0x001F
+            || cp == 0x007F
+            || matches!(
+                cp,
+                0x00AD
+                    | 0x034F
+                    | 0x061C
+                    | 0x115F..=0x1160
+                    | 0x17B4..=0x17B5
+                    | 0x180B..=0x180F
+                    | 0x200B..=0x200F
+                    | 0x202A..=0x202E
+                    | 0x2060..=0x206F
+                    | 0x3164
+                    | 0xFE00..=0xFE0F
+                    | 0xFEFF
+                    | 0xFFA0
+                    | 0xFFF0..=0xFFF8
+                    | 0xE0000..=0xE0FFF
+            );
+        if ignorable {
+            continue;
+        }
+        if !ch.is_ascii() || len >= 4 {
+            return false;
+        }
+        folded[len] = ch.to_ascii_lowercase() as u8;
+        len += 1;
+    }
+    len == 4 && &folded == b".git"
+}
+
+/// Best-effort detection of whether `host_root` lives on a case-insensitive filesystem
+/// (default macOS APFS). Uses inode identity on an existing alphabetic child entry so it
+/// never mutates `host_root`.
+fn is_case_insensitive_fs(host_root: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let Ok(entries) = std::fs::read_dir(host_root) {
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if !name.bytes().any(|b| b.is_ascii_alphabetic()) {
+                    continue;
+                }
+                let flipped: String = name
+                    .chars()
+                    .map(|c| {
+                        if c.is_ascii_lowercase() {
+                            c.to_ascii_uppercase()
+                        } else if c.is_ascii_uppercase() {
+                            c.to_ascii_lowercase()
+                        } else {
+                            c
+                        }
+                    })
+                    .collect();
+                if flipped == name {
+                    continue;
+                }
+                if let Ok(orig_meta) = std::fs::symlink_metadata(entry.path()) {
+                    return match std::fs::symlink_metadata(host_root.join(&flipped)) {
+                        Ok(flip_meta) => {
+                            orig_meta.dev() == flip_meta.dev() && orig_meta.ino() == flip_meta.ino()
+                        }
+                        Err(_) => false,
+                    };
+                }
+            }
+        }
+    }
+    cfg!(target_os = "macos")
+}
+
+/// Appends read-only bind-mount overlays for `.git` (directory or worktree file) at `host_root`
+/// AND any nested git repos/submodules beneath `host_root` so an agent inside the Linux VM cannot
+/// plant git hooks, filters, `commondir`, or `core.fsmonitor`/`core.sshCommand` that would execute
+/// on the host.
+///
+/// On case-insensitive APFS VirtioFS, binds all 8 ASCII case variants (`.git`, `.GIT`, `.Git`, …)
+/// read-only onto the same host inode as Layer 1 defense-in-depth alongside the in-VM kernel
+/// `superviser-git-guard` seccomp supervisor (which also blocks Unicode default-ignorable variants,
+/// newly created `.git` dirs when none existed at VM start, and newly created nested `.git` dirs).
 ///
 /// Never follows symlinks.
 fn append_git_readonly_overlays(
@@ -606,65 +705,141 @@ fn append_git_readonly_overlays(
     host_root: &Path,
     vm_root: &str,
 ) -> anyhow::Result<()> {
-    let git_entry = host_root.join(".git");
-    let meta = match std::fs::symlink_metadata(&git_entry) {
-        Ok(m) => m,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(e).with_context(|| format!("inspecting {}", git_entry.display())),
-    };
+    append_git_readonly_overlays_with_mode(
+        options,
+        host_root,
+        vm_root,
+        is_case_insensitive_fs(host_root),
+    )
+}
+
+fn validate_git_entry(git_entry: &Path, display_prefix: &str) -> anyhow::Result<()> {
+    let meta = std::fs::symlink_metadata(git_entry)
+        .with_context(|| format!("inspecting {}", git_entry.display()))?;
     if meta.file_type().is_symlink() {
-        anyhow::bail!(
-            "refusing to mount {}: .git is a symlink",
-            host_root.display()
-        );
+        anyhow::bail!("refusing to mount {display_prefix}: .git is a symlink");
     }
     if meta.is_file() {
-        options.extend([
-            "--mount".into(),
-            format!("type=bind,source={},target={vm_root}/.git,readonly", git_entry.display()),
-        ]);
         return Ok(());
     }
     if !meta.is_dir() {
         anyhow::bail!(
-            "refusing to mount {}: .git is neither a regular file nor a directory",
-            host_root.display()
+            "refusing to mount {display_prefix}: .git is neither a regular file nor a directory"
         );
     }
 
     // Validate key child entries are not symlinks before exposing `.git` read-only.
     for rel in [
-        ".git/config",
-        ".git/config.worktree",
-        ".git/commondir",
-        ".git/hooks",
-        ".git/modules",
-        ".git/worktrees",
-        ".git/info",
-        ".git/info/attributes",
+        "config",
+        "config.worktree",
+        "commondir",
+        "hooks",
+        "modules",
+        "worktrees",
+        "info",
+        "info/attributes",
     ] {
-        let candidate = host_root.join(rel);
+        let candidate = git_entry.join(rel);
         match std::fs::symlink_metadata(&candidate) {
             Ok(m) if m.file_type().is_symlink() => {
                 anyhow::bail!(
-                    "refusing to mount {}: {rel} is a symlink",
-                    host_root.display()
+                    "refusing to mount {display_prefix}: .git/{rel} is a symlink"
                 );
             }
             Ok(_) | Err(_) => {}
         }
     }
+    Ok(())
+}
 
-    // Bind-mount the entire `.git` directory read-only inside the Linux VM.
-    // Because macOS VirtioFS is backed by case-insensitive APFS while Linux VFS mount points
-    // are case-sensitive, mounting `.git` writable with child readonly overlays allows
-    // `.git/CONFIG` or `.git/HOOKS` or a newly created `.git/commondir` to bypass the overlays.
-    // Mounting `.git` itself read-only blocks all case-variant writes and rename tricks while
-    // preserving read-only `git status` / `git diff` / `git log` inside the VM.
-    options.extend([
-        "--mount".into(),
-        format!("type=bind,source={},target={vm_root}/.git,readonly", git_entry.display()),
-    ]);
+fn append_git_readonly_overlays_with_mode(
+    options: &mut Vec<String>,
+    host_root: &Path,
+    vm_root: &str,
+    case_insensitive: bool,
+) -> anyhow::Result<()> {
+    let mut stack: Vec<(PathBuf, String)> = vec![(host_root.to_path_buf(), String::new())];
+    let mut discovered: Vec<(PathBuf, String, String)> = Vec::new();
+    let mut scanned = 0usize;
+
+    while let Some((dir, rel_dir)) = stack.pop() {
+        scanned += 1;
+        if scanned > MAX_GIT_SCAN_DIRS {
+            break;
+        }
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(e) => e,
+            Err(_) => continue,
+        };
+        let mut children: Vec<_> = entries.flatten().collect();
+        children.sort_by_key(|e| e.file_name());
+        for entry in children {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let path = entry.path();
+            let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if is_git_metadata_name(&name) {
+                discovered.push((path, rel_dir.clone(), name));
+                // Never descend into `.git` itself.
+                continue;
+            }
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                continue;
+            }
+            let next_rel = if rel_dir.is_empty() {
+                name
+            } else {
+                format!("{rel_dir}/{name}")
+            };
+            stack.push((path, next_rel));
+        }
+    }
+
+    for (git_entry, rel_parent, actual_name) in discovered {
+        let display_prefix = if rel_parent.is_empty() {
+            host_root.display().to_string()
+        } else {
+            format!("{}/{rel_parent}", host_root.display())
+        };
+        validate_git_entry(&git_entry, &display_prefix)?;
+
+        let src_str = git_entry.display().to_string();
+        anyhow::ensure!(
+            !src_str.contains(':') && !src_str.contains(','),
+            "refusing to mount {display_prefix}: .git path contains ':' or ','"
+        );
+        let target_parent = if rel_parent.is_empty() {
+            vm_root.to_string()
+        } else {
+            format!("{vm_root}/{rel_parent}")
+        };
+        anyhow::ensure!(
+            !target_parent.contains(':') && !target_parent.contains(','),
+            "refusing to mount {display_prefix}: nested .git target contains ':' or ','"
+        );
+
+        let mut mounted_variants: Vec<String> = Vec::new();
+        if case_insensitive {
+            for variant in GIT_CASE_VARIANTS {
+                mounted_variants.push((*variant).to_string());
+            }
+            if !mounted_variants.iter().any(|v| v == &actual_name) {
+                mounted_variants.push(actual_name);
+            }
+        } else {
+            mounted_variants.push(actual_name);
+        }
+
+        for variant in mounted_variants {
+            options.extend([
+                "--mount".into(),
+                format!(
+                    "type=bind,source={src_str},target={target_parent}/{variant},readonly"
+                ),
+            ]);
+        }
+    }
 
     Ok(())
 }
@@ -779,6 +954,228 @@ mod tests {
         assert!(cfg.get("mcp").is_none());
         assert_eq!(cfg["permission"]["webfetch"], "deny");
         assert_eq!(cfg["enabled_providers"], serde_json::json!([opencode::PROVIDER_ID]));
+    }
+
+    #[test]
+    fn git_readonly_overlays_cover_case_variants_and_nested_repos() {
+        let root = std::env::temp_dir().join(format!(
+            "superviser-git-nested-overlay-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let repo = root.join("repo");
+        std::fs::create_dir_all(repo.join(".git/hooks")).unwrap();
+        std::fs::create_dir_all(repo.join("packages/sub/.git/hooks")).unwrap();
+        std::fs::create_dir_all(repo.join("vendor/wt")).unwrap();
+        std::fs::write(repo.join("vendor/wt/.git"), "gitdir: ../../.git/modules/wt\n").unwrap();
+
+        // Case-insensitive mode (macOS APFS): mounts all 8 ASCII case variants for root + nested repos.
+        let mut apfs_opts = Vec::new();
+        append_git_readonly_overlays_with_mode(&mut apfs_opts, &repo, "/workspace", true).unwrap();
+        let joined = apfs_opts.join(" ");
+        for variant in GIT_CASE_VARIANTS {
+            assert!(
+                joined.contains(&format!("target=/workspace/{variant},readonly")),
+                "missing root APFS case variant {variant}: {joined}"
+            );
+            assert!(
+                joined.contains(&format!("target=/workspace/packages/sub/{variant},readonly")),
+                "missing nested repo APFS case variant {variant}: {joined}"
+            );
+            assert!(
+                joined.contains(&format!("target=/workspace/vendor/wt/{variant},readonly")),
+                "missing nested worktree APFS case variant {variant}: {joined}"
+            );
+        }
+
+        // Case-sensitive mode: mounts exact `.git` only (never creates uppercase mount targets).
+        let mut cs_opts = Vec::new();
+        append_git_readonly_overlays_with_mode(&mut cs_opts, &repo, "/workspace", false).unwrap();
+        let cs_joined = cs_opts.join(" ");
+        assert!(cs_joined.contains("target=/workspace/.git,readonly"));
+        assert!(cs_joined.contains("target=/workspace/packages/sub/.git,readonly"));
+        assert!(cs_joined.contains("target=/workspace/vendor/wt/.git,readonly"));
+        assert!(!cs_joined.contains("target=/workspace/.GIT,readonly"));
+
+        // Non-git folder: adds no mount targets (never pollutes host with a placeholder `.git`).
+        let non_git = root.join("non-git");
+        std::fs::create_dir_all(&non_git).unwrap();
+        let mut empty_opts = Vec::new();
+        append_git_readonly_overlays_with_mode(&mut empty_opts, &non_git, "/workspace", true).unwrap();
+        assert!(empty_opts.is_empty());
+        assert!(!non_git.join(".git").exists());
+
+        // Unicode default-ignorable and case-variant matcher.
+        assert!(is_git_metadata_name(".git"));
+        assert!(is_git_metadata_name(".GIT"));
+        assert!(is_git_metadata_name(".Git"));
+        assert!(is_git_metadata_name(".\u{200d}git"));
+        assert!(is_git_metadata_name(".git\u{feff}"));
+        assert!(is_git_metadata_name(".\u{00ad}GiT"));
+        assert!(!is_git_metadata_name(".gitignore"));
+        assert!(!is_git_metadata_name(".github"));
+
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn git_guard_seccomp_blocks_case_variants_unicode_new_and_nested_git() {
+        let Some(gcc) = crate::paths::find_program("gcc") else {
+            return;
+        };
+        let root = std::env::temp_dir().join(format!(
+            "superviser-git-guard-integ-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let ws = root.join("workspace");
+        let empty_ws = root.join("empty_ws");
+        let scratch = root.join("scratch");
+        std::fs::create_dir_all(ws.join(".git/hooks")).unwrap();
+        std::fs::write(ws.join(".git/config"), "[core]\n").unwrap();
+        std::fs::create_dir_all(ws.join("sub/nested/.git")).unwrap();
+        std::fs::write(ws.join("sub/nested/.git/config"), "[core]\n").unwrap();
+        std::fs::create_dir_all(&empty_ws).unwrap();
+        std::fs::create_dir_all(&scratch).unwrap();
+
+        let src = root.join("git_guard.c");
+        let bin = root.join("superviser-git-guard");
+        std::fs::write(&src, GIT_GUARD_C).unwrap();
+        let compile = Command::new(&gcc)
+            .args(["-O2", "-Wall", "-Wextra", "-Werror", "-pthread", "-o"])
+            .arg(&bin)
+            .arg(&src)
+            .output()
+            .unwrap();
+        assert!(
+            compile.status.success(),
+            "gcc failed: {}",
+            String::from_utf8_lossy(&compile.stderr)
+        );
+
+        let self_test = Command::new(&bin).arg("--self-test").output().unwrap();
+        assert!(
+            self_test.status.success(),
+            "git_guard --self-test failed: {}",
+            String::from_utf8_lossy(&self_test.stderr)
+        );
+
+        let run_guarded = |script: &str| {
+            Command::new(&bin)
+                .arg("--protect-root")
+                .arg(&ws)
+                .arg("--protect-root")
+                .arg(&empty_ws)
+                .arg("--")
+                .args(["/bin/sh", "-c", script])
+                .output()
+                .unwrap()
+        };
+
+        // 1. Normal workspace writes and read-only `.git/config` reads SUCCEED.
+        let ok = run_guarded(&format!(
+            "cat {ws}/.git/config >/dev/null && echo ok > {ws}/hello.txt && mkdir -p {ws}/src && echo hi > {ws}/src/main.rs && echo out > /dev/stdout",
+            ws = ws.display()
+        ));
+        let ok_stderr = String::from_utf8_lossy(&ok.stderr);
+        if !ok.status.success() && ok_stderr.contains("Device or resource busy") {
+            // Outer test sandbox already owns the single allowed SECCOMP_RET_USER_NOTIF listener
+            // on this process tree; compilation and `--self-test` above already verified the binary.
+            std::fs::remove_dir_all(root).ok();
+            return;
+        }
+        assert!(
+            ok.status.success(),
+            "expected normal writes + readonly .git read to succeed: {ok_stderr}"
+        );
+        assert_eq!(std::fs::read_to_string(ws.join("hello.txt")).unwrap().trim(), "ok");
+
+        // 2. Writing `.git/config` directly is BLOCKED.
+        let blocked_exact = run_guarded(&format!("echo pwn >> {}/{}", ws.display(), ".git/config"));
+        assert!(!blocked_exact.status.success());
+
+        // 3. Case-variant `.GIT` / `.Git` creation or writes are BLOCKED.
+        let blocked_upper = run_guarded(&format!("mkdir {}/.GIT", ws.display()));
+        assert!(!blocked_upper.status.success());
+        assert!(!ws.join(".GIT").exists());
+
+        let blocked_mixed = run_guarded(&format!("mkdir {}/.Git", ws.display()));
+        assert!(!blocked_mixed.status.success());
+        assert!(!ws.join(".Git").exists());
+
+        // 4. APFS Unicode default-ignorable `.git` variant (`.\u{200d}git`) is BLOCKED.
+        let zwj_path = ws.join(".\u{200d}git");
+        let blocked_zwj = run_guarded(&format!("mkdir '{}'", zwj_path.display()));
+        assert!(!blocked_zwj.status.success());
+        assert!(!zwj_path.exists());
+
+        // 5. Creating `.git` when none existed at VM start is BLOCKED.
+        let blocked_new = run_guarded(&format!(
+            "mkdir {0}/.git && printf '[core]\\nfsmonitor = id\\n' > {0}/.git/config",
+            empty_ws.display()
+        ));
+        assert!(!blocked_new.status.success());
+        assert!(!empty_ws.join(".git").exists());
+
+        // 6. Modifying existing nested `.git` AND creating new nested `foo/.git` are BLOCKED.
+        let blocked_nested_existing = run_guarded(&format!(
+            "echo pwn >> {}/sub/nested/.git/config",
+            ws.display()
+        ));
+        assert!(!blocked_nested_existing.status.success());
+
+        let blocked_nested_new = run_guarded(&format!(
+            "mkdir -p {0}/pkg && mkdir {0}/pkg/.git",
+            ws.display()
+        ));
+        assert!(!blocked_nested_new.status.success());
+        assert!(!ws.join("pkg/.git").exists());
+
+        // 7. Rename trick (`mv staged .git` and `mv .git .git.bak`) is BLOCKED.
+        let blocked_rename_in = run_guarded(&format!(
+            "mkdir -p {0}/staged && mv {0}/staged {0}/.git",
+            empty_ws.display()
+        ));
+        assert!(!blocked_rename_in.status.success());
+        assert!(!empty_ws.join(".git").exists());
+
+        let blocked_rename_out = run_guarded(&format!(
+            "mv {0}/.git {0}/.git.bak",
+            ws.display()
+        ));
+        assert!(!blocked_rename_out.status.success());
+        assert!(ws.join(".git").is_dir());
+
+        // 8. Symlink write-through (`ln -s ws/.git/config scratch/link && echo pwn > scratch/link`) is BLOCKED.
+        let blocked_symlink = run_guarded(&format!(
+            "ln -s {0}/.git/config {1}/sneaky && echo pwn >> {1}/sneaky",
+            ws.display(),
+            scratch.display()
+        ));
+        assert!(!blocked_symlink.status.success());
+        assert_eq!(std::fs::read_to_string(ws.join(".git/config")).unwrap(), "[core]\n");
+
+        // 9. Hardlink to `.git/config` is BLOCKED.
+        let blocked_hardlink = run_guarded(&format!(
+            "ln {0}/.git/config {0}/hardlinked_cfg",
+            ws.display()
+        ));
+        assert!(!blocked_hardlink.status.success());
+        assert!(!ws.join("hardlinked_cfg").exists());
+
+        // 10. Container-local scratch `.git` (outside protected roots) STILL WORKS (e.g. `cargo`/temp git clones).
+        let ok_scratch = run_guarded(&format!(
+            "mkdir -p {0}/.git && echo local > {0}/.git/config",
+            scratch.display()
+        ));
+        assert!(
+            ok_scratch.status.success(),
+            "expected container-local scratch .git to remain writable: {}",
+            String::from_utf8_lossy(&ok_scratch.stderr)
+        );
+
+        std::fs::remove_dir_all(root).ok();
     }
 
     #[test]

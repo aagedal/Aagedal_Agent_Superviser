@@ -16,13 +16,22 @@ RUN useradd --create-home --uid 1000 --shell /bin/bash agent \
  && install -d -o agent -g agent /workspace /home/agent/.config /home/agent/.cache \
       /home/agent/.local /home/agent/.local/share /home/agent/.local/state
 
+# Kernel-enforced SECCOMP_RET_USER_NOTIF filesystem guard protecting `/workspace` and `/folders`
+# against `.git` creation/modification across APFS case variants, Unicode default-ignorable
+# spellings, newly created `.git` dirs, and nested git repos/submodules.
+COPY git_guard.c /tmp/git_guard.c
+RUN gcc -O2 -Wall -Wextra -Werror -pthread -o /usr/local/bin/superviser-git-guard /tmp/git_guard.c \
+ && chmod 755 /usr/local/bin/superviser-git-guard \
+ && rm -f /tmp/git_guard.c
+
 # The guard on the Mac arrives as a Unix socket only root can open (the runtime's
 # forwarded agent socket). As root, relay it to 127.0.0.1:8787, wait until the relay
-# is listening (port 8787 = 0x2253, state 0A = LISTEN), then run OpenCode as `agent`.
+# is listening (port 8787 = 0x2253, state 0A = LISTEN), then run OpenCode as `agent`
+# under `superviser-git-guard`.
 RUN printf '%s\n' '#!/bin/sh' \
       'socat TCP-LISTEN:8787,bind=127.0.0.1,fork,reuseaddr UNIX-CONNECT:"${SSH_AUTH_SOCK:?the guard socket is missing}" &' \
       'i=0; while [ "$i" -lt 60 ] && ! grep -q ":2253 .* 0A " /proc/net/tcp 2>/dev/null; do sleep 0.05; i=$((i+1)); done' \
-      'exec setpriv --reuid=agent --regid=agent --init-groups env HOME=/home/agent USER=agent LOGNAME=agent SSH_AUTH_SOCK= "$@"' \
+      'exec /usr/local/bin/superviser-git-guard --uid 1000 --gid 1000 --protect-root /workspace --protect-root /folders -- env HOME=/home/agent USER=agent LOGNAME=agent SSH_AUTH_SOCK= "$@"' \
       > /usr/local/bin/superviser-entry \
  && chmod 755 /usr/local/bin/superviser-entry
 
