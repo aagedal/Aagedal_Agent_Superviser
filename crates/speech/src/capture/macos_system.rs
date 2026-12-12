@@ -3,8 +3,8 @@
 
 use std::ffi::c_void;
 use std::ptr::NonNull;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 use anyhow::bail;
 use objc2::AnyThread;
@@ -25,11 +25,11 @@ use objc2_foundation::{NSArray, NSNumber};
 use tokio::sync::mpsc;
 
 use super::{CaptureMeters, CapturedChunk, chunk_rms};
-use crate::decode::{TARGET_SAMPLE_RATE, resample_linear};
+use crate::decode::{StreamingLinearResampler, TARGET_SAMPLE_RATE};
 use crate::engine::SpeakerChannel;
 
 struct TapContext {
-    sample_rate: u32,
+    resampler: Mutex<StreamingLinearResampler>,
     stop_flag: Arc<AtomicBool>,
     meters: Arc<CaptureMeters>,
     tx: mpsc::UnboundedSender<CapturedChunk>,
@@ -91,7 +91,10 @@ impl MacSystemCapture {
             let sample_rate = query_nominal_sample_rate(aggregate_device_id).unwrap_or(48_000);
 
             let ctx = Box::new(TapContext {
-                sample_rate,
+                resampler: Mutex::new(StreamingLinearResampler::new(
+                    sample_rate,
+                    TARGET_SAMPLE_RATE,
+                )),
                 stop_flag,
                 meters: meters.clone(),
                 tx,
@@ -193,7 +196,14 @@ unsafe extern "C-unwind" fn coreaudio_tap_io_proc(
             crate::decode::downmix_interleaved_to_mono(raw, channels)
         };
 
-        let resampled = resample_linear(&mono, ctx.sample_rate, TARGET_SAMPLE_RATE);
+        let resampled = ctx
+            .resampler
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .process(&mono);
+        if resampled.is_empty() {
+            return;
+        }
         ctx.meters.set(SpeakerChannel::Other, chunk_rms(&resampled));
         let _ = ctx.tx.send(CapturedChunk {
             channel: SpeakerChannel::Other,

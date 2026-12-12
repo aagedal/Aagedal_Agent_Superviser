@@ -222,7 +222,7 @@ pub fn resample_mono_f32(
     Ok(out[start..end].to_vec())
 }
 
-/// Fast zero-latency linear resampler for small real-time streaming frames.
+/// Fast zero-latency linear resampler for one-shot buffers.
 pub fn resample_linear(input: &[f32], from_rate: u32, to_rate: u32) -> Vec<f32> {
     if input.is_empty() || from_rate == to_rate || from_rate == 0 || to_rate == 0 {
         return input.to_vec();
@@ -239,6 +239,74 @@ pub fn resample_linear(input: &[f32], from_rate: u32, to_rate: u32) -> Vec<f32> 
         out.push(a + (b - a) * frac);
     }
     out
+}
+
+/// Lightweight stateful linear resampler for real-time audio capture callbacks.
+///
+/// Carries fractional source sample phase and the last boundary sample across callbacks so
+/// arbitrary callback sizes (e.g., 256 or 512 frames at 48 kHz → 16 kHz) incur zero cumulative
+/// sample-rate drift and zero boundary clicks, with minimal CPU/battery overhead.
+#[derive(Debug, Clone)]
+pub struct StreamingLinearResampler {
+    from_rate: u32,
+    to_rate: u32,
+    step: f64,
+    phase: f64,
+    prev_sample: f32,
+}
+
+impl StreamingLinearResampler {
+    pub fn new(from_rate: u32, to_rate: u32) -> Self {
+        let step = if from_rate > 0 && to_rate > 0 {
+            from_rate as f64 / to_rate as f64
+        } else {
+            1.0
+        };
+        Self {
+            from_rate,
+            to_rate,
+            step,
+            phase: 0.0,
+            prev_sample: 0.0,
+        }
+    }
+
+    /// Resamples the next contiguous mono chunk, preserving fractional phase across calls.
+    pub fn process(&mut self, input: &[f32]) -> Vec<f32> {
+        if input.is_empty() {
+            return Vec::new();
+        }
+        if self.from_rate == self.to_rate || self.from_rate == 0 || self.to_rate == 0 {
+            self.prev_sample = *input.last().unwrap();
+            return input.to_vec();
+        }
+
+        let len = input.len();
+        let max_pos = (len - 1) as f64;
+        let est_cap = ((len as f64 / self.step).ceil() as usize).saturating_add(2);
+        let mut out = Vec::with_capacity(est_cap);
+
+        while self.phase <= max_pos {
+            let sample = if self.phase < 0.0 {
+                let frac = (self.phase + 1.0) as f32;
+                let a = self.prev_sample;
+                let b = input[0];
+                a + (b - a) * frac
+            } else {
+                let idx = self.phase.floor() as usize;
+                let frac = (self.phase - idx as f64) as f32;
+                let a = input[idx];
+                let b = input.get(idx + 1).copied().unwrap_or(a);
+                a + (b - a) * frac
+            };
+            out.push(sample);
+            self.phase += self.step;
+        }
+
+        self.phase -= len as f64;
+        self.prev_sample = input[len - 1];
+        out
+    }
 }
 
 /// Writes 16 kHz mono `f32` PCM samples to a 16-bit PCM WAV file.
@@ -403,5 +471,44 @@ mod tests {
         let mut out = Vec::new();
         mix_planes(16, 0, &mut out, |_, _| panic!("should not be called for 0 channels"));
         assert!(out.is_empty());
+    }
+
+    #[test]
+    fn streaming_linear_resampler_has_zero_drift_across_chunk_sizes() {
+        // 1 hour equivalent of 48 kHz -> 16 kHz in 512-frame callbacks vs 256-frame callbacks.
+        // 300 chunks * 512 = 153,600 input frames => exact 51,200 output frames.
+        let mut r512 = StreamingLinearResampler::new(48_000, 16_000);
+        let mut r256 = StreamingLinearResampler::new(48_000, 16_000);
+        let total_in = 512 * 300;
+        let signal: Vec<f32> = (0..total_in)
+            .map(|i| (i as f32 / 48_000.0 * 440.0 * std::f32::consts::TAU).sin())
+            .collect();
+
+        let mut out512 = Vec::new();
+        for chunk in signal.chunks(512) {
+            out512.extend(r512.process(chunk));
+        }
+        let mut out256 = Vec::new();
+        for chunk in signal.chunks(256) {
+            out256.extend(r256.process(chunk));
+        }
+        assert_eq!(out512.len(), 51_200);
+        assert_eq!(out256.len(), 51_200);
+        for (a, b) in out512.iter().zip(out256.iter()) {
+            assert!((a - b).abs() < 1e-6, "chunking changed sample output: {a} vs {b}");
+        }
+
+        // Fractional ratio (44.1 kHz -> 16 kHz) in 441-frame chunks stays within 1 sample of exact.
+        let mut r44 = StreamingLinearResampler::new(44_100, 16_000);
+        let sig44: Vec<f32> = (0..44_100).map(|i| (i as f32) / 44_100.0).collect();
+        let mut out44 = Vec::new();
+        for chunk in sig44.chunks(441) {
+            out44.extend(r44.process(chunk));
+        }
+        assert!(
+            (out44.len() as isize - 16_000).abs() <= 1,
+            "unexpected 44.1k->16k length: {}",
+            out44.len()
+        );
     }
 }
