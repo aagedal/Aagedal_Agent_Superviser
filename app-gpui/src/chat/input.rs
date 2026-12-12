@@ -559,6 +559,53 @@ impl ChatWindow {
         let key = keystroke.key.as_str();
         let mods = &keystroke.modifiers;
 
+        // -3.5. Integrated GPUI Presentation Mode handles slide navigation and traps typing.
+        if self.active_presentation.is_some() {
+            if !mods.platform && !mods.control && !mods.alt {
+                match key {
+                    "escape" => {
+                        self.close_presentation(window, cx);
+                        return true;
+                    }
+                    "right" | "down" | "space" | "pagedown" => {
+                        self.presentation_step(1, cx);
+                        return true;
+                    }
+                    "left" | "up" | "pageup" => {
+                        self.presentation_step(-1, cx);
+                        return true;
+                    }
+                    "home" => {
+                        self.presentation_jump(0, cx);
+                        return true;
+                    }
+                    "end" => {
+                        if let Some(last) = self
+                            .active_presentation
+                            .as_ref()
+                            .and_then(|p| p.deck.slides.len().checked_sub(1))
+                        {
+                            self.presentation_jump(last, cx);
+                        }
+                        return true;
+                    }
+                    "n" => {
+                        if let Some(p) = self.active_presentation.as_mut() {
+                            p.show_notes = !p.show_notes;
+                            cx.notify();
+                        }
+                        return true;
+                    }
+                    "f" => {
+                        window.toggle_fullscreen();
+                        return true;
+                    }
+                    _ => {}
+                }
+            }
+            return !mods.platform && !mods.control;
+        }
+
         // -3. Fullscreen image lightbox traps all keystrokes while open.
         if self.inspected_image.is_some() {
             if key == "escape" && !mods.platform && !mods.control && !mods.alt {

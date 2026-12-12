@@ -6933,6 +6933,7 @@ mod tests {
                         article_title: "Rust".into(),
                         section: None,
                         excerpt: "Systems language".into(),
+                        local_file: None,
                     }],
                     cited_ref_ids: vec![1],
                 },

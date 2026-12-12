@@ -10,7 +10,7 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -64,6 +64,10 @@ pub struct KnowledgeCitation {
     pub section: Option<String>,
     /// Contextual paragraph extracted from the article/section for inline UI preview.
     pub excerpt: String,
+    /// When set, this citation points to a local workspace document (PDF, DOCX, PPTX, XLSX, CSV)
+    /// rather than an offline Kiwix ZIM article, and clicking Open opens the local file directly.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_file: Option<PathBuf>,
 }
 
 /// Deterministic offline provenance captured for one assistant turn.
@@ -1334,6 +1338,7 @@ impl KnowledgeManager {
                                     },
                                     section: article.matched_section.clone(),
                                     excerpt: String::new(),
+                                    local_file: None,
                                 };
                                 ok(json!({
                                     "content": [{ "type": "text", "text": format_article_result(&citation, &article) }],
@@ -1381,13 +1386,19 @@ impl KnowledgeManager {
 pub struct KnowledgeToolProvider {
     manager: Arc<KnowledgeManager>,
     recorded: Arc<Mutex<Vec<KnowledgeCitation>>>,
+    ref_counter: Arc<AtomicU32>,
 }
 
 impl KnowledgeToolProvider {
     pub fn new(manager: Arc<KnowledgeManager>) -> Self {
+        Self::new_with_counter(manager, Arc::new(AtomicU32::new(1)))
+    }
+
+    pub fn new_with_counter(manager: Arc<KnowledgeManager>, ref_counter: Arc<AtomicU32>) -> Self {
         Self {
             manager,
             recorded: Arc::new(Mutex::new(Vec::new())),
+            ref_counter,
         }
     }
 
@@ -1429,7 +1440,7 @@ impl KnowledgeToolProvider {
         }) {
             return existing.clone();
         }
-        let ref_id = (recorded.len() as u32) + 1;
+        let ref_id = self.ref_counter.fetch_add(1, Ordering::Relaxed);
         let (library_title, release_date) = self.manager.describe_book(book);
         let excerpt = extract_contextual_excerpt(markdown, EXCERPT_MAX_CHARS);
         let citation = KnowledgeCitation {
@@ -1445,6 +1456,7 @@ impl KnowledgeToolProvider {
             },
             section: section.map(ToString::to_string),
             excerpt,
+            local_file: None,
         };
         recorded.push(citation.clone());
         citation
@@ -1893,6 +1905,7 @@ Graydon Hoare started it in 2006.";
             article_title: "Rust".into(),
             section: None,
             excerpt: "Rust is a systems language.".into(),
+            local_file: None,
         };
         let c2 = KnowledgeCitation {
             ref_id: 2,
@@ -1903,6 +1916,7 @@ Graydon Hoare started it in 2006.";
             article_title: "DeadEnd".into(),
             section: None,
             excerpt: "Unrelated page.".into(),
+            local_file: None,
         };
 
         let turn = TurnCitations {
@@ -1945,6 +1959,7 @@ Graydon Hoare started it in 2006.";
                 article_title: "Test".into(),
                 section: None,
                 excerpt: "Example excerpt.".into(),
+                local_file: None,
             }],
             cited_ref_ids: vec![1],
         };

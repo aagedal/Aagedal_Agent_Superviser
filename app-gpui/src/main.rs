@@ -452,6 +452,7 @@ fn main() {
                         | AppEvent::Chat(_)
                         | AppEvent::Subagent(_)
                         | AppEvent::PrWatch(_)
+                        | AppEvent::Docs
                         | AppEvent::Thread(_) => false,
                     };
                     if refresh {

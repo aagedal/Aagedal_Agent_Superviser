@@ -120,6 +120,8 @@ pub enum AppEvent {
     Knowledge,
     /// Speech models, settings, or live meeting recording/transcript state changed.
     Speech,
+    /// Project documents or presentation decks changed.
+    Docs,
     Mode(AppMode),
     Download(DownloadEvent),
     Acp(AcpEvent),

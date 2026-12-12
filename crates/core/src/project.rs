@@ -38,6 +38,7 @@ pub const TOOL_GROUPS: &[ToolGroup] = &[
     ToolGroup { key: "web", label: "Fetch and search web pages", permissions: &["webfetch", "websearch"], names: &["webfetch", "websearch", "web_fetch", "web_search"] },
     ToolGroup { key: "knowledge", label: "Search offline knowledge libraries", permissions: &[], names: &["knowledge_search", "knowledge_read"] },
     ToolGroup { key: "audio", label: "Transcribe audio files and read meeting transcripts", permissions: &[], names: &["transcribe_audio", "read_meeting_transcript"] },
+    ToolGroup { key: "documents", label: "Read documents (PDF, Word, PPTX, Excel) and create presentations", permissions: &[], names: &["inspect_document", "read_document", "search_document", "create_presentation", "export_docx"] },
     ToolGroup { key: "pr", label: "Watch and manage GitHub pull requests", permissions: &[], names: &["pr_status", "pr_ci_logs", "watch_pull_request", "unwatch_pull_request", "pr_push_fix", "pr_merge"] },
     ToolGroup { key: "subagents", label: "Hand work to sub-agents", permissions: &["task"], names: &["task", "subagent"] },
 ];

@@ -9,9 +9,12 @@ use std::path::PathBuf;
 
 use gpui_kit::component::input::Textarea;
 use superviser_backend::{
-    MeetingDetail, list_project_audio_files, list_project_meetings, read_meeting_detail,
+    MeetingDetail, delete_project_presentation, export_project_presentation_pdf,
+    list_project_audio_files, list_project_documents, list_project_meetings,
+    list_project_presentations, read_meeting_detail,
 };
 use superviser_core::project::ProjectKind;
+use superviser_docs::DocumentKind;
 use superviser_speech::{
     CaptureSource, format_timestamp, language_label, system_audio_supported,
 };
@@ -83,13 +86,15 @@ impl IntoElement for DeskSourceDropdownTrigger {
 }
 
 impl ChatWindow {
-    /// Refreshes the cached `meetings/` transcript list and external project audio file list for
-    /// the active project. Keeps any open in-line meeting viewer synchronized with disk.
+    /// Refreshes cached Desk lists (`meetings/`, project audio files, readable documents, and
+    /// presentation decks) for the active project. Keeps any open inline meeting viewer in sync.
     pub(super) fn refresh_desk_files(&mut self, cx: &mut Context<Self>) {
         if let Some(proj) = self.active_project() {
             let root = proj.main().to_path_buf();
             self.desk_meetings = list_project_meetings(&root);
             self.desk_audio_files = list_project_audio_files(&root);
+            self.desk_documents = list_project_documents(&root);
+            self.desk_presentations = list_project_presentations(&root);
             if let Some(selected_path) = self.desk_selected_meeting.as_ref().map(|m| m.path.clone())
             {
                 if selected_path.starts_with(&root) && selected_path.is_file() {
@@ -102,10 +107,109 @@ impl ChatWindow {
         } else {
             self.desk_meetings.clear();
             self.desk_audio_files.clear();
+            self.desk_documents.clear();
+            self.desk_presentations.clear();
             self.backend.app.speech.pause_audio();
             self.desk_selected_meeting = None;
         }
         cx.notify();
+    }
+
+    /// Prompts the agent to inspect, read, and summarize a workspace document with exact page or
+    /// slide source citations so the user can double-check every claim.
+    pub(super) fn trigger_document_summary(
+        &mut self,
+        rel_path: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let prompt = format!(
+            "Inspect and summarize `{rel_path}`. Structure the summary into key takeaways, important numbers or decisions, and open questions—and include exact page/slide/sheet source citations for every key point so I can double-check them."
+        );
+        self.composer.update(cx, |s, cx| {
+            s.set_value(prompt, window, cx);
+            s.focus(window, cx);
+        });
+        if !self.busy {
+            self.send_current(window, cx);
+        }
+        cx.notify();
+    }
+
+    /// Prompts the agent to turn a workspace document into an interactive GPUI slide deck.
+    pub(super) fn trigger_make_presentation_from_doc(
+        &mut self,
+        rel_path: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let prompt = format!(
+            "Read `{rel_path}` and build a crisp executive slide presentation from it using `create_presentation`. Mix clear title, bullets, two-column, and visual slides (KPIs/charts/tables where numbers exist), and include exact page/slide source citations on each slide."
+        );
+        self.composer.update(cx, |s, cx| {
+            s.set_value(prompt, window, cx);
+            s.focus(window, cx);
+        });
+        if !self.busy {
+            self.send_current(window, cx);
+        }
+        cx.notify();
+    }
+
+    /// Exports (or refreshes) the 16:9 vector PDF for a presentation deck and opens it in the OS viewer.
+    pub(super) fn export_desk_deck_pdf(&mut self, deck_path: PathBuf, cx: &mut Context<Self>) {
+        let Some(proj) = self.active_project() else {
+            return;
+        };
+        let root = proj.main().to_path_buf();
+        match export_project_presentation_pdf(&root, &deck_path) {
+            Ok(pdf_path) => {
+                let fname = pdf_path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("presentation.pdf")
+                    .to_string();
+                let _ = presenter::open_path_in_os(&pdf_path);
+                self.desk_error = None;
+                self.desk_notice = Some(format!("Exported presentations/{fname}"));
+                self.refresh_desk_files(cx);
+            }
+            Err(e) => {
+                self.desk_error = Some(format!("PDF export failed: {e:#}"));
+                cx.notify();
+            }
+        }
+    }
+
+    /// Safely deletes a saved presentation deck (`.deck.json` + sibling `.pdf`).
+    pub(super) fn delete_desk_deck(&mut self, deck_path: PathBuf, cx: &mut Context<Self>) {
+        let Some(proj) = self.active_project() else {
+            return;
+        };
+        let root = proj.main().to_path_buf();
+        self.desk_confirm_delete_deck = None;
+        match delete_project_presentation(&root, &deck_path) {
+            Ok(deleted_pdf) => {
+                if self
+                    .active_presentation
+                    .as_ref()
+                    .is_some_and(|p| p.path == deck_path)
+                {
+                    self.active_presentation = None;
+                }
+                self.desk_error = None;
+                self.desk_notice = Some(if deleted_pdf {
+                    "Deleted presentation deck and exported PDF.".to_string()
+                } else {
+                    "Deleted presentation deck.".to_string()
+                });
+                self.refresh_desk_files(cx);
+            }
+            Err(e) => {
+                self.desk_error = Some(format!("Could not delete presentation: {e:#}"));
+                cx.notify();
+            }
+        }
     }
 
     /// Opens a saved meeting transcript (and its paired audio player, if available) inline inside
@@ -808,7 +912,8 @@ impl ChatWindow {
             .as_ref()
             .map(|m| format_timestamp(m.elapsed_secs as f32))
             .unwrap_or_default();
-        let meeting_count = self.desk_meetings.len();
+        let desk_item_count =
+            self.desk_meetings.len() + self.desk_documents.len() + self.desk_presentations.len();
         let drawer_open = self.show_desk_drawer;
 
         h_flex()
@@ -890,10 +995,10 @@ impl ChatWindow {
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.toggle_desk_drawer(cx);
                     }))
-                    .child(if meeting_count > 0 {
-                        format!("Meetings ({meeting_count})")
+                    .child(if desk_item_count > 0 {
+                        format!("Desk ({desk_item_count})")
                     } else {
-                        "Meetings".to_string()
+                        "Desk".to_string()
                     }),
             )
     }
@@ -1106,6 +1211,126 @@ impl ChatWindow {
                                 ),
                         ),
                 )
+                .child(
+                    div()
+                        .id("desk-drawer-scroll")
+                        .flex_1()
+                        .min_h_0()
+                        .overflow_y_scrollbar()
+                        .child(body),
+                );
+        }
+
+        // Desk tab bar (Meetings | Docs | Slides)
+        let active_tab = if is_recording {
+            DeskDrawerTab::Meetings
+        } else {
+            self.desk_tab
+        };
+        let render_desk_tab_btn = |tab: DeskDrawerTab, label: String, id: &'static str, cx: &mut Context<Self>| {
+            let selected = active_tab == tab;
+            div()
+                .id(id)
+                .flex_1()
+                .cursor_pointer()
+                .px_2()
+                .py(px(5.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(crate::design::radius::SM)
+                .bg(if selected { p.selected } else { p.bg.opacity(0.0) })
+                .border_1()
+                .border_color(if selected {
+                    p.accent.opacity(0.45)
+                } else {
+                    p.line.opacity(0.0)
+                })
+                .hover(move |d| d.bg(if selected { p.selected } else { p.hover }))
+                .text_xs()
+                .font_weight(if selected {
+                    gpui_kit::FontWeight::SEMIBOLD
+                } else {
+                    gpui_kit::FontWeight::MEDIUM
+                })
+                .text_color(if selected { p.accent } else { p.muted })
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.desk_tab = tab;
+                    this.refresh_desk_files(cx);
+                }))
+                .child(label)
+        };
+        let tab_bar = h_flex()
+            .w_full()
+            .px_2p5()
+            .py_1p5()
+            .gap_1()
+            .border_b_1()
+            .border_color(p.line)
+            .bg(p.surface_subtle.opacity(0.6))
+            .child(render_desk_tab_btn(
+                DeskDrawerTab::Meetings,
+                if self.desk_meetings.is_empty() {
+                    "Meetings".to_string()
+                } else {
+                    format!("Meetings ({})", self.desk_meetings.len())
+                },
+                "desk-tab-meetings",
+                cx,
+            ))
+            .child(render_desk_tab_btn(
+                DeskDrawerTab::Documents,
+                if self.desk_documents.is_empty() {
+                    "Docs".to_string()
+                } else {
+                    format!("Docs ({})", self.desk_documents.len())
+                },
+                "desk-tab-docs",
+                cx,
+            ))
+            .child(render_desk_tab_btn(
+                DeskDrawerTab::Slides,
+                if self.desk_presentations.is_empty() {
+                    "Slides".to_string()
+                } else {
+                    format!("Slides ({})", self.desk_presentations.len())
+                },
+                "desk-tab-slides",
+                cx,
+            ));
+
+        if active_tab == DeskDrawerTab::Documents {
+            body = body.child(self.render_desk_documents_tab(p, cx));
+            return v_flex()
+                .w(px(drawer_w))
+                .flex_shrink_0()
+                .h_full()
+                .bg(p.panel)
+                .border_l_1()
+                .border_color(p.line)
+                .child(self.render_desk_drawer_header(p, cx))
+                .child(tab_bar)
+                .child(
+                    div()
+                        .id("desk-drawer-scroll")
+                        .flex_1()
+                        .min_h_0()
+                        .overflow_y_scrollbar()
+                        .child(body),
+                );
+        }
+
+        if active_tab == DeskDrawerTab::Slides {
+            body = body.child(self.render_desk_slides_tab(p, cx));
+            return v_flex()
+                .w(px(drawer_w))
+                .flex_shrink_0()
+                .h_full()
+                .bg(p.panel)
+                .border_l_1()
+                .border_color(p.line)
+                .child(self.render_desk_drawer_header(p, cx))
+                .child(tab_bar)
                 .child(
                     div()
                         .id("desk-drawer-scroll")
@@ -1888,33 +2113,8 @@ impl ChatWindow {
             .bg(p.panel)
             .border_l_1()
             .border_color(p.line)
-            .child(
-                h_flex()
-                    .w_full()
-                    .px_3p5()
-                    .py_2p5()
-                    .justify_between()
-                    .items_center()
-                    .border_b_1()
-                    .border_color(p.line)
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                            .text_color(p.text)
-                            .child("Desk  ·  Meetings & Audio"),
-                    )
-                    .child(
-                        Button::new("desk-drawer-close")
-                            .ghost()
-                            .xsmall()
-                            .icon(IconName::Close)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.show_desk_drawer = false;
-                                cx.notify();
-                            })),
-                    ),
-            )
+            .child(self.render_desk_drawer_header(p, cx))
+            .child(tab_bar)
             .child(
                 div()
                     .id("desk-drawer-scroll")
@@ -1923,6 +2123,472 @@ impl ChatWindow {
                     .overflow_y_scrollbar()
                     .child(body),
             )
+    }
+
+    fn render_desk_drawer_header(&self, p: crate::theme::Palette, cx: &mut Context<Self>) -> Div {
+        h_flex()
+            .w_full()
+            .px_3p5()
+            .py_2p5()
+            .justify_between()
+            .items_center()
+            .border_b_1()
+            .border_color(p.line)
+            .child(
+                div()
+                    .text_xs()
+                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                    .text_color(p.text)
+                    .child("Desk  ·  Meetings, Docs & Slides"),
+            )
+            .child(
+                Button::new("desk-drawer-close")
+                    .ghost()
+                    .xsmall()
+                    .icon(IconName::Close)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.show_desk_drawer = false;
+                        cx.notify();
+                    })),
+            )
+    }
+
+    /// Documents tab inside the Desk drawer: lists readable PDF, DOCX, PPTX, Excel/ODS, and CSV
+    /// files in the workspace with one-click page-cited Summarize, Make Slides, and Open actions.
+    fn render_desk_documents_tab(&self, p: crate::theme::Palette, cx: &mut Context<Self>) -> Div {
+        let mut card = v_flex()
+            .p_3()
+            .gap_2p5()
+            .rounded(crate::design::radius::MD)
+            .bg(p.surface_subtle)
+            .border_1()
+            .border_color(p.line)
+            .child(
+                h_flex()
+                    .justify_between()
+                    .items_center()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                            .text_color(p.text)
+                            .child(format!("Workspace documents ({})", self.desk_documents.len())),
+                    )
+                    .child(
+                        Button::new("desk-refresh-docs")
+                            .xsmall()
+                            .ghost()
+                            .label("Refresh")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.refresh_desk_files(cx);
+                            })),
+                    ),
+            )
+            .child(
+                div().text_xs().text_color(p.muted).child(
+                    "Pure-Rust reader for PDF, Word (.docx), PowerPoint (.pptx), Excel/ODS, and CSV. Summaries include clickable page & slide citations.",
+                ),
+            );
+
+        if self.desk_documents.is_empty() {
+            let folder_root = self.active_project().map(|pr| pr.main().to_path_buf());
+            card = card.child(
+                v_flex()
+                    .p_3()
+                    .gap_2()
+                    .rounded(crate::design::radius::SM)
+                    .bg(p.bg)
+                    .border_1()
+                    .border_color(p.line)
+                    .child(
+                        div().text_xs().text_color(p.muted).child(
+                            "Drop any .pdf, .docx, .pptx, .xlsx, or .csv file into this project folder and click Refresh.",
+                        ),
+                    )
+                    .when_some(folder_root, |col, root| {
+                        col.child(
+                            Button::new("desk-docs-open-folder")
+                                .xsmall()
+                                .label("Open project folder")
+                                .on_click(move |_, _, _| {
+                                    open_folder_in_file_manager(&root);
+                                }),
+                        )
+                    }),
+            );
+        } else {
+            let mut list = v_flex().gap_1p5();
+            for (idx, doc) in self.desk_documents.iter().take(40).enumerate() {
+                let rel_sum = doc.rel_path.clone();
+                let rel_slides = doc.rel_path.clone();
+                let open_path = doc.path.clone();
+                let icon = match doc.kind {
+                    DocumentKind::Pptx => IconName::Presentation,
+                    DocumentKind::Spreadsheet | DocumentKind::Csv => IconName::FileSpreadsheet,
+                    DocumentKind::Pdf | DocumentKind::Docx => IconName::FileText,
+                };
+                let size_str = attachments::format_bytes(doc.size_bytes as usize);
+                list = list.child(
+                    v_flex()
+                        .p_2p5()
+                        .gap_1p5()
+                        .rounded(crate::design::radius::SM)
+                        .bg(p.bg)
+                        .border_1()
+                        .border_color(p.line)
+                        .child(
+                            h_flex()
+                                .justify_between()
+                                .items_center()
+                                .gap_1p5()
+                                .child(
+                                    h_flex()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .gap_1p5()
+                                        .items_center()
+                                        .child(
+                                            Icon::new(icon)
+                                                .size(px(13.0))
+                                                .flex_shrink_0()
+                                                .text_color(p.accent),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .text_xs()
+                                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                .text_color(p.text)
+                                                .truncate()
+                                                .child(doc.rel_path.clone()),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .px_1p5()
+                                        .py(px(1.5))
+                                        .rounded_full()
+                                        .bg(p.surface_subtle)
+                                        .border_1()
+                                        .border_color(p.line)
+                                        .text_size(px(10.0))
+                                        .text_color(p.muted)
+                                        .flex_shrink_0()
+                                        .child(format!("{} · {size_str}", doc.kind.label())),
+                                ),
+                        )
+                        .child(
+                            h_flex()
+                                .gap_1p5()
+                                .items_center()
+                                .flex_wrap()
+                                .child(
+                                    Button::new(SharedString::from(format!("desk-doc-sum-{idx}")))
+                                        .xsmall()
+                                        .icon(IconName::Sparkles)
+                                        .label("Summarize")
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.trigger_document_summary(
+                                                rel_sum.clone(),
+                                                window,
+                                                cx,
+                                            );
+                                        })),
+                                )
+                                .child(
+                                    Button::new(SharedString::from(format!(
+                                        "desk-doc-slides-{idx}"
+                                    )))
+                                    .xsmall()
+                                    .ghost()
+                                    .icon(IconName::Presentation)
+                                    .label("Make slides")
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.trigger_make_presentation_from_doc(
+                                            rel_slides.clone(),
+                                            window,
+                                            cx,
+                                        );
+                                    })),
+                                )
+                                .child(
+                                    Button::new(SharedString::from(format!(
+                                        "desk-doc-open-{idx}"
+                                    )))
+                                    .xsmall()
+                                    .ghost()
+                                    .label("Open")
+                                    .on_click(move |_, _, _| {
+                                        let _ = presenter::open_path_in_os(&open_path);
+                                    }),
+                                ),
+                        ),
+                );
+            }
+            card = card.child(list);
+        }
+        card
+    }
+
+    /// Slides tab inside the Desk drawer: lists saved `presentations/*.deck.json` decks with
+    /// one-click full-screen GPUI Presentation Mode, 16:9 vector PDF export, and safe deletion.
+    fn render_desk_slides_tab(&self, p: crate::theme::Palette, cx: &mut Context<Self>) -> Div {
+        let mut card = v_flex()
+            .p_3()
+            .gap_2p5()
+            .rounded(crate::design::radius::MD)
+            .bg(p.surface_subtle)
+            .border_1()
+            .border_color(p.line)
+            .child(
+                h_flex()
+                    .justify_between()
+                    .items_center()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                            .text_color(p.text)
+                            .child(format!("Presentations ({})", self.desk_presentations.len())),
+                    )
+                    .child(
+                        Button::new("desk-refresh-slides")
+                            .xsmall()
+                            .ghost()
+                            .label("Refresh")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.refresh_desk_files(cx);
+                            })),
+                    ),
+            )
+            .child(
+                div().text_xs().text_color(p.muted).child(
+                    "Native GPUI slide decks with Metal charts, KPIs, tables, speaker notes, and pure-Rust 16:9 PDF export.",
+                ),
+            );
+
+        if self.desk_presentations.is_empty() {
+            card = card.child(
+                div()
+                    .p_3()
+                    .rounded(crate::design::radius::SM)
+                    .bg(p.bg)
+                    .border_1()
+                    .border_color(p.line)
+                    .text_xs()
+                    .text_color(p.muted)
+                    .child(
+                        "No slide decks yet. Ask the assistant in chat to create a presentation from your notes, meetings, or documents.",
+                    ),
+            );
+        } else {
+            let mut list = v_flex().gap_2();
+            for (idx, deck) in self.desk_presentations.iter().take(25).enumerate() {
+                let present_path = deck.path.clone();
+                let present_row_path = deck.path.clone();
+                let pdf_deck_path = deck.path.clone();
+                let del_arm_path = deck.path.clone();
+                let del_confirm_path = deck.path.clone();
+                let is_confirming_del =
+                    self.desk_confirm_delete_deck.as_ref() == Some(&deck.path);
+                let has_pdf = deck.pdf_path.is_some();
+
+                list = list.child(
+                    v_flex()
+                        .id(("desk-slide-row", idx))
+                        .cursor_pointer()
+                        .p_2p5()
+                        .gap_1p5()
+                        .rounded(crate::design::radius::SM)
+                        .bg(p.bg)
+                        .border_1()
+                        .border_color(if is_confirming_del {
+                            p.bad.opacity(0.55)
+                        } else {
+                            p.line
+                        })
+                        .hover(move |d| d.bg(p.hover))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.open_presentation_deck(present_row_path.clone(), cx);
+                        }))
+                        .child(
+                            h_flex()
+                                .justify_between()
+                                .items_center()
+                                .gap_1p5()
+                                .child(
+                                    h_flex()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .gap_1p5()
+                                        .items_center()
+                                        .child(
+                                            Icon::new(IconName::Presentation)
+                                                .size(px(13.5))
+                                                .flex_shrink_0()
+                                                .text_color(p.accent),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .text_xs()
+                                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                .text_color(p.text)
+                                                .truncate()
+                                                .child(deck.title.clone()),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .px_1p5()
+                                        .py(px(1.5))
+                                        .rounded_full()
+                                        .bg(p.surface_subtle)
+                                        .border_1()
+                                        .border_color(p.line)
+                                        .text_size(px(10.0))
+                                        .text_color(p.muted)
+                                        .flex_shrink_0()
+                                        .child(format!(
+                                            "{} slides · {}",
+                                            deck.slide_count,
+                                            deck.theme.label()
+                                        )),
+                                ),
+                        )
+                        .when_some(deck.subtitle.clone(), |col, sub| {
+                            col.child(
+                                div()
+                                    .text_xs()
+                                    .text_color(p.muted)
+                                    .truncate()
+                                    .child(sub),
+                            )
+                        })
+                        .child(
+                            h_flex()
+                                .gap_1p5()
+                                .items_center()
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                    cx.stop_propagation();
+                                })
+                                .child(
+                                    Button::new(SharedString::from(format!(
+                                        "desk-deck-present-{idx}"
+                                    )))
+                                    .xsmall()
+                                    .primary()
+                                    .icon(IconName::Play)
+                                    .label("Present")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.open_presentation_deck(present_path.clone(), cx);
+                                    })),
+                                )
+                                .child(
+                                    Button::new(SharedString::from(format!(
+                                        "desk-deck-pdf-{idx}"
+                                    )))
+                                    .xsmall()
+                                    .icon(IconName::Download)
+                                    .label(if has_pdf { "PDF" } else { "Export PDF" })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.export_desk_deck_pdf(pdf_deck_path.clone(), cx);
+                                    })),
+                                )
+                                .child(
+                                    Button::new(SharedString::from(format!(
+                                        "desk-deck-del-arm-{idx}"
+                                    )))
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(IconName::Trash)
+                                    .tooltip("Delete presentation")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        if this.desk_confirm_delete_deck.as_ref()
+                                            == Some(&del_arm_path)
+                                        {
+                                            this.desk_confirm_delete_deck = None;
+                                        } else {
+                                            this.desk_confirm_delete_deck =
+                                                Some(del_arm_path.clone());
+                                        }
+                                        cx.notify();
+                                    })),
+                                ),
+                        )
+                        .when(is_confirming_del, |col| {
+                            col.child(
+                                h_flex()
+                                    .mt_1()
+                                    .px_2()
+                                    .py_1()
+                                    .gap_2()
+                                    .items_center()
+                                    .justify_between()
+                                    .rounded(crate::design::radius::SM)
+                                    .bg(p.bad.opacity(0.10))
+                                    .border_1()
+                                    .border_color(p.bad.opacity(0.35))
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation();
+                                    })
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .text_size(px(11.0))
+                                            .text_color(p.bad)
+                                            .child(if has_pdf {
+                                                "Delete deck & PDF?"
+                                            } else {
+                                                "Delete deck?"
+                                            }),
+                                    )
+                                    .child(
+                                        h_flex()
+                                            .gap_1()
+                                            .flex_shrink_0()
+                                            .child(
+                                                Button::new(SharedString::from(format!(
+                                                    "desk-deck-del-confirm-{idx}"
+                                                )))
+                                                .xsmall()
+                                                .danger()
+                                                .label("Delete")
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    this.delete_desk_deck(
+                                                        del_confirm_path.clone(),
+                                                        cx,
+                                                    );
+                                                })),
+                                            )
+                                            .child(
+                                                Button::new(SharedString::from(format!(
+                                                    "desk-deck-del-cancel-{idx}"
+                                                )))
+                                                .xsmall()
+                                                .ghost()
+                                                .label("Cancel")
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    this.desk_confirm_delete_deck = None;
+                                                    cx.notify();
+                                                })),
+                                            ),
+                                    ),
+                            )
+                        }),
+                );
+            }
+            card = card.child(list);
+        }
+        card
     }
 
     /// Renders the inline meeting detail view: header, Summarize & Re-transcribe actions,

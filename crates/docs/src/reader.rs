@@ -1,0 +1,1156 @@
+//! Pure-Rust document reader supporting PDF, Word (`.docx`), PowerPoint (`.pptx`),
+//! Excel/OpenDocument spreadsheets (`.xlsx`, `.xls`, `.xlsb`, `.ods`), and `.csv`/`.tsv`,
+//! preserving exact 1-based page, slide, and worksheet numbers for verifiable citations.
+
+use std::fs::File;
+use std::io::Read;
+use std::path::Path;
+
+use anyhow::{Context, bail};
+use calamine::{Data, Reader, open_workbook_auto};
+use quick_xml::Reader as XmlReader;
+use quick_xml::events::Event;
+
+use crate::types::{
+    DocumentKind, DocumentOutlineItem, DocumentReadResult, DocumentSearchHit, DocumentSummary,
+    DocumentUnit,
+};
+
+/// File extensions handled by `superviser-docs`.
+pub const SUPPORTED_DOCUMENT_EXTENSIONS: &[&str] = &[
+    "pdf", "docx", "pptx", "xlsx", "xls", "xlsb", "ods", "csv", "tsv",
+];
+
+/// Returns `true` if `path` has a supported rich-document or spreadsheet extension.
+pub fn is_supported_document_file(path: &Path) -> bool {
+    detect_document_kind(path).is_some()
+}
+
+/// Detects the document format from the file extension.
+pub fn detect_document_kind(path: &Path) -> Option<DocumentKind> {
+    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+    match ext.as_str() {
+        "pdf" => Some(DocumentKind::Pdf),
+        "docx" => Some(DocumentKind::Docx),
+        "pptx" => Some(DocumentKind::Pptx),
+        "xlsx" | "xls" | "xlsb" | "ods" => Some(DocumentKind::Spreadsheet),
+        "csv" | "tsv" => Some(DocumentKind::Csv),
+        _ => None,
+    }
+}
+
+/// Inspects a document and returns its metadata and per-page/slide/sheet outline (lightweight,
+/// safe to call on huge documents before deciding which pages to read).
+pub fn inspect_document(path: &Path) -> anyhow::Result<DocumentSummary> {
+    let (kind, units) = extract_all_units(path)?;
+    Ok(build_summary(path, kind, &units))
+}
+
+/// Reads specific pages, slides, or sheets from a document.
+///
+/// `selector` accepts:
+/// - `None` or `"all"` → reads from page/slide/sheet 1 up to `max_chars`
+/// - `"1-5"` or `"2,4,8-10"` → 1-based page/slide/sheet numbers or ranges
+/// - A worksheet name (e.g. `"Revenue"`) for spreadsheets
+pub fn read_document(
+    path: &Path,
+    selector: Option<&str>,
+    max_chars: usize,
+) -> anyhow::Result<DocumentReadResult> {
+    let (kind, all_units) = extract_all_units(path)?;
+    let summary = build_summary(path, kind, &all_units);
+    let max_chars = max_chars.clamp(1_000, 120_000);
+
+    let selected: Vec<DocumentUnit> = match selector.map(str::trim).filter(|s| !s.is_empty()) {
+        None => all_units,
+        Some(sel) if sel.eq_ignore_ascii_case("all") => all_units,
+        Some(sel) => {
+            if let Some(indices) = parse_page_selector(sel, all_units.len()) {
+                all_units
+                    .into_iter()
+                    .filter(|u| indices.contains(&u.index))
+                    .collect()
+            } else {
+                // Match by worksheet / slide title (case-insensitive substring).
+                let needle = sel.to_ascii_lowercase();
+                let matched: Vec<DocumentUnit> = all_units
+                    .into_iter()
+                    .filter(|u| {
+                        u.title
+                            .as_deref()
+                            .is_some_and(|t| t.to_ascii_lowercase().contains(&needle))
+                            || u.label.to_ascii_lowercase().contains(&needle)
+                    })
+                    .collect();
+                if matched.is_empty() {
+                    bail!(
+                        "Selector '{sel}' matched no {} in {}. Available count: {}.",
+                        kind.unit_kind().plural(),
+                        summary.filename,
+                        summary.unit_count
+                    );
+                }
+                matched
+            }
+        }
+    };
+
+    let mut out_units = Vec::new();
+    let mut used = 0usize;
+    let mut truncated = false;
+    for mut unit in selected {
+        if used >= max_chars {
+            truncated = true;
+            break;
+        }
+        let remaining = max_chars - used;
+        let notes_len = unit.notes.as_ref().map(|n| n.len()).unwrap_or(0);
+        if unit.text.len() + notes_len > remaining {
+            unit.text = truncate_str_chars(&unit.text, remaining.saturating_sub(notes_len.min(400)));
+            unit.char_count = unit.text.chars().count();
+            out_units.push(unit);
+            truncated = true;
+            break;
+        }
+        used += unit.text.len() + notes_len;
+        out_units.push(unit);
+    }
+
+    Ok(DocumentReadResult {
+        summary,
+        units: out_units,
+        truncated,
+    })
+}
+
+/// Searches every page, slide, or sheet of a document for `query` (case-insensitive) and returns
+/// contextual snippets with exact 1-based page/slide/sheet numbers.
+pub fn search_document(
+    path: &Path,
+    query: &str,
+    max_hits: usize,
+) -> anyhow::Result<(DocumentSummary, Vec<DocumentSearchHit>)> {
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        bail!("Search query must be non-empty.");
+    }
+    let (kind, units) = extract_all_units(path)?;
+    let summary = build_summary(path, kind, &units);
+    let needle = trimmed.to_ascii_lowercase();
+    let limit = max_hits.clamp(1, 50);
+
+    let mut hits = Vec::new();
+    for unit in &units {
+        let mut combined = unit.text.clone();
+        if let Some(notes) = &unit.notes
+            && !notes.is_empty()
+        {
+            combined.push_str("\n[Notes] ");
+            combined.push_str(notes);
+        }
+        let lower = combined.to_ascii_lowercase();
+        let match_count = lower.matches(&needle).count();
+        if match_count == 0 {
+            continue;
+        }
+        let snippet = extract_snippet(&combined, &needle, 220);
+        hits.push(DocumentSearchHit {
+            index: unit.index,
+            label: unit.label.clone(),
+            short_cite: unit.short_cite.clone(),
+            title: unit.title.clone(),
+            snippet,
+            match_count,
+        });
+    }
+
+    hits.sort_by(|a, b| {
+        b.match_count
+            .cmp(&a.match_count)
+            .then_with(|| a.index.cmp(&b.index))
+    });
+    hits.truncate(limit);
+    Ok((summary, hits))
+}
+
+fn extract_all_units(path: &Path) -> anyhow::Result<(DocumentKind, Vec<DocumentUnit>)> {
+    if !path.is_file() {
+        bail!("Document file not found: {}", path.display());
+    }
+    let kind = detect_document_kind(path).ok_or_else(|| {
+        anyhow::anyhow!(
+            "Unsupported document format: {} (supported: {})",
+            path.display(),
+            SUPPORTED_DOCUMENT_EXTENSIONS.join(", ")
+        )
+    })?;
+    let units = match kind {
+        DocumentKind::Pdf => extract_pdf_pages(path)?,
+        DocumentKind::Docx => extract_docx_pages(path)?,
+        DocumentKind::Pptx => extract_pptx_slides(path)?,
+        DocumentKind::Spreadsheet => extract_spreadsheet_sheets(path)?,
+        DocumentKind::Csv => extract_csv_sections(path)?,
+    };
+    Ok((kind, units))
+}
+
+fn build_summary(path: &Path, kind: DocumentKind, units: &[DocumentUnit]) -> DocumentSummary {
+    let filename = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("document")
+        .to_string();
+    let total_chars: usize = units.iter().map(|u| u.char_count).sum();
+    let title = units
+        .first()
+        .and_then(|u| u.title.clone())
+        .or_else(|| {
+            path.file_stem()
+                .and_then(|s| s.to_str())
+                .map(str::to_string)
+        });
+    let outline = units
+        .iter()
+        .map(|u| {
+            let preview_src = u
+                .text
+                .lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .take(2)
+                .collect::<Vec<_>>()
+                .join(" ");
+            DocumentOutlineItem {
+                index: u.index,
+                label: u.label.clone(),
+                short_cite: u.short_cite.clone(),
+                title: u.title.clone().unwrap_or_else(|| u.label.clone()),
+                preview: truncate_str_chars(&preview_src, 140),
+                char_count: u.char_count,
+            }
+        })
+        .collect();
+
+    DocumentSummary {
+        path: path.to_path_buf(),
+        filename,
+        kind,
+        unit_kind: kind.unit_kind(),
+        unit_count: units.len(),
+        title,
+        total_chars,
+        outline,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// PDF extraction (exact 1-based page numbers via `pdf-extract`)
+// ---------------------------------------------------------------------------
+
+fn extract_pdf_pages(path: &Path) -> anyhow::Result<Vec<DocumentUnit>> {
+    let pages = pdf_extract::extract_text_by_pages(path)
+        .with_context(|| format!("extracting text from PDF {}", path.display()))?;
+
+    let mut units = Vec::with_capacity(pages.len());
+    for (idx, raw_page) in pages.into_iter().enumerate() {
+        let page_num = idx + 1;
+        let cleaned = normalize_extracted_text(&raw_page);
+        let text = if cleaned.is_empty() {
+            "[No embedded text detected on this page — page may be a scanned image.]".to_string()
+        } else {
+            cleaned
+        };
+        let title = first_meaningful_line(&text);
+        let char_count = text.chars().count();
+        units.push(DocumentUnit {
+            index: page_num,
+            label: format!("Page {page_num}"),
+            short_cite: format!("p. {page_num}"),
+            title,
+            text,
+            notes: None,
+            char_count,
+        });
+    }
+    Ok(units)
+}
+
+// ---------------------------------------------------------------------------
+// DOCX extraction (`zip` + `quick-xml`, preserving page breaks & tables)
+// ---------------------------------------------------------------------------
+
+fn extract_docx_pages(path: &Path) -> anyhow::Result<Vec<DocumentUnit>> {
+    let file =
+        File::open(path).with_context(|| format!("opening DOCX file {}", path.display()))?;
+    let mut archive = zip::ZipArchive::new(file)
+        .with_context(|| format!("reading DOCX zip archive {}", path.display()))?;
+
+    let doc_xml = read_zip_entry_string(&mut archive, "word/document.xml")?
+        .ok_or_else(|| anyhow::anyhow!("DOCX archive is missing word/document.xml"))?;
+    let footnotes = read_zip_entry_string(&mut archive, "word/footnotes.xml")?
+        .map(|xml| extract_docx_footnotes(&xml))
+        .unwrap_or_default();
+
+    let raw_pages = parse_docx_document_xml(&doc_xml);
+    let mut units = Vec::with_capacity(raw_pages.len().max(1));
+    let total = raw_pages.len();
+    for (idx, body) in raw_pages.into_iter().enumerate() {
+        let page_num = idx + 1;
+        let text = normalize_extracted_text(&body);
+        let title = first_meaningful_line(&text);
+        let notes = if page_num == total && !footnotes.is_empty() {
+            Some(footnotes.join("\n"))
+        } else {
+            None
+        };
+        let char_count = text.chars().count();
+        units.push(DocumentUnit {
+            index: page_num,
+            label: format!("Page {page_num}"),
+            short_cite: format!("p. {page_num}"),
+            title,
+            text,
+            notes,
+            char_count,
+        });
+    }
+    if units.is_empty() {
+        units.push(DocumentUnit {
+            index: 1,
+            label: "Page 1".to_string(),
+            short_cite: "p. 1".to_string(),
+            title: None,
+            text: String::new(),
+            notes: None,
+            char_count: 0,
+        });
+    }
+    Ok(units)
+}
+
+fn parse_docx_document_xml(xml: &str) -> Vec<String> {
+    let mut reader = XmlReader::from_str(xml);
+    let mut buf = Vec::new();
+    let mut pages: Vec<String> = vec![String::new()];
+
+    let mut in_text = false;
+    let mut in_table = false;
+    let mut cur_para = String::new();
+    let mut cur_style: Option<String> = None;
+    let mut cur_row: Vec<String> = Vec::new();
+    let mut cur_cell = String::new();
+    let mut in_cell = false;
+
+    loop {
+        match reader.read_event_into(&mut buf) {
+            Ok(Event::Start(e)) => {
+                let name = local_xml_name(e.name().as_ref());
+                match name.as_str() {
+                    "t" | "delText" => in_text = true,
+                    "tbl" => {
+                        in_table = true;
+                    }
+                    "tr" if in_table => {
+                        cur_row.clear();
+                    }
+                    "tc" if in_table => {
+                        in_cell = true;
+                        cur_cell.clear();
+                    }
+                    "p" => {
+                        cur_para.clear();
+                        cur_style = None;
+                    }
+                    "pStyle" => {
+                        for attr in e.attributes().flatten() {
+                            if local_xml_name(attr.key.as_ref()) == "val"
+                                && let Ok(v) = std::str::from_utf8(&attr.value)
+                            {
+                                cur_style = Some(v.to_string());
+                            }
+                        }
+                    }
+                    "br" => {
+                        let is_page = e.attributes().flatten().any(|a| {
+                            local_xml_name(a.key.as_ref()) == "type"
+                                && std::str::from_utf8(&a.value)
+                                    .map(|v| v.eq_ignore_ascii_case("page"))
+                                    .unwrap_or(false)
+                        });
+                        if is_page {
+                            if !cur_para.trim().is_empty() {
+                                push_docx_paragraph(pages.last_mut().unwrap(), &cur_para, cur_style.as_deref());
+                                cur_para.clear();
+                            }
+                            pages.push(String::new());
+                        } else if in_cell {
+                            cur_cell.push(' ');
+                        } else {
+                            cur_para.push('\n');
+                        }
+                    }
+                    "lastRenderedPageBreak" => {
+                        if !cur_para.trim().is_empty() {
+                            push_docx_paragraph(pages.last_mut().unwrap(), &cur_para, cur_style.as_deref());
+                            cur_para.clear();
+                        }
+                        if !pages.last().unwrap().trim().is_empty() {
+                            pages.push(String::new());
+                        }
+                    }
+                    "tab" => {
+                        if in_cell {
+                            cur_cell.push(' ');
+                        } else {
+                            cur_para.push('\t');
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Ok(Event::Empty(e)) => {
+                let name = local_xml_name(e.name().as_ref());
+                match name.as_str() {
+                    "pStyle" => {
+                        for attr in e.attributes().flatten() {
+                            if local_xml_name(attr.key.as_ref()) == "val"
+                                && let Ok(v) = std::str::from_utf8(&attr.value)
+                            {
+                                cur_style = Some(v.to_string());
+                            }
+                        }
+                    }
+                    "br" => {
+                        let is_page = e.attributes().flatten().any(|a| {
+                            local_xml_name(a.key.as_ref()) == "type"
+                                && std::str::from_utf8(&a.value)
+                                    .map(|v| v.eq_ignore_ascii_case("page"))
+                                    .unwrap_or(false)
+                        });
+                        if is_page {
+                            if !cur_para.trim().is_empty() {
+                                push_docx_paragraph(pages.last_mut().unwrap(), &cur_para, cur_style.as_deref());
+                                cur_para.clear();
+                            }
+                            pages.push(String::new());
+                        } else if in_cell {
+                            cur_cell.push(' ');
+                        } else {
+                            cur_para.push('\n');
+                        }
+                    }
+                    "lastRenderedPageBreak" => {
+                        if !cur_para.trim().is_empty() {
+                            push_docx_paragraph(pages.last_mut().unwrap(), &cur_para, cur_style.as_deref());
+                            cur_para.clear();
+                        }
+                        if !pages.last().unwrap().trim().is_empty() {
+                            pages.push(String::new());
+                        }
+                    }
+                    "tab" => {
+                        if in_cell {
+                            cur_cell.push(' ');
+                        } else {
+                            cur_para.push(' ');
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Ok(Event::Text(e)) if in_text => {
+                if let Ok(t) = e.decode() {
+                    if in_cell {
+                        cur_cell.push_str(&t);
+                    } else {
+                        cur_para.push_str(&t);
+                    }
+                }
+            }
+            Ok(Event::End(e)) => {
+                let name = local_xml_name(e.name().as_ref());
+                match name.as_str() {
+                    "t" | "delText" => in_text = false,
+                    "p" => {
+                        if in_cell {
+                            if !cur_cell.is_empty() && !cur_cell.ends_with(' ') {
+                                cur_cell.push(' ');
+                            }
+                        } else if !cur_para.trim().is_empty() {
+                            push_docx_paragraph(pages.last_mut().unwrap(), &cur_para, cur_style.as_deref());
+                        }
+                        cur_para.clear();
+                        cur_style = None;
+                    }
+                    "tc" if in_table => {
+                        in_cell = false;
+                        cur_row.push(cur_cell.trim().replace('|', "\\|"));
+                        cur_cell.clear();
+                    }
+                    "tr" if in_table => {
+                        if !cur_row.is_empty() {
+                            let page = pages.last_mut().unwrap();
+                            page.push_str("| ");
+                            page.push_str(&cur_row.join(" | "));
+                            page.push_str(" |\n");
+                        }
+                        cur_row.clear();
+                    }
+                    "tbl" => {
+                        in_table = false;
+                        pages.last_mut().unwrap().push('\n');
+                    }
+                    _ => {}
+                }
+            }
+            Ok(Event::Eof) => break,
+            Err(_) => break,
+            _ => {}
+        }
+        buf.clear();
+    }
+
+    // Remove trailing empty page if a trailing page break occurred.
+    while pages.len() > 1 && pages.last().is_some_and(|p| p.trim().is_empty()) {
+        pages.pop();
+    }
+    pages
+}
+
+fn push_docx_paragraph(out: &mut String, text: &str, style: Option<&str>) {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    if let Some(st) = style {
+        let lower = st.to_ascii_lowercase();
+        if lower == "title" || lower == "heading1" || lower == "heading 1" {
+            out.push_str("# ");
+        } else if lower == "heading2" || lower == "heading 2" {
+            out.push_str("## ");
+        } else if lower == "heading3" || lower == "heading 3" {
+            out.push_str("### ");
+        }
+    }
+    out.push_str(trimmed);
+    out.push_str("\n\n");
+}
+
+fn extract_docx_footnotes(xml: &str) -> Vec<String> {
+    let mut reader = XmlReader::from_str(xml);
+    let mut buf = Vec::new();
+    let mut out = Vec::new();
+    let mut in_fn = false;
+    let mut in_t = false;
+    let mut cur = String::new();
+    loop {
+        match reader.read_event_into(&mut buf) {
+            Ok(Event::Start(e)) => {
+                let name = local_xml_name(e.name().as_ref());
+                if name == "footnote" {
+                    let is_separator = e.attributes().flatten().any(|a| {
+                        local_xml_name(a.key.as_ref()) == "type"
+                            && std::str::from_utf8(&a.value)
+                                .map(|v| v == "separator" || v == "continuationSeparator")
+                                .unwrap_or(false)
+                    });
+                    if !is_separator {
+                        in_fn = true;
+                        cur.clear();
+                    }
+                } else if name == "t" && in_fn {
+                    in_t = true;
+                }
+            }
+            Ok(Event::Text(e)) if in_fn && in_t => {
+                if let Ok(t) = e.decode() {
+                    cur.push_str(&t);
+                }
+            }
+            Ok(Event::End(e)) => {
+                let name = local_xml_name(e.name().as_ref());
+                if name == "t" {
+                    in_t = false;
+                } else if name == "footnote" && in_fn {
+                    in_fn = false;
+                    let cleaned = cur.trim().to_string();
+                    if !cleaned.is_empty() {
+                        out.push(cleaned);
+                    }
+                }
+            }
+            Ok(Event::Eof) | Err(_) => break,
+            _ => {}
+        }
+        buf.clear();
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// PPTX extraction (`zip` + `quick-xml`, exact 1-based slide numbers + notes)
+// ---------------------------------------------------------------------------
+
+fn extract_pptx_slides(path: &Path) -> anyhow::Result<Vec<DocumentUnit>> {
+    let file =
+        File::open(path).with_context(|| format!("opening PPTX file {}", path.display()))?;
+    let mut archive = zip::ZipArchive::new(file)
+        .with_context(|| format!("reading PPTX zip archive {}", path.display()))?;
+
+    let mut slide_entries: Vec<(usize, String)> = Vec::new();
+    for i in 0..archive.len() {
+        let Ok(entry) = archive.by_index(i) else {
+            continue;
+        };
+        let Ok(name) = entry.name() else {
+            continue;
+        };
+        let name = name.to_string();
+        if let Some(rest) = name.strip_prefix("ppt/slides/slide")
+            && let Some(num_str) = rest.strip_suffix(".xml")
+            && let Ok(num) = num_str.parse::<usize>()
+        {
+            slide_entries.push((num, name));
+        }
+    }
+    slide_entries.sort_by_key(|(num, _)| *num);
+
+    let mut units = Vec::with_capacity(slide_entries.len());
+    for (idx, (slide_id, entry_name)) in slide_entries.into_iter().enumerate() {
+        let slide_num = idx + 1;
+        let xml = read_zip_entry_string(&mut archive, &entry_name)?.unwrap_or_default();
+        let paragraphs = extract_drawingml_paragraphs(&xml);
+        let title = paragraphs.first().cloned();
+        let text = normalize_extracted_text(&paragraphs.join("\n"));
+
+        let notes_name = format!("ppt/notesSlides/notesSlide{slide_id}.xml");
+        let notes = read_zip_entry_string(&mut archive, &notes_name)?
+            .map(|nxml| normalize_extracted_text(&extract_drawingml_paragraphs(&nxml).join("\n")))
+            .filter(|s| !s.is_empty());
+
+        let char_count = text.chars().count();
+        units.push(DocumentUnit {
+            index: slide_num,
+            label: format!("Slide {slide_num}"),
+            short_cite: format!("slide {slide_num}"),
+            title,
+            text,
+            notes,
+            char_count,
+        });
+    }
+    Ok(units)
+}
+
+fn extract_drawingml_paragraphs(xml: &str) -> Vec<String> {
+    let mut reader = XmlReader::from_str(xml);
+    let mut buf = Vec::new();
+    let mut out = Vec::new();
+    let mut in_p = false;
+    let mut in_t = false;
+    let mut cur = String::new();
+    loop {
+        match reader.read_event_into(&mut buf) {
+            Ok(Event::Start(e)) => {
+                let name = local_xml_name(e.name().as_ref());
+                if name == "p" {
+                    in_p = true;
+                    cur.clear();
+                } else if name == "t" && in_p {
+                    in_t = true;
+                }
+            }
+            Ok(Event::Empty(e)) => {
+                if local_xml_name(e.name().as_ref()) == "br" && in_p {
+                    cur.push('\n');
+                }
+            }
+            Ok(Event::Text(e)) if in_p && in_t => {
+                if let Ok(t) = e.decode() {
+                    cur.push_str(&t);
+                }
+            }
+            Ok(Event::End(e)) => {
+                let name = local_xml_name(e.name().as_ref());
+                if name == "t" {
+                    in_t = false;
+                } else if name == "p" && in_p {
+                    in_p = false;
+                    let trimmed = cur.trim().to_string();
+                    if !trimmed.is_empty() {
+                        out.push(trimmed);
+                    }
+                }
+            }
+            Ok(Event::Eof) | Err(_) => break,
+            _ => {}
+        }
+        buf.clear();
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Spreadsheet extraction (`calamine`: `.xlsx`, `.xls`, `.xlsb`, `.ods`)
+// ---------------------------------------------------------------------------
+
+fn extract_spreadsheet_sheets(path: &Path) -> anyhow::Result<Vec<DocumentUnit>> {
+    let mut wb = open_workbook_auto(path)
+        .with_context(|| format!("opening spreadsheet {}", path.display()))?;
+    let sheet_names = wb.sheet_names().to_vec();
+    let mut units = Vec::with_capacity(sheet_names.len());
+    const MAX_ROWS_PER_SHEET: usize = 250;
+
+    for (idx, name) in sheet_names.into_iter().enumerate() {
+        let sheet_num = idx + 1;
+        let Ok(range) = wb.worksheet_range(&name) else {
+            continue;
+        };
+        let (total_rows, total_cols) = range.get_size();
+        let mut out = format!("Sheet `{name}` ({total_rows} rows × {total_cols} cols)\n\n");
+        let mut row_count = 0usize;
+        for (r_idx, row) in range.rows().enumerate() {
+            if row_count >= MAX_ROWS_PER_SHEET {
+                out.push_str(&format!(
+                    "\n_… {} more rows omitted from preview (sheet has {total_rows} total rows)._\n",
+                    total_rows.saturating_sub(MAX_ROWS_PER_SHEET)
+                ));
+                break;
+            }
+            if row.iter().all(|c| matches!(c, Data::Empty)) {
+                continue;
+            }
+            let cells: Vec<String> = row
+                .iter()
+                .map(|c| format_calamine_cell(c).replace('|', "\\|"))
+                .collect();
+            out.push_str(&format!("| {} | {} |\n", r_idx + 1, cells.join(" | ")));
+            if row_count == 0 {
+                let seps = vec!["---"; cells.len() + 1];
+                out.push_str(&format!("| {} |\n", seps.join(" | ")));
+            }
+            row_count += 1;
+        }
+        let char_count = out.chars().count();
+        units.push(DocumentUnit {
+            index: sheet_num,
+            label: format!("Sheet {sheet_num}: {name}"),
+            short_cite: format!("sheet \"{name}\""),
+            title: Some(name),
+            text: out,
+            notes: None,
+            char_count,
+        });
+    }
+    Ok(units)
+}
+
+fn format_calamine_cell(cell: &Data) -> String {
+    match cell {
+        Data::Empty => String::new(),
+        Data::String(s) => s.trim().to_string(),
+        Data::Float(f) => {
+            if (f.fract()).abs() < 1e-9 && f.abs() < 1e15 {
+                format!("{:.0}", f)
+            } else {
+                format!("{f}")
+            }
+        }
+        Data::Int(i) => i.to_string(),
+        Data::Bool(b) => b.to_string(),
+        Data::DateTime(dt) => format!("{dt}"),
+        Data::DateTimeIso(s) | Data::DurationIso(s) => s.clone(),
+        Data::Error(e) => format!("#ERR({e:?})"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// CSV / TSV extraction (RFC-4180 aware, chunked into 200-row sections)
+// ---------------------------------------------------------------------------
+
+fn extract_csv_sections(path: &Path) -> anyhow::Result<Vec<DocumentUnit>> {
+    let raw = std::fs::read_to_string(path)
+        .with_context(|| format!("reading CSV file {}", path.display()))?;
+    let delim = if path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("tsv"))
+    {
+        '\t'
+    } else {
+        ','
+    };
+
+    let rows: Vec<Vec<String>> = raw
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| parse_csv_line(l, delim))
+        .collect();
+    if rows.is_empty() {
+        return Ok(vec![DocumentUnit {
+            index: 1,
+            label: "Rows 1–0".to_string(),
+            short_cite: "rows 1–0".to_string(),
+            title: Some("Empty CSV".to_string()),
+            text: String::new(),
+            notes: None,
+            char_count: 0,
+        }]);
+    }
+
+    let header = &rows[0];
+    let data_rows = &rows[1..];
+    const CHUNK_ROWS: usize = 200;
+    let mut units = Vec::new();
+    let chunks: Vec<&[Vec<String>]> = if data_rows.is_empty() {
+        vec![&[]]
+    } else {
+        data_rows.chunks(CHUNK_ROWS).collect()
+    };
+
+    for (c_idx, chunk) in chunks.into_iter().enumerate() {
+        let start_row = c_idx * CHUNK_ROWS + 1;
+        let end_row = start_row + chunk.len().saturating_sub(1);
+        let mut md = format!(
+            "| Row | {} |\n| --- | {} |\n",
+            header
+                .iter()
+                .map(|c| c.replace('|', "\\|"))
+                .collect::<Vec<_>>()
+                .join(" | "),
+            vec!["---"; header.len()].join(" | ")
+        );
+        for (i, r) in chunk.iter().enumerate() {
+            let cells: Vec<String> = r.iter().map(|c| c.replace('|', "\\|")).collect();
+            md.push_str(&format!("| {} | {} |\n", start_row + i, cells.join(" | ")));
+        }
+        let char_count = md.chars().count();
+        units.push(DocumentUnit {
+            index: c_idx + 1,
+            label: format!("Rows {start_row}–{end_row}"),
+            short_cite: format!("rows {start_row}–{end_row}"),
+            title: Some(format!("Rows {start_row}–{end_row}")),
+            text: md,
+            notes: None,
+            char_count,
+        });
+    }
+    Ok(units)
+}
+
+fn parse_csv_line(line: &str, delim: char) -> Vec<String> {
+    let mut cells = Vec::new();
+    let mut cur = String::new();
+    let mut in_quotes = false;
+    let mut chars = line.chars().peekable();
+    while let Some(c) = chars.next() {
+        if in_quotes {
+            if c == '"' {
+                if chars.peek() == Some(&'"') {
+                    chars.next();
+                    cur.push('"');
+                } else {
+                    in_quotes = false;
+                }
+            } else {
+                cur.push(c);
+            }
+        } else if c == '"' {
+            in_quotes = true;
+        } else if c == delim {
+            cells.push(cur.trim().to_string());
+            cur.clear();
+        } else {
+            cur.push(c);
+        }
+    }
+    cells.push(cur.trim().to_string());
+    cells
+}
+
+// ---------------------------------------------------------------------------
+// Shared utilities
+// ---------------------------------------------------------------------------
+
+fn read_zip_entry_string(
+    archive: &mut zip::ZipArchive<File>,
+    name: &str,
+) -> anyhow::Result<Option<String>> {
+    match archive.by_name(name) {
+        Ok(mut entry) => {
+            let mut s = String::new();
+            entry.read_to_string(&mut s)?;
+            Ok(Some(s))
+        }
+        Err(zip::result::ZipError::FileNotFound) => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
+fn local_xml_name(raw: &[u8]) -> String {
+    let s = std::str::from_utf8(raw).unwrap_or("");
+    s.rsplit(':').next().unwrap_or(s).to_string()
+}
+
+fn normalize_extracted_text(raw: &str) -> String {
+    let mut lines = Vec::new();
+    let mut prev_blank = false;
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            if !prev_blank && !lines.is_empty() {
+                lines.push(String::new());
+            }
+            prev_blank = true;
+        } else {
+            lines.push(trimmed.to_string());
+            prev_blank = false;
+        }
+    }
+    lines.join("\n").trim().to_string()
+}
+
+fn first_meaningful_line(text: &str) -> Option<String> {
+    text.lines()
+        .map(|l| l.trim().trim_start_matches('#').trim())
+        .find(|l| l.len() >= 2)
+        .map(|l| truncate_str_chars(l, 90))
+}
+
+fn truncate_str_chars(s: &str, max_chars: usize) -> String {
+    if s.chars().count() <= max_chars {
+        s.to_string()
+    } else {
+        let mut out: String = s.chars().take(max_chars.saturating_sub(1)).collect();
+        out.push('…');
+        out
+    }
+}
+
+fn parse_page_selector(spec: &str, max_index: usize) -> Option<Vec<usize>> {
+    let mut indices = Vec::new();
+    for part in spec.split([',', ';']) {
+        let token = part.trim();
+        if token.is_empty() {
+            continue;
+        }
+        if let Some((a, b)) = token.split_once('-').or_else(|| token.split_once('–')) {
+            let start: usize = a.trim().parse().ok()?;
+            let end: usize = b.trim().parse().ok()?;
+            if start == 0 || end == 0 {
+                return None;
+            }
+            let (lo, hi) = if start <= end { (start, end) } else { (end, start) };
+            for i in lo..=hi.min(max_index) {
+                if !indices.contains(&i) {
+                    indices.push(i);
+                }
+            }
+        } else {
+            let single: usize = token.parse().ok()?;
+            if single == 0 {
+                return None;
+            }
+            if single <= max_index && !indices.contains(&single) {
+                indices.push(single);
+            }
+        }
+    }
+    (!indices.is_empty()).then_some(indices)
+}
+
+fn extract_snippet(text: &str, lower_needle: &str, max_chars: usize) -> String {
+    let lower = text.to_ascii_lowercase();
+    let Some(byte_pos) = lower.find(lower_needle) else {
+        return truncate_str_chars(text, max_chars);
+    };
+    let char_pos = lower[..byte_pos].chars().count();
+    let chars: Vec<char> = text.chars().collect();
+    let half = max_chars / 2;
+    let start = char_pos.saturating_sub(half);
+    let end = (start + max_chars).min(chars.len());
+    let mut snippet: String = chars[start..end].iter().collect();
+    snippet = snippet.split_whitespace().collect::<Vec<_>>().join(" ");
+    if start > 0 {
+        snippet = format!("…{snippet}");
+    }
+    if end < chars.len() {
+        snippet.push('…');
+    }
+    snippet
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::docx_export::export_markdown_to_docx;
+    use crate::deck::{
+        DeckChart, DeckChartKind, DeckDatum, DeckKpi, DeckTable, DeckTableCell, DeckTheme,
+        PresentationDeck, SlideLayout, SlideSpec,
+    };
+    use crate::pdf_export::export_deck_to_pdf;
+
+    #[test]
+    fn round_trips_docx_export_and_read_with_search() {
+        let dir = std::env::temp_dir().join(format!("superviser-docs-docx-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("quarterly.docx");
+
+        let md = "# Q4 Engineering Review\n\n\
+                  Revenue reached **42M NOK** in Q4 with zero downtime.\n\n\
+                  ## Key Metrics\n\n\
+                  - Latency dropped to 18ms\n\
+                  - Retention hit 97%\n\n\
+                  | Region | Growth |\n\
+                  | --- | --- |\n\
+                  | Nordics | +28% |\n\
+                  | DACH | +19% |\n";
+        export_markdown_to_docx(&path, None, md).unwrap();
+
+        let summary = inspect_document(&path).unwrap();
+        assert_eq!(summary.kind, DocumentKind::Docx);
+        assert_eq!(summary.unit_count, 1);
+
+        let read = read_document(&path, Some("1"), 20_000).unwrap();
+        assert_eq!(read.units.len(), 1);
+        assert!(read.units[0].text.contains("42M NOK"));
+        assert!(read.units[0].text.contains("Nordics"));
+
+        let (_, hits) = search_document(&path, "Nordics", 5).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].short_cite, "p. 1");
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn round_trips_deck_to_pdf_and_reads_exact_pages_back() {
+        let dir = std::env::temp_dir().join(format!("superviser-docs-pdf-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let pdf_path = dir.join("board-deck.pdf");
+
+        let deck = PresentationDeck {
+            title: "Nordic Growth 2026".to_string(),
+            subtitle: Some("Prepared for Board Review — Oslo".to_string()),
+            author: Some("Truls Aagedal".to_string()),
+            date: Some("2026-12-12".to_string()),
+            theme: DeckTheme::Dark,
+            slides: vec![
+                SlideSpec {
+                    layout: SlideLayout::Title,
+                    title: "Nordic Growth 2026".to_string(),
+                    subtitle: Some("Prepared for Board Review — Oslo".to_string()),
+                    ..Default::default()
+                },
+                SlideSpec {
+                    layout: SlideLayout::Visual,
+                    kicker: Some("PERFORMANCE".to_string()),
+                    title: "Quarterly Revenue Trajectory".to_string(),
+                    kpis: vec![
+                        DeckKpi {
+                            label: "ARR".to_string(),
+                            value: "$14.2M".to_string(),
+                            detail: Some("+34% YoY".to_string()),
+                            tone: Some("good".to_string()),
+                        },
+                        DeckKpi {
+                            label: "Net Retention".to_string(),
+                            value: "118%".to_string(),
+                            detail: None,
+                            tone: Some("accent".to_string()),
+                        },
+                    ],
+                    charts: vec![DeckChart {
+                        kind: DeckChartKind::Bar,
+                        title: Some("Revenue by Quarter".to_string()),
+                        subtitle: None,
+                        unit: Some("M".to_string()),
+                        items: vec![
+                            DeckDatum {
+                                label: "Q1".to_string(),
+                                value: 2.8,
+                                display: None,
+                                badge: None,
+                                color: None,
+                            },
+                            DeckDatum {
+                                label: "Q2".to_string(),
+                                value: 3.3,
+                                display: None,
+                                badge: None,
+                                color: None,
+                            },
+                            DeckDatum {
+                                label: "Q3".to_string(),
+                                value: 3.8,
+                                display: None,
+                                badge: None,
+                                color: None,
+                            },
+                            DeckDatum {
+                                label: "Q4".to_string(),
+                                value: 4.3,
+                                display: None,
+                                badge: None,
+                                color: None,
+                            },
+                        ],
+                    }],
+                    table: Some(DeckTable {
+                        title: Some("Regional Split".to_string()),
+                        columns: vec!["Region".into(), "Share".into()],
+                        rows: vec![vec![
+                            DeckTableCell::Text("Norway".into()),
+                            DeckTableCell::Text("54%".into()),
+                        ]],
+                    }),
+                    citations: vec!["Q4_Financials.pdf, p. 3".to_string()],
+                    ..Default::default()
+                },
+            ],
+        };
+
+        export_deck_to_pdf(&pdf_path, &deck).unwrap();
+        assert!(pdf_path.is_file());
+
+        // Read the exported PDF back with our own PDF reader and verify per-page extraction!
+        let summary = inspect_document(&pdf_path).unwrap();
+        assert_eq!(summary.kind, DocumentKind::Pdf);
+        assert_eq!(summary.unit_count, 2);
+
+        let page2 = read_document(&pdf_path, Some("2"), 20_000).unwrap();
+        assert_eq!(page2.units.len(), 1);
+        assert_eq!(page2.units[0].index, 2);
+        assert_eq!(page2.units[0].short_cite, "p. 2");
+        assert!(page2.units[0].text.contains("Quarterly Revenue Trajectory"));
+        assert!(page2.units[0].text.contains("$14.2M"));
+
+        let (_, hits) = search_document(&pdf_path, "Trajectory", 5).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].index, 2);
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn parses_csv_with_quotes_and_page_selectors() {
+        let dir = std::env::temp_dir().join(format!("superviser-docs-csv-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let csv_path = dir.join("sales.csv");
+        std::fs::write(
+            &csv_path,
+            "City,Amount,Note\n\"Oslo, NO\",1250,\"Quoted \"\"VIP\"\"\"\nBergen,980,Standard\n",
+        )
+        .unwrap();
+
+        let read = read_document(&csv_path, None, 10_000).unwrap();
+        assert_eq!(read.units.len(), 1);
+        assert!(read.units[0].text.contains("Oslo, NO"));
+        assert!(read.units[0].text.contains("Bergen"));
+        assert_eq!(parse_page_selector("1-3, 5", 10), Some(vec![1, 2, 3, 5]));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+}

@@ -1,0 +1,15 @@
+[package]
+name = "superviser-docs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+calamine = "0.40"
+flate2 = "1"
+pdf-extract = "0.12"
+quick-xml = "0.41"
+serde.workspace = true
+serde_json.workspace = true
+zip = { version = "9", default-features = false, features = ["deflate"] }

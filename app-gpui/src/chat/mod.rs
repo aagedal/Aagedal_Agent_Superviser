@@ -76,6 +76,7 @@ mod helpers;
 mod info_panel;
 mod input;
 mod messages;
+mod presenter;
 mod session;
 mod skills_panel;
 mod subagents_panel;
@@ -154,6 +155,7 @@ pub struct ChatWindow {
     session_metrics: TurnMetrics,
     chat_mode: ChatMode,
     show_desk_drawer: bool,
+    desk_tab: DeskDrawerTab,
     desk_git_warning_dismissed: bool,
     desk_busy: Option<String>,
     desk_error: Option<String>,
@@ -164,8 +166,12 @@ pub struct ChatWindow {
     dictating_busy: bool,
     desk_meetings: Vec<superviser_backend::MeetingFileSummary>,
     desk_audio_files: Vec<superviser_backend::ProjectAudioFile>,
+    desk_documents: Vec<superviser_backend::ProjectDocumentSummary>,
+    desk_presentations: Vec<superviser_backend::ProjectPresentationSummary>,
     desk_selected_meeting: Option<superviser_backend::MeetingDetail>,
     desk_confirm_delete_meeting: Option<PathBuf>,
+    desk_confirm_delete_deck: Option<PathBuf>,
+    active_presentation: Option<presenter::ActivePresentation>,
     desk_editing_title: bool,
     desk_meeting_title_input: Entity<InputState>,
     desk_meeting_notes_input: Entity<TextareaState>,
@@ -479,16 +485,19 @@ impl ChatWindow {
             .as_deref()
             .and_then(|pid| backend.app.project(pid))
             .is_some_and(|pr| pr.prefers_desk_mode());
-        let (initial_desk_meetings, initial_desk_audio) = selected_project
-            .as_deref()
-            .and_then(|pid| backend.app.project(pid))
-            .map(|pr| {
-                (
-                    superviser_backend::list_project_meetings(pr.main()),
-                    superviser_backend::list_project_audio_files(pr.main()),
-                )
-            })
-            .unwrap_or_default();
+        let (initial_desk_meetings, initial_desk_audio, initial_desk_docs, initial_desk_decks) =
+            selected_project
+                .as_deref()
+                .and_then(|pid| backend.app.project(pid))
+                .map(|pr| {
+                    (
+                        superviser_backend::list_project_meetings(pr.main()),
+                        superviser_backend::list_project_audio_files(pr.main()),
+                        superviser_backend::list_project_documents(pr.main()),
+                        superviser_backend::list_project_presentations(pr.main()),
+                    )
+                })
+                .unwrap_or_default();
 
         let selected_model = Self::default_model(&backend);
 
@@ -816,6 +825,7 @@ impl ChatWindow {
                 ChatMode::Build
             },
             show_desk_drawer: initial_desk_mode,
+            desk_tab: DeskDrawerTab::Meetings,
             desk_git_warning_dismissed: false,
             desk_busy: None,
             desk_error: None,
@@ -826,8 +836,12 @@ impl ChatWindow {
             dictating_busy: false,
             desk_meetings: initial_desk_meetings,
             desk_audio_files: initial_desk_audio,
+            desk_documents: initial_desk_docs,
+            desk_presentations: initial_desk_decks,
             desk_selected_meeting: None,
             desk_confirm_delete_meeting: None,
+            desk_confirm_delete_deck: None,
+            active_presentation: None,
             desk_editing_title: false,
             desk_meeting_title_input,
             desk_meeting_notes_input,
@@ -7389,6 +7403,9 @@ impl Render for ChatWindow {
             })
             .when_some(self.inspected_image.as_ref(), |root, attached| {
                 root.child(self.render_image_lightbox(attached, p, cx))
+            })
+            .when_some(self.active_presentation.as_ref(), |root, pres| {
+                root.child(self.render_presentation_overlay(pres, window, cx))
             })
     }
 }
