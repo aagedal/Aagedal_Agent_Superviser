@@ -2053,12 +2053,12 @@ async fn run_project_turn(
     };
 
     // Pure-Rust document reader (PDF/DOCX/PPTX/XLSX/CSV with exact page/slide citations),
-    // interactive GPUI presentations, and DOCX export (read-only subset in Plan mode).
+    // interactive GPUI presentations, and DOCX export (read-only when Plan mode or `edits` is off).
     let docs_provider = if project.allows("documents") {
         let provider = Arc::new(crate::docs::DocsToolProvider::new(
             project.clone(),
             app.bus.clone(),
-            options.plan_mode,
+            !edits,
             citation_counter.clone(),
         ));
         extra_tools.push(provider.clone() as Arc<dyn ToolProvider>);
@@ -2072,12 +2072,12 @@ async fn run_project_turn(
     let speech_provider = if project.allows("audio")
         && (app.speech.has_installed_model()
             || app.speech.is_recording()
-            || !crate::speech::list_project_meetings(&main).is_empty())
+            || crate::speech::has_project_meetings(project.main()))
     {
         let provider = Arc::new(crate::speech::SpeechToolProvider::new(
             app.speech.clone(),
             project.clone(),
-            options.plan_mode,
+            !edits,
         ));
         extra_tools.push(provider.clone() as Arc<dyn ToolProvider>);
         Some(provider)

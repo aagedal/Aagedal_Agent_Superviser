@@ -74,7 +74,7 @@ Turn a recorded or ongoing meeting into clear, actionable meeting notes.\n\
         if let Some(parent) = meeting_notes_path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
-        let _ = std::fs::write(&meeting_notes_path, body);
+        let _ = superviser_core::paths::write_private(&meeting_notes_path, body.as_bytes());
     }
 
     vec![Skill {

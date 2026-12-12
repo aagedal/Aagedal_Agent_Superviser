@@ -39,6 +39,7 @@ enum WorkerCmd {
         reply: mpsc::Sender<anyhow::Result<()>>,
     },
     Stop,
+    StopIfCurrent(u64),
 }
 
 /// Thread-safe cross-platform inline audio player.
@@ -59,9 +60,10 @@ impl Default for AudioPlayer {
 impl AudioPlayer {
     pub fn new() -> Self {
         let (cmd_tx, cmd_rx) = mpsc::channel::<WorkerCmd>();
+        let worker_tx = cmd_tx.clone();
         let _ = std::thread::Builder::new()
             .name("superviser-audio-player".into())
-            .spawn(move || playback_worker(cmd_rx));
+            .spawn(move || playback_worker(cmd_rx, worker_tx));
         Self {
             track: Mutex::new(None),
             cmd_tx,
@@ -70,7 +72,7 @@ impl AudioPlayer {
 
     /// Returns a lock-free snapshot of the currently loaded track (if any).
     pub fn state(&self) -> Option<PlaybackState> {
-        let guard = self.track.lock().unwrap();
+        let guard = self.track.lock().unwrap_or_else(|e| e.into_inner());
         let track = guard.as_ref()?;
         let pos_ms = track.pos_ms.load(Ordering::Relaxed);
         let playing = track.playing.load(Ordering::Relaxed);
@@ -92,7 +94,7 @@ impl AudioPlayer {
 
     /// Returns `true` if audio is currently playing.
     pub fn is_playing(&self) -> bool {
-        let guard = self.track.lock().unwrap();
+        let guard = self.track.lock().unwrap_or_else(|e| e.into_inner());
         guard
             .as_ref()
             .map(|t| t.playing.load(Ordering::Relaxed))
@@ -107,30 +109,7 @@ impl AudioPlayer {
         path: &Path,
         start_secs: Option<f32>,
     ) -> anyhow::Result<PlaybackState> {
-        let already_loaded = {
-            let guard = self.track.lock().unwrap();
-            guard.as_ref().is_some_and(|t| t.path == path)
-        };
-
-        if !already_loaded {
-            let decoded = decode_audio_file_to_16k_mono(path)?;
-            if decoded.samples_16k.is_empty() {
-                bail!("Audio file {} contains no playable audio.", path.display());
-            }
-            let _ = self.cmd_tx.send(WorkerCmd::Stop);
-            let track = LoadedTrack {
-                path: path.to_path_buf(),
-                samples_16k: Arc::new(decoded.samples_16k),
-                duration_secs: decoded.duration_secs,
-                pos_ms: Arc::new(AtomicU64::new(0)),
-                playing: Arc::new(AtomicBool::new(false)),
-            };
-            *self.track.lock().unwrap() = Some(track);
-        }
-
-        let (samples_16k, pos_ms, playing, duration_secs) = {
-            let guard = self.track.lock().unwrap();
-            let t = guard.as_ref().expect("track loaded above");
+        let apply_start = |t: &LoadedTrack| {
             if let Some(secs) = start_secs {
                 let clamped_ms = (secs.clamp(0.0, t.duration_secs) * 1000.0) as u64;
                 t.pos_ms.store(clamped_ms, Ordering::Relaxed);
@@ -150,31 +129,72 @@ impl AudioPlayer {
             )
         };
 
+        let loaded = {
+            let guard = self.track.lock().unwrap_or_else(|e| e.into_inner());
+            guard
+                .as_ref()
+                .filter(|t| t.path == path)
+                .map(apply_start)
+        };
+
+        let (samples_16k, pos_ms, playing, duration_secs) = match loaded {
+            Some(parts) => parts,
+            None => {
+                let decoded = decode_audio_file_to_16k_mono(path)?;
+                if decoded.samples_16k.is_empty() {
+                    bail!("Audio file {} contains no playable audio.", path.display());
+                }
+                let track = LoadedTrack {
+                    path: path.to_path_buf(),
+                    samples_16k: Arc::new(decoded.samples_16k),
+                    duration_secs: decoded.duration_secs,
+                    pos_ms: Arc::new(AtomicU64::new(0)),
+                    playing: Arc::new(AtomicBool::new(false)),
+                };
+                let parts = apply_start(&track);
+                {
+                    let mut guard = self.track.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(old) = guard.replace(track) {
+                        old.playing.store(false, Ordering::Relaxed);
+                    }
+                }
+                let _ = self.cmd_tx.send(WorkerCmd::Stop);
+                parts
+            }
+        };
+
         // If already playing this exact track, updating `pos_ms` above already sought seamlessly.
-        if !playing.load(Ordering::Relaxed) {
-            playing.store(true, Ordering::Relaxed);
+        if playing
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
             let (reply_tx, reply_rx) = mpsc::channel();
-            self.cmd_tx
-                .send(WorkerCmd::Play {
-                    samples_16k,
-                    pos_ms: pos_ms.clone(),
-                    playing: playing.clone(),
-                    reply: reply_tx,
-                })
-                .context("audio player thread stopped")?;
-            if let Err(err) = reply_rx
-                .recv()
-                .context("audio player failed to start")?
-            {
+            if let Err(err) = self.cmd_tx.send(WorkerCmd::Play {
+                samples_16k,
+                pos_ms: pos_ms.clone(),
+                playing: playing.clone(),
+                reply: reply_tx,
+            }) {
                 playing.store(false, Ordering::Relaxed);
-                return Err(err);
+                return Err(anyhow::anyhow!("audio player thread stopped: {err}"));
+            }
+            match reply_rx.recv() {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => {
+                    playing.store(false, Ordering::Relaxed);
+                    return Err(err);
+                }
+                Err(err) => {
+                    playing.store(false, Ordering::Relaxed);
+                    return Err(anyhow::anyhow!("audio player failed to start: {err}"));
+                }
             }
         }
 
         let position_secs = (pos_ms.load(Ordering::Relaxed) as f32 / 1000.0).clamp(0.0, duration_secs);
         Ok(PlaybackState {
             path: path.to_path_buf(),
-            playing: true,
+            playing: playing.load(Ordering::Relaxed),
             position_secs,
             duration_secs,
             progress: if duration_secs > 0.0 {
@@ -189,7 +209,7 @@ impl AudioPlayer {
     /// (if needed) and resumes/starts playback.
     pub fn toggle_play_pause(&self, path: &Path) -> anyhow::Result<PlaybackState> {
         let should_pause = {
-            let guard = self.track.lock().unwrap();
+            let guard = self.track.lock().unwrap_or_else(|e| e.into_inner());
             guard
                 .as_ref()
                 .is_some_and(|t| t.path == path && t.playing.load(Ordering::Relaxed))
@@ -205,7 +225,7 @@ impl AudioPlayer {
 
     /// Pauses playback without losing the current position or decoded buffer.
     pub fn pause(&self) {
-        if let Some(track) = self.track.lock().unwrap().as_ref() {
+        if let Some(track) = self.track.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
             track.playing.store(false, Ordering::Relaxed);
         }
         let _ = self.cmd_tx.send(WorkerCmd::Stop);
@@ -213,7 +233,7 @@ impl AudioPlayer {
 
     /// Stops playback and releases the decoded audio buffer.
     pub fn stop(&self) {
-        if let Some(track) = self.track.lock().unwrap().take() {
+        if let Some(track) = self.track.lock().unwrap_or_else(|e| e.into_inner()).take() {
             track.playing.store(false, Ordering::Relaxed);
         }
         let _ = self.cmd_tx.send(WorkerCmd::Stop);
@@ -222,7 +242,7 @@ impl AudioPlayer {
     /// Seeks the currently loaded track to `secs` (clamped to track duration).
     pub fn seek_secs(&self, secs: f32) -> Option<PlaybackState> {
         {
-            let guard = self.track.lock().unwrap();
+            let guard = self.track.lock().unwrap_or_else(|e| e.into_inner());
             let track = guard.as_ref()?;
             let ms = (secs.clamp(0.0, track.duration_secs) * 1000.0) as u64;
             track.pos_ms.store(ms, Ordering::Relaxed);
@@ -239,16 +259,31 @@ impl AudioPlayer {
 
 impl Drop for AudioPlayer {
     fn drop(&mut self) {
+        if let Some(track) = self.track.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            track.playing.store(false, Ordering::Relaxed);
+        }
         let _ = self.cmd_tx.send(WorkerCmd::Stop);
     }
 }
 
-fn playback_worker(rx: mpsc::Receiver<WorkerCmd>) {
-    let mut _active_stream: Option<cpal::Stream> = None;
+fn playback_worker(rx: mpsc::Receiver<WorkerCmd>, self_tx: mpsc::Sender<WorkerCmd>) {
+    let mut active_stream: Option<(u64, Arc<AtomicBool>, cpal::Stream)> = None;
+    let mut next_gen: u64 = 1;
     while let Ok(cmd) = rx.recv() {
         match cmd {
             WorkerCmd::Stop => {
-                _active_stream = None;
+                if let Some((_, alive, stream)) = active_stream.take() {
+                    alive.store(false, Ordering::Relaxed);
+                    drop(stream);
+                }
+            }
+            WorkerCmd::StopIfCurrent(stream_gen) => {
+                if active_stream.as_ref().is_some_and(|(g, _, _)| *g == stream_gen)
+                    && let Some((_, alive, stream)) = active_stream.take()
+                {
+                    alive.store(false, Ordering::Relaxed);
+                    drop(stream);
+                }
             }
             WorkerCmd::Play {
                 samples_16k,
@@ -256,18 +291,36 @@ fn playback_worker(rx: mpsc::Receiver<WorkerCmd>) {
                 playing,
                 reply,
             } => {
-                _active_stream = None;
-                match open_output_stream(samples_16k, pos_ms, playing) {
+                if let Some((_, alive, stream)) = active_stream.take() {
+                    alive.store(false, Ordering::Relaxed);
+                    drop(stream);
+                }
+                let stream_gen = next_gen;
+                next_gen = next_gen.wrapping_add(1).max(1);
+                let alive = Arc::new(AtomicBool::new(true));
+                match open_output_stream(
+                    samples_16k,
+                    pos_ms,
+                    playing,
+                    alive.clone(),
+                    stream_gen,
+                    self_tx.clone(),
+                ) {
                     Ok(stream) => {
-                        _active_stream = Some(stream);
+                        active_stream = Some((stream_gen, alive, stream));
                         let _ = reply.send(Ok(()));
                     }
                     Err(e) => {
+                        alive.store(false, Ordering::Relaxed);
                         let _ = reply.send(Err(e));
                     }
                 }
             }
         }
+    }
+    if let Some((_, alive, stream)) = active_stream.take() {
+        alive.store(false, Ordering::Relaxed);
+        drop(stream);
     }
 }
 
@@ -275,6 +328,9 @@ fn open_output_stream(
     samples_16k: Arc<Vec<f32>>,
     pos_ms: Arc<AtomicU64>,
     playing: Arc<AtomicBool>,
+    stream_alive: Arc<AtomicBool>,
+    stream_gen: u64,
+    eof_tx: mpsc::Sender<WorkerCmd>,
 ) -> anyhow::Result<cpal::Stream> {
     let host = cpal::default_host();
     let device = host
@@ -289,9 +345,14 @@ fn open_output_stream(
     let config: cpal::StreamConfig = supported.into();
 
     let err_playing = playing.clone();
+    let err_alive = stream_alive.clone();
+    let err_tx = eof_tx.clone();
     let err_fn = move |err: cpal::StreamError| {
         tracing::warn!("Audio playback stream error: {err}");
-        err_playing.store(false, Ordering::Relaxed);
+        if err_alive.swap(false, Ordering::Relaxed) {
+            err_playing.store(false, Ordering::Relaxed);
+            let _ = err_tx.send(WorkerCmd::StopIfCurrent(stream_gen));
+        }
     };
 
     // Track local cursor in fractional 16 kHz samples, resyncing whenever `pos_ms` is externally
@@ -302,7 +363,7 @@ fn open_output_stream(
     let mut last_written_ms = initial_ms;
 
     let mut fill_next_sample = move || -> f32 {
-        if !playing.load(Ordering::Relaxed) {
+        if !stream_alive.load(Ordering::Relaxed) || !playing.load(Ordering::Relaxed) {
             return 0.0;
         }
         let external_ms = pos_ms.load(Ordering::Relaxed);
@@ -314,8 +375,11 @@ fn open_output_stream(
         let len = samples_16k.len();
         let i0 = frac_idx as usize;
         if i0 >= len {
-            playing.store(false, Ordering::Relaxed);
-            pos_ms.store(0, Ordering::Relaxed);
+            if stream_alive.swap(false, Ordering::Relaxed) {
+                playing.store(false, Ordering::Relaxed);
+                pos_ms.store(0, Ordering::Relaxed);
+                let _ = eof_tx.send(WorkerCmd::StopIfCurrent(stream_gen));
+            }
             last_written_ms = 0;
             return 0.0;
         }

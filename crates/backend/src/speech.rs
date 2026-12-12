@@ -6,7 +6,7 @@ use std::collections::HashSet;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -176,8 +176,10 @@ struct LiveMeetingRuntime {
 struct LiveMeetingShared {
     segments: Vec<TranscriptSegment>,
     notes: String,
-    raw_samples: Vec<f32>,
+    mic_samples: Vec<f32>,
+    sys_samples: Vec<f32>,
     keep_raw_audio: bool,
+    write_lock: Arc<Mutex<()>>,
 }
 
 struct DictationRuntime {
@@ -199,6 +201,7 @@ pub struct SpeechManager {
     external_models: Mutex<Vec<DiscoveredSpeechModel>>,
     loaded_model: Arc<tokio::sync::Mutex<Option<LoadedSpeechModel>>>,
     live_meeting: Mutex<Option<LiveMeetingRuntime>>,
+    meeting_starting: AtomicBool,
     dictation: Mutex<Option<DictationRuntime>>,
     last_completed: Mutex<Option<ActiveMeetingSnapshot>>,
     transcribing_file: Mutex<Option<String>>,
@@ -222,6 +225,7 @@ impl SpeechManager {
             external_models: Mutex::new(external),
             loaded_model: Arc::new(tokio::sync::Mutex::new(None)),
             live_meeting: Mutex::new(None),
+            meeting_starting: AtomicBool::new(false),
             dictation: Mutex::new(None),
             last_completed: Mutex::new(None),
             transcribing_file: Mutex::new(None),
@@ -255,13 +259,56 @@ impl SpeechManager {
     }
 
     pub fn pause_audio(&self) {
+        let was_playing = self.player.is_playing();
         self.player.pause();
-        self.bus.emit(AppEvent::Speech);
+        if was_playing {
+            self.bus.emit(AppEvent::Speech);
+        }
     }
 
     pub fn stop_audio(&self) {
+        let had_track = self.player.state().is_some();
         self.player.stop();
-        self.bus.emit(AppEvent::Speech);
+        if had_track {
+            self.bus.emit(AppEvent::Speech);
+        }
+    }
+
+    /// Stops any active live recording, inline audio playback, or cached completion belonging to
+    /// `project_id` / `project_root` (e.g., when a project is deleted).
+    pub fn stop_for_project(&self, project_id: &str, project_root: Option<&Path>) {
+        let mut changed = false;
+        {
+            let mut guard = self.live_meeting.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.as_ref().is_some_and(|rt| rt.project_id == project_id)
+                && let Some(mut rt) = guard.take()
+            {
+                if let Some(cap) = rt.capture.take() {
+                    cap.stop();
+                }
+                changed = true;
+            }
+        }
+        {
+            let mut last = self.last_completed.lock().unwrap_or_else(|e| e.into_inner());
+            if last.as_ref().is_some_and(|s| s.project_id == project_id) {
+                *last = None;
+                changed = true;
+            }
+        }
+        if let Some(root) = project_root
+            && let Some(st) = self.player.state()
+            && let Ok(canon_root) = std::fs::canonicalize(root)
+            && std::fs::canonicalize(&st.path)
+                .map(|p| p.starts_with(&canon_root))
+                .unwrap_or_else(|_| st.path.starts_with(root))
+        {
+            self.player.stop();
+            changed = true;
+        }
+        if changed {
+            self.bus.emit(AppEvent::Speech);
+        }
     }
 
     pub fn seek_audio(&self, secs: f32) -> Option<PlaybackState> {
@@ -379,6 +426,7 @@ impl SpeechManager {
                     backend: spec.backend,
                     load_path,
                     is_fp32: false,
+                    is_int4: false,
                     supports_language_hint: spec.supports_language_hint,
                 });
             }
@@ -423,20 +471,15 @@ impl SpeechManager {
         let spec = find_model(model_id)
             .ok_or_else(|| anyhow::anyhow!("Unknown speech model '{model_id}'"))?;
         let dl_id = format!("speech:{model_id}");
-        {
+        let cancel = {
             let mut active = app.downloads.lock().unwrap();
             if active.contains_key(&dl_id) {
                 return Ok(dl_id);
             }
-            active.insert(dl_id.clone(), Arc::new(AtomicBool::new(false)));
-        }
-        let cancel = app
-            .downloads
-            .lock()
-            .unwrap()
-            .get(&dl_id)
-            .cloned()
-            .unwrap();
+            let flag = Arc::new(AtomicBool::new(false));
+            active.insert(dl_id.clone(), flag.clone());
+            flag
+        };
 
         let models_dir = self.models_dir();
         let bus = self.bus.clone();
@@ -444,6 +487,20 @@ impl SpeechManager {
         let dl_id_task = dl_id.clone();
 
         tokio::spawn(async move {
+            struct SpeechDownloadCleanup {
+                app: Arc<App>,
+                dl_id: String,
+            }
+            impl Drop for SpeechDownloadCleanup {
+                fn drop(&mut self) {
+                    self.app.clear_external_download(&self.dl_id);
+                }
+            }
+            let _cleanup = SpeechDownloadCleanup {
+                app: Arc::clone(&app_clone),
+                dl_id: dl_id_task.clone(),
+            };
+
             let hf_token = secrets::hf_token();
             let dl_name = spec.name.to_string();
             let emit_progress = |done: u64, total: u64, finished: bool, error: Option<String>| {
@@ -482,12 +539,10 @@ impl SpeechManager {
                         });
                     }
                     emit_progress(spec.approx_bytes, spec.approx_bytes, true, None);
-                    app_clone.clear_external_download(&dl_id_task);
                     bus.emit(AppEvent::Speech);
                 }
                 Err(err) => {
                     emit_progress(0, spec.approx_bytes, true, Some(format!("{err:#}")));
-                    app_clone.clear_external_download(&dl_id_task);
                     bus.emit(AppEvent::Speech);
                 }
             }
@@ -498,6 +553,9 @@ impl SpeechManager {
 
     /// Deletes a managed speech model from disk and unloads it if currently cached.
     pub async fn delete_model(&self, model_id: &str) -> anyhow::Result<()> {
+        if self.is_recording() {
+            bail!("Stop the active meeting recording before deleting a speech model.");
+        }
         let spec = find_model(model_id)
             .ok_or_else(|| anyhow::anyhow!("Unknown speech model '{model_id}'"))?;
         {
@@ -518,6 +576,9 @@ impl SpeechManager {
 
     /// Releases any cached Whisper/Parakeet model from memory.
     pub async fn unload_model(&self) {
+        if self.is_recording() {
+            return;
+        }
         let mut guard = self.loaded_model.lock().await;
         *guard = None;
     }
@@ -563,8 +624,22 @@ impl SpeechManager {
             .and_then(|n| n.to_str())
             .unwrap_or("audio")
             .to_string();
-        *self.transcribing_file.lock().unwrap() = Some(label.clone());
+        struct TranscribingGuard<'a> {
+            slot: &'a Mutex<Option<String>>,
+            bus: &'a EventBus,
+        }
+        impl Drop for TranscribingGuard<'_> {
+            fn drop(&mut self) {
+                *self.slot.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                self.bus.emit(AppEvent::Speech);
+            }
+        }
+        *self.transcribing_file.lock().unwrap_or_else(|e| e.into_inner()) = Some(label.clone());
         self.bus.emit(AppEvent::Speech);
+        let _transcribing_guard = TranscribingGuard {
+            slot: &self.transcribing_file,
+            bus: &self.bus,
+        };
 
         let models_dir = self.models_dir();
         let loaded_arc = self.loaded_model.clone();
@@ -590,21 +665,11 @@ impl SpeechManager {
         .await
         .context("transcription worker panicked")?;
 
-        *self.transcribing_file.lock().unwrap() = None;
-
-        let transcription = match transcribe_res {
-            Ok(t) => t,
-            Err(e) => {
-                self.bus.emit(AppEvent::Speech);
-                return Err(e);
-            }
-        };
+        let transcription = transcribe_res?;
 
         let saved_path = if let Some(project_root) = save_in_project_root {
             let _ = ensure_git_exclude_meetings(project_root);
-            let meetings_dir = project_root.join("meetings");
-            std::fs::create_dir_all(&meetings_dir)
-                .with_context(|| format!("creating {}", meetings_dir.display()))?;
+            let meetings_dir = ensure_meetings_dir(project_root, true)?;
             let stem = audio_path
                 .file_stem()
                 .and_then(|s| s.to_str())
@@ -613,19 +678,20 @@ impl SpeechManager {
             let stamp = timestamp_file_prefix();
             let out_path = meetings_dir.join(format!("{stamp}-{slug}.md"));
             let md = render_file_transcript_markdown(audio_path, Some(project_root), &transcription);
-            std::fs::write(&out_path, md)
+            atomic_write_text(&out_path, &md)
                 .with_context(|| format!("writing transcript {}", out_path.display()))?;
             Some(out_path)
         } else {
             None
         };
 
-        self.bus.emit(AppEvent::Speech);
+        drop(_transcribing_guard);
         Ok((transcription, saved_path))
     }
 
     /// Re-transcribes an existing meeting's paired audio file with the currently active local
-    /// model & language, preserving the meeting title and user notes inside `transcript_path`.
+    /// model & language, preserving the meeting title, user notes, extra sections, and header
+    /// metadata inside `transcript_path`.
     pub async fn retranscribe_meeting(
         &self,
         project_root: &Path,
@@ -633,46 +699,71 @@ impl SpeechManager {
         audio_path: &Path,
         language_override: Option<&str>,
     ) -> anyhow::Result<FileTranscription> {
-        let existing = read_meeting_detail(transcript_path, project_root).ok();
+        let (_, canon_transcript) = validate_meeting_transcript_path(project_root, transcript_path)?;
+        let canon_audio = validate_project_audio_path(project_root, audio_path)?;
+        {
+            let guard = self.live_meeting.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(rt) = guard.as_ref()
+                && paths_match_canon(&rt.transcript_path, &canon_transcript)
+            {
+                bail!("Stop the active meeting recording before re-transcribing it.");
+            }
+        }
+
+        let existing = read_meeting_detail(&canon_transcript, project_root).ok();
         let context_hint = existing
             .as_ref()
             .and_then(|d| build_meeting_context_hint(&d.title, &d.notes));
         let (transcription, _) = self
-            .transcribe_audio_file_with_context(audio_path, language_override, None, context_hint)
+            .transcribe_audio_file_with_context(&canon_audio, language_override, None, context_hint)
             .await?;
 
-        let title = existing
-            .as_ref()
-            .map(|d| d.title.clone())
-            .unwrap_or_else(|| {
-                audio_path
-                    .file_stem()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("Meeting")
-                    .to_string()
-            });
-        let notes = existing.as_ref().map(|d| d.notes.as_str()).unwrap_or("");
-        let audio_rel = audio_path
-            .strip_prefix(project_root)
-            .unwrap_or(audio_path)
+        // Re-verify the meeting was not deleted while transcription ran, and re-read latest
+        // title/notes/metadata/extra sections so concurrent edits are never clobbered.
+        if !canon_transcript.is_file() {
+            bail!("Meeting transcript was deleted while re-transcription was running.");
+        }
+        let latest_content = std::fs::read_to_string(&canon_transcript)
+            .with_context(|| format!("reading transcript {}", canon_transcript.display()))?;
+        let parsed = parse_editable_meeting_parts(&canon_transcript, &latest_content);
+
+        let canon_root = std::fs::canonicalize(project_root).unwrap_or_else(|_| project_root.to_path_buf());
+        let audio_rel = canon_audio
+            .strip_prefix(&canon_root)
+            .unwrap_or(&canon_audio)
             .to_string_lossy()
             .to_string();
 
-        let mut out = format!(
-            "# {title}\n\n\
-             - **Audio:** `{audio_rel}`\n\
-             - **Duration:** {}\n\
-             - **Model:** {}\n\
-             - **Language:** {}\n\
-             - **VAD:** {}\n\n",
-            format_timestamp(transcription.duration_secs),
-            transcription.model_name,
-            language_label(&transcription.language),
-            transcription.vad_used,
-        );
-        if !notes.trim().is_empty() {
+        // Preserve extra header lines like `- **Capture:** ...` while updating transcription fields.
+        let mut header_meta: Vec<String> = parsed
+            .header_meta
+            .into_iter()
+            .filter(|line| {
+                let t = line.trim();
+                !t.starts_with("- **Audio:**")
+                    && !t.starts_with("- **Source:**")
+                    && !t.starts_with("- **Duration:**")
+                    && !t.starts_with("- **Model:**")
+                    && !t.starts_with("- **Language:**")
+                    && !t.starts_with("- **VAD:**")
+            })
+            .collect();
+        header_meta.push(format!("- **Audio:** `{audio_rel}`"));
+        header_meta.push(format!("- **Duration:** {}", format_timestamp(transcription.duration_secs)));
+        header_meta.push(format!("- **Model:** {}", transcription.model_name));
+        header_meta.push(format!("- **Language:** {}", language_label(&transcription.language)));
+        header_meta.push(format!("- **VAD:** {}", transcription.vad_used));
+
+        let mut out = format!("# {}\n\n", parsed.title);
+        for meta_line in &header_meta {
+            out.push_str(meta_line);
+            out.push('\n');
+        }
+        out.push('\n');
+        let clean_notes = sanitize_notes_headings(parsed.notes.trim());
+        if !clean_notes.is_empty() {
             out.push_str("## Notes\n\n");
-            out.push_str(notes.trim());
+            out.push_str(&clean_notes);
             out.push_str("\n\n");
         }
         out.push_str("## Transcript\n\n");
@@ -684,8 +775,17 @@ impl SpeechManager {
                 out.push_str(&format!("- **[{}]** {}\n", seg.timestamp_label(), seg.text));
             }
         }
-        std::fs::write(transcript_path, out)
-            .with_context(|| format!("updating transcript {}", transcript_path.display()))?;
+        if !parsed.other_sections.is_empty() {
+            if !out.ends_with("\n\n") {
+                out.push('\n');
+            }
+            for oline in &parsed.other_sections {
+                out.push_str(oline);
+                out.push('\n');
+            }
+        }
+        atomic_write_text(&canon_transcript, &out)
+            .with_context(|| format!("updating transcript {}", canon_transcript.display()))?;
         self.bus.emit(AppEvent::Speech);
         Ok(transcription)
     }
@@ -700,8 +800,26 @@ impl SpeechManager {
         language_override: Option<&str>,
     ) -> anyhow::Result<ActiveMeetingSnapshot> {
         self.pause_audio();
-        if self.live_meeting.lock().unwrap().is_some() {
+        if self
+            .meeting_starting
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            bail!("A meeting recording is already starting.");
+        }
+        struct StartGuard<'a>(&'a AtomicBool);
+        impl Drop for StartGuard<'_> {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::Release);
+            }
+        }
+        let _start_guard = StartGuard(&self.meeting_starting);
+
+        if self.live_meeting.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
             bail!("A meeting recording is already in progress. Stop it before starting a new one.");
+        }
+        if self.dictation.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
+            bail!("Stop active voice dictation before starting a meeting recording.");
         }
 
         let settings = self.settings();
@@ -720,9 +838,7 @@ impl SpeechManager {
 
         // Ensure `meetings/` is git-excluded locally in code repos (never mutates tracked files).
         let _ = ensure_git_exclude_meetings(project_root);
-        let meetings_dir = project_root.join("meetings");
-        std::fs::create_dir_all(&meetings_dir)
-            .with_context(|| format!("creating {}", meetings_dir.display()))?;
+        let meetings_dir = ensure_meetings_dir(project_root, true)?;
 
         // Pre-load the STT model before opening the microphone so recording starts immediately.
         let loaded_arc = self.loaded_model.clone();
@@ -753,15 +869,21 @@ impl SpeechManager {
             .then(|| meetings_dir.join(format!("{id}-{slug}.wav")));
 
         let (tx, mut rx) = mpsc::unbounded_channel::<CapturedChunk>();
+        if self.dictation.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
+            bail!("Stop active voice dictation before starting a meeting recording.");
+        }
         let capture = LiveCapture::start(source, settings.mic_device.as_deref(), tx)?;
         let meters = capture.meters();
         let warning = capture.warning.clone();
 
+        let write_lock = Arc::new(Mutex::new(()));
         let shared = Arc::new(Mutex::new(LiveMeetingShared {
             segments: Vec::new(),
             notes: String::new(),
-            raw_samples: Vec::new(),
+            mic_samples: Vec::new(),
+            sys_samples: Vec::new(),
             keep_raw_audio: settings.keep_raw_audio,
+            write_lock: write_lock.clone(),
         }));
 
         let audio_filename = audio_path
@@ -771,16 +893,19 @@ impl SpeechManager {
             .map(str::to_string);
 
         // Write initial transcript file immediately so the agent or user can open it right away.
-        write_live_meeting_markdown(
-            &transcript_path,
-            &title_str,
-            &lang,
-            &model_name_display,
-            source,
-            audio_filename.as_deref(),
-            "",
-            &[],
-        )?;
+        {
+            let _wl = write_lock.lock().unwrap_or_else(|e| e.into_inner());
+            write_live_meeting_markdown(
+                &transcript_path,
+                &title_str,
+                &lang,
+                &model_name_display,
+                source,
+                audio_filename.as_deref(),
+                "",
+                &[],
+            )?;
+        }
 
         let cfg = TranscriptionConfig {
             language: lang.clone(),
@@ -791,6 +916,7 @@ impl SpeechManager {
         let worker_models_dir = self.models_dir();
         let worker_loaded = self.loaded_model.clone();
         let worker_shared = shared.clone();
+        let worker_write_lock = write_lock.clone();
         let worker_bus = self.bus.clone();
         let worker_transcript_path = transcript_path.clone();
         let worker_audio_path = audio_path.clone();
@@ -815,16 +941,22 @@ impl SpeechManager {
                     continue;
                 }
                 let latest_notes = {
-                    let mut st = worker_shared.lock().unwrap();
+                    let mut st = worker_shared.lock().unwrap_or_else(|e| e.into_inner());
                     if st.keep_raw_audio {
-                        st.raw_samples.extend_from_slice(&chunk.samples_16k);
+                        match chunk.channel {
+                            SpeakerChannel::You => st.mic_samples.extend_from_slice(&chunk.samples_16k),
+                            SpeakerChannel::Other | SpeakerChannel::File => {
+                                st.sys_samples.extend_from_slice(&chunk.samples_16k)
+                            }
+                        }
                     }
                     st.notes.clone()
                 };
                 let live_hint = build_meeting_context_hint(&worker_title, &latest_notes);
                 let mut guard = worker_loaded.blocking_lock();
                 let Some(model) = guard.as_mut() else {
-                    break;
+                    // Keep draining raw audio even if the STT model was unexpectedly cleared.
+                    continue;
                 };
                 model.set_context_hint(live_hint.as_deref());
                 let stream = match chunk.channel {
@@ -833,8 +965,9 @@ impl SpeechManager {
                 };
                 match model.feed_live(stream, &chunk.samples_16k) {
                     Ok(new_segs) if !new_segs.is_empty() => {
+                        let _wl = worker_write_lock.lock().unwrap_or_else(|e| e.into_inner());
                         let (notes, all_segs) = {
-                            let mut st = worker_shared.lock().unwrap();
+                            let mut st = worker_shared.lock().unwrap_or_else(|e| e.into_inner());
                             st.segments.extend(new_segs);
                             (st.notes.clone(), st.segments.clone())
                         };
@@ -857,47 +990,50 @@ impl SpeechManager {
                 }
             }
 
-            // Flush any trailing buffered speech once capture closes.
-            let mut guard = worker_loaded.blocking_lock();
-            if let Some(model) = guard.as_mut() {
-                let mut tail = Vec::new();
-                if let Ok(segs) = model.finish_live(&mut mic_stream) {
-                    tail.extend(segs);
-                }
-                if let Ok(segs) = model.finish_live(&mut sys_stream) {
-                    tail.extend(segs);
-                }
-                let (notes, all_segs, raw) = {
-                    let mut st = worker_shared.lock().unwrap();
-                    if !tail.is_empty() {
-                        st.segments.extend(tail);
+            // Flush any trailing buffered speech once capture closes, and ALWAYS persist markdown +
+            // raw WAV even if the loaded STT model was cleared.
+            let mut tail = Vec::new();
+            {
+                let mut guard = worker_loaded.blocking_lock();
+                if let Some(model) = guard.as_mut() {
+                    if let Ok(segs) = model.finish_live(&mut mic_stream) {
+                        tail.extend(segs);
                     }
-                    (
-                        st.notes.clone(),
-                        st.segments.clone(),
-                        if st.keep_raw_audio {
-                            Some(std::mem::take(&mut st.raw_samples))
-                        } else {
-                            None
-                        },
-                    )
-                };
-                let _ = write_live_meeting_markdown(
-                    &worker_transcript_path,
-                    &worker_title,
-                    &worker_lang,
-                    &worker_model_name,
-                    source,
-                    worker_audio_filename.as_deref(),
-                    &notes,
-                    &all_segs,
-                );
-                if let (Some(wav_path), Some(samples)) = (&worker_audio_path, raw)
-                    && !samples.is_empty()
-                    && let Err(e) = write_wav_16k_mono(wav_path, &samples)
-                {
-                    tracing::warn!("saving raw meeting WAV failed: {e:#}");
+                    if let Ok(segs) = model.finish_live(&mut sys_stream) {
+                        tail.extend(segs);
+                    }
                 }
+            }
+            let _wl = worker_write_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let (notes, all_segs, raw) = {
+                let mut st = worker_shared.lock().unwrap_or_else(|e| e.into_inner());
+                if !tail.is_empty() {
+                    st.segments.extend(tail);
+                }
+                let mixed = if st.keep_raw_audio {
+                    let mic = std::mem::take(&mut st.mic_samples);
+                    let sys = std::mem::take(&mut st.sys_samples);
+                    Some(mix_channel_samples(&mic, &sys))
+                } else {
+                    None
+                };
+                (st.notes.clone(), st.segments.clone(), mixed)
+            };
+            let _ = write_live_meeting_markdown(
+                &worker_transcript_path,
+                &worker_title,
+                &worker_lang,
+                &worker_model_name,
+                source,
+                worker_audio_filename.as_deref(),
+                &notes,
+                &all_segs,
+            );
+            if let (Some(wav_path), Some(samples)) = (&worker_audio_path, raw)
+                && !samples.is_empty()
+                && let Err(e) = write_wav_16k_mono(wav_path, &samples)
+            {
+                tracing::warn!("saving raw meeting WAV failed: {e:#}");
             }
             worker_bus.emit(AppEvent::Speech);
         });
@@ -928,20 +1064,30 @@ impl SpeechManager {
         Ok(snap)
     }
 
-    /// Updates the user's live scratchpad notes for the active meeting and persists them into
-    /// the rolling Markdown transcript file.
-    pub fn update_meeting_notes(&self, notes: &str) {
+    /// Updates the user's live scratchpad notes in memory (zero disk I/O; safe on UI thread).
+    pub fn set_live_notes_memory(&self, notes: &str) {
+        let guard = self.live_meeting.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(rt) = guard.as_ref() {
+            rt.shared.lock().unwrap_or_else(|e| e.into_inner()).notes = notes.to_string();
+        }
+    }
+
+    /// Persists the latest in-memory live scratchpad notes into the rolling Markdown transcript file.
+    pub fn flush_live_notes_disk(&self) {
         let write_job = {
-            let guard = self.live_meeting.lock().unwrap();
+            let guard = self.live_meeting.lock().unwrap_or_else(|e| e.into_inner());
             let Some(rt) = guard.as_ref() else {
                 return;
             };
-            let all_segs = {
-                let mut st = rt.shared.lock().unwrap();
-                st.notes = notes.to_string();
-                st.segments.clone()
-            };
+            let write_lock = rt
+                .shared
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .write_lock
+                .clone();
             (
+                write_lock,
+                rt.shared.clone(),
                 rt.transcript_path.clone(),
                 rt.title.clone(),
                 rt.language.clone(),
@@ -952,20 +1098,30 @@ impl SpeechManager {
                     .and_then(|p| p.file_name())
                     .and_then(|n| n.to_str())
                     .map(str::to_string),
-                notes.to_string(),
-                all_segs,
             )
         };
+        let _wl = write_job.0.lock().unwrap_or_else(|e| e.into_inner());
+        let (latest_notes, all_segs) = {
+            let st = write_job.1.lock().unwrap_or_else(|e| e.into_inner());
+            (st.notes.clone(), st.segments.clone())
+        };
         let _ = write_live_meeting_markdown(
-            &write_job.0,
-            &write_job.1,
             &write_job.2,
             &write_job.3,
-            write_job.4,
-            write_job.5.as_deref(),
-            &write_job.6,
-            &write_job.7,
+            &write_job.4,
+            &write_job.5,
+            write_job.6,
+            write_job.7.as_deref(),
+            &latest_notes,
+            &all_segs,
         );
+    }
+
+    /// Updates the user's live scratchpad notes for the active meeting and persists them into
+    /// the rolling Markdown transcript file.
+    pub fn update_meeting_notes(&self, notes: &str) {
+        self.set_live_notes_memory(notes);
+        self.flush_live_notes_disk();
     }
 
     /// Stops the active meeting recording, flushes any remaining speech, and returns the final
@@ -1078,9 +1234,9 @@ impl SpeechManager {
         new_notes: &str,
     ) -> anyhow::Result<MeetingDetail> {
         {
-            let guard = self.live_meeting.lock().unwrap();
+            let guard = self.live_meeting.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(rt) = guard.as_ref()
-                && rt.transcript_path == transcript_path
+                && paths_match_canon(&rt.transcript_path, transcript_path)
             {
                 bail!("Edit live notes in the active recording panel until recording stops.");
             }
@@ -1098,17 +1254,25 @@ impl SpeechManager {
         transcript_path: &Path,
     ) -> anyhow::Result<bool> {
         {
-            let guard = self.live_meeting.lock().unwrap();
+            let guard = self.live_meeting.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(rt) = guard.as_ref()
-                && rt.transcript_path == transcript_path
+                && paths_match_canon(&rt.transcript_path, transcript_path)
             {
                 bail!("Stop the active meeting recording before deleting it.");
             }
         }
-        // Stop inline playback if it currently holds this meeting's paired audio file.
+        // Resolve the paired audio path before deletion so we can stop playback even for
+        // differently-named or external audio files referenced by this meeting.
+        let paired_audio = read_meeting_detail(transcript_path, project_root)
+            .ok()
+            .and_then(|d| d.audio_path);
         if let Some(st) = self.player.state() {
             let sibling_wav = transcript_path.with_extension("wav");
-            if st.path == sibling_wav
+            let matches_paired = paired_audio
+                .as_deref()
+                .is_some_and(|ap| paths_match_canon(&st.path, ap));
+            if matches_paired
+                || paths_match_canon(&st.path, &sibling_wav)
                 || (st.path.parent() == transcript_path.parent()
                     && st.path.file_stem() == transcript_path.file_stem())
             {
@@ -1116,6 +1280,15 @@ impl SpeechManager {
             }
         }
         let deleted_audio = delete_project_meeting(project_root, transcript_path)?;
+        {
+            let mut last = self.last_completed.lock().unwrap_or_else(|e| e.into_inner());
+            if last
+                .as_ref()
+                .is_some_and(|s| paths_match_canon(&s.transcript_path, transcript_path))
+            {
+                *last = None;
+            }
+        }
         self.bus.emit(AppEvent::Speech);
         Ok(deleted_audio)
     }
@@ -1257,111 +1430,168 @@ fn snapshot_from_runtime(rt: &LiveMeetingRuntime) -> ActiveMeetingSnapshot {
     }
 }
 
-/// Lists saved meeting transcript Markdown files in `<project_root>/meetings/`, newest first.
-pub fn list_project_meetings(project_root: &Path) -> Vec<MeetingFileSummary> {
-    let dir = project_root.join("meetings");
-    let Ok(entries) = std::fs::read_dir(&dir) else {
-        return Vec::new();
-    };
-    let mut out = Vec::new();
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if !path.is_file() {
-            continue;
-        }
-        let is_md = path
-            .extension()
-            .and_then(|e| e.to_str())
-            .map(|e| e.eq_ignore_ascii_case("md"))
-            .unwrap_or(false);
-        if !is_md {
-            continue;
-        }
-        let filename = path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or_default()
-            .to_string();
-        let meta = entry.metadata().ok();
-        let size_bytes = meta.as_ref().map(|m| m.len()).unwrap_or(0);
-        let modified_unix = meta
-            .and_then(|m| m.modified().ok())
-            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        let content = std::fs::read_to_string(&path).unwrap_or_default();
-        let detail = parse_meeting_markdown(&path, project_root, &content);
-        let preview = content
-            .lines()
-            .filter(|l| {
-                let t = l.trim();
-                !t.is_empty() && !t.starts_with('#') && !t.starts_with("- **")
-            })
-            .take(2)
-            .collect::<Vec<_>>()
-            .join(" ");
-        out.push(MeetingFileSummary {
-            filename,
-            title: detail.title,
-            path,
-            audio_path: detail.audio_path,
-            model_name: detail.model_name,
-            language: detail.language,
-            duration_label: detail.duration_label,
-            modified_unix,
-            size_bytes,
-            preview: preview.chars().take(160).collect(),
-        });
+static SPEECH_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn atomic_write_text(target: &Path, content: &str) -> anyhow::Result<()> {
+    if let Ok(meta) = std::fs::symlink_metadata(target)
+        && meta.file_type().is_symlink()
+    {
+        bail!("Refusing to overwrite symlinked file {}", target.display());
     }
-    out.sort_by(|a, b| {
-        b.modified_unix
-            .cmp(&a.modified_unix)
-            .then_with(|| b.filename.cmp(&a.filename))
-    });
+    let parent = target
+        .parent()
+        .ok_or_else(|| anyhow::anyhow!("target has no parent directory: {}", target.display()))?;
+    if !parent.as_os_str().is_empty() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let seq = SPEECH_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = parent.join(format!(".superviser-speech-{}-{seq}.tmp", std::process::id()));
+    if let Err(err) = std::fs::write(&tmp, content) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err.into());
+    }
+    if let Err(err) = std::fs::rename(&tmp, target) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err.into());
+    }
+    Ok(())
+}
+
+fn paths_match_canon(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(ca), Ok(cb)) => ca == cb,
+        _ => false,
+    }
+}
+
+fn mix_channel_samples(mic: &[f32], sys: &[f32]) -> Vec<f32> {
+    if mic.is_empty() {
+        return sys.to_vec();
+    }
+    if sys.is_empty() {
+        return mic.to_vec();
+    }
+    let len = mic.len().max(sys.len());
+    let mut out = Vec::with_capacity(len);
+    for i in 0..len {
+        let m = mic.get(i).copied().unwrap_or(0.0);
+        let s = sys.get(i).copied().unwrap_or(0.0);
+        out.push((m + s).clamp(-1.0, 1.0));
+    }
     out
 }
 
-/// Reads and parses a saved meeting transcript (`meetings/*.md`) along with its paired audio file
-/// (if present) for the inline Desk viewer and audio player.
-pub fn read_meeting_detail(path: &Path, project_root: &Path) -> anyhow::Result<MeetingDetail> {
-    let content = std::fs::read_to_string(path)
-        .with_context(|| format!("reading meeting transcript {}", path.display()))?;
-    Ok(parse_meeting_markdown(path, project_root, &content))
+fn ensure_meetings_dir(project_root: &Path, create: bool) -> anyhow::Result<PathBuf> {
+    let canon_root = std::fs::canonicalize(project_root)
+        .with_context(|| format!("locating project root {}", project_root.display()))?;
+    let dir = project_root.join("meetings");
+    match std::fs::symlink_metadata(&dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                bail!("Refusing to follow symlinked meetings/ folder.");
+            }
+            if !meta.is_dir() {
+                bail!("Expected meetings/ to be a directory.");
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if create {
+                std::fs::create_dir_all(&dir)
+                    .with_context(|| format!("creating {}", dir.display()))?;
+            } else {
+                return Err(e).with_context(|| format!("locating meetings directory {}", dir.display()));
+            }
+        }
+        Err(e) => return Err(e).with_context(|| format!("inspecting {}", dir.display())),
+    }
+    let canon_dir = std::fs::canonicalize(&dir)
+        .with_context(|| format!("locating meetings directory {}", dir.display()))?;
+    if !canon_dir.starts_with(&canon_root) {
+        bail!("Refusing to access meetings/ outside project root.");
+    }
+    Ok(dir)
 }
 
-/// Updates the `# Title` and `## Notes` section of a saved meeting transcript inside
-/// `<project_root>/meetings/`, preserving all header metadata and the `## Transcript` section.
-pub fn update_meeting_metadata(
+fn validate_meeting_transcript_path(
     project_root: &Path,
     transcript_path: &Path,
-    new_title: &str,
-    new_notes: &str,
-) -> anyhow::Result<MeetingDetail> {
-    let meetings_dir = project_root.join("meetings");
+) -> anyhow::Result<(PathBuf, PathBuf)> {
+    let meetings_dir = ensure_meetings_dir(project_root, false)?;
     let canon_meetings = std::fs::canonicalize(&meetings_dir)
         .with_context(|| format!("locating meetings directory {}", meetings_dir.display()))?;
+    let meta = std::fs::symlink_metadata(transcript_path)
+        .with_context(|| format!("inspecting transcript {}", transcript_path.display()))?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        bail!("Refusing to access symlinked or non-regular meeting transcript.");
+    }
     let canon_transcript = std::fs::canonicalize(transcript_path)
         .with_context(|| format!("locating transcript {}", transcript_path.display()))?;
-    if !canon_transcript.starts_with(&canon_meetings) || !canon_transcript.is_file() {
-        bail!("Refusing to edit file outside the project's meetings/ folder.");
+    if canon_transcript.parent() != Some(canon_meetings.as_path()) || !canon_transcript.is_file() {
+        bail!("Refusing to access file outside the project's meetings/ folder.");
     }
     let is_md = canon_transcript
         .extension()
         .and_then(|e| e.to_str())
         .is_some_and(|e| e.eq_ignore_ascii_case("md"));
     if !is_md {
-        bail!("Refusing to edit non-Markdown file as a meeting transcript.");
+        bail!("Refusing to operate on non-Markdown file as a meeting transcript.");
     }
+    Ok((canon_meetings, canon_transcript))
+}
 
-    let content = std::fs::read_to_string(&canon_transcript)
-        .with_context(|| format!("reading transcript {}", canon_transcript.display()))?;
+fn validate_project_audio_path(project_root: &Path, audio_path: &Path) -> anyhow::Result<PathBuf> {
+    let canon_root = std::fs::canonicalize(project_root)
+        .with_context(|| format!("locating project root {}", project_root.display()))?;
+    let meta = std::fs::symlink_metadata(audio_path)
+        .with_context(|| format!("inspecting audio file {}", audio_path.display()))?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        bail!("Refusing to access symlinked or non-regular audio file.");
+    }
+    let canon_audio = std::fs::canonicalize(audio_path)
+        .with_context(|| format!("locating audio file {}", audio_path.display()))?;
+    if !canon_audio.starts_with(&canon_root) {
+        bail!("Refusing to access audio file outside the project root.");
+    }
+    if !is_supported_audio_file(&canon_audio) {
+        bail!("Unsupported audio format: {}", audio_path.display());
+    }
+    Ok(canon_audio)
+}
 
-    let mut existing_title = canon_transcript
+fn sanitize_notes_headings(notes: &str) -> String {
+    notes
+        .lines()
+        .map(|line| {
+            if let Some(rest) = line.trim_start().strip_prefix("## ") {
+                format!("### {rest}")
+            } else {
+                line.to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+struct EditableMeetingParts {
+    title: String,
+    header_meta: Vec<String>,
+    notes: String,
+    transcript_section: Vec<String>,
+    saw_transcript_heading: bool,
+    other_sections: Vec<String>,
+}
+
+fn parse_editable_meeting_parts(path: &Path, content: &str) -> EditableMeetingParts {
+    let mut existing_title = path
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or("Meeting")
         .to_string();
     let mut header_meta: Vec<String> = Vec::new();
+    let mut notes_lines: Vec<String> = Vec::new();
     let mut transcript_section: Vec<String> = Vec::new();
     let mut other_sections: Vec<String> = Vec::new();
 
@@ -1409,7 +1639,7 @@ pub fn update_meeting_metadata(
                 }
             }
             Part::Notes => {
-                // Replaced by `new_notes`.
+                notes_lines.push(line.to_string());
             }
             Part::Transcript => {
                 transcript_section.push(line.to_string());
@@ -1420,17 +1650,150 @@ pub fn update_meeting_metadata(
         }
     }
 
+    EditableMeetingParts {
+        title: existing_title,
+        header_meta,
+        notes: notes_lines.join("\n").trim().to_string(),
+        transcript_section,
+        saw_transcript_heading,
+        other_sections,
+    }
+}
+
+/// Lightweight check for whether `<project_root>/meetings/` contains at least one regular `.md`
+/// transcript file (without reading file contents).
+pub fn has_project_meetings(project_root: &Path) -> bool {
+    let Ok(dir) = ensure_meetings_dir(project_root, false) else {
+        return false;
+    };
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return false;
+    };
+    entries.flatten().any(|entry| {
+        entry
+            .file_type()
+            .map(|ft| !ft.is_symlink() && ft.is_file())
+            .unwrap_or(false)
+            && entry
+                .path()
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("md"))
+    })
+}
+
+/// Lists saved meeting transcript Markdown files in `<project_root>/meetings/`, newest first.
+pub fn list_project_meetings(project_root: &Path) -> Vec<MeetingFileSummary> {
+    let Ok(dir) = ensure_meetings_dir(project_root, false) else {
+        return Vec::new();
+    };
+    let Ok(canon_meetings) = std::fs::canonicalize(&dir) else {
+        return Vec::new();
+    };
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for entry in entries.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() || !ft.is_file() {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(canon_path) = std::fs::canonicalize(&path) else {
+            continue;
+        };
+        if canon_path.parent() != Some(canon_meetings.as_path()) {
+            continue;
+        }
+        let is_md = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.eq_ignore_ascii_case("md"))
+            .unwrap_or(false);
+        if !is_md {
+            continue;
+        }
+        let filename = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default()
+            .to_string();
+        let meta = std::fs::metadata(&canon_path).ok();
+        let size_bytes = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+        let modified_unix = meta
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let content = std::fs::read_to_string(&canon_path).unwrap_or_default();
+        let detail = parse_meeting_markdown(&path, project_root, &content);
+        let preview = content
+            .lines()
+            .filter(|l| {
+                let t = l.trim();
+                !t.is_empty() && !t.starts_with('#') && !t.starts_with("- **")
+            })
+            .take(2)
+            .collect::<Vec<_>>()
+            .join(" ");
+        out.push(MeetingFileSummary {
+            filename,
+            title: detail.title,
+            path,
+            audio_path: detail.audio_path,
+            model_name: detail.model_name,
+            language: detail.language,
+            duration_label: detail.duration_label,
+            modified_unix,
+            size_bytes,
+            preview: preview.chars().take(160).collect(),
+        });
+    }
+    out.sort_by(|a, b| {
+        b.modified_unix
+            .cmp(&a.modified_unix)
+            .then_with(|| b.filename.cmp(&a.filename))
+    });
+    out
+}
+
+/// Reads and parses a saved meeting transcript (`meetings/*.md`) along with its paired audio file
+/// (if present) for the inline Desk viewer and audio player.
+pub fn read_meeting_detail(path: &Path, project_root: &Path) -> anyhow::Result<MeetingDetail> {
+    let (_, canon_transcript) = validate_meeting_transcript_path(project_root, path)?;
+    let content = std::fs::read_to_string(&canon_transcript)
+        .with_context(|| format!("reading meeting transcript {}", path.display()))?;
+    Ok(parse_meeting_markdown(path, project_root, &content))
+}
+
+/// Updates the `# Title` and `## Notes` section of a saved meeting transcript inside
+/// `<project_root>/meetings/`, preserving all header metadata and the `## Transcript` section.
+pub fn update_meeting_metadata(
+    project_root: &Path,
+    transcript_path: &Path,
+    new_title: &str,
+    new_notes: &str,
+) -> anyhow::Result<MeetingDetail> {
+    let (_, canon_transcript) = validate_meeting_transcript_path(project_root, transcript_path)?;
+
+    let content = std::fs::read_to_string(&canon_transcript)
+        .with_context(|| format!("reading transcript {}", canon_transcript.display()))?;
+    let parsed = parse_editable_meeting_parts(&canon_transcript, &content);
+
     let clean_title = new_title
         .lines()
         .next()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .unwrap_or(&existing_title);
-    let clean_notes = new_notes.trim();
+        .unwrap_or(&parsed.title);
+    let clean_notes = sanitize_notes_headings(new_notes.trim());
 
     let mut out = format!("# {clean_title}\n\n");
-    if !header_meta.is_empty() {
-        for meta_line in &header_meta {
+    if !parsed.header_meta.is_empty() {
+        for meta_line in &parsed.header_meta {
             out.push_str(meta_line);
             out.push('\n');
         }
@@ -1438,28 +1801,28 @@ pub fn update_meeting_metadata(
     }
     if !clean_notes.is_empty() {
         out.push_str("## Notes\n\n");
-        out.push_str(clean_notes);
+        out.push_str(&clean_notes);
         out.push_str("\n\n");
     }
-    if saw_transcript_heading {
-        for tline in &transcript_section {
+    if parsed.saw_transcript_heading {
+        for tline in &parsed.transcript_section {
             out.push_str(tline);
             out.push('\n');
         }
     } else {
         out.push_str("## Transcript\n\n");
     }
-    if !other_sections.is_empty() {
+    if !parsed.other_sections.is_empty() {
         if !out.ends_with("\n\n") {
             out.push('\n');
         }
-        for oline in &other_sections {
+        for oline in &parsed.other_sections {
             out.push_str(oline);
             out.push('\n');
         }
     }
 
-    std::fs::write(&canon_transcript, &out)
+    atomic_write_text(&canon_transcript, &out)
         .with_context(|| format!("writing transcript {}", canon_transcript.display()))?;
     read_meeting_detail(transcript_path, project_root)
 }
@@ -1470,30 +1833,22 @@ pub fn update_meeting_metadata(
 /// External audio files located outside `meetings/` are never deleted. Returns `true` when a
 /// paired recording audio file inside `meetings/` was also removed.
 pub fn delete_project_meeting(project_root: &Path, transcript_path: &Path) -> anyhow::Result<bool> {
-    let meetings_dir = project_root.join("meetings");
-    let canon_meetings = std::fs::canonicalize(&meetings_dir)
-        .with_context(|| format!("locating meetings directory {}", meetings_dir.display()))?;
-    let canon_transcript = std::fs::canonicalize(transcript_path)
-        .with_context(|| format!("locating transcript {}", transcript_path.display()))?;
-    if !canon_transcript.starts_with(&canon_meetings) || !canon_transcript.is_file() {
-        bail!("Refusing to delete file outside the project's meetings/ folder.");
-    }
-    let is_md = canon_transcript
-        .extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| e.eq_ignore_ascii_case("md"));
-    if !is_md {
-        bail!("Refusing to delete non-Markdown file as a meeting transcript.");
-    }
+    let (canon_meetings, canon_transcript) =
+        validate_meeting_transcript_path(project_root, transcript_path)?;
 
     // Check for any paired audio file BEFORE deleting the Markdown file (so header metadata is
-    // readable), and only delete it if it resolves strictly inside `meetings/`.
+    // readable), and only delete it if it is a regular non-symlink file strictly inside `meetings/`.
     let paired_in_meetings = read_meeting_detail(&canon_transcript, project_root)
         .ok()
         .and_then(|d| d.audio_path)
+        .filter(|ap| {
+            std::fs::symlink_metadata(ap)
+                .map(|m| !m.file_type().is_symlink() && m.is_file())
+                .unwrap_or(false)
+        })
         .and_then(|ap| std::fs::canonicalize(&ap).ok())
         .filter(|canon_audio| {
-            canon_audio.starts_with(&canon_meetings)
+            canon_audio.parent() == Some(canon_meetings.as_path())
                 && canon_audio.is_file()
                 && is_supported_audio_file(canon_audio)
         });
@@ -1532,6 +1887,7 @@ fn parse_meeting_markdown(path: &Path, project_root: &Path, content: &str) -> Me
         Header,
         Notes,
         Transcript,
+        Other,
     }
     let mut section = Section::Header;
 
@@ -1550,6 +1906,8 @@ fn parse_meeting_markdown(path: &Path, project_root: &Path, content: &str) -> Me
                 section = Section::Notes;
             } else if lower.contains("transcript") {
                 section = Section::Transcript;
+            } else {
+                section = Section::Other;
             }
             continue;
         }
@@ -1579,6 +1937,7 @@ fn parse_meeting_markdown(path: &Path, project_root: &Path, content: &str) -> Me
                 }
                 transcript_lines.push(parse_transcript_line(trimmed));
             }
+            Section::Other => {}
         }
     }
 
@@ -1611,13 +1970,23 @@ fn resolve_paired_audio_path(
     project_root: &Path,
     declared: Option<&str>,
 ) -> Option<PathBuf> {
+    let canon_root = std::fs::canonicalize(project_root).ok()?;
+    let check_contained = |p: PathBuf| -> Option<PathBuf> {
+        let meta = std::fs::symlink_metadata(&p).ok()?;
+        if meta.file_type().is_symlink() || !meta.is_file() || !is_supported_audio_file(&p) {
+            return None;
+        }
+        let canon = std::fs::canonicalize(&p).ok()?;
+        canon.starts_with(&canon_root).then_some(p)
+    };
+
     // 1. Sibling `<stem>.wav` right beside the transcript (in-app recordings).
     let sibling_wav = transcript_path.with_extension("wav");
-    if sibling_wav.is_file() {
-        return Some(sibling_wav);
+    if let Some(found) = check_contained(sibling_wav) {
+        return Some(found);
     }
-    // 2. Explicit `- **Audio:**` / `- **Source:**` path from header (must be a supported audio
-    //    file, and relative paths are strictly contained within `project_root`).
+    // 2. Explicit `- **Audio:**` / `- **Source:**` path from header (must be a regular
+    //    supported audio file strictly contained inside `project_root`).
     let raw = declared?.trim();
     if raw.is_empty() {
         return None;
@@ -1627,19 +1996,11 @@ fn resolve_paired_audio_path(
         let has_parent_dir = candidate
             .components()
             .any(|c| matches!(c, std::path::Component::ParentDir));
-        if !has_parent_dir && candidate.is_file() && is_supported_audio_file(&candidate) {
-            return Some(candidate);
-        }
-        return None;
-    }
-    let canon_root = std::fs::canonicalize(project_root).ok()?;
-    let check_contained = |p: PathBuf| -> Option<PathBuf> {
-        if !p.is_file() || !is_supported_audio_file(&p) {
+        if has_parent_dir {
             return None;
         }
-        let canon = std::fs::canonicalize(&p).ok()?;
-        canon.starts_with(&canon_root).then_some(p)
-    };
+        return check_contained(candidate);
+    }
     if let Some(parent) = transcript_path.parent()
         && let Some(found) = check_contained(parent.join(raw))
     {
@@ -1697,14 +2058,23 @@ fn parse_timestamp_secs(ts: &str) -> Option<f32> {
 /// `meetings/` which holds in-app recorded meetings already connected to their transcripts)
 /// so the Desk drawer can offer one-click transcription.
 pub fn list_project_audio_files(project_root: &Path) -> Vec<ProjectAudioFile> {
+    let Ok(canon_root) = std::fs::canonicalize(project_root) else {
+        return Vec::new();
+    };
     let mut out = Vec::new();
-    collect_audio_files(project_root, project_root, 0, &mut out);
+    collect_audio_files(project_root, &canon_root, project_root, 0, &mut out);
     out.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
     out.truncate(64);
     out
 }
 
-fn collect_audio_files(root: &Path, dir: &Path, depth: usize, out: &mut Vec<ProjectAudioFile>) {
+fn collect_audio_files(
+    root: &Path,
+    canon_root: &Path,
+    dir: &Path,
+    depth: usize,
+    out: &mut Vec<ProjectAudioFile>,
+) {
     if depth > 2 || out.len() >= 64 {
         return;
     }
@@ -1712,6 +2082,15 @@ fn collect_audio_files(root: &Path, dir: &Path, depth: usize, out: &mut Vec<Proj
         return;
     };
     for entry in entries.flatten() {
+        if out.len() >= 64 {
+            break;
+        }
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() {
+            continue;
+        }
         let path = entry.path();
         let name = entry.file_name();
         let name_str = name.to_string_lossy();
@@ -1723,15 +2102,21 @@ fn collect_audio_files(root: &Path, dir: &Path, depth: usize, out: &mut Vec<Proj
         {
             continue;
         }
-        if path.is_dir() {
-            collect_audio_files(root, &path, depth + 1, out);
-        } else if path.is_file() && is_supported_audio_file(&path) {
+        if ft.is_dir() {
+            collect_audio_files(root, canon_root, &path, depth + 1, out);
+        } else if ft.is_file() && is_supported_audio_file(&path) {
+            let Ok(canon_path) = std::fs::canonicalize(&path) else {
+                continue;
+            };
+            if !canon_path.starts_with(canon_root) {
+                continue;
+            }
             let rel_path = path
                 .strip_prefix(root)
                 .unwrap_or(&path)
                 .to_string_lossy()
                 .to_string();
-            let size_bytes = entry.metadata().map(|m| m.len()).unwrap_or(0);
+            let size_bytes = std::fs::metadata(&canon_path).map(|m| m.len()).unwrap_or(0);
             out.push(ProjectAudioFile {
                 rel_path,
                 path,
@@ -1827,20 +2212,35 @@ impl ToolProvider for SpeechToolProvider {
         &self,
         name: &str,
         arguments: &str,
-        _cancel: tokio::sync::watch::Receiver<bool>,
+        cancel: tokio::sync::watch::Receiver<bool>,
         _on_output: Option<OutputCallback>,
     ) -> Pin<Box<dyn Future<Output = String> + Send>> {
         let name = name.to_string();
-        let args: Value = serde_json::from_str(arguments).unwrap_or_else(|_| json!({}));
+        let parsed_args: anyhow::Result<Value> = if arguments.trim().is_empty() {
+            Ok(json!({}))
+        } else {
+            serde_json::from_str(arguments).context("parsing tool arguments JSON")
+        };
         let speech = self.speech.clone();
         let project = self.project.clone();
         let read_only = self.read_only;
         Box::pin(async move {
+            if *cancel.borrow() {
+                return "error: cancelled".to_string();
+            }
+            let args = match parsed_args {
+                Ok(v) => v,
+                Err(err) => return format!("error: {err:#}"),
+            };
             let res = match name.as_str() {
                 TOOL_TRANSCRIBE_AUDIO => {
                     exec_transcribe(&speech, &project, read_only, &args).await
                 }
-                TOOL_READ_MEETING_TRANSCRIPT => exec_read_meeting(&speech, &project, &args),
+                TOOL_READ_MEETING_TRANSCRIPT => {
+                    tokio::task::spawn_blocking(move || exec_read_meeting(&speech, &project, &args))
+                        .await
+                        .unwrap_or_else(|e| Err(anyhow::anyhow!("meeting reader panicked: {e}")))
+                }
                 other => Err(anyhow::anyhow!("unknown speech tool: {other}")),
             };
             match res {
@@ -1925,7 +2325,7 @@ async fn exec_transcribe(
 
     if body.is_empty() {
         out.push_str("(No speech detected in audio.)");
-    } else if body.len() > MAX_TOOL_TRANSCRIPT_CHARS {
+    } else if body.chars().nth(MAX_TOOL_TRANSCRIPT_CHARS).is_some() {
         let truncated: String = body.chars().take(MAX_TOOL_TRANSCRIPT_CHARS).collect();
         out.push_str(&truncated);
         out.push_str("\n\n[Transcript truncated for context window; read the saved Markdown file for the full text.]");
@@ -1978,9 +2378,10 @@ fn exec_read_meeting(
         &meetings[0]
     };
 
-    let content = std::fs::read_to_string(&chosen.path)
+    let (_, canon_path) = validate_meeting_transcript_path(project.main(), &chosen.path)?;
+    let content = std::fs::read_to_string(&canon_path)
         .with_context(|| format!("reading {}", chosen.path.display()))?;
-    if content.len() > MAX_TOOL_TRANSCRIPT_CHARS {
+    if content.chars().nth(MAX_TOOL_TRANSCRIPT_CHARS).is_some() {
         let truncated: String = content.chars().take(MAX_TOOL_TRANSCRIPT_CHARS).collect();
         Ok(format!(
             "File: `meetings/{}`\n\n{}\n\n[Truncated — use `read` with line offsets on `meetings/{}` to inspect further.]",
@@ -2090,9 +2491,10 @@ fn write_live_meeting_markdown(
         out.push_str(&format!("- **Audio:** `{af}`\n"));
     }
     out.push('\n');
-    if !notes.trim().is_empty() {
+    let clean_notes = sanitize_notes_headings(notes.trim());
+    if !clean_notes.is_empty() {
         out.push_str("## Notes\n\n");
-        out.push_str(notes.trim());
+        out.push_str(&clean_notes);
         out.push_str("\n\n");
     }
     out.push_str("## Transcript\n\n");
@@ -2108,10 +2510,7 @@ fn write_live_meeting_markdown(
             ));
         }
     }
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    std::fs::write(path, out)?;
+    atomic_write_text(path, &out)?;
     Ok(())
 }
 
@@ -2320,5 +2719,67 @@ mod tests {
         assert!(update_meeting_metadata(&dir, &outside, "Hacked", "Note").is_err());
 
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn speech_blocks_symlink_and_external_audio_escapes() {
+        use std::os::unix::fs::symlink;
+
+        let base = std::env::temp_dir().join(format!(
+            "superviser-speech-sec-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let proj = base.join("project");
+        let outside = base.join("outside");
+        std::fs::create_dir_all(proj.join("meetings")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+
+        let secret = outside.join("secret.txt");
+        std::fs::write(&secret, "TOP SECRET").unwrap();
+        symlink(&secret, proj.join("meetings/leak.md")).unwrap();
+
+        let secret_wav = outside.join("private.wav");
+        std::fs::write(&secret_wav, b"wav").unwrap();
+        symlink(&secret_wav, proj.join("leak.wav")).unwrap();
+
+        assert!(list_project_meetings(&proj).is_empty());
+        assert!(!has_project_meetings(&proj));
+        assert!(read_meeting_detail(&proj.join("meetings/leak.md"), &proj).is_err());
+        assert!(list_project_audio_files(&proj).is_empty());
+
+        // Absolute `- **Source:**` outside project_root must NOT resolve.
+        let md = proj.join("meetings/legit.md");
+        std::fs::write(
+            &md,
+            format!(
+                "# Legit\n\n- **Source:** `{}`\n\n## Transcript\n\n- **[00:01]** Hi\n\n## Summary\n\n- Keep me\n",
+                secret_wav.display()
+            ),
+        )
+        .unwrap();
+        let detail = read_meeting_detail(&md, &proj).unwrap();
+        assert!(detail.audio_path.is_none());
+        // `## Summary` should not pollute `detail.lines`.
+        assert_eq!(detail.lines.len(), 1);
+        // `## ` headings typed in notes are downgraded so they stay inside Notes.
+        let updated = update_meeting_metadata(&proj, &md, "Legit", "Line 1\n## Sub\nLine 2").unwrap();
+        assert!(updated.notes.contains("### Sub"));
+        assert_eq!(updated.lines.len(), 1);
+
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[test]
+    fn mix_channel_samples_mixes_in_parallel_instead_of_concatenating() {
+        let mic = vec![0.4, 0.5, -0.8];
+        let sys = vec![0.3, 0.7, -0.5, 0.2];
+        let mixed = mix_channel_samples(&mic, &sys);
+        assert_eq!(mixed.len(), 4);
+        assert!((mixed[0] - 0.7).abs() < 1e-6);
+        assert!((mixed[1] - 1.0).abs() < 1e-6);
+        assert!((mixed[2] - (-1.0)).abs() < 1e-6);
+        assert!((mixed[3] - 0.2).abs() < 1e-6);
     }
 }

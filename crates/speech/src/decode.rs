@@ -173,9 +173,9 @@ pub fn resample_mono_f32(
     )
     .context("initializing rubato FFT resampler")?;
 
-    let expected_len =
-        ((input.len() as f64) * (to_rate as f64) / (from_rate as f64)).ceil() as usize + 256;
-    let mut out = Vec::with_capacity(expected_len);
+    let target_len = ((input.len() as f64) * (to_rate as f64) / (from_rate as f64)).round() as usize;
+    let delay = resampler.output_delay();
+    let mut out = Vec::with_capacity(delay + target_len + 256);
 
     let mut pos = 0usize;
     while pos + chunk_size <= input.len() {
@@ -198,12 +198,28 @@ pub fn resample_mono_f32(
             .process(&wave, None)
             .context("resampling final audio chunk")?;
         if let Some(ch) = processed.first() {
-            let keep = ((rem as f64) * (to_rate as f64) / (from_rate as f64)).ceil() as usize;
-            out.extend_from_slice(&ch[..keep.min(ch.len())]);
+            out.extend_from_slice(ch);
         }
     }
 
-    Ok(out)
+    let zeros = vec![0.0f32; chunk_size];
+    while out.len() < delay + target_len {
+        let wave = [&zeros[..]];
+        let processed = resampler
+            .process(&wave, None)
+            .context("flushing resampler delay tail")?;
+        let Some(ch) = processed.first() else {
+            break;
+        };
+        if ch.is_empty() {
+            break;
+        }
+        out.extend_from_slice(ch);
+    }
+
+    let start = delay.min(out.len());
+    let end = (delay + target_len).min(out.len());
+    Ok(out[start..end].to_vec())
 }
 
 /// Fast zero-latency linear resampler for small real-time streaming frames.
@@ -227,7 +243,7 @@ pub fn resample_linear(input: &[f32], from_rate: u32, to_rate: u32) -> Vec<f32> 
 
 /// Writes 16 kHz mono `f32` PCM samples to a 16-bit PCM WAV file.
 pub fn write_wav_16k_mono(path: &Path, samples: &[f32]) -> anyhow::Result<()> {
-    if let Some(parent) = path.parent() {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent)
             .with_context(|| format!("creating {}", parent.display()))?;
     }
@@ -303,12 +319,14 @@ fn mix_planes(
     out: &mut Vec<f32>,
     sample_at: impl Fn(usize, usize) -> f32,
 ) {
-    let ch_count = channels.max(1);
-    let inv = 1.0 / ch_count as f32;
+    if frames == 0 || channels == 0 {
+        return;
+    }
+    let inv = 1.0 / channels as f32;
     out.reserve(frames);
     for i in 0..frames {
         let mut sum = 0.0f32;
-        for ch in 0..ch_count {
+        for ch in 0..channels {
             sum += sample_at(ch, i);
         }
         out.push((sum * inv).clamp(-1.0, 1.0));
@@ -365,5 +383,25 @@ mod tests {
         assert!(is_supported_audio_file(Path::new("recording.wav")));
         assert!(!is_supported_audio_file(Path::new("notes.md")));
         assert!(!is_supported_audio_file(Path::new("main.rs")));
+    }
+
+    #[test]
+    fn resample_mono_f32_preserves_length_for_44100_and_exact_chunk_multiples() {
+        let samples_44k: Vec<f32> = (0..44_100)
+            .map(|i| (i as f32 / 44_100.0 * 440.0 * std::f32::consts::TAU).sin() * 0.5)
+            .collect();
+        let out_16k = resample_mono_f32(&samples_44k, 44_100, 16_000).unwrap();
+        assert_eq!(out_16k.len(), 16_000);
+
+        let exact_chunks: Vec<f32> = (0..4096).map(|i| ((i % 32) as f32) / 32.0).collect();
+        let out_exact = resample_mono_f32(&exact_chunks, 48_000, 16_000).unwrap();
+        assert_eq!(out_exact.len(), ((4096.0_f64 * 16_000.0) / 48_000.0).round() as usize);
+    }
+
+    #[test]
+    fn mix_planes_handles_zero_channels_without_panicking() {
+        let mut out = Vec::new();
+        mix_planes(16, 0, &mut out, |_, _| panic!("should not be called for 0 channels"));
+        assert!(out.is_empty());
     }
 }

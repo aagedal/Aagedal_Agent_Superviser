@@ -6,7 +6,8 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::Duration;
 
 use anyhow::{Context, bail};
 use futures_util::StreamExt;
@@ -16,6 +17,8 @@ use tokio::io::AsyncWriteExt;
 /// Bundled Silero VAD v4 ONNX weights (~1.7 MB, MIT license) embedded directly in the binary
 /// so neural silence filtering works out of the box with zero downloads.
 pub const BUNDLED_SILERO_VAD_V4: &[u8] = include_bytes!("../assets/silero_vad_v4.onnx");
+
+static SILERO_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Materializes the bundled Silero VAD v4 ONNX file into `<speech_models_dir>/silero-vad-v4/silero_vad_v4.onnx`
 /// if not already present (idempotent, checked by exact byte length).
@@ -31,11 +34,18 @@ pub fn ensure_bundled_silero_vad(speech_models_dir: &Path) -> anyhow::Result<Pat
         std::fs::create_dir_all(parent)
             .with_context(|| format!("creating {}", parent.display()))?;
     }
-    let tmp = dest.with_extension("onnx.tmp");
-    std::fs::write(&tmp, BUNDLED_SILERO_VAD_V4)
-        .with_context(|| format!("writing bundled Silero VAD to {}", tmp.display()))?;
-    std::fs::rename(&tmp, &dest)
-        .with_context(|| format!("finalizing bundled Silero VAD at {}", dest.display()))?;
+    let seq = SILERO_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = dest.with_extension(format!("onnx.{}.{seq}.tmp", std::process::id()));
+    if let Err(err) = std::fs::write(&tmp, BUNDLED_SILERO_VAD_V4) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err)
+            .with_context(|| format!("writing bundled Silero VAD to {}", tmp.display()));
+    }
+    if let Err(err) = std::fs::rename(&tmp, &dest) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err)
+            .with_context(|| format!("finalizing bundled Silero VAD at {}", dest.display()));
+    }
     Ok(dest)
 }
 
@@ -107,6 +117,9 @@ pub struct DiscoveredSpeechModel {
     pub size_bytes: u64,
     /// `true` if ONNX model uses FP32 (`encoder-model.onnx`) instead of Int8 (`encoder-model.int8.onnx`).
     pub is_fp32: bool,
+    /// `true` if ONNX model uses Int4 quantization (e.g. `cohere-encoder.int4.onnx`).
+    #[serde(default)]
+    pub is_int4: bool,
     /// Whether passing an explicit language code is supported.
     pub supports_language_hint: bool,
     /// Supported ISO-639-1 codes (`empty` = Whisper's full 99-language multilingual set).
@@ -596,6 +609,7 @@ fn build_handy_gguf_discovered(
         load_path,
         size_bytes,
         is_fp32: false,
+        is_int4: false,
         supports_language_hint,
         languages,
         curated_id: None,
@@ -673,6 +687,9 @@ fn inspect_whisper_bin_file(
         return None;
     }
     let meta = std::fs::metadata(path).ok()?;
+    if meta.len() == 0 {
+        return None;
+    }
     // Real Whisper GGML models are at least ~30 MB (tiny is ~75 MB; skip tiny sidecar files).
     if meta.len() < 10_000_000 && !lower.contains("whisper") && !lower.starts_with("ggml-") {
         return None;
@@ -718,6 +735,7 @@ fn inspect_whisper_bin_file(
         load_path: path.to_path_buf(),
         size_bytes: meta.len(),
         is_fp32: false,
+        is_int4: false,
         supports_language_hint: !english_only,
         languages: if english_only {
             vec!["en".to_string()]
@@ -775,6 +793,7 @@ fn inspect_onnx_model_dir(app_name: &str, dir: &Path) -> Option<DiscoveredSpeech
             load_path: dir.to_path_buf(),
             size_bytes: dir_size_bytes(dir),
             is_fp32: !parakeet_int8,
+            is_int4: false,
             supports_language_hint: false,
             languages,
             curated_id,
@@ -799,6 +818,7 @@ fn inspect_onnx_model_dir(app_name: &str, dir: &Path) -> Option<DiscoveredSpeech
             load_path: dir.to_path_buf(),
             size_bytes: dir_size_bytes(dir),
             is_fp32: !canary_int8,
+            is_int4: false,
             supports_language_hint: true,
             languages: PARAKEET_V3_LANGUAGES.iter().map(|s| (*s).to_string()).collect(),
             curated_id: None,
@@ -817,6 +837,7 @@ fn inspect_onnx_model_dir(app_name: &str, dir: &Path) -> Option<DiscoveredSpeech
             load_path: dir.to_path_buf(),
             size_bytes: dir_size_bytes(dir),
             is_fp32: !sv_int8,
+            is_int4: false,
             supports_language_hint: true,
             languages: vec![
                 "en".into(),
@@ -841,16 +862,21 @@ fn inspect_onnx_model_dir(app_name: &str, dir: &Path) -> Option<DiscoveredSpeech
             load_path: dir.to_path_buf(),
             size_bytes: dir_size_bytes(dir),
             is_fp32: !ms_int8,
+            is_int4: false,
             supports_language_hint: false,
             languages: vec!["en".into()],
             curated_id: None,
         });
     }
 
-    // 5. Cohere Transcribe (`cohere-encoder*.onnx`)
-    let cohere_int4 = has("cohere-encoder.int4.onnx");
-    let cohere_int8 = has("cohere-encoder.int8.onnx");
-    let cohere_fp32 = has("cohere-encoder.onnx");
+    // 5. Cohere Transcribe (`cohere-encoder*.onnx` + matching decoder + vocab)
+    let has_cohere_vocab = has("tokens.txt") || has("vocabulary.txt") || has("vocab.txt");
+    let cohere_int4 =
+        has("cohere-encoder.int4.onnx") && has("cohere-decoder.int4.onnx") && has_cohere_vocab;
+    let cohere_int8 =
+        has("cohere-encoder.int8.onnx") && has("cohere-decoder.int8.onnx") && has_cohere_vocab;
+    let cohere_fp32 =
+        has("cohere-encoder.onnx") && has("cohere-decoder.onnx") && has_cohere_vocab;
     if cohere_int4 || cohere_int8 || cohere_fp32 {
         return Some(DiscoveredSpeechModel {
             id: format!("external:{}:{}", app_name.to_ascii_lowercase(), slug_id(&folder_name)),
@@ -860,6 +886,7 @@ fn inspect_onnx_model_dir(app_name: &str, dir: &Path) -> Option<DiscoveredSpeech
             load_path: dir.to_path_buf(),
             size_bytes: dir_size_bytes(dir),
             is_fp32: cohere_fp32 && !cohere_int8 && !cohere_int4,
+            is_int4: cohere_int4 && !cohere_int8,
             supports_language_hint: true,
             languages: Vec::new(),
             curated_id: None,
@@ -1204,6 +1231,8 @@ pub async fn download_model(
 
     let client = reqwest::Client::builder()
         .user_agent("AgentSuperviser/0.5")
+        .connect_timeout(Duration::from_secs(30))
+        .read_timeout(Duration::from_secs(60))
         .build()
         .context("building HTTP client for speech model download")?;
 
@@ -1231,9 +1260,13 @@ pub async fn download_model(
         let mut last_err: Option<anyhow::Error> = None;
         let mut downloaded_len: Option<u64> = None;
 
-        for &url in artifact.urls {
+        for (mirror_idx, &url) in artifact.urls.iter().enumerate() {
             if cancel.load(Ordering::Relaxed) {
                 bail!("Download cancelled");
+            }
+            if mirror_idx > 0 {
+                // Never splice partial bytes written by a failed mirror with a different mirror.
+                let _ = tokio::fs::remove_file(&part).await;
             }
             match download_single_artifact(
                 &client,
@@ -1313,16 +1346,38 @@ async fn download_single_artifact(
     let status = resp.status();
 
     let append = if status == reqwest::StatusCode::PARTIAL_CONTENT {
+        let expected_prefix = format!("bytes {existing}-");
+        let valid_range = resp
+            .headers()
+            .get(reqwest::header::CONTENT_RANGE)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|s| s.starts_with(&expected_prefix));
+        if !valid_range {
+            let _ = tokio::fs::remove_file(part).await;
+            bail!("Server returned mismatched Content-Range while resuming {url}");
+        }
         true
     } else if status.is_success() {
         existing = 0;
         false
     } else if status == reqwest::StatusCode::RANGE_NOT_SATISFIABLE && existing > 0 {
-        // Already complete on disk.
-        tokio::fs::rename(part, dest)
-            .await
-            .with_context(|| format!("finalizing {}", dest.display()))?;
-        return Ok(existing);
+        // Only finalize if the server confirms exact total length matching `existing`.
+        let remote_total = resp
+            .headers()
+            .get(reqwest::header::CONTENT_RANGE)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.strip_prefix("bytes */"))
+            .and_then(|n| n.trim().parse::<u64>().ok());
+        if remote_total == Some(existing) {
+            tokio::fs::rename(part, dest)
+                .await
+                .with_context(|| format!("finalizing {}", dest.display()))?;
+            return Ok(existing);
+        }
+        let _ = tokio::fs::remove_file(part).await;
+        bail!(
+            "HTTP 416 downloading {url} (partial size {existing} does not match remote size {remote_total:?})"
+        );
     } else {
         bail!("HTTP {} downloading {}", status.as_u16(), url);
     };
@@ -1350,18 +1405,32 @@ async fn download_single_artifact(
     let mut done_file = existing;
     let mut stream = resp.bytes_stream();
     let mut last_emit = std::time::Instant::now();
+    let mut last_progress = std::time::Instant::now();
+    const STALL_TIMEOUT: Duration = Duration::from_secs(60);
 
-    while let Some(chunk) = stream.next().await {
+    loop {
         if cancel.load(Ordering::Relaxed) {
             file.flush().await.ok();
             bail!("Download cancelled");
         }
-        let chunk = chunk.with_context(|| format!("reading stream from {url}"))?;
+        let next = match tokio::time::timeout(Duration::from_millis(500), stream.next()).await {
+            Ok(Some(chunk)) => chunk,
+            Ok(None) => break,
+            Err(_) => {
+                if last_progress.elapsed() >= STALL_TIMEOUT {
+                    file.flush().await.ok();
+                    bail!("Download stalled with no data for {}s from {url}", STALL_TIMEOUT.as_secs());
+                }
+                continue;
+            }
+        };
+        let chunk = next.with_context(|| format!("reading stream from {url}"))?;
+        last_progress = std::time::Instant::now();
         file.write_all(&chunk)
             .await
             .with_context(|| format!("writing {}", part.display()))?;
         done_file += chunk.len() as u64;
-        if last_emit.elapsed() >= std::time::Duration::from_millis(120) {
+        if last_emit.elapsed() >= Duration::from_millis(120) {
             on_progress(SpeechDownloadProgress {
                 done_bytes: base_done + done_file,
                 total_bytes: effective_total.max(base_done + done_file),
@@ -1376,6 +1445,14 @@ async fn download_single_artifact(
     if done_file == 0 {
         let _ = tokio::fs::remove_file(part).await;
         bail!("downloaded file from {url} was empty");
+    }
+    if expected_file_total > 0 && done_file != expected_file_total {
+        if done_file > expected_file_total {
+            let _ = tokio::fs::remove_file(part).await;
+        }
+        bail!(
+            "incomplete download from {url}: got {done_file} of {expected_file_total} bytes"
+        );
     }
 
     tokio::fs::rename(part, dest)
