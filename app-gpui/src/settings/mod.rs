@@ -17,6 +17,7 @@ mod knowledge_tab;
 mod models_tab;
 mod projects_tab;
 mod safety_tab;
+mod speech_tab;
 mod status_tab;
 
 use std::sync::Arc;
@@ -54,8 +55,8 @@ use superviser_core::hub::{SearchFormat, SearchHit};
 use superviser_core::installed::{self, Source};
 use superviser_core::mlx::{self, MlxRuntimeStatus};
 use superviser_core::project::{
-    Approvals, Folder, Project, ProjectDefaults, ProjectJudge, SUGGESTED_ALLOWED_COMMANDS,
-    SUGGESTED_PROGRAMS, TOOL_GROUPS,
+    Approvals, Folder, Project, ProjectDefaults, ProjectJudge, ProjectKind,
+    SUGGESTED_ALLOWED_COMMANDS, SUGGESTED_PROGRAMS, TOOL_GROUPS,
 };
 use superviser_core::providers::{self, AuthState as ProviderAuthState, ProviderProbe, SubscriptionProvider};
 use superviser_core::sandbox::{self, Isolation, Network, seatbelt};
@@ -91,6 +92,7 @@ pub enum SettingsTab {
     Models,
     Projects,
     Knowledge,
+    Speech,
     Safety,
     Connect,
 }
@@ -99,7 +101,7 @@ impl SettingsTab {
     pub fn surface(self) -> SettingsSurface {
         match self {
             Self::Status | Self::Connect => SettingsSurface::Server,
-            Self::Models | Self::Projects | Self::Knowledge | Self::Safety => {
+            Self::Models | Self::Projects | Self::Knowledge | Self::Speech | Self::Safety => {
                 SettingsSurface::Settings
             }
         }
@@ -112,6 +114,7 @@ impl SettingsTab {
                 Self::Models,
                 Self::Projects,
                 Self::Knowledge,
+                Self::Speech,
                 Self::Safety,
             ],
         }
@@ -123,6 +126,7 @@ impl SettingsTab {
             Self::Models => "Models",
             Self::Projects => "Projects",
             Self::Knowledge => "Knowledge",
+            Self::Speech => "Speech",
             Self::Safety => "Safety",
             Self::Connect => "Connect",
         }
@@ -323,6 +327,10 @@ pub struct SettingsWindow {
     confirm_delete_model: Option<String>,
     confirm_delete_project: Option<String>,
     new_project_name_input: Entity<InputState>,
+    new_project_kind: ProjectKind,
+    show_all_speech_languages: bool,
+    speech_input_devices: Vec<superviser_speech::InputDeviceInfo>,
+    speech_devices_loaded: bool,
     pending_core_folder_warning: Option<(std::path::PathBuf, String)>,
     _new_project_name_sub: Subscription,
     confirm_clear_convs: bool,
@@ -544,7 +552,8 @@ impl SettingsWindow {
                     | AppEvent::Providers
                     | AppEvent::Judge
                     | AppEvent::Reasoning
-                    | AppEvent::Knowledge => {
+                    | AppEvent::Knowledge
+                    | AppEvent::Speech => {
                         cx.notify();
                     }
                     AppEvent::Acp(_)
@@ -636,6 +645,10 @@ impl SettingsWindow {
             confirm_delete_model: None,
             confirm_delete_project: None,
             new_project_name_input,
+            new_project_kind: ProjectKind::Develop,
+            show_all_speech_languages: false,
+            speech_input_devices: Vec::new(),
+            speech_devices_loaded: false,
             pending_core_folder_warning: None,
             _new_project_name_sub: new_project_name_sub,
             confirm_clear_convs: false,
@@ -1169,6 +1182,8 @@ impl SettingsWindow {
         let switched_to_connect = next == SettingsTab::Connect && self.active_tab != SettingsTab::Connect;
         let switched_to_knowledge =
             next == SettingsTab::Knowledge && self.active_tab != SettingsTab::Knowledge;
+        let switched_to_speech =
+            next == SettingsTab::Speech && self.active_tab != SettingsTab::Speech;
         self.active_tab = next;
         match self.surface {
             SettingsSurface::Server => self.last_server_tab = next,
@@ -1177,6 +1192,9 @@ impl SettingsWindow {
         if switched_to_status || switched_to_connect {
             self.refresh_connect_info(cx);
             self.ensure_live_stats_ticker(cx);
+        }
+        if switched_to_speech || (next == SettingsTab::Speech && !self.speech_devices_loaded) {
+            self.refresh_speech_tab_data(cx);
         }
         if switched_to_knowledge
             && !self.knowledge_auto_checked
@@ -1350,7 +1368,11 @@ impl SettingsWindow {
             self.set_notice("Enter a project name first.", true, cx);
             return;
         }
-        match self.backend.app.create_project_in_developer(&name) {
+        match self
+            .backend
+            .app
+            .create_project_for_kind(self.new_project_kind, &name)
+        {
             Ok(project) => {
                 cx.global::<AppGlobals>().refresh_tray();
                 self.pending_core_folder_warning = None;
@@ -3581,6 +3603,9 @@ impl Render for SettingsWindow {
                                         SettingsTab::Knowledge => {
                                             self.render_knowledge_tab(cx).into_any_element()
                                         }
+                                        SettingsTab::Speech => {
+                                            self.render_speech_tab(cx).into_any_element()
+                                        }
                                         SettingsTab::Safety => {
                                             self.render_safety_tab(cx).into_any_element()
                                         }
@@ -3734,6 +3759,7 @@ mod tests {
                 SettingsTab::Models,
                 SettingsTab::Projects,
                 SettingsTab::Knowledge,
+                SettingsTab::Speech,
                 SettingsTab::Safety,
             ]
         );
@@ -3770,6 +3796,7 @@ mod tests {
         assert_eq!(SettingsTab::Models.surface(), SettingsSurface::Settings);
         assert_eq!(SettingsTab::Projects.surface(), SettingsSurface::Settings);
         assert_eq!(SettingsTab::Knowledge.surface(), SettingsSurface::Settings);
+        assert_eq!(SettingsTab::Speech.surface(), SettingsSurface::Settings);
         assert_eq!(SettingsTab::Safety.surface(), SettingsSurface::Settings);
     }
 

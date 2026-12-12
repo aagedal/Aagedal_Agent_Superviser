@@ -28,6 +28,7 @@ pub enum TrayAction {
     UnloadAll,
     StopServer,
     StartServer,
+    StopMeeting,
     Quit,
 }
 
@@ -100,6 +101,7 @@ fn parse_menu_id(id: &str) -> Option<TrayAction> {
         "stop" => Some(TrayAction::UnloadAll),
         "stop-server" => Some(TrayAction::StopServer),
         "start-server" => Some(TrayAction::StartServer),
+        "stop-meeting" => Some(TrayAction::StopMeeting),
         _ => {
             if let Some(proj) = id.strip_prefix("chat:") {
                 Some(TrayAction::OpenChat(Some(proj.to_string())))
@@ -165,6 +167,7 @@ fn build_menu(app: &App) -> Result<Menu> {
 
     let status_item = MenuItem::with_id("status", status_text, false, None);
     let guard_item = MenuItem::with_id("guard", guard_text, false, None);
+    let recording_active = app.speech.active_meeting().filter(|m| m.recording);
 
     let installed = app.installed();
     let model_items: Vec<CheckMenuItem> = installed
@@ -269,6 +272,17 @@ fn build_menu(app: &App) -> Result<Menu> {
             )?;
             let chat_item = MenuItem::with_id("chat", "Open Chat…", true, None);
             let settings_item = MenuItem::with_id("settings", "Settings…", true, None);
+            if let Some(live) = &recording_active {
+                let rec_label = format!("● Recording: {}", live.title);
+                let rec_status = MenuItem::with_id("rec-status", rec_label, false, None);
+                let stop_rec =
+                    MenuItem::with_id("stop-meeting", "Stop Meeting Recording", true, None);
+                menu.append_items(&[
+                    &rec_status,
+                    &stop_rec,
+                    &PredefinedMenuItem::separator(),
+                ])?;
+            }
             menu.append_items(&[&code_sub, &chat_item, &settings_item])?;
         }
         AppMode::Server => {

@@ -997,6 +997,22 @@ pub const TOOL_PR_WATCH_GUIDE: ConceptGuide = ConceptGuide {
     related: &["git-source-control", "agent-tools", "safety-guard"],
 };
 
+pub const TOOL_AUDIO_GUIDE: ConceptGuide = ConceptGuide {
+    id: "tool-audio-speech",
+    short_name: "Audio & Meetings",
+    category: ConceptCategory::Core,
+    title: "Local speech transcription & meeting transcripts",
+    badge: "100% local · Zero FFmpeg",
+    summary: "Lets the agent transcribe audio files in the workspace (`transcribe_audio`) and read live or saved meeting transcripts (`read_meeting_transcript`) using local Whisper or Parakeet V3 models with Silero VAD.",
+    details: &[
+        "Privacy & security: recording the microphone or system audio is strictly user-initiated from Desk mode; the agent can only read saved or live transcripts and transcribe files inside the project's allowed folders.",
+        "Auto-detects models already downloaded by Handy in place without copying, and filters speech models by your selected language in Settings → Speech.",
+        "In Git repositories, transcripts written to `meetings/` are automatically added to `.git/info/exclude` locally so recordings never leak into commits.",
+    ],
+    tip: Some("Tip: Switch to Desk mode (`/desk`) to record meetings, jot scratchpad notes, and summarize transcripts with `/meeting-notes`."),
+    related: &["agent-tools", "safety-guard", "memory-skills"],
+};
+
 pub const TOOL_GENERIC_GUIDE: ConceptGuide = ConceptGuide {
     id: "tool-generic",
     short_name: "Agent Tool",
@@ -1064,6 +1080,7 @@ pub fn resolve_tool_guide(
             return Some(&TOOL_PR_WATCH_GUIDE);
         }
         match lower.as_str() {
+            "transcribe_audio" | "read_meeting_transcript" => Some(&TOOL_AUDIO_GUIDE),
             "web_search" | "websearch" | "search_web" => Some(&TOOL_WEB_SEARCH_GUIDE),
             "web_fetch" | "webfetch" | "fetch_url" | "read_url_content" => {
                 Some(&TOOL_WEB_FETCH_GUIDE)
@@ -1124,6 +1141,7 @@ pub fn tool_group_guide(key: &str) -> Option<&'static ConceptGuide> {
         "edits" => Some(&TOOL_EDIT_GUIDE),
         "web" => Some(&WEB_SEARCH_CONCEPT),
         "knowledge" => Some(&OFFLINE_KNOWLEDGE_CONCEPT),
+        "audio" => Some(&TOOL_AUDIO_GUIDE),
         "pr" => Some(&TOOL_PR_WATCH_GUIDE),
         "subagents" => Some(&SUBAGENTS_CONCEPT),
         _ => None,

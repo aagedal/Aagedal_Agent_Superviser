@@ -378,6 +378,7 @@ fn main() {
                         | AppEvent::Projects
                         | AppEvent::Judge
                         | AppEvent::Knowledge
+                        | AppEvent::Speech
                         | AppEvent::Mode(_) => true,
                         AppEvent::GuardCall(ev) => {
                             matches!(ev.verdict, Verdict::Blocked | Verdict::Flagged)
@@ -511,6 +512,10 @@ fn main() {
                             TrayAction::StartServer => {
                                 let backend = cx.global::<AppGlobals>().backend.clone();
                                 backend.spawn_start_server();
+                            }
+                            TrayAction::StopMeeting => {
+                                let backend = cx.global::<AppGlobals>().backend.clone();
+                                drop(backend.stop_meeting());
                             }
                             TrayAction::Quit => {
                                 cx.quit();

@@ -343,7 +343,7 @@ impl ChatWindow {
             cx.notify();
             return;
         }
-        if self.plan_mode {
+        if self.chat_mode.is_plan() {
             self.blocks.push(ChatBlock::StatusNote {
                 text: "Switch out of Plan mode (`/plan`) before restoring workspace files with `/undo`.".into(),
                 is_error: false,
@@ -426,7 +426,7 @@ impl ChatWindow {
             cx.notify();
             return;
         }
-        if self.plan_mode {
+        if self.chat_mode.is_plan() {
             self.blocks.push(ChatBlock::StatusNote {
                 text: "Switch out of Plan mode (`/plan`) before re-applying workspace files with `/redo`.".into(),
                 is_error: false,

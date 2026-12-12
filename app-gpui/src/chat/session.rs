@@ -7,7 +7,7 @@ impl ChatWindow {
     /// linked worktree (because the main checkout is currently busy in another thread, or has
     /// uncommitted edits while other non-archived threads exist in this project).
     pub(super) fn draft_will_auto_create_worktree(&self, project_id: &str) -> bool {
-        if self.plan_mode {
+        if self.chat_mode.is_plan() || self.chat_mode.is_desk() {
             return false;
         }
         if self.backend.app.is_main_checkout_occupied(project_id) {
@@ -81,6 +81,21 @@ impl ChatWindow {
         self.confirm_clear_memory = false;
         self.empty_chat_entered_at = Instant::now();
         self.empty_hint_phase = 0;
+        self.desk_git_warning_dismissed = false;
+        self.desk_error = None;
+        self.desk_notice = None;
+        let prefers_desk = self
+            .active_project()
+            .is_some_and(|pr| pr.prefers_desk_mode());
+        if prefers_desk {
+            self.chat_mode = ChatMode::Desk;
+            self.show_desk_drawer = true;
+            self.show_diff_drawer = false;
+        } else {
+            self.chat_mode = ChatMode::Build;
+            self.show_desk_drawer = false;
+        }
+        self.refresh_desk_files(cx);
         self.refresh_workspace_trust();
         self.refresh_skills();
         self.refresh_post_edit_check();
@@ -1347,6 +1362,7 @@ impl ChatWindow {
             self.show_slash_menu = false;
             match local_cmd {
                 LocalSlashCommand::Plan => self.toggle_plan_mode(cx),
+                LocalSlashCommand::Desk => self.toggle_desk_mode(cx),
                 LocalSlashCommand::Check(mode) => self.handle_check_command(mode, cx),
                 LocalSlashCommand::Shell { arg } => self.handle_shell_command(&arg, cx),
                 LocalSlashCommand::WebSearch { arg } => self.handle_web_search_command(&arg, cx),
@@ -3264,8 +3280,13 @@ impl ChatWindow {
 
     pub(super) fn current_turn_options(&self) -> TurnOptions {
         TurnOptions {
-            plan_mode: self.plan_mode,
-            post_edit_check: self.post_edit_check_override.clone(),
+            plan_mode: self.chat_mode.is_plan(),
+            desk_mode: self.chat_mode.is_desk(),
+            post_edit_check: if self.chat_mode.is_desk() {
+                Some("off".into())
+            } else {
+                self.post_edit_check_override.clone()
+            },
             persistent_shell: self.current_persistent_shell_override(),
             web_search: self.current_web_search_override(),
             web_search_provider: self.current_web_search_provider_override(),
@@ -3376,9 +3397,37 @@ impl ChatWindow {
         }
     }
 
-    pub(super) fn toggle_plan_mode(&mut self, cx: &mut Context<Self>) {
-        self.plan_mode = !self.plan_mode;
+    pub(super) fn set_chat_mode(&mut self, mode: ChatMode, cx: &mut Context<Self>) {
+        if self.chat_mode == mode {
+            return;
+        }
+        self.chat_mode = mode;
+        if mode.is_desk() {
+            self.show_diff_drawer = false;
+            self.show_desk_drawer = true;
+            self.refresh_desk_files(cx);
+        } else {
+            self.show_desk_drawer = false;
+        }
         cx.notify();
+    }
+
+    pub(super) fn toggle_plan_mode(&mut self, cx: &mut Context<Self>) {
+        let next = if self.chat_mode.is_plan() {
+            ChatMode::Build
+        } else {
+            ChatMode::Plan
+        };
+        self.set_chat_mode(next, cx);
+    }
+
+    pub(super) fn toggle_desk_mode(&mut self, cx: &mut Context<Self>) {
+        let next = if self.chat_mode.is_desk() {
+            ChatMode::Build
+        } else {
+            ChatMode::Desk
+        };
+        self.set_chat_mode(next, cx);
     }
 
     pub(super) fn toggle_post_edit_check(&mut self, cx: &mut Context<Self>) {
@@ -3448,6 +3497,7 @@ impl ChatWindow {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum LocalSlashCommand {
     Plan,
+    Desk,
     Check(Option<String>),
     Shell { arg: String },
     WebSearch { arg: String },
@@ -3475,6 +3525,7 @@ pub(super) fn parse_local_slash_command(text: &str) -> Option<LocalSlashCommand>
     let cmd = cmd_raw.to_ascii_lowercase();
     match cmd.as_str() {
         "plan" | "readonly" => Some(LocalSlashCommand::Plan),
+        "desk" | "office" => Some(LocalSlashCommand::Desk),
         "check" | "verify" => Some(LocalSlashCommand::Check(
             (!rest.is_empty()).then(|| rest.to_string()),
         )),

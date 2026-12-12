@@ -69,6 +69,7 @@ use crate::{
 
 
 mod context_popovers;
+mod desk_drawer;
 mod events;
 mod git_modals;
 mod helpers;
@@ -116,6 +117,7 @@ pub struct ChatWindow {
     new_chat_selected: usize,
     show_new_project_modal: bool,
     new_project_name_input: Entity<InputState>,
+    new_project_kind: superviser_core::project::ProjectKind,
     new_project_error: Option<String>,
     pending_core_folder_warning: Option<(std::path::PathBuf, String)>,
     _new_project_name_sub: Subscription,
@@ -150,7 +152,22 @@ pub struct ChatWindow {
     usage: Option<UsageTelemetry>,
     last_turn_metrics: Option<TurnMetrics>,
     session_metrics: TurnMetrics,
-    plan_mode: bool,
+    chat_mode: ChatMode,
+    show_desk_drawer: bool,
+    desk_git_warning_dismissed: bool,
+    desk_busy: Option<String>,
+    desk_error: Option<String>,
+    desk_notice: Option<String>,
+    desk_ticker_active: bool,
+    desk_playback_ticker_active: bool,
+    dictation_ticker_active: bool,
+    dictating_busy: bool,
+    desk_meetings: Vec<superviser_backend::MeetingFileSummary>,
+    desk_audio_files: Vec<superviser_backend::ProjectAudioFile>,
+    desk_selected_meeting: Option<superviser_backend::MeetingDetail>,
+    desk_meeting_title_input: Entity<InputState>,
+    desk_meeting_notes_input: Entity<TextareaState>,
+    _desk_meeting_notes_sub: Subscription,
     post_edit_check_override: Option<String>,
     cached_post_edit_configured: Option<String>,
     cached_post_edit_detected: Option<String>,
@@ -405,6 +422,37 @@ impl ChatWindow {
                 _ => {}
             },
         );
+
+        let desk_meeting_title_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Meeting title (optional)"));
+        let desk_meeting_notes_input = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .placeholder("Jot down quick highlights or action items during the call…")
+        });
+        let desk_meeting_notes_sub = cx.subscribe_in(
+            &desk_meeting_notes_input,
+            window,
+            |this, entity, event: &InputEvent, _, cx| {
+                if matches!(event, InputEvent::Change) {
+                    let notes = entity.read(cx).value().to_string();
+                    this.backend.app.speech.update_meeting_notes(&notes);
+                }
+            },
+        );
+        let initial_desk_mode = selected_project
+            .as_deref()
+            .and_then(|pid| backend.app.project(pid))
+            .is_some_and(|pr| pr.prefers_desk_mode());
+        let (initial_desk_meetings, initial_desk_audio) = selected_project
+            .as_deref()
+            .and_then(|pid| backend.app.project(pid))
+            .map(|pr| {
+                (
+                    superviser_backend::list_project_meetings(pr.main()),
+                    superviser_backend::list_project_audio_files(pr.main()),
+                )
+            })
+            .unwrap_or_default();
 
         let selected_model = Self::default_model(&backend);
 
@@ -693,6 +741,7 @@ impl ChatWindow {
             new_chat_selected: 0,
             show_new_project_modal: false,
             new_project_name_input,
+            new_project_kind: superviser_core::project::ProjectKind::Develop,
             new_project_error: None,
             pending_core_folder_warning: None,
             _new_project_name_sub: new_project_name_sub,
@@ -725,7 +774,26 @@ impl ChatWindow {
             usage: None,
             last_turn_metrics: None,
             session_metrics: TurnMetrics::default(),
-            plan_mode: false,
+            chat_mode: if initial_desk_mode {
+                ChatMode::Desk
+            } else {
+                ChatMode::Build
+            },
+            show_desk_drawer: initial_desk_mode,
+            desk_git_warning_dismissed: false,
+            desk_busy: None,
+            desk_error: None,
+            desk_notice: None,
+            desk_ticker_active: false,
+            desk_playback_ticker_active: false,
+            dictation_ticker_active: false,
+            dictating_busy: false,
+            desk_meetings: initial_desk_meetings,
+            desk_audio_files: initial_desk_audio,
+            desk_selected_meeting: None,
+            desk_meeting_title_input,
+            desk_meeting_notes_input,
+            _desk_meeting_notes_sub: desk_meeting_notes_sub,
             post_edit_check_override: None,
             cached_post_edit_configured: None,
             cached_post_edit_detected: None,
@@ -1473,6 +1541,12 @@ impl ChatWindow {
             }
         })
         .detach();
+    }
+
+    pub(super) fn active_project(&self) -> Option<Project> {
+        self.selected_project
+            .as_deref()
+            .and_then(|pid| self.backend.app.project(pid))
     }
 
     fn set_active_project_network(&mut self, network: Network, cx: &mut Context<Self>) {
@@ -3295,11 +3369,19 @@ impl ChatWindow {
             parts.push("Click to reset session approval overrides".to_string());
             parts.join(" · ")
         };
+        let is_dictating = self.backend.app.speech.is_dictating();
+        let dictating_busy = self.dictating_busy;
         let build_color: Hsla = rgb(if is_dark { 0x60a5fa } else { 0x2563eb }).into();
-        let card_shadow = if self.busy {
+        let card_shadow = if is_dictating {
             crate::design::shadow::frame_accent(p.bad, centered, is_dark)
-        } else if is_builtin && self.plan_mode {
+        } else if dictating_busy {
+            crate::design::shadow::frame_accent(p.accent, centered, is_dark)
+        } else if self.busy {
+            crate::design::shadow::frame_accent(p.bad, centered, is_dark)
+        } else if is_builtin && self.chat_mode.is_plan() {
             crate::design::shadow::frame_accent(p.warn, centered, is_dark)
+        } else if is_builtin && self.chat_mode.is_desk() {
+            crate::design::shadow::frame_accent(p.good, centered, is_dark)
         } else if composer_focused {
             crate::design::shadow::frame_accent(p.accent, centered, is_dark)
         } else if centered {
@@ -3644,11 +3726,151 @@ impl ChatWindow {
                     )
                 },
             )
+            // Inline voice dictation indicator strip inside the composer so the user clearly sees
+            // that this box is receiving voice input and where the text will land.
+            .when(is_dictating || dictating_busy, |card| {
+                let composer_empty_now = self.composer.read(cx).value().is_empty();
+                let level = if is_dictating {
+                    (self.backend.app.speech.dictation_mic_level() * 3.5).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                let model_label = self
+                    .backend
+                    .app
+                    .speech
+                    .resolve_active_target(None)
+                    .map(|t| t.name);
+                let accent = if is_dictating { p.bad } else { p.accent };
+                let bar_weights = [0.45_f32, 0.85, 1.0, 0.78, 0.5];
+
+                card.child(
+                    h_flex()
+                        .id("composer-dictation-bar")
+                        .flex_shrink_0()
+                        .w_full()
+                        .px_3p5()
+                        .py_1p5()
+                        .gap_2()
+                        .items_center()
+                        .justify_between()
+                        .bg(accent.opacity(0.09))
+                        .border_b_1()
+                        .border_color(accent.opacity(0.28))
+                        .child(
+                            h_flex()
+                                .min_w_0()
+                                .gap_2()
+                                .items_center()
+                                .child(if is_dictating {
+                                    div()
+                                        .size(px(8.0))
+                                        .flex_shrink_0()
+                                        .rounded_full()
+                                        .bg(p.bad)
+                                        .into_any_element()
+                                } else {
+                                    Icon::new(IconName::AudioWaveform)
+                                        .size(px(13.0))
+                                        .flex_shrink_0()
+                                        .text_color(p.accent)
+                                        .into_any_element()
+                                })
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                        .text_color(accent)
+                                        .flex_shrink_0()
+                                        .child(if is_dictating {
+                                            "Listening…"
+                                        } else {
+                                            "Transcribing locally…"
+                                        }),
+                                )
+                                .when(is_dictating, |row| {
+                                    row.child(
+                                        h_flex()
+                                            .h(px(14.0))
+                                            .gap(px(2.0))
+                                            .items_center()
+                                            .flex_shrink_0()
+                                            .children(bar_weights.into_iter().map(|w| {
+                                                let h = 3.0 + (level * w * 11.0);
+                                                div()
+                                                    .w(px(2.5))
+                                                    .h(px(h))
+                                                    .rounded_full()
+                                                    .bg(p.bad.opacity(0.45 + level * 0.55))
+                                            })),
+                                    )
+                                })
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(p.muted)
+                                        .truncate()
+                                        .child(if is_dictating {
+                                            if composer_empty_now {
+                                                "Inserts below when you stop"
+                                            } else {
+                                                "Inserts at cursor when you stop"
+                                            }
+                                        } else if composer_empty_now {
+                                            "Placing text below…"
+                                        } else {
+                                            "Placing text at cursor…"
+                                        }),
+                                ),
+                        )
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .items_center()
+                                .flex_shrink_0()
+                                .when_some(model_label, |row, name| {
+                                    row.child(
+                                        div()
+                                            .max_w(px(180.0))
+                                            .text_size(px(11.0))
+                                            .text_color(p.muted)
+                                            .truncate()
+                                            .child(name),
+                                    )
+                                })
+                                .when(is_dictating, |row| {
+                                    row.child(
+                                        h_flex()
+                                            .id("composer-dictation-bar-stop")
+                                            .cursor_pointer()
+                                            .px_2()
+                                            .py(px(2.0))
+                                            .gap_1()
+                                            .items_center()
+                                            .rounded(px(6.0))
+                                            .bg(p.bad.opacity(0.16))
+                                            .border_1()
+                                            .border_color(p.bad.opacity(0.45))
+                                            .hover(move |d| d.bg(p.bad.opacity(0.26)))
+                                            .text_size(px(11.0))
+                                            .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                            .text_color(p.bad)
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.toggle_composer_dictation(window, cx);
+                                            }))
+                                            .child("Stop & insert"),
+                                    )
+                                }),
+                        ),
+                )
+            })
             // Borderless auto-growing textarea with subtle clickable rotating placeholder ideas
             .child({
                 let composer_is_empty = self.composer.read(cx).value().is_empty();
                 let composer_idle_ready = composer_is_empty
                     && !self.busy
+                    && !is_dictating
+                    && !dictating_busy
                     && self.selected_project.is_some()
                     && self.pending_images.is_empty()
                     && self.active_skill.is_none();
@@ -3733,8 +3955,19 @@ impl ChatWindow {
                                                 this.focus_composer(window, cx);
                                             }),
                                         )
-                                        .child("Ask anything… ")
-                                        .map(|row| match idea_pair {
+                                        .map(|row| {
+                                            if is_dictating {
+                                                return row
+                                                    .text_color(p.bad.opacity(0.78))
+                                                    .child("Speak now — your transcription will appear here…");
+                                            }
+                                            if dictating_busy {
+                                                return row
+                                                    .text_color(p.accent.opacity(0.85))
+                                                    .child("Transcribing your voice locally…");
+                                            }
+                                            let row = row.child("Ask anything… ");
+                                            match idea_pair {
                                             None => row.child(
                                                 "Type @ for files, / for commands & skills",
                                             ),
@@ -3813,6 +4046,7 @@ impl ChatWindow {
                                                     )
                                                     .child("'")
                                             }
+                                            }
                                         }),
                                 )
                             }),
@@ -3835,8 +4069,9 @@ impl ChatWindow {
                         let plus_web_on = web_search_on;
                         let plus_web_prov = web_search_provider.as_str().to_string();
                         let plus_check_cmd = check_cmd.clone();
-                        let plus_check_on = !self.plan_mode && check_enabled;
-                        let plus_in_plan = self.plan_mode;
+                        let plus_check_on =
+                            !self.chat_mode.is_plan() && !self.chat_mode.is_desk() && check_enabled;
+                        let plus_in_plan = self.chat_mode.is_plan();
                         let plus_has_proj = self.selected_project.is_some();
                         let plus_mem_count = mem_count;
                         let plus_skill_count = self.skills.len();
@@ -4173,73 +4408,95 @@ impl ChatWindow {
                                             })
                                     }),
                             )
-                            // Compact Build / Plan pill toggle
+                            // Compact 3-mode segmented pill: Build | Plan | Desk
                             .when(is_builtin, |row| {
-                                let (pill_bg, pill_hover, pill_fg, pill_border) = if self.plan_mode {
+                                let mode = self.chat_mode;
+                                let modes = [
                                     (
-                                        p.warn.opacity(0.16),
-                                        p.warn.opacity(0.26),
-                                        p.warn,
-                                        p.warn.opacity(0.45),
-                                    )
-                                } else {
-                                    (
-                                        build_color.opacity(0.14),
-                                        build_color.opacity(0.24),
+                                        ChatMode::Build,
+                                        "mode-pill-build",
                                         build_color,
-                                        build_color.opacity(0.35),
-                                    )
-                                };
-                                let (tip_title, tip_body, tip_hint) = if self.plan_mode {
+                                        "Build mode · Engineering & coding",
+                                        "Can edit files, run sandboxed commands, and view Git diffs.",
+                                    ),
                                     (
+                                        ChatMode::Plan,
+                                        "mode-pill-plan",
+                                        p.warn,
                                         "Plan mode · Read-only (safer)",
-                                        "Write tools and shell commands are hard-disabled, so the agent cannot modify files or run commands. Safer when you only want to think through an approach or explore code.",
-                                        "Click or type /plan to switch to Build mode",
-                                    )
-                                } else {
+                                        "Write tools and shell commands are hard-disabled so you can explore and plan safely.",
+                                    ),
                                     (
-                                        "Build mode · Can edit files & run commands",
-                                        "Use Build mode when you want the agent to make changes. Switch to Plan mode for a safer read-only session.",
-                                        "Click or type /plan to switch to Plan mode",
-                                    )
-                                };
-                                row.child(
-                                    h_flex()
-                                        .id("toggle-plan-mode-btn")
-                                        .cursor_pointer()
-                                        .px_2()
-                                        .py(px(3.0))
-                                        .gap_1()
-                                        .items_center()
-                                        .rounded(px(7.0))
-                                        .bg(pill_bg)
-                                        .border_1()
-                                        .border_color(pill_border)
-                                        .hover(move |d| d.bg(pill_hover))
-                                        .text_xs()
-                                        .font_weight(gpui_kit::FontWeight::MEDIUM)
-                                        .text_color(pill_fg)
-                                        .tooltip(move |w, cx| {
-                                            build_info_tooltip(
-                                                tip_title,
-                                                tip_body,
-                                                Vec::new(),
-                                                tip_hint,
-                                                w,
-                                                cx,
-                                            )
-                                        })
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.toggle_plan_mode(cx);
-                                        }))
-                                        .child(
-                                            div()
-                                                .size(px(6.0))
-                                                .rounded_full()
-                                                .bg(pill_fg),
-                                        )
-                                        .child(if self.plan_mode { "Plan" } else { "Build" }),
-                                )
+                                        ChatMode::Desk,
+                                        "mode-pill-desk",
+                                        p.good,
+                                        "Desk mode · Meetings, audio & documents",
+                                        "Replaces Git controls with live meeting recording, local Whisper/Parakeet transcription, and workspace transcripts.",
+                                    ),
+                                ];
+                                let mut seg = h_flex()
+                                    .items_center()
+                                    .p(px(2.0))
+                                    .gap(px(2.0))
+                                    .rounded(px(8.0))
+                                    .bg(p.surface_subtle)
+                                    .border_1()
+                                    .border_color(p.line);
+                                for (m, id_str, accent_c, tip_t, tip_b) in modes {
+                                    let active = mode == m;
+                                    seg = seg.child(
+                                        h_flex()
+                                            .id(id_str)
+                                            .cursor_pointer()
+                                            .px_2()
+                                            .py(px(2.0))
+                                            .gap_1()
+                                            .items_center()
+                                            .rounded(px(6.0))
+                                            .bg(if active {
+                                                accent_c.opacity(0.18)
+                                            } else {
+                                                gpui_kit::transparent_black()
+                                            })
+                                            .hover(move |d| {
+                                                d.bg(if active {
+                                                    accent_c.opacity(0.24)
+                                                } else {
+                                                    p.hover
+                                                })
+                                            })
+                                            .text_xs()
+                                            .font_weight(if active {
+                                                gpui_kit::FontWeight::SEMIBOLD
+                                            } else {
+                                                gpui_kit::FontWeight::MEDIUM
+                                            })
+                                            .text_color(if active { accent_c } else { p.muted })
+                                            .tooltip(move |w, cx| {
+                                                build_info_tooltip(
+                                                    tip_t,
+                                                    tip_b,
+                                                    Vec::new(),
+                                                    "Click to switch mode (or type /plan or /desk)",
+                                                    w,
+                                                    cx,
+                                                )
+                                            })
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.set_chat_mode(m, cx);
+                                            }))
+                                            .when(active, |d| {
+                                                d.child(
+                                                    div()
+                                                        .size(px(5.5))
+                                                        .rounded_full()
+                                                        .bg(accent_c),
+                                                )
+                                            })
+                                            .child(m.label()),
+                                    );
+                                }
+                                row.child(seg)
                             })
                             // Active-only inline Web Search pill (toggled via `+` menu or `/web-search`)
                             .when(web_search_on, |row| {
@@ -4284,7 +4541,13 @@ impl ChatWindow {
                                 )
                             })
                             // Active-only inline Auto-check pill (toggled via `+` menu or `/check`)
-                            .when(is_builtin && !self.plan_mode && check_enabled && check_cmd.is_some(), |row| {
+                            .when(
+                                is_builtin
+                                    && !self.chat_mode.is_plan()
+                                    && !self.chat_mode.is_desk()
+                                    && check_enabled
+                                    && check_cmd.is_some(),
+                                |row| {
                                 let cmd_label = check_cmd.clone().unwrap_or_default();
                                 let is_lsp = cmd_label == "lsp";
                                 let title = if is_lsp {
@@ -4524,6 +4787,7 @@ impl ChatWindow {
                                         .into_any_element()
                                 }
                             } else {
+                                let speech_ready = self.backend.app.speech.has_installed_model();
                                 let send_bg = if can_send { p.accent } else { p.chip };
                                 let send_fg = if can_send {
                                     p.accent_text
@@ -4531,25 +4795,111 @@ impl ChatWindow {
                                     p.muted.opacity(0.65)
                                 };
                                 h_flex()
-                                    .id("send-btn")
-                                    .size(px(30.0))
-                                    .flex_shrink_0()
                                     .items_center()
-                                    .justify_center()
-                                    .rounded_full()
-                                    .bg(send_bg)
-                                    .text_sm()
-                                    .font_weight(gpui_kit::FontWeight::BOLD)
-                                    .text_color(send_fg)
-                                    .when(can_send, |el| {
-                                        el.cursor_pointer()
-                                            .hover(move |d| d.bg(p.accent.opacity(0.88)))
-                                            .tooltip(|w, cx| Tooltip::new("Send message (Enter)").build(w, cx))
+                                    .gap_1p5()
+                                    .child(
+                                        h_flex()
+                                            .id("composer-mic-btn")
+                                            .h(px(30.0))
+                                            .when(!is_dictating && !dictating_busy, |d| d.w(px(30.0)))
+                                            .when(is_dictating || dictating_busy, |d| d.px_2p5())
+                                            .flex_shrink_0()
+                                            .cursor_pointer()
+                                            .items_center()
+                                            .justify_center()
+                                            .gap_1()
+                                            .rounded_full()
+                                            .border_1()
+                                            .border_color(if is_dictating {
+                                                p.bad.opacity(0.65)
+                                            } else if dictating_busy {
+                                                p.accent.opacity(0.5)
+                                            } else {
+                                                p.line
+                                            })
+                                            .bg(if is_dictating {
+                                                p.bad.opacity(0.16)
+                                            } else if dictating_busy {
+                                                p.accent.opacity(0.12)
+                                            } else {
+                                                p.surface_subtle
+                                            })
+                                            .hover(move |d| {
+                                                d.bg(if is_dictating {
+                                                    p.bad.opacity(0.24)
+                                                } else {
+                                                    p.hover
+                                                })
+                                            })
+                                            .text_xs()
+                                            .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                            .text_color(if is_dictating {
+                                                p.bad
+                                            } else if dictating_busy {
+                                                p.accent
+                                            } else if speech_ready {
+                                                p.text
+                                            } else {
+                                                p.muted
+                                            })
+                                            .tooltip(move |w, cx| {
+                                                let msg = if is_dictating {
+                                                    "Click to stop speaking and transcribe into the chat box"
+                                                } else if dictating_busy {
+                                                    "Transcribing voice input locally…"
+                                                } else if speech_ready {
+                                                    "Dictate into the chat box using your local Whisper/Parakeet model"
+                                                } else {
+                                                    "Set up a local speech model in Settings → Speech to enable voice input"
+                                                };
+                                                Tooltip::new(msg).build(w, cx)
+                                            })
                                             .on_click(cx.listener(|this, _, window, cx| {
-                                                this.send_current(window, cx);
+                                                this.toggle_composer_dictation(window, cx);
                                             }))
-                                    })
-                                    .child("↑")
+                                            .child(
+                                                Icon::new(if is_dictating {
+                                                    IconName::AudioLines
+                                                } else if dictating_busy {
+                                                    IconName::AudioWaveform
+                                                } else {
+                                                    IconName::Mic
+                                                })
+                                                .size(px(14.0))
+                                                .text_color(if is_dictating {
+                                                    p.bad
+                                                } else if dictating_busy {
+                                                    p.accent
+                                                } else if speech_ready {
+                                                    p.text
+                                                } else {
+                                                    p.muted
+                                                }),
+                                            )
+                                            .when(is_dictating, |d| d.child("Stop")),
+                                    )
+                                    .child(
+                                        h_flex()
+                                            .id("send-btn")
+                                            .size(px(30.0))
+                                            .flex_shrink_0()
+                                            .items_center()
+                                            .justify_center()
+                                            .rounded_full()
+                                            .bg(send_bg)
+                                            .text_sm()
+                                            .font_weight(gpui_kit::FontWeight::BOLD)
+                                            .text_color(send_fg)
+                                            .when(can_send, |el| {
+                                                el.cursor_pointer()
+                                                    .hover(move |d| d.bg(p.accent.opacity(0.88)))
+                                                    .tooltip(|w, cx| Tooltip::new("Send message (Enter)").build(w, cx))
+                                                    .on_click(cx.listener(|this, _, window, cx| {
+                                                        this.send_current(window, cx);
+                                                    }))
+                                            })
+                                            .child("↑"),
+                                    )
                                     .into_any_element()
                             }),
                     ),
@@ -5965,17 +6315,32 @@ impl Render for ChatWindow {
                                         )
                                     }),
                             )
-                            // Unified right-side controls: Git + Context/Unload
+                            // Unified right-side controls: Desk (Record/Meetings) or Git + Context/Unload
                             .child({
                                 let toolbar_controls = self.render_toolbar_controls(cx);
-                                let has_git = show_git_in_header
+                                let in_desk = self.chat_mode.is_desk();
+                                let has_git = !in_desk
+                                    && show_git_in_header
                                     && (self.git_status.as_ref().is_some_and(|s| s.is_repo)
                                         || proj.is_some());
+                                let has_desk = in_desk && proj.is_some();
                                 let has_toolbar = toolbar_controls.is_some();
                                 h_flex()
                                     .flex_shrink_0()
                                     .gap_1p5()
                                     .items_center()
+                                    .when(has_desk, |row| {
+                                        row.child(self.render_desk_header_controls(p, cx))
+                                            .when(has_toolbar, |r| {
+                                                r.child(
+                                                    div()
+                                                        .w(px(1.0))
+                                                        .h(px(16.0))
+                                                        .mx_0p5()
+                                                        .bg(p.line.opacity(0.7)),
+                                                )
+                                            })
+                                    })
                                     .when(has_git, |row| {
                                         let row = if let Some(st) =
                                             self.git_status.as_ref().filter(|s| s.is_repo)
@@ -6698,7 +7063,9 @@ impl Render for ChatWindow {
                             )
                         });
                         let centered_project = proj.clone();
-                        let centered_git = self.git_status.as_ref().filter(|s| s.is_repo).cloned();
+                        let centered_git = (!self.chat_mode.is_desk())
+                            .then(|| self.git_status.as_ref().filter(|s| s.is_repo).cloned())
+                            .flatten();
                         let show_empty_project_starters = centered_empty
                             && self.workspace_files_loaded
                             && self.workspace_files_project == self.selected_project
@@ -6706,7 +7073,9 @@ impl Render for ChatWindow {
                             && self.composer.read(cx).value().trim().is_empty()
                             && !self.busy;
                         let dock_proj = proj.clone();
-                        let dock_git = self.git_status.as_ref().filter(|s| s.is_repo).cloned();
+                        let dock_git = (!self.chat_mode.is_desk())
+                            .then(|| self.git_status.as_ref().filter(|s| s.is_repo).cloned())
+                            .flatten();
                         let info_panel_elem = show_floating_info_panel.then(|| {
                             proj.as_ref().map(|pr| {
                                 self.render_floating_info_panel(pr, p, is_dark, cx)
@@ -6959,7 +7328,10 @@ impl Render for ChatWindow {
                                     row.child(self.render_subagent_inspector(&rec, false, p, cx))
                                 })
                             })
-                            .when(self.show_diff_drawer && !full_sub, |row| {
+                            .when(self.chat_mode.is_desk() && self.show_desk_drawer && !full_sub, |row| {
+                                row.child(self.render_desk_drawer(p, window, cx))
+                            })
+                            .when(!self.chat_mode.is_desk() && self.show_diff_drawer && !full_sub, |row| {
                                 row.child(self.render_diff_drawer(p, window, cx))
                             })
                     }),

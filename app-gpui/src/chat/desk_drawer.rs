@@ -1,0 +1,2045 @@
+//! Desk mode right-side drawer & header controls:
+//! - Live dual-channel meeting recorder (Mic = `You`, System Audio = `Other`) with real-time
+//!   transcript feed, level meters, and user scratchpad notes.
+//! - One-click audio file transcription (file picker + discovered project audio files).
+//! - Saved `meetings/*.md` transcripts browser with Summarize & Open actions.
+//! - Gentle organization banner when Desk mode is used inside a Git code repository.
+
+use std::path::PathBuf;
+
+use gpui_kit::component::input::Textarea;
+use superviser_backend::{
+    MeetingDetail, list_project_audio_files, list_project_meetings, read_meeting_detail,
+};
+use superviser_core::project::ProjectKind;
+use superviser_speech::{
+    CaptureSource, format_timestamp, language_label, system_audio_supported,
+};
+
+use super::*;
+use crate::settings::SettingsTab;
+use crate::windows::{choose_file, open_settings};
+
+/// Compact dropdown trigger for choosing the live recording audio source inside the Desk drawer.
+struct DeskSourceDropdownTrigger {
+    label: SharedString,
+    bg: Hsla,
+    hover_bg: Hsla,
+    border: Hsla,
+    text: Hsla,
+    muted: Hsla,
+    selected: bool,
+}
+
+impl Selectable for DeskSourceDropdownTrigger {
+    fn selected(mut self, selected: bool) -> Self {
+        self.selected = selected;
+        self
+    }
+
+    fn is_selected(&self) -> bool {
+        self.selected
+    }
+}
+
+impl IntoElement for DeskSourceDropdownTrigger {
+    type Element = Stateful<Div>;
+
+    fn into_element(self) -> Self::Element {
+        let hover_bg = self.hover_bg;
+        h_flex()
+            .id("desk-source-dropdown-trigger")
+            .h(px(28.0))
+            .cursor_pointer()
+            .px_2p5()
+            .gap_1p5()
+            .items_center()
+            .justify_between()
+            .rounded(crate::design::radius::SM)
+            .bg(if self.selected { hover_bg } else { self.bg })
+            .border_1()
+            .border_color(self.border)
+            .hover(move |d| d.bg(hover_bg))
+            .child(
+                Icon::new(IconName::Mic)
+                    .size(px(12.0))
+                    .flex_shrink_0()
+                    .text_color(self.muted),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .font_weight(gpui_kit::FontWeight::MEDIUM)
+                    .text_color(self.text)
+                    .child(self.label),
+            )
+            .child(
+                Icon::new(IconName::ChevronDown)
+                    .size(px(11.5))
+                    .flex_shrink_0()
+                    .text_color(self.muted),
+            )
+    }
+}
+
+impl ChatWindow {
+    /// Refreshes the cached `meetings/` transcript list and external project audio file list for
+    /// the active project. Keeps any open in-line meeting viewer synchronized with disk.
+    pub(super) fn refresh_desk_files(&mut self, cx: &mut Context<Self>) {
+        if let Some(proj) = self.active_project() {
+            let root = proj.main().to_path_buf();
+            self.desk_meetings = list_project_meetings(&root);
+            self.desk_audio_files = list_project_audio_files(&root);
+            if let Some(selected_path) = self.desk_selected_meeting.as_ref().map(|m| m.path.clone())
+            {
+                if selected_path.starts_with(&root) && selected_path.is_file() {
+                    self.desk_selected_meeting = read_meeting_detail(&selected_path, &root).ok();
+                } else {
+                    self.backend.app.speech.pause_audio();
+                    self.desk_selected_meeting = None;
+                }
+            }
+        } else {
+            self.desk_meetings.clear();
+            self.desk_audio_files.clear();
+            self.backend.app.speech.pause_audio();
+            self.desk_selected_meeting = None;
+        }
+        cx.notify();
+    }
+
+    /// Opens a saved meeting transcript (and its paired audio player, if available) inline inside
+    /// the Desk drawer.
+    pub(super) fn open_desk_meeting(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        let Some(proj) = self.active_project() else {
+            return;
+        };
+        let root = proj.main().to_path_buf();
+        match read_meeting_detail(&path, &root) {
+            Ok(detail) => {
+                // If another track was playing, stop it when switching to a different meeting.
+                if let Some(st) = self.backend.app.speech.playback_state()
+                    && detail.audio_path.as_deref() != Some(st.path.as_path())
+                {
+                    self.backend.app.speech.pause_audio();
+                }
+                self.desk_selected_meeting = Some(detail);
+                self.show_desk_drawer = true;
+                self.show_diff_drawer = false;
+                self.desk_error = None;
+            }
+            Err(e) => {
+                self.desk_error = Some(format!("Could not open meeting transcript: {e:#}"));
+            }
+        }
+        cx.notify();
+    }
+
+    /// Closes the inline meeting viewer and returns to the Desk overview.
+    pub(super) fn close_desk_meeting(&mut self, cx: &mut Context<Self>) {
+        self.backend.app.speech.pause_audio();
+        self.desk_selected_meeting = None;
+        cx.notify();
+    }
+
+    /// Toggles inline play/pause for `audio_path` (decoding off the UI thread on first play).
+    pub(super) fn toggle_meeting_audio(&mut self, audio_path: PathBuf, cx: &mut Context<Self>) {
+        let rx = self.backend.toggle_audio_playback(audio_path);
+        cx.spawn(async move |this, cx| {
+            let res = rx
+                .await
+                .unwrap_or_else(|_| Err("Audio playback cancelled.".into()));
+            let _ = this.update(cx, |this, cx| {
+                match res {
+                    Ok(st) => {
+                        this.desk_error = None;
+                        if st.playing {
+                            this.start_playback_ticker(cx);
+                        }
+                    }
+                    Err(e) => {
+                        this.desk_error = Some(format!("Playback failed: {e}"));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Jumps the inline audio player to `secs` and plays `audio_path`.
+    pub(super) fn play_meeting_at(
+        &mut self,
+        audio_path: PathBuf,
+        secs: f32,
+        cx: &mut Context<Self>,
+    ) {
+        let rx = self.backend.play_audio(audio_path, Some(secs));
+        cx.spawn(async move |this, cx| {
+            let res = rx
+                .await
+                .unwrap_or_else(|_| Err("Audio playback cancelled.".into()));
+            let _ = this.update(cx, |this, cx| {
+                match res {
+                    Ok(st) => {
+                        this.desk_error = None;
+                        if st.playing {
+                            this.start_playback_ticker(cx);
+                        }
+                    }
+                    Err(e) => {
+                        this.desk_error = Some(format!("Playback failed: {e}"));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Re-transcribes a saved meeting's paired audio file with the currently active local speech
+    /// model and language, updating the transcript inline while preserving title and notes.
+    pub(super) fn retranscribe_selected_meeting(
+        &mut self,
+        transcript_path: PathBuf,
+        audio_path: PathBuf,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(proj) = self.active_project() else {
+            return;
+        };
+        if !self.backend.app.speech.has_installed_model() {
+            self.desk_error = Some(
+                "No local speech model installed yet. Open Settings → Speech to pick or download a model."
+                    .into(),
+            );
+            cx.notify();
+            return;
+        }
+        let root = proj.main().to_path_buf();
+        let lang = self.backend.app.speech.settings().language;
+        self.desk_error = None;
+        self.desk_notice = None;
+        self.desk_busy = Some("Re-transcribing audio…".into());
+        cx.notify();
+
+        let rx = self.backend.retranscribe_meeting(
+            root,
+            transcript_path.clone(),
+            audio_path,
+            Some(lang),
+        );
+        cx.spawn(async move |this, cx| {
+            let res = rx
+                .await
+                .unwrap_or_else(|_| Err("Re-transcription cancelled.".into()));
+            let _ = this.update(cx, |this, cx| {
+                this.desk_busy = None;
+                match res {
+                    Ok(t) => {
+                        this.desk_notice = Some(format!(
+                            "Re-transcribed with {} ({})",
+                            t.model_name,
+                            language_label(&t.language)
+                        ));
+                        this.desk_error = None;
+                        this.refresh_desk_files(cx);
+                        this.open_desk_meeting(transcript_path, cx);
+                    }
+                    Err(e) => {
+                        this.desk_error = Some(e);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Lightweight 150ms UI ticker while inline meeting audio is playing so the scrubber and
+    /// active transcript segment highlight update smoothly with zero idle CPU.
+    pub(super) fn start_playback_ticker(&mut self, cx: &mut Context<Self>) {
+        if self.desk_playback_ticker_active {
+            return;
+        }
+        self.desk_playback_ticker_active = true;
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(150))
+                    .await;
+                let keep_going = this
+                    .update(cx, |this, cx| {
+                        let playing = this.backend.app.speech.is_playing_audio();
+                        if !playing {
+                            this.desk_playback_ticker_active = false;
+                        }
+                        cx.notify();
+                        playing
+                    })
+                    .unwrap_or(false);
+                if !keep_going {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// Toggles the Desk right-side drawer open or closed.
+    pub(super) fn toggle_desk_drawer(&mut self, cx: &mut Context<Self>) {
+        self.show_desk_drawer = !self.show_desk_drawer;
+        if self.show_desk_drawer {
+            self.show_diff_drawer = false;
+            self.refresh_desk_files(cx);
+        }
+        cx.notify();
+    }
+
+    /// Starts or stops a user-initiated live meeting recording in the active project.
+    pub(super) fn toggle_meeting_recording(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.backend.app.speech.is_recording() {
+            self.stop_meeting_recording(cx);
+        } else {
+            self.start_meeting_recording(window, cx);
+        }
+    }
+
+    pub(super) fn start_meeting_recording(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(proj) = self.active_project() else {
+            self.desk_error = Some("Select or create a project first to record a meeting.".into());
+            cx.notify();
+            return;
+        };
+        if !self.backend.app.speech.has_installed_model() {
+            self.desk_error = Some(
+                "No local speech model installed yet. Open Settings → Speech to download Parakeet V3 or Whisper (Handy models are auto-detected)."
+                    .into(),
+            );
+            cx.notify();
+            return;
+        }
+        let title_raw = self
+            .desk_meeting_title_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        let title = (!title_raw.is_empty()).then_some(title_raw);
+        let source = self.backend.app.speech.settings().capture_source;
+        let lang = self.backend.app.speech.settings().language;
+        let rx = self.backend.start_meeting(
+            proj.id.clone(),
+            proj.main().to_path_buf(),
+            title,
+            Some(source),
+            Some(lang),
+        );
+        self.desk_error = None;
+        self.desk_busy = Some("Starting recording…".into());
+        self.desk_meeting_notes_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let res = rx
+                .await
+                .unwrap_or_else(|_| Err("Recording start cancelled.".into()));
+            let _ = this.update(cx, |this, cx| {
+                this.desk_busy = None;
+                match res {
+                    Ok(_) => {
+                        this.desk_error = None;
+                        this.desk_selected_meeting = None;
+                        this.show_desk_drawer = true;
+                        this.show_diff_drawer = false;
+                        this.start_recording_ticker(cx);
+                        this.refresh_desk_files(cx);
+                    }
+                    Err(e) => {
+                        this.desk_error = Some(e);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn stop_meeting_recording(&mut self, cx: &mut Context<Self>) {
+        let rx = self.backend.stop_meeting();
+        self.desk_busy = Some("Finishing transcript…".into());
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let res = rx
+                .await
+                .unwrap_or_else(|_| Err("Stop recording cancelled.".into()));
+            let _ = this.update(cx, |this, cx| {
+                this.desk_busy = None;
+                match res {
+                    Ok(Some(snap)) => {
+                        this.desk_error = None;
+                        this.desk_notice = Some(format!(
+                            "Saved transcript to {}",
+                            snap.transcript_path
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .unwrap_or("meetings/")
+                        ));
+                        this.refresh_desk_files(cx);
+                        // Keep the finished meeting open inline with its audio player & Summarize action.
+                        this.open_desk_meeting(snap.transcript_path, cx);
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        this.desk_error = Some(e);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Lightweight 400ms UI tick while a live meeting is recording so elapsed time and audio
+    /// level meters stay responsive without burning CPU when idle.
+    pub(super) fn start_recording_ticker(&mut self, cx: &mut Context<Self>) {
+        if self.desk_ticker_active {
+            return;
+        }
+        self.desk_ticker_active = true;
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(400))
+                    .await;
+                let keep_going = this
+                    .update(cx, |this, cx| {
+                        let recording = this.backend.app.speech.is_recording();
+                        if !recording {
+                            this.desk_ticker_active = false;
+                        }
+                        cx.notify();
+                        recording
+                    })
+                    .unwrap_or(false);
+                if !keep_going {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// Opens the OS file picker to choose an audio file and transcribe it into `meetings/`.
+    pub(super) fn choose_and_transcribe_audio(&mut self, cx: &mut Context<Self>) {
+        let entity = cx.entity().downgrade();
+        choose_file(
+            "Choose an audio file to transcribe",
+            move |path, cx| {
+                let _ = entity.update(cx, |this, cx| {
+                    this.transcribe_audio_path(path, cx);
+                });
+            },
+            cx,
+        );
+    }
+
+    /// Transcribes `path` using the active local Whisper/Parakeet model and saves a Markdown
+    /// transcript into `<project>/meetings/`.
+    pub(super) fn transcribe_audio_path(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        let Some(proj) = self.active_project() else {
+            self.desk_error = Some("Select a project first to save transcripts.".into());
+            cx.notify();
+            return;
+        };
+        if !self.backend.app.speech.has_installed_model() {
+            self.desk_error = Some(
+                "No local speech model installed yet. Open Settings → Speech to download Parakeet V3 or Whisper."
+                    .into(),
+            );
+            cx.notify();
+            return;
+        }
+        let label = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("audio")
+            .to_string();
+        let lang = self.backend.app.speech.settings().language;
+        let rx = self.backend.transcribe_audio_file(
+            path,
+            Some(lang),
+            Some(proj.main().to_path_buf()),
+        );
+        self.desk_error = None;
+        self.desk_notice = None;
+        self.desk_busy = Some(format!("Transcribing {label}…"));
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let res = rx
+                .await
+                .unwrap_or_else(|_| Err("Transcription cancelled.".into()));
+            let _ = this.update(cx, |this, cx| {
+                this.desk_busy = None;
+                match res {
+                    Ok((t, saved)) => {
+                        let where_saved = saved
+                            .as_ref()
+                            .and_then(|p| p.file_name().map(|n| n.to_string_lossy().to_string()))
+                            .map(|f| format!(" → meetings/{f}"))
+                            .unwrap_or_default();
+                        this.desk_notice = Some(format!(
+                            "Transcribed {} ({} · {}){where_saved}",
+                            label,
+                            format_timestamp(t.duration_secs),
+                            t.model_name
+                        ));
+                        this.desk_error = None;
+                        this.refresh_desk_files(cx);
+                        if let Some(saved_path) = saved {
+                            this.open_desk_meeting(saved_path, cx);
+                        }
+                    }
+                    Err(e) => {
+                        this.desk_error = Some(e);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Inserts a `/meeting-notes` prompt for the live or selected meeting right into the composer
+    /// (and sends it if idle).
+    pub(super) fn trigger_meeting_summary(
+        &mut self,
+        filename: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let prompt = match filename {
+            Some(name) => format!(
+                "/meeting-notes Summarize the meeting transcript `meetings/{name}` into key decisions, action items, and open questions."
+            ),
+            None => "/meeting-notes Summarize the current meeting transcript and my notes into key decisions, action items, and open questions.".to_string(),
+        };
+        self.composer.update(cx, |s, cx| {
+            s.set_value(prompt, window, cx);
+            s.focus(window, cx);
+        });
+        if !self.busy {
+            self.send_current(window, cx);
+        }
+        cx.notify();
+    }
+
+    /// Lightweight 100ms UI tick while composer voice dictation is active so the inline mic level
+    /// meter animates smoothly and stops automatically when dictation ends.
+    pub(super) fn start_dictation_ticker(&mut self, cx: &mut Context<Self>) {
+        if self.dictation_ticker_active {
+            return;
+        }
+        self.dictation_ticker_active = true;
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(100))
+                    .await;
+                let keep_going = this
+                    .update(cx, |this, cx| {
+                        let dictating = this.backend.app.speech.is_dictating();
+                        if !dictating {
+                            this.dictation_ticker_active = false;
+                        }
+                        cx.notify();
+                        dictating
+                    })
+                    .unwrap_or(false);
+                if !keep_going {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// Toggles push-to-talk voice dictation directly into the chat composer.
+    pub(super) fn toggle_composer_dictation(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.dictating_busy {
+            return;
+        }
+        if self.backend.app.speech.is_dictating() {
+            self.dictating_busy = true;
+            let rx = self.backend.stop_dictation();
+            let win_handle = window.window_handle();
+            cx.notify();
+            cx.spawn(async move |this, cx| {
+                let res = rx
+                    .await
+                    .unwrap_or_else(|_| Err("Dictation cancelled.".into()));
+                let _ = win_handle.update(cx, |_, window, cx| {
+                    let _ = this.update(cx, |this, cx| {
+                        this.dictating_busy = false;
+                        match res {
+                            Ok(text) => {
+                                let clean = text.trim();
+                                if !clean.is_empty() {
+                                    this.composer.update(cx, |s, cx| {
+                                        let existing = s.value().to_string();
+                                        let sel = s.selected_range();
+                                        let start = sel.start.min(existing.len());
+                                        let end = sel.end.min(existing.len());
+                                        let needs_leading_space = start > 0
+                                            && existing.is_char_boundary(start)
+                                            && existing[..start]
+                                                .chars()
+                                                .next_back()
+                                                .is_some_and(|c| !c.is_whitespace());
+                                        let needs_trailing_space = end < existing.len()
+                                            && existing.is_char_boundary(end)
+                                            && existing[end..].chars().next().is_some_and(|c| {
+                                                !c.is_whitespace()
+                                                    && !matches!(
+                                                        c,
+                                                        '.' | ',' | '!' | '?' | ';' | ':' | ')' | ']'
+                                                    )
+                                            });
+                                        let mut to_insert = String::with_capacity(clean.len() + 2);
+                                        if needs_leading_space {
+                                            to_insert.push(' ');
+                                        }
+                                        to_insert.push_str(clean);
+                                        if needs_trailing_space {
+                                            to_insert.push(' ');
+                                        }
+                                        s.focus(window, cx);
+                                        s.replace(to_insert, window, cx);
+                                    });
+                                } else {
+                                    this.focus_composer(window, cx);
+                                }
+                            }
+                            Err(e) => {
+                                this.blocks.push(ChatBlock::StatusNote {
+                                    text: format!("Voice dictation failed: {e}"),
+                                    is_error: true,
+                                });
+                                this.scroll_if_following();
+                            }
+                        }
+                        cx.notify();
+                    });
+                });
+            })
+            .detach();
+            return;
+        }
+
+        if !self.backend.app.speech.has_installed_model() {
+            open_settings(Some(SettingsTab::Speech), cx);
+            return;
+        }
+        match self.backend.start_dictation() {
+            Ok(()) => {
+                // Keep the composer focused so the blinking caret marks the exact insertion point.
+                self.focus_composer(window, cx);
+                self.start_dictation_ticker(cx);
+                cx.notify();
+            }
+            Err(e) => {
+                self.blocks.push(ChatBlock::StatusNote {
+                    text: format!("Could not start dictation: {e}"),
+                    is_error: true,
+                });
+                self.scroll_if_following();
+                cx.notify();
+            }
+        }
+    }
+
+    /// Compact header controls shown in Desk mode in place of Git branch/diff buttons.
+    pub(super) fn render_desk_header_controls(
+        &self,
+        p: crate::theme::Palette,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let active = self.backend.app.speech.active_meeting();
+        let is_recording = active.as_ref().is_some_and(|m| m.recording);
+        let elapsed_label = active
+            .as_ref()
+            .map(|m| format_timestamp(m.elapsed_secs as f32))
+            .unwrap_or_default();
+        let meeting_count = self.desk_meetings.len();
+        let drawer_open = self.show_desk_drawer;
+
+        h_flex()
+            .id("desk-header-controls")
+            .gap_1p5()
+            .items_center()
+            .child(
+                h_flex()
+                    .id("desk-header-record-btn")
+                    .cursor_pointer()
+                    .px_2p5()
+                    .py(px(4.0))
+                    .gap_1p5()
+                    .items_center()
+                    .rounded(px(7.0))
+                    .border_1()
+                    .border_color(if is_recording {
+                        p.bad.opacity(0.65)
+                    } else {
+                        p.line
+                    })
+                    .bg(if is_recording {
+                        p.bad.opacity(0.14)
+                    } else {
+                        p.surface_subtle
+                    })
+                    .hover(move |d| {
+                        d.bg(if is_recording {
+                            p.bad.opacity(0.22)
+                        } else {
+                            p.hover
+                        })
+                    })
+                    .text_xs()
+                    .font_weight(gpui_kit::FontWeight::MEDIUM)
+                    .text_color(if is_recording { p.bad } else { p.text })
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.toggle_meeting_recording(window, cx);
+                    }))
+                    .child(
+                        Icon::new(if is_recording {
+                            IconName::AudioLines
+                        } else {
+                            IconName::Mic
+                        })
+                        .size(px(13.0))
+                        .text_color(if is_recording { p.bad } else { p.text }),
+                    )
+                    .child(if is_recording {
+                        format!("Stop  {elapsed_label}")
+                    } else {
+                        "Record".to_string()
+                    }),
+            )
+            .child(
+                h_flex()
+                    .id("desk-header-drawer-btn")
+                    .cursor_pointer()
+                    .px_2()
+                    .py(px(4.0))
+                    .gap_1()
+                    .items_center()
+                    .rounded(px(7.0))
+                    .border_1()
+                    .border_color(if drawer_open {
+                        p.accent.opacity(0.5)
+                    } else {
+                        p.line
+                    })
+                    .bg(if drawer_open {
+                        p.accent.opacity(0.12)
+                    } else {
+                        p.surface_subtle
+                    })
+                    .hover(move |d| d.bg(p.hover))
+                    .text_xs()
+                    .font_weight(gpui_kit::FontWeight::MEDIUM)
+                    .text_color(if drawer_open { p.accent } else { p.text })
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.toggle_desk_drawer(cx);
+                    }))
+                    .child(if meeting_count > 0 {
+                        format!("Meetings ({meeting_count})")
+                    } else {
+                        "Meetings".to_string()
+                    }),
+            )
+    }
+
+    /// Right-side Desk drawer (occupies the same slot as the Git diff drawer in Build mode).
+    pub(super) fn render_desk_drawer(
+        &self,
+        p: crate::theme::Palette,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let proj = self.active_project();
+        let is_git_repo = proj.as_ref().is_some_and(|pr| pr.is_git_repo());
+        let proj_name = proj
+            .as_ref()
+            .map(|pr| pr.name.clone())
+            .unwrap_or_else(|| "Workspace".into());
+        let speech = self.backend.app.speech.clone();
+        let settings = speech.settings();
+        let active_model = speech.resolve_active_target(Some(&settings.language));
+        let active_meeting = speech.active_meeting();
+        let is_recording = active_meeting.as_ref().is_some_and(|m| m.recording);
+        let transcribing_now = speech.transcribing_label();
+        let busy_msg = self
+            .desk_busy
+            .clone()
+            .or_else(|| transcribing_now.map(|f| format!("Transcribing {f}…")));
+
+        let drawer_w = self.diff_drawer_width.clamp(320.0, 440.0);
+
+        let mut body = v_flex().w_full().p_3p5().gap_3();
+
+        // 1. Gentle git-repo organization banner (dismissible)
+        if is_git_repo && !self.desk_git_warning_dismissed {
+            body = body.child(
+                v_flex()
+                    .p_3()
+                    .gap_2()
+                    .rounded(crate::design::radius::MD)
+                    .bg(p.warn.opacity(0.10))
+                    .border_1()
+                    .border_color(p.warn.opacity(0.45))
+                    .child(
+                        h_flex()
+                            .justify_between()
+                            .items_start()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .text_xs()
+                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                    .text_color(p.warn)
+                                    .child(format!("Desk mode in code repo ({proj_name})")),
+                            )
+                            .child(
+                                Button::new("desk-dismiss-git-warn")
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(IconName::Close)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.desk_git_warning_dismissed = true;
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                    .child(
+                        div().text_xs().text_color(p.text.opacity(0.88)).child(
+                            "Transcripts are saved to meetings/ and excluded locally via .git/info/exclude so they won't clutter commits. For non-code work, keep an Office project in ~/Documents.",
+                        ),
+                    )
+                    .child(
+                        h_flex().gap_2().child(
+                            Button::new("desk-new-office-project")
+                                .xsmall()
+                                .label("New Office project in ~/Documents")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.new_project_kind = ProjectKind::Office;
+                                    this.open_new_project_modal(window, cx);
+                                })),
+                        ),
+                    ),
+            );
+        }
+
+        // Error / Notice / Busy status strips
+        if let Some(err) = &self.desk_error {
+            body = body.child(
+                div()
+                    .p_2p5()
+                    .rounded(crate::design::radius::MD)
+                    .bg(p.bad.opacity(0.12))
+                    .border_1()
+                    .border_color(p.bad.opacity(0.45))
+                    .text_xs()
+                    .text_color(p.bad)
+                    .child(err.clone()),
+            );
+        }
+        if let Some(notice) = &self.desk_notice {
+            body = body.child(
+                div()
+                    .p_2p5()
+                    .rounded(crate::design::radius::MD)
+                    .bg(p.good.opacity(0.10))
+                    .border_1()
+                    .border_color(p.good.opacity(0.35))
+                    .text_xs()
+                    .text_color(p.good)
+                    .child(notice.clone()),
+            );
+        }
+        if let Some(busy) = &busy_msg {
+            body = body.child(
+                h_flex()
+                    .p_2p5()
+                    .gap_2()
+                    .items_center()
+                    .rounded(crate::design::radius::MD)
+                    .bg(p.accent.opacity(0.10))
+                    .border_1()
+                    .border_color(p.accent.opacity(0.35))
+                    .text_xs()
+                    .text_color(p.accent)
+                    .child(busy.clone()),
+            );
+        }
+
+        let selected_detail = (!is_recording)
+            .then(|| self.desk_selected_meeting.clone())
+            .flatten();
+
+        // When viewing a specific meeting/transcript inline, render the dedicated player +
+        // timestamped transcript viewer with prominent Summarize & Re-transcribe actions.
+        if let Some(detail) = selected_detail {
+            body = body.child(self.render_desk_meeting_detail(
+                &detail,
+                active_model.is_some(),
+                busy_msg.is_some(),
+                p,
+                cx,
+            ));
+
+            let open_md_path = detail.path.clone();
+            return v_flex()
+                .w(px(drawer_w))
+                .flex_shrink_0()
+                .h_full()
+                .bg(p.panel)
+                .border_l_1()
+                .border_color(p.line)
+                .child(
+                    h_flex()
+                        .w_full()
+                        .px_3()
+                        .py_2()
+                        .justify_between()
+                        .items_center()
+                        .gap_2()
+                        .border_b_1()
+                        .border_color(p.line)
+                        .child(
+                            h_flex()
+                                .id("desk-back-to-meetings")
+                                .cursor_pointer()
+                                .px_1p5()
+                                .py(px(3.0))
+                                .gap_1()
+                                .items_center()
+                                .rounded(crate::design::radius::SM)
+                                .hover(move |d| d.bg(p.hover))
+                                .text_xs()
+                                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                .text_color(p.text)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.close_desk_meeting(cx);
+                                }))
+                                .child(
+                                    Icon::new(IconName::ArrowLeft)
+                                        .size(px(12.5))
+                                        .text_color(p.muted),
+                                )
+                                .child("All meetings"),
+                        )
+                        .child(
+                            h_flex()
+                                .gap_1()
+                                .items_center()
+                                .child(
+                                    Button::new("desk-detail-open-external")
+                                        .ghost()
+                                        .xsmall()
+                                        .label("Open .md")
+                                        .on_click(move |_, _, _| {
+                                            let _ = superviser_backend::files::open_local_markdown_file(
+                                                &open_md_path,
+                                            );
+                                        }),
+                                )
+                                .child(
+                                    Button::new("desk-drawer-close-detail")
+                                        .ghost()
+                                        .xsmall()
+                                        .icon(IconName::Close)
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.backend.app.speech.pause_audio();
+                                            this.show_desk_drawer = false;
+                                            cx.notify();
+                                        })),
+                                ),
+                        ),
+                )
+                .child(
+                    div()
+                        .id("desk-drawer-scroll")
+                        .flex_1()
+                        .min_h_0()
+                        .overflow_y_scrollbar()
+                        .child(body),
+                );
+        }
+
+        // 2. Active speech model + language strip
+        let model_status_card = v_flex()
+            .p_3()
+            .gap_2()
+            .rounded(crate::design::radius::MD)
+            .bg(p.surface_subtle)
+            .border_1()
+            .border_color(p.line)
+            .child(
+                h_flex()
+                    .justify_between()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_0p5()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                    .text_color(p.text)
+                                    .truncate()
+                                    .child(match &active_model {
+                                        Some(m) => m.name.clone(),
+                                        None => "No speech model installed".to_string(),
+                                    }),
+                            )
+                            .child(
+                                div().text_xs().text_color(p.muted).child(format!(
+                                    "Language: {}  ·  VAD: {}",
+                                    language_label(&settings.language),
+                                    if settings.use_vad { "Silero" } else { "Off" }
+                                )),
+                            ),
+                    )
+                    .child(
+                        Button::new("desk-open-speech-settings")
+                            .xsmall()
+                            .label(if active_model.is_some() {
+                                "Speech settings"
+                            } else {
+                                "Download model"
+                            })
+                            .on_click(|_, _, cx| {
+                                open_settings(Some(SettingsTab::Speech), cx);
+                            }),
+                    ),
+            );
+        body = body.child(model_status_card);
+
+        // 3. Live Meeting Recorder card (with clean dropdown for audio source)
+        let active_source = settings.capture_source;
+        let ent_src = cx.entity();
+        let source_dropdown = Popover::new("desk-record-source-dropdown")
+            .anchor(Anchor::BottomLeft)
+            .arrow(false)
+            .trigger(DeskSourceDropdownTrigger {
+                label: active_source.label().into(),
+                bg: p.bg,
+                hover_bg: p.hover,
+                border: p.line,
+                text: p.text,
+                muted: p.muted,
+                selected: false,
+            })
+            .content(move |_, _, cx| {
+                let pop_state = cx.entity().downgrade();
+                let ent = ent_src.clone();
+                let sys_ok = system_audio_supported();
+                let sources = [
+                    (CaptureSource::MicOnly, "Mic only", "System default mic"),
+                    (
+                        CaptureSource::MicAndSystem,
+                        "Mic + System",
+                        "Your mic + system audio",
+                    ),
+                    (
+                        CaptureSource::SystemOnly,
+                        "System only",
+                        "System audio playback only",
+                    ),
+                ];
+                v_flex()
+                    .w(px(220.0))
+                    .gap_0p5()
+                    .children(sources.into_iter().enumerate().map(|(i, (src, label, hint))| {
+                        let is_sel = active_source == src;
+                        let disabled = src.includes_system() && !sys_ok;
+                        let ent_pick = ent.clone();
+                        let pop_pick = pop_state.clone();
+                        h_flex()
+                            .id(("desk-src-opt", i))
+                            .w_full()
+                            .when(!disabled, |d| d.cursor_pointer())
+                            .px_2p5()
+                            .py_1p5()
+                            .gap_2()
+                            .items_center()
+                            .justify_between()
+                            .rounded(crate::design::radius::SM)
+                            .when(is_sel, |d| d.bg(p.selected))
+                            .when(!disabled, |d| d.hover(move |h| h.bg(p.hover)))
+                            .when(!disabled, |d| {
+                                d.on_click(move |_, window, cx| {
+                                    if let Some(pop) = pop_pick.upgrade() {
+                                        pop.update(cx, |s, cx| s.dismiss(window, cx));
+                                    }
+                                    ent_pick.update(cx, |this, cx| {
+                                        let _ = this.backend.app.speech.update_settings(|s| {
+                                            s.capture_source = src;
+                                        });
+                                        cx.notify();
+                                    });
+                                })
+                            })
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .gap_0p5()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                            .text_color(if disabled { p.muted } else { p.text })
+                                            .child(label),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(10.5))
+                                            .text_color(p.muted)
+                                            .child(hint),
+                                    ),
+                            )
+                            .when(is_sel, |r| {
+                                r.child(
+                                    Icon::new(IconName::Check)
+                                        .size(px(12.0))
+                                        .flex_shrink_0()
+                                        .text_color(p.accent),
+                                )
+                            })
+                    }))
+            });
+
+        let mut recorder_card = v_flex()
+            .p_3()
+            .gap_2p5()
+            .rounded(crate::design::radius::MD)
+            .bg(p.surface_subtle)
+            .border_1()
+            .border_color(if is_recording {
+                p.bad.opacity(0.55)
+            } else {
+                p.line
+            })
+            .child(
+                h_flex()
+                    .justify_between()
+                    .items_center()
+                    .child(
+                        h_flex()
+                            .gap_1p5()
+                            .items_center()
+                            .child(
+                                div()
+                                    .size(px(8.0))
+                                    .rounded_full()
+                                    .bg(if is_recording { p.bad } else { p.muted.opacity(0.45) }),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                    .text_color(p.text)
+                                    .child(if is_recording {
+                                        "Live meeting recording"
+                                    } else {
+                                        "Record meeting"
+                                    }),
+                            ),
+                    )
+                    .when_some(active_meeting.as_ref().filter(|m| m.recording), |row, m| {
+                        row.child(
+                            div()
+                                .text_xs()
+                                .font_family("Menlo")
+                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                .text_color(p.bad)
+                                .child(format_timestamp(m.elapsed_secs as f32)),
+                        )
+                    }),
+            );
+
+        if !is_recording {
+            recorder_card = recorder_card.child(Input::new(&self.desk_meeting_title_input));
+        }
+
+        recorder_card = recorder_card.child(
+            h_flex()
+                .gap_2()
+                .items_center()
+                .flex_wrap()
+                .child(
+                    Button::new("desk-record-toggle")
+                        .small()
+                        .primary()
+                        .disabled(active_model.is_none() || self.desk_busy.is_some())
+                        .label(if is_recording {
+                            "Stop & view transcript"
+                        } else {
+                            "Start recording"
+                        })
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.toggle_meeting_recording(window, cx);
+                        })),
+                )
+                .when(!is_recording, |row| row.child(source_dropdown))
+                .when(is_recording, |row| {
+                    row.child(
+                        Button::new("desk-summarize-live")
+                            .small()
+                            .label("Summarize so far")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.trigger_meeting_summary(None, window, cx);
+                            })),
+                    )
+                }),
+        );
+
+        // Audio level meters + warning + live transcript + scratchpad while recording
+        if let Some(live) = active_meeting.as_ref() {
+            if let Some(warn) = &live.warning {
+                recorder_card = recorder_card.child(
+                    div()
+                        .text_xs()
+                        .text_color(p.warn)
+                        .child(warn.clone()),
+                );
+            }
+
+            if live.recording {
+                let mic_w = (live.mic_level * 100.0).clamp(2.0, 100.0);
+                let sys_w = (live.system_level * 100.0).clamp(2.0, 100.0);
+                recorder_card = recorder_card.child(
+                    v_flex()
+                        .gap_1()
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .items_center()
+                                .child(div().w(px(46.0)).text_xs().text_color(p.muted).child("You"))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .h(px(5.0))
+                                        .rounded_full()
+                                        .bg(p.line)
+                                        .child(
+                                            div()
+                                                .h_full()
+                                                .w(gpui_kit::relative(mic_w / 100.0))
+                                                .rounded_full()
+                                                .bg(p.good),
+                                        ),
+                                ),
+                        )
+                        .when(live.source.includes_system(), |col| {
+                            col.child(
+                                h_flex()
+                                    .gap_2()
+                                    .items_center()
+                                    .child(
+                                        div()
+                                            .w(px(46.0))
+                                            .text_xs()
+                                            .text_color(p.muted)
+                                            .child("System"),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .h(px(5.0))
+                                            .rounded_full()
+                                            .bg(p.line)
+                                            .child(
+                                                div()
+                                                    .h_full()
+                                                    .w(gpui_kit::relative(sys_w / 100.0))
+                                                    .rounded_full()
+                                                    .bg(p.accent),
+                                            ),
+                                    ),
+                            )
+                        }),
+                );
+            }
+
+            // Live scratchpad notes merged into the transcript file
+            recorder_card = recorder_card.child(
+                v_flex()
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(gpui_kit::FontWeight::MEDIUM)
+                            .text_color(p.muted)
+                            .child("Your notes (merged with transcript)"),
+                    )
+                    .child(
+                        div()
+                            .h(px(72.0))
+                            .child(Textarea::new(&self.desk_meeting_notes_input)),
+                    ),
+            );
+
+            // Live transcript tail
+            let mut seg_list = v_flex()
+                .p_2()
+                .gap_1p5()
+                .max_h(px(190.0))
+                .overflow_y_scrollbar()
+                .rounded(crate::design::radius::SM)
+                .bg(p.bg)
+                .border_1()
+                .border_color(p.line);
+            if live.segments.is_empty() {
+                seg_list = seg_list.child(
+                    div()
+                        .text_xs()
+                        .text_color(p.muted)
+                        .child("Listening… speech segments appear here as you speak."),
+                );
+            } else {
+                for seg in live.segments.iter().rev().take(30).rev() {
+                    seg_list = seg_list.child(
+                        div()
+                            .text_xs()
+                            .text_color(p.text)
+                            .child(format!(
+                                "[{}] {}: {}",
+                                seg.timestamp_label(),
+                                seg.speaker.label(),
+                                seg.text
+                            )),
+                    );
+                }
+            }
+            recorder_card = recorder_card.child(seg_list);
+        }
+
+        body = body.child(recorder_card);
+
+        // 4. Connected Meetings & Transcripts list (`meetings/*.md` + paired `.wav`/audio)
+        let mut meetings_card = v_flex()
+            .p_3()
+            .gap_2()
+            .rounded(crate::design::radius::MD)
+            .bg(p.surface_subtle)
+            .border_1()
+            .border_color(p.line)
+            .child(
+                h_flex()
+                    .justify_between()
+                    .items_center()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                            .text_color(p.text)
+                            .child(format!("Meetings & transcripts ({})", self.desk_meetings.len())),
+                    )
+                    .child(
+                        Button::new("desk-refresh-meetings")
+                            .xsmall()
+                            .ghost()
+                            .label("Refresh")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.refresh_desk_files(cx);
+                            })),
+                    ),
+            );
+
+        if self.desk_meetings.is_empty() {
+            meetings_card = meetings_card.child(
+                div().text_xs().text_color(p.muted).child(
+                    "No recordings or transcripts yet. Record a meeting above or transcribe an audio file below.",
+                ),
+            );
+        } else {
+            let mut list = v_flex().gap_1p5();
+            for (idx, m) in self.desk_meetings.iter().take(20).enumerate() {
+                let fname = m.filename.clone();
+                let open_inline_path = m.path.clone();
+                let has_audio = m.audio_path.is_some();
+                let mut meta_parts: Vec<String> = Vec::new();
+                if let Some(dur) = &m.duration_label {
+                    meta_parts.push(dur.clone());
+                }
+                if let Some(model) = &m.model_name {
+                    meta_parts.push(model.clone());
+                }
+                let meta_line = meta_parts.join("  ·  ");
+
+                list = list.child(
+                    v_flex()
+                        .id(("desk-meeting-row", idx))
+                        .cursor_pointer()
+                        .p_2p5()
+                        .gap_1()
+                        .rounded(crate::design::radius::SM)
+                        .bg(p.bg)
+                        .border_1()
+                        .border_color(p.line)
+                        .hover(move |d| d.bg(p.hover))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.open_desk_meeting(open_inline_path.clone(), cx);
+                        }))
+                        .child(
+                            h_flex()
+                                .justify_between()
+                                .items_center()
+                                .gap_1p5()
+                                .child(
+                                    h_flex()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .gap_1p5()
+                                        .items_center()
+                                        .child(
+                                            Icon::new(if has_audio {
+                                                IconName::FilePlay
+                                            } else {
+                                                IconName::FileText
+                                            })
+                                            .size(px(13.0))
+                                            .flex_shrink_0()
+                                            .text_color(if has_audio { p.accent } else { p.muted }),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .text_xs()
+                                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                .text_color(p.text)
+                                                .truncate()
+                                                .child(m.title.clone()),
+                                        ),
+                                )
+                                .child(
+                                    h_flex()
+                                        .gap_1()
+                                        .items_center()
+                                        .flex_shrink_0()
+                                        .when(has_audio, |row| {
+                                            row.child(
+                                                h_flex()
+                                                    .px_1p5()
+                                                    .py(px(1.5))
+                                                    .gap_1()
+                                                    .items_center()
+                                                    .rounded_full()
+                                                    .bg(p.accent.opacity(0.12))
+                                                    .text_size(px(10.0))
+                                                    .text_color(p.accent)
+                                                    .child(
+                                                        Icon::new(IconName::Volume2)
+                                                            .size(px(10.0))
+                                                            .text_color(p.accent),
+                                                    )
+                                                    .child("Audio"),
+                                            )
+                                        })
+                                        .child(
+                                            div()
+                                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                    cx.stop_propagation();
+                                                })
+                                                .child(
+                                                    Button::new(SharedString::from(format!(
+                                                        "desk-sum-{idx}"
+                                                    )))
+                                                    .xsmall()
+                                                    .label("Summarize")
+                                                    .on_click(cx.listener(
+                                                        move |this, _, window, cx| {
+                                                            cx.stop_propagation();
+                                                            this.trigger_meeting_summary(
+                                                                Some(fname.clone()),
+                                                                window,
+                                                                cx,
+                                                            );
+                                                        },
+                                                    )),
+                                                ),
+                                        ),
+                                ),
+                        )
+                        .when(!meta_line.is_empty(), |col| {
+                            col.child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .text_color(p.muted)
+                                    .truncate()
+                                    .child(meta_line),
+                            )
+                        })
+                        .when(!m.preview.is_empty(), |col| {
+                            col.child(
+                                div()
+                                    .text_xs()
+                                    .text_color(p.muted)
+                                    .truncate()
+                                    .child(m.preview.clone()),
+                            )
+                        }),
+                );
+            }
+            meetings_card = meetings_card.child(list);
+        }
+        body = body.child(meetings_card);
+
+        // 5. Transcribe External Audio File section (excludes in-app recordings in `meetings/`)
+        let mut audio_card = v_flex()
+            .p_3()
+            .gap_2()
+            .rounded(crate::design::radius::MD)
+            .bg(p.surface_subtle)
+            .border_1()
+            .border_color(p.line)
+            .child(
+                h_flex()
+                    .justify_between()
+                    .items_center()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                            .text_color(p.text)
+                            .child("Transcribe audio file"),
+                    )
+                    .child(
+                        Button::new("desk-pick-audio-btn")
+                            .xsmall()
+                            .disabled(active_model.is_none() || busy_msg.is_some())
+                            .label("Choose file…")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.choose_and_transcribe_audio(cx);
+                            })),
+                    ),
+            );
+
+        if self.desk_audio_files.is_empty() {
+            audio_card = audio_card.child(
+                div().text_xs().text_color(p.muted).child(
+                    "Import any .mp3, .m4a, .wav, .flac, .ogg, .mp4, or .mov file to transcribe locally without FFmpeg.",
+                ),
+            );
+        } else {
+            let mut list = v_flex().gap_1();
+            for (idx, af) in self.desk_audio_files.iter().take(8).enumerate() {
+                let path = af.path.clone();
+                let rel = af.rel_path.clone();
+                list = list.child(
+                    h_flex()
+                        .justify_between()
+                        .items_center()
+                        .gap_2()
+                        .px_2()
+                        .py_1()
+                        .rounded(crate::design::radius::SM)
+                        .bg(p.bg)
+                        .border_1()
+                        .border_color(p.line)
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_xs()
+                                .text_color(p.text)
+                                .truncate()
+                                .child(rel),
+                        )
+                        .child(
+                            Button::new(SharedString::from(format!("desk-tr-file-{idx}")))
+                                .xsmall()
+                                .disabled(active_model.is_none() || busy_msg.is_some())
+                                .label("Transcribe")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.transcribe_audio_path(path.clone(), cx);
+                                })),
+                        ),
+                );
+            }
+            audio_card = audio_card.child(list);
+        }
+        body = body.child(audio_card);
+
+        v_flex()
+            .w(px(drawer_w))
+            .flex_shrink_0()
+            .h_full()
+            .bg(p.panel)
+            .border_l_1()
+            .border_color(p.line)
+            .child(
+                h_flex()
+                    .w_full()
+                    .px_3p5()
+                    .py_2p5()
+                    .justify_between()
+                    .items_center()
+                    .border_b_1()
+                    .border_color(p.line)
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                            .text_color(p.text)
+                            .child("Desk  ·  Meetings & Audio"),
+                    )
+                    .child(
+                        Button::new("desk-drawer-close")
+                            .ghost()
+                            .xsmall()
+                            .icon(IconName::Close)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.show_desk_drawer = false;
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .child(
+                div()
+                    .id("desk-drawer-scroll")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scrollbar()
+                    .child(body),
+            )
+    }
+
+    /// Renders the inline meeting detail view: header, Summarize & Re-transcribe actions,
+    /// inline cross-platform audio player (when paired audio exists), user notes, and
+    /// clickable timestamped transcript lines synced to playback.
+    fn render_desk_meeting_detail(
+        &self,
+        detail: &MeetingDetail,
+        has_model: bool,
+        busy: bool,
+        p: crate::theme::Palette,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let mut meta_parts: Vec<String> = Vec::new();
+        if let Some(m) = &detail.model_name {
+            meta_parts.push(m.clone());
+        }
+        if let Some(l) = &detail.language {
+            meta_parts.push(l.clone());
+        }
+        if let Some(c) = &detail.capture_source {
+            meta_parts.push(c.clone());
+        } else if let Some(d) = &detail.duration_label {
+            meta_parts.push(d.clone());
+        }
+        let meta_line = meta_parts.join("  ·  ");
+
+        let fname_for_sum = detail.filename.clone();
+        let playback = self.backend.app.speech.playback_state();
+        let active_playback = detail.audio_path.as_ref().and_then(|ap| {
+            playback
+                .as_ref()
+                .filter(|st| &st.path == ap)
+                .cloned()
+        });
+        let is_playing_this = active_playback.as_ref().is_some_and(|st| st.playing);
+        let cur_secs = active_playback
+            .as_ref()
+            .map(|st| st.position_secs)
+            .unwrap_or(0.0);
+        let total_secs = active_playback
+            .as_ref()
+            .map(|st| st.duration_secs)
+            .unwrap_or(0.0);
+        let progress = active_playback
+            .as_ref()
+            .map(|st| st.progress)
+            .unwrap_or(0.0);
+
+        let mut col = v_flex().w_full().gap_3();
+
+        // 1. Header + primary actions card
+        let mut header_card = v_flex()
+            .p_3()
+            .gap_2()
+            .rounded(crate::design::radius::MD)
+            .bg(p.surface_subtle)
+            .border_1()
+            .border_color(p.line)
+            .child(
+                div()
+                    .text_sm()
+                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                    .text_color(p.text)
+                    .child(detail.title.clone()),
+            );
+
+        if !meta_line.is_empty() {
+            header_card = header_card.child(
+                div()
+                    .text_xs()
+                    .text_color(p.muted)
+                    .child(meta_line),
+            );
+        }
+
+        let mut actions = h_flex().gap_2().items_center().flex_wrap().child(
+            Button::new("desk-detail-summarize")
+                .small()
+                .primary()
+                .icon(IconName::Sparkles)
+                .label("Summarize")
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.trigger_meeting_summary(Some(fname_for_sum.clone()), window, cx);
+                })),
+        );
+
+        if let Some(audio_path) = detail.audio_path.clone() {
+            let transcript_path = detail.path.clone();
+            actions = actions.child(
+                Button::new("desk-detail-retranscribe")
+                    .small()
+                    .disabled(!has_model || busy)
+                    .icon(IconName::RefreshCw)
+                    .label("Re-transcribe")
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.retranscribe_selected_meeting(
+                            transcript_path.clone(),
+                            audio_path.clone(),
+                            cx,
+                        );
+                    })),
+            );
+        }
+        header_card = header_card.child(actions);
+        col = col.child(header_card);
+
+        // 2. Inline Audio Player card (whenever a paired recording or source audio file exists)
+        if let Some(audio_path) = detail.audio_path.clone() {
+            let toggle_path = audio_path.clone();
+            let audio_name = audio_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("recording.wav")
+                .to_string();
+            let time_label = if total_secs > 0.0 {
+                format!(
+                    "{} / {}",
+                    format_timestamp(cur_secs),
+                    format_timestamp(total_secs)
+                )
+            } else if let Some(dur) = &detail.duration_label {
+                format!("00:00 / {dur}")
+            } else {
+                "Ready to play".to_string()
+            };
+
+            const SEEK_SEGMENTS: usize = 24;
+            let filled_segments = ((progress * SEEK_SEGMENTS as f32).round() as usize)
+                .min(SEEK_SEGMENTS);
+
+            let seek_bar = h_flex()
+                .w_full()
+                .h(px(14.0))
+                .gap(px(2.0))
+                .items_center()
+                .children((0..SEEK_SEGMENTS).map(|i| {
+                    let is_filled = i < filled_segments;
+                    let frac = (i as f32) / (SEEK_SEGMENTS as f32);
+                    let seek_audio = audio_path.clone();
+                    let dur_known = total_secs;
+                    div()
+                        .id(("desk-audio-seg", i))
+                        .flex_1()
+                        .h(px(6.0))
+                        .rounded_full()
+                        .cursor_pointer()
+                        .bg(if is_filled {
+                            p.accent
+                        } else {
+                            p.line
+                        })
+                        .hover(move |d| d.bg(p.accent.opacity(0.75)))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if dur_known > 0.0 {
+                                this.play_meeting_at(seek_audio.clone(), frac * dur_known, cx);
+                            } else {
+                                this.toggle_meeting_audio(seek_audio.clone(), cx);
+                            }
+                        }))
+                }));
+
+            let player_card = v_flex()
+                .p_3()
+                .gap_2()
+                .rounded(crate::design::radius::MD)
+                .bg(p.surface_subtle)
+                .border_1()
+                .border_color(if is_playing_this {
+                    p.accent.opacity(0.55)
+                } else {
+                    p.line
+                })
+                .child(
+                    h_flex()
+                        .justify_between()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            h_flex()
+                                .gap_1p5()
+                                .items_center()
+                                .child(
+                                    h_flex()
+                                        .id("desk-player-play-toggle")
+                                        .size(px(30.0))
+                                        .flex_shrink_0()
+                                        .cursor_pointer()
+                                        .items_center()
+                                        .justify_center()
+                                        .rounded_full()
+                                        .bg(p.accent)
+                                        .hover(move |d| d.bg(p.accent.opacity(0.85)))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.toggle_meeting_audio(toggle_path.clone(), cx);
+                                        }))
+                                        .child(
+                                            Icon::new(if is_playing_this {
+                                                IconName::Pause
+                                            } else {
+                                                IconName::Play
+                                            })
+                                            .size(px(13.5))
+                                            .text_color(p.accent_text),
+                                        ),
+                                )
+                                .child(
+                                    Button::new("desk-player-back10")
+                                        .ghost()
+                                        .xsmall()
+                                        .disabled(active_playback.is_none())
+                                        .icon(IconName::RotateCcw)
+                                        .tooltip("Back 10 seconds")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            let _ =
+                                                this.backend.app.speech.seek_audio_relative(-10.0);
+                                            cx.notify();
+                                        })),
+                                )
+                                .child(
+                                    Button::new("desk-player-fwd10")
+                                        .ghost()
+                                        .xsmall()
+                                        .disabled(active_playback.is_none())
+                                        .icon(IconName::RotateCw)
+                                        .tooltip("Forward 10 seconds")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            let _ =
+                                                this.backend.app.speech.seek_audio_relative(10.0);
+                                            cx.notify();
+                                        })),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_family("Menlo")
+                                .text_color(if is_playing_this { p.accent } else { p.muted })
+                                .child(time_label),
+                        ),
+                )
+                .child(seek_bar)
+                .child(
+                    div()
+                        .text_size(px(10.5))
+                        .text_color(p.muted)
+                        .truncate()
+                        .child(format!("Audio: {audio_name} · Click any timestamp below to jump")),
+                );
+            col = col.child(player_card);
+        }
+
+        // 3. Notes card (when present)
+        if !detail.notes.is_empty() {
+            col = col.child(
+                v_flex()
+                    .p_3()
+                    .gap_1p5()
+                    .rounded(crate::design::radius::MD)
+                    .bg(p.surface_subtle)
+                    .border_1()
+                    .border_color(p.line)
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                            .text_color(p.text)
+                            .child("Notes"),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(p.text.opacity(0.9))
+                            .child(detail.notes.clone()),
+                    ),
+            );
+        }
+
+        // 4. Inline Timestamped Transcript Viewer
+        let mut transcript_card = v_flex()
+            .p_3()
+            .gap_2()
+            .rounded(crate::design::radius::MD)
+            .bg(p.surface_subtle)
+            .border_1()
+            .border_color(p.line)
+            .child(
+                h_flex()
+                    .justify_between()
+                    .items_center()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                            .text_color(p.text)
+                            .child("Transcript"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(10.5))
+                            .text_color(p.muted)
+                            .child(format!("{} segments", detail.lines.len())),
+                    ),
+            );
+
+        if detail.lines.is_empty() {
+            transcript_card = transcript_card.child(
+                div()
+                    .text_xs()
+                    .text_color(p.muted)
+                    .child("No speech segments were recorded in this transcript."),
+            );
+        } else {
+            // Find the segment currently matching playback position (if playing/loaded).
+            let active_seg_idx = active_playback.as_ref().and_then(|st| {
+                let mut found = None;
+                for (i, l) in detail.lines.iter().enumerate() {
+                    if let Some(start) = l.start_secs
+                        && start <= st.position_secs + 0.35
+                    {
+                        found = Some(i);
+                    }
+                }
+                found
+            });
+
+            let mut seg_col = v_flex().gap_1p5();
+            for (i, line) in detail.lines.iter().enumerate() {
+                let is_active = active_seg_idx == Some(i) && active_playback.is_some();
+                let audio_for_seek = detail.audio_path.clone();
+                let start_secs = line.start_secs;
+                let can_seek = audio_for_seek.is_some() && start_secs.is_some();
+
+                let speaker_color = match line.speaker.as_deref() {
+                    Some("You") => p.good,
+                    Some("Other") => p.accent,
+                    _ => p.muted,
+                };
+
+                let mut seg_row = v_flex()
+                    .p_2()
+                    .gap_1()
+                    .rounded(crate::design::radius::SM)
+                    .bg(if is_active {
+                        p.accent.opacity(0.11)
+                    } else {
+                        p.bg
+                    })
+                    .border_1()
+                    .border_color(if is_active {
+                        p.accent.opacity(0.45)
+                    } else {
+                        p.line
+                    });
+
+                if line.timestamp_label.is_some() || line.speaker.is_some() {
+                    let mut meta_row = h_flex().gap_1p5().items_center();
+                    if let Some(ts) = &line.timestamp_label {
+                        let ts_chip = h_flex()
+                            .id(("desk-ts-jump", i))
+                            .px_1p5()
+                            .py(px(1.5))
+                            .rounded(px(4.0))
+                            .bg(if is_active {
+                                p.accent.opacity(0.22)
+                            } else {
+                                p.surface_subtle
+                            })
+                            .border_1()
+                            .border_color(if is_active {
+                                p.accent.opacity(0.5)
+                            } else {
+                                p.line
+                            })
+                            .text_size(px(10.5))
+                            .font_family("Menlo")
+                            .text_color(if can_seek { p.accent } else { p.muted })
+                            .when(can_seek, |d| {
+                                let ap = audio_for_seek.clone().unwrap();
+                                let secs = start_secs.unwrap();
+                                d.cursor_pointer()
+                                    .hover(move |h| h.bg(p.accent.opacity(0.24)))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.play_meeting_at(ap.clone(), secs, cx);
+                                    }))
+                            })
+                            .child(ts.clone());
+                        meta_row = meta_row.child(ts_chip);
+                    }
+                    if let Some(spk) = &line.speaker {
+                        meta_row = meta_row.child(
+                            div()
+                                .text_size(px(11.0))
+                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                .text_color(speaker_color)
+                                .child(spk.clone()),
+                        );
+                    }
+                    seg_row = seg_row.child(meta_row);
+                }
+
+                seg_row = seg_row.child(
+                    div()
+                        .text_xs()
+                        .text_color(p.text)
+                        .child(line.text.clone()),
+                );
+                seg_col = seg_col.child(seg_row);
+            }
+            transcript_card = transcript_card.child(seg_col);
+        }
+
+        col = col.child(transcript_card);
+        col
+    }
+}

@@ -1979,7 +1979,7 @@ impl ChatWindow {
                     && self.engine == ChatEngine::Builtin
                     && !self.busy
                     && !self.compacting
-                    && !self.plan_mode
+                    && !self.chat_mode.is_plan()
                     && !self.checkpoint_busy
                     && !self.checkpoints.is_empty();
                 let review_scope = if self.engine == ChatEngine::Builtin && !self.checkpoints.is_empty()

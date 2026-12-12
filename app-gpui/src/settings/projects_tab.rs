@@ -971,12 +971,21 @@ impl SettingsWindow {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let typed = self.new_project_name_input.read(cx).value().to_string();
+        let kind = self.new_project_kind;
+        let root_display = kind.default_root_display();
         let preview_path = if typed.trim().is_empty() {
-            "~/Developer/my-project".to_string()
+            format!(
+                "{root_display}/{}",
+                if kind == ProjectKind::Office {
+                    "my-workspace"
+                } else {
+                    "my-project"
+                }
+            )
         } else {
             match superviser_core::project::sanitize_project_folder_name(&typed) {
-                Ok(clean) => format!("~/Developer/{clean}"),
-                Err(_) => "~/Developer/…".to_string(),
+                Ok(clean) => format!("{root_display}/{clean}"),
+                Err(_) => format!("{root_display}/…"),
             }
         };
         let can_create = superviser_core::project::sanitize_project_folder_name(&typed).is_ok();
@@ -1011,7 +1020,7 @@ impl SettingsWindow {
                                     )
                                     .child(
                                         div().text_sm().text_color(p.muted).child(
-                                            "A project pairs a main folder with isolation, capability, and safety rules enforced by both the sandbox and the guard.",
+                                            "Choose Develop for code repositories in ~/Developer or Office for meetings, transcripts, and documents in ~/Documents.",
                                         ),
                                     ),
                             )
@@ -1025,6 +1034,89 @@ impl SettingsWindow {
                                     .border_color(p.line)
                                     .child(
                                         h_flex()
+                                            .gap_2()
+                                            .child(
+                                                v_flex()
+                                                    .id("settings-new-proj-kind-develop")
+                                                    .flex_1()
+                                                    .p_2p5()
+                                                    .gap_0p5()
+                                                    .cursor_pointer()
+                                                    .rounded(crate::design::radius::MD)
+                                                    .border_1()
+                                                    .border_color(if kind == ProjectKind::Develop {
+                                                        p.accent
+                                                    } else {
+                                                        p.line
+                                                    })
+                                                    .bg(if kind == ProjectKind::Develop {
+                                                        p.accent.opacity(0.10)
+                                                    } else {
+                                                        p.bg
+                                                    })
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.new_project_kind =
+                                                            ProjectKind::Develop;
+                                                        cx.notify();
+                                                    }))
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .font_weight(
+                                                                gpui_kit::FontWeight::SEMIBOLD,
+                                                            )
+                                                            .text_color(p.text)
+                                                            .child("Develop  ·  ~/Developer"),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .text_color(p.muted)
+                                                            .child("Code repos, Git diffs, Build mode"),
+                                                    ),
+                                            )
+                                            .child(
+                                                v_flex()
+                                                    .id("settings-new-proj-kind-office")
+                                                    .flex_1()
+                                                    .p_2p5()
+                                                    .gap_0p5()
+                                                    .cursor_pointer()
+                                                    .rounded(crate::design::radius::MD)
+                                                    .border_1()
+                                                    .border_color(if kind == ProjectKind::Office {
+                                                        p.accent
+                                                    } else {
+                                                        p.line
+                                                    })
+                                                    .bg(if kind == ProjectKind::Office {
+                                                        p.accent.opacity(0.10)
+                                                    } else {
+                                                        p.bg
+                                                    })
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.new_project_kind = ProjectKind::Office;
+                                                        cx.notify();
+                                                    }))
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .font_weight(
+                                                                gpui_kit::FontWeight::SEMIBOLD,
+                                                            )
+                                                            .text_color(p.text)
+                                                            .child("Office  ·  ~/Documents"),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .text_color(p.muted)
+                                                            .child("Meetings, notes, Desk mode"),
+                                                    ),
+                                            ),
+                                    )
+                                    .child(
+                                        h_flex()
                                             .justify_between()
                                             .items_center()
                                             .gap_2()
@@ -1033,7 +1125,7 @@ impl SettingsWindow {
                                                 div()
                                                     .text_sm()
                                                     .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                                    .child("Create in ~/Developer"),
+                                                    .child(format!("Create in {root_display}")),
                                             )
                                             .child(
                                                 div()
@@ -1053,7 +1145,7 @@ impl SettingsWindow {
                                                 Button::new("new-project-dev")
                                                     .primary()
                                                     .disabled(!can_create)
-                                                    .label("Create in ~/Developer")
+                                                    .label(format!("Create in {root_display}"))
                                                     .on_click(cx.listener(|this, _, window, cx| {
                                                         this.create_developer_project_in_settings(
                                                             window, cx,

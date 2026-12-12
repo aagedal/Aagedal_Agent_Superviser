@@ -327,6 +327,7 @@ impl MainWindow {
                     | AppEvent::Judge
                     | AppEvent::Reasoning
                     | AppEvent::Knowledge
+                    | AppEvent::Speech
                     | AppEvent::Mode(_) => true,
                     _ => false,
                 };
