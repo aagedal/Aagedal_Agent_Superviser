@@ -118,6 +118,8 @@ pub enum AppEvent {
     Reasoning,
     /// Offline Kiwix knowledge libraries, settings, or update status changed.
     Knowledge,
+    /// Speech models, settings, or live meeting recording/transcript state changed.
+    Speech,
     Mode(AppMode),
     Download(DownloadEvent),
     Acp(AcpEvent),

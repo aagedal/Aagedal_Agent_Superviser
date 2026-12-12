@@ -952,6 +952,8 @@ pub struct App {
     pub checkpoints: Arc<crate::checkpoints::CheckpointStore>,
     /// Offline Kiwix ZIM knowledge libraries, lazy `kiwix-serve` lifecycle, and per-chat citations.
     pub knowledge: Arc<crate::knowledge::KnowledgeManager>,
+    /// Local speech-to-text models (Whisper + Parakeet V3 + Silero VAD), file transcription, and live meeting capture.
+    pub speech: Arc<crate::speech::SpeechManager>,
     /// Background GitHub PR watcher, CI poller, and auto-fix / auto-merge coordinator.
     pub pr_watcher: Arc<crate::pr_watch::PrWatcher>,
     /// Host-side inter-thread reference, read-grant, transcript mirror, and thread creation coordinator.
@@ -1043,6 +1045,10 @@ impl App {
             &paths.data,
             bus.clone(),
         ));
+        let speech = Arc::new(crate::speech::SpeechManager::new(
+            paths.clone(),
+            bus.clone(),
+        ));
         let local_http = reqwest::Client::builder()
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
@@ -1087,6 +1093,7 @@ impl App {
             subagents: Arc::new(crate::subagents::SubagentTracker::in_dir(paths.subagents_dir())),
             checkpoints: Arc::new(crate::checkpoints::CheckpointStore::in_dir(paths.checkpoints_dir())),
             knowledge,
+            speech,
             pr_watcher,
             threads: Arc::new(crate::threads::ThreadCoordinator::new()),
             chat_models: Mutex::new(load_json_or_backup(&paths.chat_models(), "chat_models.json")),
@@ -3224,6 +3231,24 @@ impl App {
 
     pub fn active_downloads(&self) -> Vec<DownloadEvent> {
         self.active_downloads.lock().unwrap().values().cloned().collect()
+    }
+
+    pub(crate) fn record_external_download(&self, ev: DownloadEvent) {
+        self.active_downloads
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(ev.id.clone(), ev);
+    }
+
+    pub(crate) fn clear_external_download(&self, id: &str) {
+        self.downloads
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(id);
+        self.active_downloads
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(id);
     }
 
     /// Invalidates the cached installed-models and judge lists (called after downloads, deletions, or rescans).
@@ -6042,6 +6067,15 @@ impl App {
 
     /// The project whose main folder is `folder`, made if there is none.
     pub fn project_for_folder(&self, folder: &std::path::Path) -> anyhow::Result<Project> {
+        self.project_for_folder_with_kind(folder, superviser_core::project::ProjectKind::Develop)
+    }
+
+    /// The project whose main folder is `folder`, created with `kind` (`Develop` or `Office`) if none exists.
+    pub fn project_for_folder_with_kind(
+        &self,
+        folder: &std::path::Path,
+        kind: superviser_core::project::ProjectKind,
+    ) -> anyhow::Result<Project> {
         let existing = self.settings.lock().unwrap().projects.iter().find(|p| p.main() == folder).cloned();
         match existing {
             Some(project) => Ok(project),
@@ -6051,18 +6085,28 @@ impl App {
                 if backend.available().and_then(|()| backend.suits(folder)).is_err() {
                     defaults.isolation = Isolation::default();
                 }
-                self.save_project(Project::new_with_defaults(folder.to_path_buf(), defaults))
+                self.save_project(Project::new_with_kind(folder.to_path_buf(), kind, defaults))
             }
         }
     }
 
     /// Creates a new project directory inside `~/Developer/<name>` (creating `~/Developer` if
-    /// needed) and registers it as a project.
+    /// needed) and registers it as a `Develop` project.
     pub fn create_project_in_developer(&self, name: &str) -> anyhow::Result<Project> {
-        let folder = superviser_core::project::suggest_project_folder(name)?;
+        self.create_project_for_kind(superviser_core::project::ProjectKind::Develop, name)
+    }
+
+    /// Creates a new project directory in `~/Developer/<name>` (`Develop`) or `~/Documents/<name>`
+    /// (`Office`) and registers it as a project.
+    pub fn create_project_for_kind(
+        &self,
+        kind: superviser_core::project::ProjectKind,
+        name: &str,
+    ) -> anyhow::Result<Project> {
+        let folder = superviser_core::project::suggest_project_folder_for_kind(kind, name)?;
         std::fs::create_dir_all(&folder)
             .with_context(|| format!("creating project folder {}", folder.display()))?;
-        self.project_for_folder(&folder)
+        self.project_for_folder_with_kind(&folder, kind)
     }
 
     /// Opens a project in OpenCode, in a new Terminal window, isolated and limited as it says.

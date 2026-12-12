@@ -37,7 +37,53 @@ pub fn discover_with_trust(
             global_dirs.push(dir);
         }
     }
-    entropy::skills::discover_in_with_trust(project_root, &global_dirs, project_precedence)
+    let mut discovered =
+        entropy::skills::discover_in_with_trust(project_root, &global_dirs, project_precedence);
+    // Append built-in default skills only if no user global/project skill overrides the same name.
+    for builtin in builtin_skills(data_dir) {
+        if !discovered.iter().any(|s| s.name == builtin.name) {
+            discovered.push(builtin);
+        }
+    }
+    discovered
+}
+
+/// Built-in lowest-precedence skills bundled with Agent Superviser (can be overridden by any
+/// global or project `SKILL.md` of the same name).
+fn builtin_skills(data_dir: &Path) -> Vec<Skill> {
+    let dir = data_dir.join("builtin-skills");
+    let meeting_notes_path = dir.join("meeting-notes").join("SKILL.md");
+    let instructions = "\
+Turn a recorded or ongoing meeting into clear, actionable meeting notes.\n\
+\n\
+1. Call `read_meeting_transcript` (or `transcribe_audio` if the user named an audio file) to read the transcript and any user scratchpad notes.\n\
+2. Blend the user's scratchpad notes (treat them as high-priority highlights) with the timestamped transcript.\n\
+3. Produce a concise Markdown summary with:\n\
+   - **Summary** (3–5 crisp bullets capturing the purpose and outcome)\n\
+   - **Key Decisions** (explicit decisions agreed upon, with timestamps if helpful)\n\
+   - **Action Items** (`- [ ] Owner — Task (deadline if mentioned)`)\n\
+   - **Open Questions / Risks** (unresolved items needing follow-up)\n\
+4. Match the language of the meeting unless the user asked for a different language.\n\
+5. If the user asks to save the notes, write them to a clean Markdown file in the workspace (e.g. alongside the transcript in `meetings/`).";
+
+    // Materialize the tiny SKILL.md on disk so `allowed_read_files` and Edit/View work seamlessly.
+    if !meeting_notes_path.is_file() {
+        if let Some(parent) = meeting_notes_path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let body = format!(
+            "---\nname: meeting-notes\ndescription: Summarize a recorded or live meeting transcript into decisions, action items, and open questions.\n---\n\n{instructions}\n"
+        );
+        let _ = std::fs::write(&meeting_notes_path, body);
+    }
+
+    vec![Skill {
+        name: "meeting-notes".to_string(),
+        description: "Summarize a recorded or live meeting transcript into decisions, action items, and open questions.".to_string(),
+        instructions: instructions.to_string(),
+        path: meeting_notes_path,
+        scope: SkillScope::Global,
+    }]
 }
 
 /// Saves (creates or updates) a skill as `<dir>/<slug>/SKILL.md`.

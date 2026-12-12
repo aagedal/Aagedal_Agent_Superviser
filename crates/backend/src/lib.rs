@@ -15,6 +15,7 @@ pub mod knowledge;
 pub mod notify;
 pub mod pr_watch;
 pub mod skills;
+pub mod speech;
 pub mod state;
 pub mod subagents;
 pub mod threads;
@@ -31,6 +32,11 @@ pub use knowledge::{
 pub use pr_watch::{
     PrFailureAction, PrFixTarget, PrSuccessAction, PrToolContext, PrWatchEvent, PrWatchHarness,
     PrWatchPolicy, PrWatchRecord, PrWatchStatus, PrWatchToolProvider, PrWatcher, StartWatchRequest,
+};
+pub use speech::{
+    ActiveMeetingSnapshot, MeetingDetail, MeetingFileSummary, ParsedTranscriptLine,
+    ProjectAudioFile, SpeechManager, SpeechSettings, SpeechToolProvider, list_project_audio_files,
+    list_project_meetings, read_meeting_detail,
 };
 pub use state::{
     AcpReasoningConfig, App, AppMode, ChatWorktree, CloudModelFamily, CloudModelSelection,

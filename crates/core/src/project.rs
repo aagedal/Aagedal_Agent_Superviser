@@ -37,6 +37,7 @@ pub const TOOL_GROUPS: &[ToolGroup] = &[
     ToolGroup { key: "edits", label: "Change files", permissions: &["edit"], names: &["edit", "write", "patch", "apply_patch", "multiedit"] },
     ToolGroup { key: "web", label: "Fetch and search web pages", permissions: &["webfetch", "websearch"], names: &["webfetch", "websearch", "web_fetch", "web_search"] },
     ToolGroup { key: "knowledge", label: "Search offline knowledge libraries", permissions: &[], names: &["knowledge_search", "knowledge_read"] },
+    ToolGroup { key: "audio", label: "Transcribe audio files and read meeting transcripts", permissions: &[], names: &["transcribe_audio", "read_meeting_transcript"] },
     ToolGroup { key: "pr", label: "Watch and manage GitHub pull requests", permissions: &[], names: &["pr_status", "pr_ci_logs", "watch_pull_request", "unwatch_pull_request", "pr_push_fix", "pr_merge"] },
     ToolGroup { key: "subagents", label: "Hand work to sub-agents", permissions: &["task"], names: &["task", "subagent"] },
 ];
@@ -108,10 +109,39 @@ where
     Ok(folders)
 }
 
+/// Organizational kind of a project: code repository (`~/Developer/`) vs general office/docs (`~/Documents/`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProjectKind {
+    /// Code & engineering projects (defaults to `~/Developer/` and `Build` chat mode).
+    #[default]
+    Develop,
+    /// Meetings, notes, research, and documents (defaults to `~/Documents/` and `Desk` chat mode).
+    Office,
+}
+
+impl ProjectKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Develop => "Develop",
+            Self::Office => "Office",
+        }
+    }
+
+    pub fn default_root_display(self) -> &'static str {
+        match self {
+            Self::Develop => "~/Developer",
+            Self::Office => "~/Documents",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Project {
     pub id: String,
     pub name: String,
+    #[serde(default)]
+    pub kind: ProjectKind,
     /// The first is the main folder, where OpenCode starts; it is always writable.
     #[serde(deserialize_with = "deserialize_non_empty_folders")]
     pub folders: Vec<Folder>,
@@ -204,12 +234,18 @@ impl Project {
 
     /// A project for `folder`, named after it, initialized with `defaults`.
     pub fn new_with_defaults(folder: PathBuf, defaults: ProjectDefaults) -> Self {
+        Self::new_with_kind(folder, ProjectKind::Develop, defaults)
+    }
+
+    /// A project for `folder` with an explicit [`ProjectKind`] (`Develop` or `Office`).
+    pub fn new_with_kind(folder: PathBuf, kind: ProjectKind, defaults: ProjectDefaults) -> Self {
         let name = folder.file_name().map_or_else(|| folder.display().to_string(), |n| n.to_string_lossy().into_owned());
         let mut id = [0u8; 6];
         getrandom::fill(&mut id).expect("system randomness");
         Self {
             id: hex::encode(id),
             name,
+            kind,
             folders: vec![Folder { path: folder, writable: true }],
             isolation: defaults.isolation,
             network: defaults.network,
@@ -223,6 +259,17 @@ impl Project {
             approvals: defaults.approvals,
             custom_system_prompt: String::new(),
         }
+    }
+
+    /// Returns `true` when the project's main folder lives inside a Git repository.
+    pub fn is_git_repo(&self) -> bool {
+        resolve_git_dir(self.main()).is_some()
+    }
+
+    /// Returns `true` when this project should default to `Desk` mode (`Office` projects or
+    /// folders that are not Git repositories).
+    pub fn prefers_desk_mode(&self) -> bool {
+        self.kind == ProjectKind::Office || !self.is_git_repo()
     }
 
     /// Whether a group of [`TOOL_GROUPS`] is on.
@@ -315,10 +362,94 @@ fn host(text: &str) -> String {
     text.trim_start_matches("*.").trim_end_matches('.').to_ascii_lowercase()
 }
 
-/// Default parent directory for newly created project folders (`~/Developer`).
+/// Default parent directory for newly created `Develop` project folders (`~/Developer`).
 /// On macOS, Finder automatically displays `~/Developer` with Apple's Hammer folder icon.
 pub fn default_projects_root() -> Option<PathBuf> {
     user_home_dir().map(|h| h.join("Developer"))
+}
+
+/// Default parent directory for newly created `Office` project folders (`~/Documents`).
+pub fn default_office_projects_root() -> Option<PathBuf> {
+    user_home_dir().map(|h| h.join("Documents"))
+}
+
+/// Default parent directory for a newly created project of the given [`ProjectKind`].
+pub fn default_projects_root_for_kind(kind: ProjectKind) -> Option<PathBuf> {
+    match kind {
+        ProjectKind::Develop => default_projects_root(),
+        ProjectKind::Office => default_office_projects_root(),
+    }
+}
+
+/// Resolves `<default root for kind>/<sanitized name>` for a newly created project folder.
+pub fn suggest_project_folder_for_kind(kind: ProjectKind, name: &str) -> anyhow::Result<PathBuf> {
+    let root = default_projects_root_for_kind(kind).ok_or_else(|| {
+        anyhow::anyhow!(
+            "Could not determine your Home directory for {}.",
+            kind.default_root_display()
+        )
+    })?;
+    suggest_project_folder_in(&root, name)
+}
+
+/// Locates the `.git` directory for `project_root` (following linked-worktree `.git` files) and
+/// appends `meetings/` to `.git/info/exclude` if it is not already excluded locally.
+///
+/// Returns `Ok(true)` if an entry was added, `Ok(false)` if `project_root` is not a git repo or
+/// already excludes `meetings/`. Never modifies tracked files (`.gitignore` or `AGENTS.md`).
+pub fn ensure_git_exclude_meetings(project_root: &Path) -> anyhow::Result<bool> {
+    let Some(git_dir) = resolve_git_dir(project_root) else {
+        return Ok(false);
+    };
+    let info_dir = git_dir.join("info");
+    std::fs::create_dir_all(&info_dir)?;
+    let exclude_path = info_dir.join("exclude");
+    let existing = std::fs::read_to_string(&exclude_path).unwrap_or_default();
+    if existing
+        .lines()
+        .any(|line| matches!(line.trim(), "meetings/" | "meetings" | "/meetings/"))
+    {
+        return Ok(false);
+    }
+    let mut updated = existing;
+    if !updated.is_empty() && !updated.ends_with('\n') {
+        updated.push('\n');
+    }
+    updated.push_str("# Agent Superviser local meeting recordings & transcripts\nmeetings/\n");
+    std::fs::write(&exclude_path, updated)?;
+    Ok(true)
+}
+
+fn resolve_git_dir(start: &Path) -> Option<PathBuf> {
+    for ancestor in start.ancestors() {
+        let dot_git = ancestor.join(".git");
+        if dot_git.is_dir() {
+            return Some(dot_git);
+        }
+        if dot_git.is_file()
+            && let Ok(text) = std::fs::read_to_string(&dot_git)
+            && let Some(raw) = text.trim().strip_prefix("gitdir:")
+        {
+            let p = PathBuf::from(raw.trim());
+            let resolved = if p.is_absolute() {
+                p
+            } else {
+                ancestor.join(p)
+            };
+            // For linked worktrees (`.../worktrees/<name>`), follow `commondir` if present so
+            // `info/exclude` is shared across the repo.
+            if let Ok(common) = std::fs::read_to_string(resolved.join("commondir")) {
+                let common_p = PathBuf::from(common.trim());
+                return Some(if common_p.is_absolute() {
+                    common_p
+                } else {
+                    resolved.join(common_p)
+                });
+            }
+            return Some(resolved);
+        }
+    }
+    None
 }
 
 fn user_home_dir() -> Option<PathBuf> {
@@ -620,5 +751,36 @@ mod tests {
             core_folder_warning_for(&home.join("Documents/my-code-project"), Some(home)),
             None
         );
+    }
+
+    #[test]
+    fn excludes_meetings_in_git_info_exclude_without_touching_gitignore() {
+        let root = std::env::temp_dir().join(format!("superviser-git-exclude-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join(".git/info")).unwrap();
+        assert!(ensure_git_exclude_meetings(&root).unwrap());
+        // Idempotent on second call
+        assert!(!ensure_git_exclude_meetings(&root).unwrap());
+        let exclude = std::fs::read_to_string(root.join(".git/info/exclude")).unwrap();
+        assert!(exclude.contains("meetings/"));
+        assert!(!root.join(".gitignore").exists());
+        assert!(!root.join("AGENTS.md").exists());
+
+        let non_git = root.join("plain");
+        std::fs::create_dir_all(&non_git).unwrap();
+        // non_git is inside `root` which has `.git`, so test an isolated dir
+        let isolated = std::env::temp_dir().join(format!("superviser-nongit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&isolated);
+        std::fs::create_dir_all(&isolated).unwrap();
+        assert!(!ensure_git_exclude_meetings(&isolated).unwrap());
+
+        let office = Project::new_with_kind(isolated.clone(), ProjectKind::Office, ProjectDefaults::default());
+        assert!(office.prefers_desk_mode());
+        let dev_git = Project::new_with_kind(root.clone(), ProjectKind::Develop, ProjectDefaults::default());
+        assert!(dev_git.is_git_repo());
+        assert!(!dev_git.prefers_desk_mode());
+
+        std::fs::remove_dir_all(&root).ok();
+        std::fs::remove_dir_all(&isolated).ok();
     }
 }

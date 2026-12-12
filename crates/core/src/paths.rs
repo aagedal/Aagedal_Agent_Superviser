@@ -186,6 +186,21 @@ impl Paths {
         self.knowledge().join("citations")
     }
 
+    /// Local speech-to-text models (Whisper GGML, Parakeet ONNX, Silero VAD) and settings.
+    pub fn speech(&self) -> PathBuf {
+        self.data.join("speech")
+    }
+
+    /// Directory containing downloaded STT and VAD models (`<data>/speech/models/<id>/`).
+    pub fn speech_models(&self) -> PathBuf {
+        self.speech().join("models")
+    }
+
+    /// Persisted speech settings (active model, language, VAD toggle, capture preferences).
+    pub fn speech_state(&self) -> PathBuf {
+        self.speech().join("state.json")
+    }
+
     pub fn settings(&self) -> PathBuf {
         self.data.join("settings.json")
     }
