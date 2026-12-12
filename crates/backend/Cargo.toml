@@ -9,6 +9,7 @@ repository.workspace = true
 [dependencies]
 superviser-core.workspace = true
 superviser-speech.workspace = true
+superviser-docs.workspace = true
 entropy.workspace = true
 superviser-guard.workspace = true
 anyhow.workspace = true

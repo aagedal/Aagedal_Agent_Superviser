@@ -2037,11 +2037,29 @@ async fn run_project_turn(
         }
     }
 
+    let citation_counter = Arc::new(std::sync::atomic::AtomicU32::new(1));
+
     // Offline Kiwix knowledge tools are strictly read-only, so keep them available even in Plan mode.
     let knowledge_provider = if project.allows("knowledge") && app.knowledge.has_active_libraries()
     {
-        let provider = Arc::new(crate::knowledge::KnowledgeToolProvider::new(
+        let provider = Arc::new(crate::knowledge::KnowledgeToolProvider::new_with_counter(
             app.knowledge.clone(),
+            citation_counter.clone(),
+        ));
+        extra_tools.push(provider.clone() as Arc<dyn ToolProvider>);
+        Some(provider)
+    } else {
+        None
+    };
+
+    // Pure-Rust document reader (PDF/DOCX/PPTX/XLSX/CSV with exact page/slide citations),
+    // interactive GPUI presentations, and DOCX export (read-only subset in Plan mode).
+    let docs_provider = if project.allows("documents") {
+        let provider = Arc::new(crate::docs::DocsToolProvider::new(
+            project.clone(),
+            app.bus.clone(),
+            options.plan_mode,
+            citation_counter.clone(),
         ));
         extra_tools.push(provider.clone() as Arc<dyn ToolProvider>);
         Some(provider)
@@ -2119,6 +2137,9 @@ async fn run_project_turn(
     if let Some(kp) = &knowledge_provider {
         system_prompt.push_str(&kp.prompt_guidance());
     }
+    if let Some(dp) = &docs_provider {
+        system_prompt.push_str(&dp.prompt_guidance());
+    }
     if let Some(sp) = &speech_provider {
         system_prompt.push_str(&sp.prompt_guidance());
     }
@@ -2173,10 +2194,15 @@ async fn run_project_turn(
     let turn_start_len = chat.messages.len();
     let result = run_turn(&session, sink, cfg, chat, stopped, steer_rx, follow_up_rx).await;
 
-    if !session.is_deleted(&chat.id)
-        && let Some(kp) = knowledge_provider
-    {
-        let sources = kp.take_recorded_citations();
+    if !session.is_deleted(&chat.id) {
+        let mut sources = Vec::new();
+        if let Some(kp) = knowledge_provider {
+            sources.extend(kp.take_recorded_citations());
+        }
+        if let Some(dp) = docs_provider {
+            sources.extend(dp.take_recorded_citations());
+        }
+        sources.sort_by_key(|s| s.ref_id);
         if !sources.is_empty() {
             let find_assistant_from = |start: usize| {
                 chat.messages
@@ -2216,7 +2242,7 @@ async fn run_project_turn(
                         .citations
                         .record(&project.id, &chat.id, citations.clone())
                 {
-                    tracing::warn!("failed to persist knowledge citations: {e:#}");
+                    tracing::warn!("failed to persist citations: {e:#}");
                 }
                 app.bus.emit(AppEvent::Chat(ChatEvent::Sources {
                     chat: chat.id.clone(),

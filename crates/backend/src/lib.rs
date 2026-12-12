@@ -7,6 +7,7 @@ pub mod acp;
 pub mod agent;
 pub mod attachments;
 pub mod checkpoints;
+pub mod docs;
 pub mod events;
 pub mod explain;
 pub mod files;
@@ -24,6 +25,11 @@ pub use acp::{AcpBackend, AcpModelOption};
 pub use agent::{ApprovalScope, TurnOptions};
 pub use attachments::ImageAttachment;
 pub use checkpoints::{CheckpointStore, TurnCheckpoint};
+pub use docs::{
+    DocsToolProvider, ProjectDocumentSummary, ProjectPresentationSummary,
+    delete_project_presentation, export_project_presentation_pdf, list_project_documents,
+    list_project_presentations,
+};
 pub use events::{AcpEvent, AppEvent, ChatEvent, DownloadEvent, EventBus};
 pub use knowledge::{
     CitationStore, KnowledgeCitation, KnowledgeManager, KnowledgeOpenTarget, KnowledgeToolProvider,
