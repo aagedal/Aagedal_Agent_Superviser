@@ -1,0 +1,369 @@
+//! Pure-Rust audio decoding and resampling to 16 kHz mono `f32` PCM (zero FFmpeg dependency).
+//!
+//! Uses `symphonia` (MP3, M4A/AAC, WAV, FLAC, OGG/Vorbis, ALAC, CAF, MP4/MOV/MKV audio tracks)
+//! and `rubato` for high-quality sinc resampling across macOS, Linux, and Windows.
+
+use std::fs::File;
+use std::path::Path;
+
+use anyhow::{Context, bail};
+use rubato::{FftFixedIn, Resampler};
+use symphonia::core::audio::{AudioBufferRef, Signal};
+use symphonia::core::codecs::{CODEC_TYPE_NULL, DecoderOptions};
+use symphonia::core::errors::Error as SymphoniaError;
+use symphonia::core::formats::FormatOptions;
+use symphonia::core::io::MediaSourceStream;
+use symphonia::core::meta::MetadataOptions;
+use symphonia::core::probe::Hint;
+
+/// Target sample rate required by Whisper, Parakeet, and Silero VAD.
+pub const TARGET_SAMPLE_RATE: u32 = 16_000;
+
+/// Supported audio file extensions for UI pickers, drag-and-drop, and tool validation.
+pub const SUPPORTED_AUDIO_EXTENSIONS: &[&str] = &[
+    "wav", "mp3", "m4a", "aac", "flac", "ogg", "oga", "mp4", "mov", "mkv", "caf", "aiff", "aif",
+];
+
+/// Returns `true` if `path` has a recognized audio/media file extension.
+pub fn is_supported_audio_file(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .map(|ext| {
+            let lower = ext.to_ascii_lowercase();
+            SUPPORTED_AUDIO_EXTENSIONS.contains(&lower.as_str())
+        })
+        .unwrap_or(false)
+}
+
+/// Decoded 16 kHz mono PCM audio ready for VAD and transcription.
+#[derive(Debug, Clone)]
+pub struct DecodedAudio {
+    /// Mono 16 kHz normalized `f32` samples in `[-1.0, 1.0]`.
+    pub samples_16k: Vec<f32>,
+    /// Original file sample rate before resampling.
+    pub source_sample_rate: u32,
+    /// Original channel count before downmixing to mono.
+    pub source_channels: usize,
+    /// Total duration in seconds.
+    pub duration_secs: f32,
+}
+
+/// Decodes any supported audio/media file completely in pure Rust and resamples it to
+/// 16 kHz mono `f32`.
+pub fn decode_audio_file_to_16k_mono(path: &Path) -> anyhow::Result<DecodedAudio> {
+    let file = File::open(path).with_context(|| format!("opening audio file {}", path.display()))?;
+    let mss = MediaSourceStream::new(Box::new(file), Default::default());
+
+    let mut hint = Hint::new();
+    if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+        hint.with_extension(ext);
+    }
+
+    let probed = symphonia::default::get_probe()
+        .format(
+            &hint,
+            mss,
+            &FormatOptions::default(),
+            &MetadataOptions::default(),
+        )
+        .with_context(|| format!("unsupported or unreadable audio format: {}", path.display()))?;
+
+    let mut format = probed.format;
+    let track = format
+        .tracks()
+        .iter()
+        .find(|t| t.codec_params.codec != CODEC_TYPE_NULL)
+        .ok_or_else(|| anyhow::anyhow!("no playable audio track found in {}", path.display()))?;
+
+    let track_id = track.id;
+    let codec_params = track.codec_params.clone();
+    let mut source_sample_rate = codec_params.sample_rate.unwrap_or(TARGET_SAMPLE_RATE);
+    let mut source_channels = codec_params.channels.map(|c| c.count()).unwrap_or(1);
+
+    let mut decoder = symphonia::default::get_codecs()
+        .make(&codec_params, &DecoderOptions::default())
+        .with_context(|| format!("unsupported audio codec in {}", path.display()))?;
+
+    let mut mono_raw: Vec<f32> = Vec::new();
+
+    loop {
+        let packet = match format.next_packet() {
+            Ok(pkt) => pkt,
+            Err(SymphoniaError::IoError(err))
+                if err.kind() == std::io::ErrorKind::UnexpectedEof =>
+            {
+                break;
+            }
+            Err(SymphoniaError::ResetRequired) => {
+                decoder.reset();
+                continue;
+            }
+            Err(err) => {
+                if !mono_raw.is_empty() {
+                    tracing::warn!("audio decode ended early on {}: {err}", path.display());
+                    break;
+                }
+                return Err(err).with_context(|| format!("reading packet from {}", path.display()));
+            }
+        };
+
+        if packet.track_id() != track_id {
+            continue;
+        }
+
+        let decoded = match decoder.decode(&packet) {
+            Ok(buf) => buf,
+            Err(SymphoniaError::DecodeError(msg)) => {
+                tracing::debug!("skipping corrupt audio frame in {}: {msg}", path.display());
+                continue;
+            }
+            Err(SymphoniaError::IoError(err))
+                if err.kind() == std::io::ErrorKind::UnexpectedEof =>
+            {
+                break;
+            }
+            Err(err) => {
+                return Err(err).with_context(|| format!("decoding frame in {}", path.display()));
+            }
+        };
+
+        let spec = *decoded.spec();
+        source_sample_rate = spec.rate;
+        source_channels = spec.channels.count().max(1);
+        append_downmixed_mono(&decoded, &mut mono_raw);
+    }
+
+    if mono_raw.is_empty() {
+        bail!("audio file {} contained no decodable samples", path.display());
+    }
+
+    let samples_16k = resample_mono_f32(&mono_raw, source_sample_rate, TARGET_SAMPLE_RATE)?;
+    let duration_secs = samples_16k.len() as f32 / TARGET_SAMPLE_RATE as f32;
+
+    Ok(DecodedAudio {
+        samples_16k,
+        source_sample_rate,
+        source_channels,
+        duration_secs,
+    })
+}
+
+/// Resamples a mono `f32` PCM buffer from `from_rate` to `to_rate`.
+pub fn resample_mono_f32(
+    input: &[f32],
+    from_rate: u32,
+    to_rate: u32,
+) -> anyhow::Result<Vec<f32>> {
+    if input.is_empty() || from_rate == to_rate || from_rate == 0 || to_rate == 0 {
+        return Ok(input.to_vec());
+    }
+
+    // For very short live buffers (< ~2048 samples), linear interpolation is latency-free and clean.
+    if input.len() < 1024 {
+        return Ok(resample_linear(input, from_rate, to_rate));
+    }
+
+    let chunk_size = 1024usize;
+    let mut resampler = FftFixedIn::<f32>::new(
+        from_rate as usize,
+        to_rate as usize,
+        chunk_size,
+        2,
+        1,
+    )
+    .context("initializing rubato FFT resampler")?;
+
+    let expected_len =
+        ((input.len() as f64) * (to_rate as f64) / (from_rate as f64)).ceil() as usize + 256;
+    let mut out = Vec::with_capacity(expected_len);
+
+    let mut pos = 0usize;
+    while pos + chunk_size <= input.len() {
+        let wave = [&input[pos..pos + chunk_size]];
+        let processed = resampler
+            .process(&wave, None)
+            .context("resampling audio chunk")?;
+        if let Some(ch) = processed.first() {
+            out.extend_from_slice(ch);
+        }
+        pos += chunk_size;
+    }
+
+    if pos < input.len() {
+        let mut tail = vec![0.0f32; chunk_size];
+        let rem = input.len() - pos;
+        tail[..rem].copy_from_slice(&input[pos..]);
+        let wave = [&tail[..]];
+        let processed = resampler
+            .process(&wave, None)
+            .context("resampling final audio chunk")?;
+        if let Some(ch) = processed.first() {
+            let keep = ((rem as f64) * (to_rate as f64) / (from_rate as f64)).ceil() as usize;
+            out.extend_from_slice(&ch[..keep.min(ch.len())]);
+        }
+    }
+
+    Ok(out)
+}
+
+/// Fast zero-latency linear resampler for small real-time streaming frames.
+pub fn resample_linear(input: &[f32], from_rate: u32, to_rate: u32) -> Vec<f32> {
+    if input.is_empty() || from_rate == to_rate || from_rate == 0 || to_rate == 0 {
+        return input.to_vec();
+    }
+    let ratio = from_rate as f64 / to_rate as f64;
+    let out_len = ((input.len() as f64) / ratio).round().max(1.0) as usize;
+    let mut out = Vec::with_capacity(out_len);
+    for i in 0..out_len {
+        let src_pos = i as f64 * ratio;
+        let idx = src_pos.floor() as usize;
+        let frac = (src_pos - idx as f64) as f32;
+        let a = input.get(idx).copied().unwrap_or(0.0);
+        let b = input.get(idx + 1).copied().unwrap_or(a);
+        out.push(a + (b - a) * frac);
+    }
+    out
+}
+
+/// Writes 16 kHz mono `f32` PCM samples to a 16-bit PCM WAV file.
+pub fn write_wav_16k_mono(path: &Path, samples: &[f32]) -> anyhow::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("creating {}", parent.display()))?;
+    }
+    let spec = hound::WavSpec {
+        channels: 1,
+        sample_rate: TARGET_SAMPLE_RATE,
+        bits_per_sample: 16,
+        sample_format: hound::SampleFormat::Int,
+    };
+    let mut writer = hound::WavWriter::create(path, spec)
+        .with_context(|| format!("creating WAV file {}", path.display()))?;
+    for &s in samples {
+        let clamped = s.clamp(-1.0, 1.0);
+        writer.write_sample((clamped * i16::MAX as f32) as i16)?;
+    }
+    writer.finalize()?;
+    Ok(())
+}
+
+/// Downmixes any interleaved multi-channel `f32` slice into mono `f32`.
+pub fn downmix_interleaved_to_mono(samples: &[f32], channels: usize) -> Vec<f32> {
+    if channels <= 1 {
+        return samples.to_vec();
+    }
+    let frames = samples.len() / channels;
+    let inv = 1.0 / channels as f32;
+    let mut out = Vec::with_capacity(frames);
+    for frame in samples.chunks_exact(channels) {
+        let sum: f32 = frame.iter().copied().sum();
+        out.push(sum * inv);
+    }
+    out
+}
+
+fn append_downmixed_mono(buf: &AudioBufferRef<'_>, out: &mut Vec<f32>) {
+    match buf {
+        AudioBufferRef::F32(b) => mix_planes(b.frames(), b.spec().channels.count(), out, |ch, i| {
+            b.chan(ch)[i]
+        }),
+        AudioBufferRef::F64(b) => mix_planes(b.frames(), b.spec().channels.count(), out, |ch, i| {
+            b.chan(ch)[i] as f32
+        }),
+        AudioBufferRef::S16(b) => mix_planes(b.frames(), b.spec().channels.count(), out, |ch, i| {
+            b.chan(ch)[i] as f32 / 32768.0
+        }),
+        AudioBufferRef::S24(b) => mix_planes(b.frames(), b.spec().channels.count(), out, |ch, i| {
+            b.chan(ch)[i].inner() as f32 / 8_388_608.0
+        }),
+        AudioBufferRef::S32(b) => mix_planes(b.frames(), b.spec().channels.count(), out, |ch, i| {
+            b.chan(ch)[i] as f32 / 2_147_483_648.0
+        }),
+        AudioBufferRef::S8(b) => mix_planes(b.frames(), b.spec().channels.count(), out, |ch, i| {
+            b.chan(ch)[i] as f32 / 128.0
+        }),
+        AudioBufferRef::U8(b) => mix_planes(b.frames(), b.spec().channels.count(), out, |ch, i| {
+            (b.chan(ch)[i] as f32 - 128.0) / 128.0
+        }),
+        AudioBufferRef::U16(b) => mix_planes(b.frames(), b.spec().channels.count(), out, |ch, i| {
+            (b.chan(ch)[i] as f32 - 32768.0) / 32768.0
+        }),
+        AudioBufferRef::U24(b) => mix_planes(b.frames(), b.spec().channels.count(), out, |ch, i| {
+            (b.chan(ch)[i].inner() as f32 - 8_388_608.0) / 8_388_608.0
+        }),
+        AudioBufferRef::U32(b) => mix_planes(b.frames(), b.spec().channels.count(), out, |ch, i| {
+            (b.chan(ch)[i] as f32 - 2_147_483_648.0) / 2_147_483_648.0
+        }),
+    }
+}
+
+fn mix_planes(
+    frames: usize,
+    channels: usize,
+    out: &mut Vec<f32>,
+    sample_at: impl Fn(usize, usize) -> f32,
+) {
+    let ch_count = channels.max(1);
+    let inv = 1.0 / ch_count as f32;
+    out.reserve(frames);
+    for i in 0..frames {
+        let mut sum = 0.0f32;
+        for ch in 0..ch_count {
+            sum += sample_at(ch, i);
+        }
+        out.push((sum * inv).clamp(-1.0, 1.0));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decodes_and_resamples_stereo_48k_wav_to_16k_mono() {
+        let dir = std::env::temp_dir().join(format!("superviser-speech-decode-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let wav_path = dir.join("tone_48k_stereo.wav");
+
+        let spec = hound::WavSpec {
+            channels: 2,
+            sample_rate: 48_000,
+            bits_per_sample: 16,
+            sample_format: hound::SampleFormat::Int,
+        };
+        let mut writer = hound::WavWriter::create(&wav_path, spec).unwrap();
+        for i in 0..48_000 {
+            let t = i as f32 / 48_000.0;
+            let sample = ((t * 440.0 * std::f32::consts::TAU).sin() * 0.5 * i16::MAX as f32) as i16;
+            writer.write_sample(sample).unwrap();
+            writer.write_sample(sample).unwrap();
+        }
+        writer.finalize().unwrap();
+
+        let decoded = decode_audio_file_to_16k_mono(&wav_path).unwrap();
+        assert_eq!(decoded.source_sample_rate, 48_000);
+        assert_eq!(decoded.source_channels, 2);
+        assert!(
+            (decoded.duration_secs - 1.0).abs() < 0.08,
+            "expected ~1.0s duration, got {}",
+            decoded.duration_secs
+        );
+        assert!(decoded.samples_16k.len() >= 15_000 && decoded.samples_16k.len() <= 17_000);
+        let peak = decoded
+            .samples_16k
+            .iter()
+            .fold(0.0f32, |m, &s| m.max(s.abs()));
+        assert!(peak > 0.25 && peak <= 1.0, "unexpected peak amplitude: {peak}");
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn recognizes_audio_extensions() {
+        assert!(is_supported_audio_file(Path::new("meeting.m4a")));
+        assert!(is_supported_audio_file(Path::new("call.MP3")));
+        assert!(is_supported_audio_file(Path::new("recording.wav")));
+        assert!(!is_supported_audio_file(Path::new("notes.md")));
+        assert!(!is_supported_audio_file(Path::new("main.rs")));
+    }
+}

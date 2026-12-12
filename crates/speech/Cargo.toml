@@ -1,0 +1,34 @@
+[package]
+name = "superviser-speech"
+description = "Local cross-platform speech transcription (Whisper + Parakeet V3), Silero VAD, pure-Rust audio decoding, and live meeting audio capture"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+reqwest.workspace = true
+futures-util.workspace = true
+tracing.workspace = true
+symphonia = { version = "0.5", features = ["all"] }
+rubato = "0.16"
+hound = "3.5"
+cpal = "0.17"
+transcribe-rs = { version = "0.3", features = ["onnx", "vad-silero"] }
+transcribe-cpp = "0.6"
+ort = "=2.0.0-rc.12"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+transcribe-cpp = { version = "0.6", features = ["metal"] }
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSString", "NSArray", "NSUUID", "NSValue", "NSObject"] }
+objc2-core-foundation = { version = "0.3", default-features = false, features = ["std", "CFBase", "CFDictionary", "CFString", "CFArray", "CFNumber"] }
+objc2-core-audio = { version = "0.3", features = ["AudioHardware", "objc2", "objc2-core-audio-types", "objc2-foundation"] }
+objc2-core-audio-types = { version = "0.3", features = ["CoreAudioBaseTypes"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+pipewire = "0.9"
