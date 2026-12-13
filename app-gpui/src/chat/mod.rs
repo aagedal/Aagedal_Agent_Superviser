@@ -62,12 +62,15 @@ use crate::windows::{
     open_settings_subscriptions,
 };
 use crate::{
-    AddProject, ArchiveActiveChat, AttachImage, Dismiss, FocusChatSearch, FocusComposer,
-    FocusModelPicker, FocusProjectPicker, FocusReasoningPicker, NewChat, NextChat, PrevChat,
-    StopGeneration, ToggleDictation, ToggleGitCommit, ToggleShortcutsHelp,
+    AddProject, ArchiveActiveChat, AttachImage, CopyLastReply, Dismiss, FocusChatSearch,
+    FocusComposer, FocusModelPicker, FocusProjectPicker, FocusReasoningPicker, NewChat,
+    NewChatPickProject, NextChat, OpenCommandPalette, PrevChat, RenameActiveChat, StopGeneration,
+    ToggleDeskDrawer, ToggleDictation, ToggleGitCommit, ToggleInfoPanel, ToggleShortcutsHelp,
+    ToggleSidebar,
 };
 
 
+mod command_palette;
 mod context_popovers;
 mod desk_drawer;
 mod events;
@@ -372,6 +375,16 @@ pub struct ChatWindow {
     expanded_work_groups: HashSet<usize>,
     expanded_cli_groups: HashSet<usize>,
     show_shortcuts_help: bool,
+    show_command_palette: bool,
+    command_palette_search: Entity<InputState>,
+    _command_palette_sub: Subscription,
+    command_palette_selected: usize,
+    command_palette_scroll: ScrollHandle,
+    sidebar_collapsed: bool,
+    renaming_session: Option<(String, String)>,
+    rename_session_input: Entity<InputState>,
+    _rename_session_sub: Subscription,
+    last_esc_stop_prompt: Option<Instant>,
     show_judge_explainer: bool,
     show_isolation_explainer: bool,
     empty_chat_entered_at: Instant,
@@ -448,6 +461,40 @@ impl ChatWindow {
                 }
                 InputEvent::PressEnter { .. } => {
                     this.confirm_new_chat_selection(window, cx);
+                }
+                _ => {}
+            },
+        );
+
+        let command_palette_search = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("Jump to thread, project, model, or command…")
+        });
+        let command_palette_sub = cx.subscribe_in(
+            &command_palette_search,
+            window,
+            |this, _, event: &InputEvent, window, cx| match event {
+                InputEvent::Change => {
+                    this.command_palette_selected = 0;
+                    cx.notify();
+                }
+                InputEvent::PressEnter { .. } => {
+                    let entries = this.command_palette_entries(cx);
+                    if let Some(entry) = entries.get(this.command_palette_selected) {
+                        this.execute_command_palette_action(entry.action.clone(), window, cx);
+                    }
+                }
+                _ => {}
+            },
+        );
+
+        let rename_session_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Thread title…"));
+        let rename_session_sub = cx.subscribe_in(
+            &rename_session_input,
+            window,
+            |this, _, event: &InputEvent, window, cx| match event {
+                InputEvent::PressEnter { .. } => {
+                    this.commit_rename_session(window, cx);
                 }
                 _ => {}
             },
@@ -1158,6 +1205,16 @@ impl ChatWindow {
             expanded_work_groups: HashSet::new(),
             expanded_cli_groups: HashSet::new(),
             show_shortcuts_help: false,
+            show_command_palette: false,
+            command_palette_search,
+            _command_palette_sub: command_palette_sub,
+            command_palette_selected: 0,
+            command_palette_scroll: ScrollHandle::new(),
+            sidebar_collapsed: false,
+            renaming_session: None,
+            rename_session_input,
+            _rename_session_sub: rename_session_sub,
+            last_esc_stop_prompt: None,
             show_judge_explainer: false,
             show_isolation_explainer: false,
             empty_chat_entered_at: Instant::now(),
@@ -3643,11 +3700,6 @@ impl ChatWindow {
             dock = dock.child(approval_card);
         }
 
-        // Keyboard shortcuts help panel (⌘/)
-        if self.show_shortcuts_help {
-            dock = dock.child(self.render_shortcuts_help(p, cx));
-        }
-
         // Slash autocomplete, @file autocomplete, follow-up queue, skills, memory, trust banner
         if let Some(q) = slash_query {
             dock = dock.child(self.render_slash_menu(q, p, cx));
@@ -5288,7 +5340,7 @@ impl Render for ChatWindow {
             .active_session
             .as_deref()
             .and_then(|id| self.sessions.iter().find(|s| s.id == id))
-            .map(|s| s.title.clone())
+            .map(|s| self.display_session_title(s))
             .unwrap_or_else(|| "New thread".into());
 
         let usage_ratio = self
@@ -5350,7 +5402,13 @@ impl Render for ChatWindow {
             .filter(|b| matches!(b, ChatBlock::User { .. }))
             .count()
             <= 1;
-        let working_text = if self.compacting {
+        let esc_stop_armed = self.busy
+            && self
+                .last_esc_stop_prompt
+                .is_some_and(|t| t.elapsed() < Duration::from_millis(1500));
+        let working_text = if esc_stop_armed {
+            "Press Esc again (or ⌘.) to stop generation".to_string()
+        } else if self.compacting {
             "Compacting earlier turns…".to_string()
         } else if waiting_for_user {
             "Waiting for you: allow or deny the request above.".to_string()
@@ -5783,9 +5841,10 @@ impl Render for ChatWindow {
             };
             sub_w + drawer_w
         };
+        let sidebar_w = if self.sidebar_collapsed { 0.0 } else { 308.0 };
         let info_panel_fits = proj.is_some()
             && !full_sub
-            && info_panel::info_panel_fits_width(viewport_w, 308.0, right_drawers_w);
+            && info_panel::info_panel_fits_width(viewport_w, sidebar_w, right_drawers_w);
         let show_floating_info_panel = info_panel_fits && self.show_info_panel;
         self.info_panel_last_rendered
             .set(show_floating_info_panel.then(Instant::now));
@@ -5868,50 +5927,109 @@ impl Render for ChatWindow {
             .on_drop(cx.listener(|this, dragged: &ReferencedThread, _, cx| {
                 this.attach_referenced_thread(dragged.clone(), cx);
             }))
-            .on_action(cx.listener(|this, _: &NewChat, window, cx| {
+            .on_action(cx.listener(|this, _: &OpenCommandPalette, window, cx| {
                 if this.active_presentation.is_some() {
+                    return;
+                }
+                if this.show_command_palette {
+                    this.close_command_palette(window, cx);
+                } else {
+                    this.open_command_palette(window, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &NewChat, window, cx| {
+                if this.has_blocking_modal() {
+                    return;
+                }
+                this.start_quick_new_chat(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &NewChatPickProject, window, cx| {
+                if this.has_blocking_modal() {
                     return;
                 }
                 this.open_new_chat_modal(window, cx);
             }))
+            .on_action(cx.listener(|this, _: &ToggleSidebar, _, cx| {
+                if this.has_blocking_modal() {
+                    return;
+                }
+                this.sidebar_collapsed = !this.sidebar_collapsed;
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &ToggleInfoPanel, _, cx| {
+                if this.has_blocking_modal() {
+                    return;
+                }
+                this.toggle_info_panel_drawer(cx);
+            }))
+            .on_action(cx.listener(|this, _: &ToggleDeskDrawer, _, cx| {
+                if this.has_blocking_modal() {
+                    return;
+                }
+                if !this.chat_mode.is_desk() && this.engine == ChatEngine::Builtin {
+                    this.set_chat_mode(ChatMode::Desk, cx);
+                } else {
+                    this.toggle_desk_drawer(cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &CopyLastReply, window, cx| {
+                if this.has_blocking_modal() {
+                    return;
+                }
+                this.copy_last_assistant_reply(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &RenameActiveChat, window, cx| {
+                if this.has_blocking_modal() {
+                    return;
+                }
+                if let (Some(pid), Some(sid)) =
+                    (this.selected_project.clone(), this.active_session.clone())
+                {
+                    this.begin_rename_session(pid, sid, window, cx);
+                }
+            }))
             .on_action(cx.listener(|this, _: &AddProject, window, cx| {
-                if this.active_presentation.is_some() {
+                if this.has_blocking_modal() {
                     return;
                 }
                 this.open_new_project_modal(window, cx);
             }))
             .on_action(cx.listener(|this, _: &AttachImage, window, cx| {
-                if this.active_presentation.is_some() {
+                if this.has_blocking_modal() {
                     return;
                 }
                 this.choose_images(window, cx);
             }))
             .on_action(cx.listener(|this, _: &ToggleDictation, window, cx| {
-                if this.active_presentation.is_some() {
+                if this.has_blocking_modal() {
                     return;
                 }
                 this.toggle_composer_dictation(window, cx);
             }))
             .on_action(cx.listener(|this, _: &FocusChatSearch, window, cx| {
-                if this.active_presentation.is_some() {
+                if this.has_blocking_modal() {
                     return;
                 }
+                if this.sidebar_collapsed {
+                    this.sidebar_collapsed = false;
+                }
                 this.sidebar_search.update(cx, |s, cx| s.focus(window, cx));
+                cx.notify();
             }))
             .on_action(cx.listener(|this, _: &FocusComposer, window, cx| {
-                if this.active_presentation.is_some() {
+                if this.has_blocking_modal() {
                     return;
                 }
                 this.focus_composer(window, cx);
             }))
             .on_action(cx.listener(|this, _: &PrevChat, window, cx| {
-                if this.active_presentation.is_some() {
+                if this.has_blocking_modal() {
                     return;
                 }
                 this.switch_adjacent_chat(-1, window, cx);
             }))
             .on_action(cx.listener(|this, _: &NextChat, window, cx| {
-                if this.active_presentation.is_some() {
+                if this.has_blocking_modal() {
                     return;
                 }
                 this.switch_adjacent_chat(1, window, cx);
@@ -5927,29 +6045,28 @@ impl Render for ChatWindow {
                 }
             }))
             .on_action(cx.listener(|this, _: &FocusModelPicker, _, cx| {
-                if this.active_presentation.is_some() {
+                if this.has_blocking_modal() {
                     return;
                 }
-                this.show_model_popover = !this.show_model_popover;
-                if this.show_model_popover {
-                    this.show_context_popover = false;
-                    this.show_reasoning_popover = false;
+                let next = !this.show_model_popover;
+                this.close_all_header_popovers();
+                this.show_model_popover = next;
+                if next {
+                    this.refresh_enabled_provider_usage(false, cx);
                 }
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &FocusReasoningPicker, _, cx| {
-                if this.active_presentation.is_some() {
+                if this.has_blocking_modal() {
                     return;
                 }
-                this.show_reasoning_popover = !this.show_reasoning_popover;
-                if this.show_reasoning_popover {
-                    this.show_context_popover = false;
-                    this.show_model_popover = false;
-                }
+                let next = !this.show_reasoning_popover;
+                this.close_all_header_popovers();
+                this.show_reasoning_popover = next;
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &ArchiveActiveChat, window, cx| {
-                if this.active_presentation.is_some() {
+                if this.has_blocking_modal() {
                     return;
                 }
                 if let (Some(pid), Some(sid)) =
@@ -5960,7 +6077,7 @@ impl Render for ChatWindow {
                 }
             }))
             .on_action(cx.listener(|this, _: &ToggleGitCommit, window, cx| {
-                if this.active_presentation.is_some() {
+                if this.has_blocking_modal() {
                     return;
                 }
                 if this
@@ -5975,18 +6092,24 @@ impl Render for ChatWindow {
                 }
             }))
             .on_action(cx.listener(|this, _: &StopGeneration, _, cx| {
-                if this.active_presentation.is_some() {
+                if this.has_blocking_modal() {
                     return;
                 }
                 if this.busy {
+                    this.last_esc_stop_prompt = None;
                     this.stop_current(cx);
                 }
             }))
-            .on_action(cx.listener(|this, _: &ToggleShortcutsHelp, _, cx| {
+            .on_action(cx.listener(|this, _: &ToggleShortcutsHelp, window, cx| {
                 if this.active_presentation.is_some() {
                     return;
                 }
-                this.show_shortcuts_help = !this.show_shortcuts_help;
+                let next = !this.show_shortcuts_help;
+                this.close_all_modals();
+                this.show_shortcuts_help = next;
+                if !next {
+                    this.focus_composer(window, cx);
+                }
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &Dismiss, window, cx| {
@@ -5996,8 +6119,9 @@ impl Render for ChatWindow {
                 this.handle_key_down(ev, window, cx);
             }))
             // Full-height recessed sidebar rising directly behind the macOS traffic lights
-            // (flat on `p.bg` with no panel fill or horizontal/vertical rules).
-            .child(
+            // (collapsible via ⌘B or the header sidebar toggle).
+            .when(!self.sidebar_collapsed, |root| {
+                root.child(
                 v_flex()
                     .w(px(308.0))
                     .flex_shrink_0()
@@ -6011,12 +6135,24 @@ impl Render for ChatWindow {
                             .flex_shrink_0()
                             .flex()
                             .items_center()
+                            .justify_between()
                             .pl(crate::design::traffic_light_left_padding(window))
-                            .pr_3()
+                            .pr_2()
                             .child(crate::main_window::render_mode_switcher(
                                 crate::main_window::NavView::Chat,
                                 p,
-                            )),
+                            ))
+                            .child(
+                                Button::new("collapse-sidebar-btn")
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(IconName::PanelLeftClose)
+                                    .tooltip("Hide sidebar (⌘B)")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.sidebar_collapsed = true;
+                                        cx.notify();
+                                    })),
+                            ),
                     )
                     // Sidebar body: search, project filter, thread list, archived, shortcuts
                     .child(
@@ -6560,7 +6696,8 @@ impl Render for ChatWindow {
                             ),
                     ),
                     ),
-            )
+                )
+            })
             // Main chat column: elevated paper plane flush to top/right/bottom,
             // casting a single faint left-edge shadow onto the recessed sidebar.
             .child(
@@ -6581,7 +6718,11 @@ impl Render for ChatWindow {
                             .flex_shrink_0()
                             .w_full()
                             .h(px(crate::main_window::UNIFIED_TOOLBAR_HEIGHT))
-                            .px_4()
+                            .when(self.sidebar_collapsed, |hdr| {
+                                hdr.pl(crate::design::traffic_light_left_padding(window))
+                                    .pr_4()
+                            })
+                            .when(!self.sidebar_collapsed, |hdr| hdr.px_4())
                             .gap_3()
                             .flex()
                             .items_center()
@@ -6596,6 +6737,23 @@ impl Render for ChatWindow {
                                     .min_w_0()
                                     .gap_2()
                                     .items_center()
+                                    .when(self.sidebar_collapsed, |row| {
+                                        row.child(crate::main_window::render_mode_switcher(
+                                            crate::main_window::NavView::Chat,
+                                            p,
+                                        ))
+                                        .child(
+                                            Button::new("expand-sidebar-btn")
+                                                .ghost()
+                                                .xsmall()
+                                                .icon(IconName::PanelLeftOpen)
+                                                .tooltip("Show sidebar (⌘B)")
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.sidebar_collapsed = false;
+                                                    cx.notify();
+                                                })),
+                                        )
+                                    })
                                     .when(show_breadcrumb, |row| {
                                         row.when_some(
                                             active_proj_badge.clone(),
@@ -7745,6 +7903,12 @@ impl Render for ChatWindow {
                             })
                     }),
             )
+            .when(self.show_command_palette, |root| {
+                root.child(self.render_command_palette(p, cx))
+            })
+            .when(self.show_shortcuts_help, |root| {
+                root.child(self.render_shortcuts_help(p, cx))
+            })
             .when(self.show_projects_popout, |root| {
                 root.child(self.render_projects_popout(p, cx))
             })

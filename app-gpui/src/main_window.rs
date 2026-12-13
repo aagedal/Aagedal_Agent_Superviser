@@ -479,7 +479,7 @@ impl MainWindow {
     }
 
     pub fn close_settings_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.secondary_nav != Some(SecondaryNav::Settings) {
+        if self.secondary_nav.is_none() {
             return;
         }
         self.secondary_nav = None;
@@ -498,6 +498,13 @@ impl MainWindow {
             }
         }
         cx.notify();
+    }
+
+    pub fn open_settings_models_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_settings_view(Some(SettingsTab::Models), window, cx);
+        self.settings.update(cx, |view, cx| {
+            view.focus_models_search(window, cx);
+        });
     }
 
     pub fn open_project_settings(

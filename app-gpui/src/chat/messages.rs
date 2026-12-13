@@ -2852,11 +2852,14 @@ impl ChatWindow {
             ChatEngine::OpenCode => "opencode".to_string(),
             ChatEngine::Subscription(pr) => pr.id().to_string(),
         };
+        let display_title = self.display_session_title(s);
+        let is_renaming = self.renaming_session.as_ref()
+            == Some(&(s.project_id.clone(), s.id.clone()));
         let drag_ref = ReferencedThread {
             project_id: s.project_id.clone(),
             project_name: s.project_name.clone(),
             session_id: s.id.clone(),
-            title: s.title.clone(),
+            title: display_title.clone(),
             harness: harness_key_for_drag,
             worktree_branch: s.worktree_branch.clone(),
         };
@@ -2917,6 +2920,35 @@ impl ChatWindow {
                     "end" => {
                         cx.stop_propagation();
                         this.focus_edge_session_row(false, window, cx);
+                    }
+                    "a" => {
+                        cx.stop_propagation();
+                        let archived = this.is_archived(&pid_key, &sid_key);
+                        this.archive_chat(pid_key.clone(), sid_key.clone(), !archived, window, cx);
+                    }
+                    "r" => {
+                        cx.stop_propagation();
+                        this.begin_rename_session(pid_key.clone(), sid_key.clone(), window, cx);
+                    }
+                    "backspace" | "delete" => {
+                        cx.stop_propagation();
+                        let already_armed = this
+                            .confirm_delete_chat
+                            .as_ref()
+                            .is_some_and(|(p, s, _, _)| p == &pid_key && s == &sid_key);
+                        if already_armed {
+                            this.delete_chat(pid_key.clone(), sid_key.clone(), engine_key, window, cx);
+                        } else {
+                            let title = this
+                                .sessions
+                                .iter()
+                                .find(|s| s.project_id == pid_key && s.id == sid_key)
+                                .map(|s| this.display_session_title(s))
+                                .unwrap_or_default();
+                            this.confirm_delete_chat =
+                                Some((pid_key.clone(), sid_key.clone(), title, engine_key));
+                            cx.notify();
+                        }
                     }
                     _ => {}
                 }
@@ -3007,7 +3039,14 @@ impl ChatWindow {
                         )
                         .child(status_right),
                 )
-                .child(
+                .child(if is_renaming {
+                    div()
+                        .id(("rename-flat", idx))
+                        .w_full()
+                        .on_click(|_, _, cx| cx.stop_propagation())
+                        .child(Input::new(&self.rename_session_input).small())
+                        .into_any_element()
+                } else {
                     div()
                         .w_full()
                         .text_sm()
@@ -3020,8 +3059,9 @@ impl ChatWindow {
                         } else {
                             gpui_kit::FontWeight::MEDIUM
                         })
-                        .child(s.title.clone()),
-                )
+                        .child(display_title.clone())
+                        .into_any_element()
+                })
             })
             .when(!show_project_header, |card| {
                 let status_right = if awaiting_approval {
@@ -3070,7 +3110,15 @@ impl ChatWindow {
                         .items_start()
                         .justify_between()
                         .gap_2()
-                        .child(
+                        .child(if is_renaming {
+                            div()
+                                .id(("rename-grp", idx))
+                                .flex_1()
+                                .min_w_0()
+                                .on_click(|_, _, cx| cx.stop_propagation())
+                                .child(Input::new(&self.rename_session_input).small())
+                                .into_any_element()
+                        } else {
                             div()
                                 .flex_1()
                                 .min_w_0()
@@ -3083,8 +3131,9 @@ impl ChatWindow {
                                     gpui_kit::FontWeight::MEDIUM
                                 })
                                 .truncate()
-                                .child(s.title.clone()),
-                        )
+                                .child(display_title.clone())
+                                .into_any_element()
+                        })
                         .child(status_right),
                 )
             })

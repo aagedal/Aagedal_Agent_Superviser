@@ -4595,89 +4595,167 @@ impl ChatWindow {
         p: crate::theme::Palette,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let rows: &[(&str, &str)] = &[
-            ("⌘N", "New chat (choose project)"),
-            ("⌘⇧O", "Add project folder…"),
-            ("⌘V / Drop / ⌘⇧I", "Paste, drag & drop, or attach screenshots/images"),
-            ("⌘⇧V", "Toggle voice dictation into composer"),
-            ("⌘F", "Search chats"),
-            ("⌘L / ⌘K", "Focus composer"),
-            ("⌘[ / ⌘]  or  ⌘⌥↑ / ⌘⌥↓", "Previous / next chat"),
-            ("↑ / ↓  (in chat list)", "Move between chats (Enter opens)"),
-            ("↑ / ↓ / Tab / Enter", "Navigate / commands & @file workspace autocomplete"),
-            ("Enter  (while busy)", "Steer the running agent mid-turn"),
-            ("⌥↵  or  Tab  (while busy)", "Queue follow-up message for after this turn"),
-            ("⌘⇧↓ / ⌘⇧↑", "Inspect sub-agent (full view on 2nd ⌘⇧↓) / step back"),
-            ("⌘⌥[ / ⌘⌥] / ⌘⇧K", "Cycle sibling sub-agents / stop inspected sub-agent"),
-            ("⌘⇧D", "Toggle multi-scope Diff Review Drawer"),
-            ("⌘⇧E / ⌘⇧T", "Expand/collapse all tool cards / thinking blocks"),
-            ("⌘⌥F", "Find in current chat transcript"),
-            ("⌘⇧P / ⌘⇧M", "Projects filter popout / model & thinking settings"),
-            ("⌘⇧G", "Toggle Git commit panel"),
-            ("⌘⇧A", "Archive current chat"),
-            ("⌘↵  (in panels)", "Save skill / Commit & Push / Create PR"),
-            ("⌘↵ / ⌘⌫  (on prompt)", "Allow / Deny pending tool approval"),
-            ("⌘.  or  Esc", "Dismiss panel / stop generation"),
-            ("PgUp / PgDn / Home / End", "Scroll message history"),
-            ("Tab / ⇧Tab", "Move keyboard focus between controls"),
-            ("⌘,", "Open Settings"),
+        let is_dark = cx.theme().mode == ThemeMode::Dark;
+        let sections: &[(&str, &[(&str, &str)])] = &[
+            (
+                "Navigation & Layout",
+                &[
+                    ("⌘K", "Command Palette (jump to threads, projects, models & actions)"),
+                    ("⌘N / ⌘⇧N", "Quick new chat in current project / choose project"),
+                    ("⌘B", "Show or hide sidebar"),
+                    ("⌘F", "Search threads in sidebar"),
+                    ("⌘L", "Focus message composer"),
+                    ("⌘[ / ⌘]  or  ⌘⌥↑ / ⌘⌥↓", "Previous / next visible chat"),
+                    ("↑ / ↓  (in chat list)", "Move between chats (↵ open, a archive, r rename)"),
+                    ("⌘I / ⌘⇧D / ⌘⇧J", "Toggle Inspector / Diff Review / Desk drawer"),
+                    ("⌘⇧P / ⌘⇧M / ⌘⇧R", "Projects filter / model selector / reasoning effort"),
+                    ("⌘, / ⌘⇧L", "Open Settings / open Learn"),
+                ],
+            ),
+            (
+                "Composer, Modes & Approvals",
+                &[
+                    ("⇧Tab", "Cycle Build / Plan / Desk mode (built-in harness)"),
+                    ("↑ / ↓ / Tab / ↵", "Navigate / commands & @file workspace autocomplete"),
+                    ("↵  (while busy)", "Steer the running agent mid-turn"),
+                    ("⌥↵  (while busy)", "Queue follow-up message for after this turn"),
+                    ("⌘V / ⌘⇧I", "Paste or attach screenshots & images"),
+                    ("⌘⇧V", "Toggle voice dictation into composer"),
+                    ("⌘↵ / ⌘⇧↵", "Allow once / Allow always pending tool approval"),
+                    ("⌘⌫ / ⌘⇧⌫", "Deny pending tool approval"),
+                    ("⌘.  or  Esc ×2", "Stop active generation"),
+                ],
+            ),
+            (
+                "Transcript, Git & Sub-agents",
+                &[
+                    ("⌘⇧C", "Copy last assistant reply"),
+                    ("⌘⇧U", "Rename current thread"),
+                    ("⌘⇧A", "Archive current chat (undoable)"),
+                    ("⌘⇧G", "Toggle Git commit panel"),
+                    ("⌘↵ / ⌘⇧↵  (in Git)", "Commit & Push / Commit only (also saves skill & slide)"),
+                    ("⌘⌥F", "Find in current chat transcript (↵ / ⇧↵ step matches)"),
+                    ("⌘⇧E / ⌘⇧T", "Expand/collapse all tool cards / thinking blocks"),
+                    ("⌘⇧↓ / ⌘⇧↑", "Inspect sub-agent (full view on 2nd press) / step back"),
+                    ("⌘⌥[ / ⌘⌥] / ⌘⇧K", "Cycle sibling sub-agents / stop inspected sub-agent"),
+                    ("⌥PgUp / ⌥PgDn", "Scroll transcript while composer is focused"),
+                    ("PgUp / PgDn / Home / End", "Scroll transcript (outside text inputs)"),
+                    ("⌘/  /  Esc", "Toggle shortcuts overlay / dismiss active layer"),
+                ],
+            ),
         ];
-        v_flex()
-            .flex_shrink_0()
-            .mx_4()
-            .mb_2()
-            .p_3()
-            .gap_2()
-            .rounded(px(8.0))
-            .border_1()
-            .border_color(p.accent.opacity(0.7))
-            .bg(p.panel)
-            .child(
-                h_flex()
-                    .justify_between()
-                    .items_center()
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                            .child("Keyboard shortcuts (⌘/)"),
-                    )
-                    .child(
-                        Button::new("shortcuts-help-close")
-                            .ghost()
-                            .xsmall()
-                            .label("Close (Esc)")
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.show_shortcuts_help = false;
-                                this.focus_composer(window, cx);
-                                cx.notify();
-                            })),
-                    ),
-            )
-            .child(
-                h_flex()
-                    .flex_wrap()
-                    .gap_x_4()
-                    .gap_y_1()
-                    .children(rows.iter().map(|(keys, desc)| {
-                        h_flex()
-                            .w(px(320.0))
-                            .gap_2()
-                            .items_center()
-                            .child(
-                                div()
-                                    .px(px(5.0))
-                                    .py(px(1.0))
-                                    .rounded(px(4.0))
-                                    .bg(p.chip)
-                                    .text_xs()
-                                    .font_family("Menlo")
-                                    .text_color(p.text)
-                                    .child(*keys),
-                            )
-                            .child(div().text_xs().text_color(p.muted).child(*desc))
-                    })),
-            )
+
+        let view_close = cx.entity().downgrade();
+        crate::ui::modal_backdrop("shortcuts-help-backdrop", is_dark, move |window, cx| {
+            if let Some(view) = view_close.upgrade() {
+                view.update(cx, |this, cx| {
+                    this.show_shortcuts_help = false;
+                    this.focus_composer(window, cx);
+                    cx.notify();
+                });
+            }
+        })
+        .child(
+            v_flex()
+                .id("shortcuts-help-modal")
+                .w(px(640.0))
+                .max_w(px(720.0))
+                .max_h(px(560.0))
+                .rounded(crate::design::radius::XL)
+                .border_1()
+                .border_color(p.line)
+                .bg(p.panel)
+                .shadow(crate::design::shadow::dialog(is_dark))
+                .overflow_hidden()
+                .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                    window.prevent_default();
+                    cx.stop_propagation();
+                })
+                .on_click(|_, _, cx| {
+                    cx.stop_propagation();
+                })
+                .child(
+                    h_flex()
+                        .flex_shrink_0()
+                        .px_4()
+                        .py_3()
+                        .justify_between()
+                        .items_center()
+                        .border_b_1()
+                        .border_color(p.line)
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .items_center()
+                                .child(
+                                    Icon::new(IconName::Keyboard)
+                                        .size(px(15.0))
+                                        .text_color(p.accent),
+                                )
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                        .child("Keyboard Shortcuts"),
+                                ),
+                        )
+                        .child(
+                            Button::new("shortcuts-help-close")
+                                .ghost()
+                                .xsmall()
+                                .label("Close (Esc)")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.show_shortcuts_help = false;
+                                    this.focus_composer(window, cx);
+                                    cx.notify();
+                                })),
+                        ),
+                )
+                .child(
+                    div()
+                        .id("shortcuts-help-scroll")
+                        .flex_1()
+                        .min_h_0()
+                        .overflow_y_scroll()
+                        .p_4()
+                        .child(
+                            v_flex()
+                                .w_full()
+                                .gap_4()
+                                .children(sections.iter().map(|(heading, rows)| {
+                                    v_flex()
+                                        .w_full()
+                                        .gap_1p5()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                .text_color(p.accent)
+                                                .child(*heading),
+                                        )
+                                        .children(rows.iter().map(|(keys, desc)| {
+                                            h_flex()
+                                                .w_full()
+                                                .py_1()
+                                                .justify_between()
+                                                .items_center()
+                                                .gap_3()
+                                                .border_b_1()
+                                                .border_color(p.line.opacity(0.35))
+                                                .child(
+                                                    div()
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .text_xs()
+                                                        .text_color(p.text)
+                                                        .child(*desc),
+                                                )
+                                                .child(crate::ui::kbd_badge(*keys, p))
+                                        }))
+                                })),
+                        ),
+                ),
+        )
     }
 
     pub(super) fn render_image_lightbox(

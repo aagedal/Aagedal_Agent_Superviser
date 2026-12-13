@@ -550,6 +550,16 @@ pub fn close_settings_overlay(cx: &mut App) {
     });
 }
 
+pub fn open_settings_models_search(cx: &mut App) {
+    cx.defer(move |cx| {
+        if let Some((handle, entity)) = cx.global::<AppGlobals>().main_window.clone() {
+            let _ = handle.update(cx, |_, window, cx| {
+                entity.update(cx, |view, cx| view.open_settings_models_search(window, cx));
+            });
+        }
+    });
+}
+
 pub fn open_chat_subscription(provider: SubscriptionProvider, cx: &mut App) {
     cx.defer(move |cx| {
         let backend = cx.global::<AppGlobals>().backend.clone();
