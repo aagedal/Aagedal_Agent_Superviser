@@ -485,6 +485,79 @@ pub fn open_settings(initial_tab: Option<SettingsTab>, cx: &mut App) {
     });
 }
 
+pub fn open_automations(cx: &mut App) {
+    cx.defer(move |cx| {
+        if let Some((handle, entity)) = cx.global::<AppGlobals>().main_window.clone() {
+            let ok = handle.update(cx, |_, window, cx| {
+                entity.update(cx, |view, cx| view.open_automations_view(window, cx));
+                window.activate_window();
+            });
+            if ok.is_ok() {
+                activate_regular(cx);
+                return;
+            }
+        }
+        let backend = cx.global::<AppGlobals>().backend.clone();
+        let default_tab = if backend.app.mode() == AppMode::Server {
+            default_server_tab(&backend)
+        } else {
+            SettingsTab::Models
+        };
+        if let Some((handle, entity)) = spawn_main_window(None, false, default_tab, cx) {
+            let _ = handle.update(cx, |_, window, cx| {
+                entity.update(cx, |view, cx| view.open_automations_view(window, cx));
+            });
+        }
+    });
+}
+
+pub fn open_chat_thread(
+    project_id: String,
+    session_id: String,
+    harness: String,
+    cx: &mut App,
+) {
+    cx.defer(move |cx| {
+        let backend = cx.global::<AppGlobals>().backend.clone();
+        if backend.app.mode() != AppMode::Chat {
+            if let Err(e) = backend.app.set_mode(AppMode::Chat) {
+                tracing::warn!("switching to chat mode: {e:#}");
+            }
+            backend.spawn_start_server();
+            crate::apply_app_menus(AppMode::Chat, cx);
+            cx.global::<AppGlobals>().refresh_tray();
+        }
+        activate_regular(cx);
+        if let Some((handle, entity)) = cx.global::<AppGlobals>().main_window.clone() {
+            let ok = handle.update(cx, |_, window, cx| {
+                entity.update(cx, |view, cx| {
+                    view.open_chat_thread(
+                        project_id.clone(),
+                        session_id.clone(),
+                        harness.clone(),
+                        window,
+                        cx,
+                    );
+                });
+                window.set_window_title(main_window_title(AppMode::Chat));
+                window.activate_window();
+            });
+            if ok.is_ok() {
+                return;
+            }
+        }
+        if let Some((handle, entity)) =
+            spawn_main_window(Some(project_id.clone()), false, SettingsTab::Models, cx)
+        {
+            let _ = handle.update(cx, |_, window, cx| {
+                entity.update(cx, |view, cx| {
+                    view.open_chat_thread(project_id, session_id, harness, window, cx);
+                });
+            });
+        }
+    });
+}
+
 pub fn open_learn(cx: &mut App) {
     cx.defer(move |cx| {
         if let Some((handle, entity)) = cx.global::<AppGlobals>().main_window.clone() {

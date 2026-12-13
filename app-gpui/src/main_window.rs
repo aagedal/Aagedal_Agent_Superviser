@@ -21,12 +21,15 @@ use gpui_kit::{
 use superviser_backend::{AppEvent, AppMode, EventMask, LoadState, ReasoningLevel};
 use superviser_guard::Verdict;
 
+use crate::automations_view::AutomationsView;
 use crate::backend::{Backend, MutexExt};
 use crate::chat::ChatWindow;
 use crate::learn_view::LearnView;
 use crate::settings::{SettingsSurface, SettingsTab, SettingsWindow};
 use crate::theme::palette;
-use crate::windows::{main_window_title, open_learn, open_settings, switch_mode};
+use crate::windows::{
+    main_window_title, open_automations, open_learn, open_settings, switch_mode,
+};
 
 pub const UNIFIED_TOOLBAR_HEIGHT: f32 = 44.0;
 
@@ -35,19 +38,21 @@ pub enum NavView {
     Chat,
     Server,
     Settings,
+    Automations,
     Learn,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SecondaryNav {
     Settings,
+    Automations,
     Learn,
 }
 
-/// Shared Chat / Server / Settings / Learn segmented controller rendered at the exact same size
-/// and position across every view.
-/// Settings and Learn display only their icons when unselected to save space, revealing their
-/// labels when active.
+/// Shared Chat / Server / Settings / Automations / Learn segmented controller rendered at the exact
+/// same size and position across every view.
+/// Settings, Automations, and Learn display only their icons when unselected to save space,
+/// revealing their labels when active.
 pub fn render_mode_switcher(active: NavView, p: crate::theme::Palette) -> impl IntoElement {
     let segment = |id: &'static str,
                    icon: IconName,
@@ -58,8 +63,8 @@ pub fn render_mode_switcher(active: NavView, p: crate::theme::Palette) -> impl I
         h_flex()
             .id(id)
             .h(px(24.0))
-            .px(if label.is_some() { px(8.0) } else { px(6.5) })
-            .gap(px(5.0))
+            .px(if label.is_some() { px(7.0) } else { px(5.0) })
+            .gap(px(4.0))
             .items_center()
             .justify_center()
             .rounded(crate::design::radius::SM)
@@ -83,6 +88,7 @@ pub fn render_mode_switcher(active: NavView, p: crate::theme::Palette) -> impl I
                     NavView::Chat => switch_mode(AppMode::Chat, false, cx),
                     NavView::Server => switch_mode(AppMode::Server, false, cx),
                     NavView::Settings => open_settings(None, cx),
+                    NavView::Automations => open_automations(cx),
                     NavView::Learn => open_learn(cx),
                 }
             })
@@ -105,7 +111,7 @@ pub fn render_mode_switcher(active: NavView, p: crate::theme::Palette) -> impl I
     h_flex()
         .flex_shrink_0()
         .p(px(2.0))
-        .gap(px(2.0))
+        .gap(px(1.5))
         .items_center()
         .rounded(crate::design::radius::MD)
         .bg(p.chip)
@@ -134,6 +140,14 @@ pub fn render_mode_switcher(active: NavView, p: crate::theme::Palette) -> impl I
             active == NavView::Settings,
             "Settings: models, projects, knowledge, speech & safety (⌘,)",
             NavView::Settings,
+        ))
+        .child(segment(
+            "toolbar-mode-automations",
+            IconName::Clock,
+            (active == NavView::Automations).then_some("Automations"),
+            active == NavView::Automations,
+            "Automations: scheduled tasks & recurring agent runs",
+            NavView::Automations,
         ))
         .child(segment(
             "toolbar-mode-learn",
@@ -230,6 +244,7 @@ pub struct MainWindow {
     backend: Arc<Backend>,
     chat: Entity<ChatWindow>,
     settings: Entity<SettingsWindow>,
+    automations: Entity<AutomationsView>,
     learn: Entity<LearnView>,
     secondary_nav: Option<SecondaryNav>,
     show_server_model_popover: bool,
@@ -271,6 +286,7 @@ impl MainWindow {
                 cx,
             )
         });
+        let automations = cx.new(|cx| AutomationsView::new(backend.clone(), window, cx));
         let learn = cx.new(|cx| LearnView::new(window, cx));
 
         if chat_visible {
@@ -383,6 +399,7 @@ impl MainWindow {
             backend,
             chat,
             settings,
+            automations,
             learn,
             secondary_nav,
             show_server_model_popover: false,
@@ -397,10 +414,35 @@ impl MainWindow {
         cx.notify();
     }
 
+    pub fn open_automations_view(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.secondary_nav = Some(SecondaryNav::Automations);
+        self.show_server_model_popover = false;
+        self.automations
+            .update(cx, |view, cx| view.focus(window, cx));
+        cx.notify();
+    }
+
     pub fn open_learn_view(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.secondary_nav = Some(SecondaryNav::Learn);
         self.show_server_model_popover = false;
         self.learn.update(cx, |view, cx| view.focus(window, cx));
+        cx.notify();
+    }
+
+    pub fn open_chat_thread(
+        &mut self,
+        project_id: String,
+        session_id: String,
+        harness: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.secondary_nav = None;
+        self.show_server_model_popover = false;
+        self.chat.update(cx, |view, cx| {
+            view.ensure_initialized(cx);
+            view.open_thread_by_harness(project_id, session_id, &harness, window, cx);
+        });
         cx.notify();
     }
 
@@ -1293,7 +1335,12 @@ impl MainWindow {
             .child(self.render_server_toolbar_controls(cx))
     }
 
-    fn render_settings_toolbar(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_nav_toolbar(
+        &self,
+        nav: NavView,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let is_dark = cx.theme().mode == ThemeMode::Dark;
         let p = palette(is_dark);
         let left_pad = if window.is_fullscreen() {
@@ -1308,7 +1355,7 @@ impl MainWindow {
             .pr_3()
             .bg(p.bg)
             .border_b_0()
-            .child(render_mode_switcher(NavView::Settings, p))
+            .child(render_mode_switcher(nav, p))
     }
 }
 
@@ -1319,6 +1366,7 @@ impl Render for MainWindow {
         let mode = self.backend.app.mode();
         let active_nav = match self.secondary_nav {
             Some(SecondaryNav::Settings) => NavView::Settings,
+            Some(SecondaryNav::Automations) => NavView::Automations,
             Some(SecondaryNav::Learn) => NavView::Learn,
             None if mode == AppMode::Server => NavView::Server,
             None => NavView::Chat,
@@ -1331,9 +1379,13 @@ impl Render for MainWindow {
             .when(active_nav == NavView::Server, |root| {
                 root.child(self.render_server_toolbar(window, cx))
             })
-            .when(active_nav == NavView::Settings, |root| {
-                root.child(self.render_settings_toolbar(window, cx))
-            })
+            .when(
+                matches!(
+                    active_nav,
+                    NavView::Settings | NavView::Automations | NavView::Learn
+                ),
+                |root| root.child(self.render_nav_toolbar(active_nav, window, cx)),
+            )
             .child(
                 div()
                     .relative()
@@ -1348,6 +1400,10 @@ impl Render for MainWindow {
                         NavView::Server | NavView::Settings => div()
                             .size_full()
                             .child(self.settings.clone())
+                            .into_any_element(),
+                        NavView::Automations => div()
+                            .size_full()
+                            .child(self.automations.clone())
                             .into_any_element(),
                         NavView::Learn => div()
                             .size_full()

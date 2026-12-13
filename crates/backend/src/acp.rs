@@ -2266,6 +2266,30 @@ impl Engine {
             }));
             issued_tokens.push(cap_token);
         }
+        if let Some(url) = app.automations_mcp_url(
+            &project.id,
+            Some(self.backend.key()),
+            session,
+            self.vm.is_some(),
+        ) {
+            let cap_token = app.mcp_caps.issue(
+                McpEndpointKind::Automations,
+                &project.id,
+                self.backend,
+                self.engine_id,
+                session,
+                trusted_host_client,
+            );
+            servers.push(json!({
+                "type": "http",
+                "name": "superviser-automations",
+                "url": url,
+                "headers": [
+                    { "name": "Authorization", "value": format!("Bearer {cap_token}") }
+                ]
+            }));
+            issued_tokens.push(cap_token);
+        }
         (servers, issued_tokens)
     }
 

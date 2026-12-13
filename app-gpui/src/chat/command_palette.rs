@@ -38,6 +38,7 @@ pub(super) enum PaletteAction {
     ToggleAllThinking,
     ToggleShortcutsHelp,
     OpenSettings,
+    OpenAutomations,
     OpenLearn,
     SwitchToServerMode,
     OpenThread {
@@ -392,6 +393,15 @@ impl ChatWindow {
             800,
         );
         push_action(
+            "Open Automations",
+            Some("Scheduled tasks & recurring agent runs"),
+            None,
+            IconName::Clock,
+            "automations schedule cron tasks recurring timer",
+            PaletteAction::OpenAutomations,
+            798,
+        );
+        push_action(
             "Open Learn",
             Some("Interactive concept map & shell command explainer"),
             Some("⌘⇧L"),
@@ -633,6 +643,9 @@ impl ChatWindow {
             }
             PaletteAction::OpenSettings => {
                 crate::windows::open_settings(None, cx);
+            }
+            PaletteAction::OpenAutomations => {
+                crate::windows::open_automations(cx);
             }
             PaletteAction::OpenLearn => {
                 crate::windows::open_learn(cx);

@@ -10,6 +10,7 @@
 //!   cargo run -p agent-superviser-gpui -- --tray-only
 
 mod about;
+mod automations_view;
 mod backend;
 mod chat;
 mod design;
@@ -74,6 +75,7 @@ gpui_kit::actions!(
         OpenSettingsAction,
         OpenChatAction,
         OpenSetupAction,
+        OpenAutomationsAction,
         OpenLearnAction,
         OpenLogsFolder,
         SwitchModeAction,
@@ -214,6 +216,7 @@ pub fn apply_app_menus(mode: AppMode, cx: &mut gpui_kit::App) {
         items: vec![
             MenuItem::action("Minimize", MinimizeWindow),
             MenuItem::separator(),
+            MenuItem::action("Automations…", OpenAutomationsAction),
             MenuItem::action("Learn…", OpenLearnAction),
             MenuItem::action("Keyboard Shortcuts", ToggleShortcutsHelp),
         ],
@@ -311,6 +314,9 @@ fn main() {
             });
             cx.on_action(|_: &OpenSetupAction, cx| {
                 open_setup(cx);
+            });
+            cx.on_action(|_: &OpenAutomationsAction, cx| {
+                crate::windows::open_automations(cx);
             });
             cx.on_action(|_: &OpenLearnAction, cx| {
                 crate::windows::open_learn(cx);
@@ -481,7 +487,8 @@ fn main() {
                         | AppEvent::Subagent(_)
                         | AppEvent::PrWatch(_)
                         | AppEvent::Docs
-                        | AppEvent::Thread(_) => false,
+                        | AppEvent::Thread(_)
+                        | AppEvent::Automations => false,
                     };
                     if refresh {
                         cx.update(|cx| {
@@ -658,6 +665,10 @@ fn app_key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("cmd-f", FocusSearch, Some("LearnWindow")),
         KeyBinding::new("cmd-f", FocusSearch, Some("LearnWindow > Input")),
         KeyBinding::new("escape", Dismiss, Some("LearnWindow")),
+        // Automations view shortcuts
+        KeyBinding::new("cmd-f", FocusSearch, Some("AutomationsWindow")),
+        KeyBinding::new("cmd-f", FocusSearch, Some("AutomationsWindow > Input")),
+        KeyBinding::new("escape", Dismiss, Some("AutomationsWindow")),
         // Setup window shortcuts
         KeyBinding::new("cmd-1", SelectStep1, Some("SetupWindow")),
         KeyBinding::new("cmd-2", SelectStep2, Some("SetupWindow")),

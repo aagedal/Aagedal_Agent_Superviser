@@ -124,6 +124,7 @@ version = "0.5.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
+ "chrono",
  "entropy",
  "gpui-kit",
  "image",
@@ -8801,6 +8802,7 @@ version = "0.5.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
+ "chrono",
  "entropy",
  "futures-util",
  "reqwest",
