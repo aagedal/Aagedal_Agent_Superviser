@@ -44,11 +44,12 @@ where
 
     for &(pattern, label) in CALL_PROCESS_PATTERNS {
         if names.iter().any(|n| {
-            n == pattern
-                || n == format!("{pattern}.exe")
-                || n.starts_with(&format!("{pattern} "))
-                || (pattern == "cpthost" && n.contains("cpthost"))
-                || (pattern == "avconferenced" && n.contains("avconferenced"))
+            let s = n.as_str();
+            s == pattern
+                || s.strip_suffix(".exe") == Some(pattern)
+                || s.starts_with(pattern) && s[pattern.len()..].starts_with(' ')
+                || (pattern == "cpthost" && s.contains("cpthost"))
+                || (pattern == "avconferenced" && s.contains("avconferenced"))
         }) {
             return Some(label);
         }
