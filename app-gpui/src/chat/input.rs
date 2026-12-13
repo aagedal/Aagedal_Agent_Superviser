@@ -1521,9 +1521,8 @@ impl ChatWindow {
             cx.notify();
         } else if self.desk_confirm_delete_meeting.take().is_some()
             || self.desk_confirm_delete_deck.take().is_some()
+            || self.desk_inspecting_doc.take().is_some()
         {
-            cx.notify();
-        } else if self.desk_inspecting_doc.take().is_some() {
             cx.notify();
         } else if self.desk_selected_meeting.is_some() {
             self.close_desk_meeting(cx);

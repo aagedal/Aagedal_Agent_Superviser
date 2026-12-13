@@ -496,11 +496,10 @@ impl ChatWindow {
         let rename_session_sub = cx.subscribe_in(
             &rename_session_input,
             window,
-            |this, _, event: &InputEvent, window, cx| match event {
-                InputEvent::PressEnter { .. } => {
+            |this, _, event: &InputEvent, window, cx| {
+                if let InputEvent::PressEnter { .. } = event {
                     this.commit_rename_session(window, cx);
                 }
-                _ => {}
             },
         );
 

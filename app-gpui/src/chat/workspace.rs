@@ -724,14 +724,16 @@ impl ChatWindow {
         cx.notify();
     }
 
+    #[cfg(test)]
     pub(super) fn diff_drawer_width_bounds(viewport_w: f32) -> (f32, f32) {
         Self::diff_drawer_width_bounds_for(viewport_w, 308.0)
     }
 
     pub(super) fn diff_drawer_width_bounds_for(viewport_w: f32, sidebar_w: f32) -> (f32, f32) {
         // Reserve room for the active sidebar (308px when open, 0 when collapsed) plus a
-        // comfortable chat column (~380px+) so opening Diff/Desk never crushes the composer.
-        let max_w = (viewport_w - sidebar_w - 380.0).clamp(260.0, 820.0);
+        // comfortable chat column (~352px+, 660px total when sidebar is open) so opening
+        // Diff/Desk on the default 1080px window leaves a usable composer without cramping.
+        let max_w = (viewport_w - sidebar_w - 352.0).clamp(260.0, 820.0);
         let min_w = 240.0_f32.min(max_w);
         (min_w, max_w)
     }

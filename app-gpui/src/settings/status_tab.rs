@@ -2266,7 +2266,7 @@ pub(super) fn format_bytes_compact(bytes: u64) -> String {
 }
 
 pub(super) fn format_duration_ms(ms: u64) -> String {
-    crate::format::format_duration_ms(ms)
+    crate::format::format_duration_ms_spaced(ms)
 }
 
 pub(super) fn format_relative_unix(epoch_secs: f64) -> String {

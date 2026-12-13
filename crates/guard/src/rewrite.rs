@@ -1374,9 +1374,7 @@ impl StreamGuard {
         let mut changed = false;
         let mut finished = false;
         let mut out = Vec::new();
-        let Some(choices) = event.get_mut("choices").and_then(Value::as_array_mut) else {
-            return None;
-        };
+        let choices = event.get_mut("choices").and_then(Value::as_array_mut)?;
         for choice in choices {
             if !choice.is_object() {
                 continue;

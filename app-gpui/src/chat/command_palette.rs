@@ -504,7 +504,7 @@ impl ChatWindow {
             }
         }
 
-        entries.sort_by(|a, b| b.score.cmp(&a.score));
+        entries.sort_by_key(|a| std::cmp::Reverse(a.score));
         entries.truncate(30);
         entries
     }

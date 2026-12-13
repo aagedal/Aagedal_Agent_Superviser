@@ -213,13 +213,15 @@ impl AppEvent {
     }
 }
 
+type EventSubscriber = (EventMask, mpsc::UnboundedSender<Arc<AppEvent>>);
+
 /// Lossless fan-out event bus backed by per-subscriber unbounded mpsc channels.
 ///
 /// Events are wrapped once in [`Arc`] so fan-out across windows and background tasks
 /// avoids deep-cloning high-frequency streaming payloads.
 #[derive(Clone, Default)]
 pub struct EventBus {
-    subscribers: Arc<Mutex<Vec<(EventMask, mpsc::UnboundedSender<Arc<AppEvent>>)>>>,
+    subscribers: Arc<Mutex<Vec<EventSubscriber>>>,
 }
 
 impl EventBus {
