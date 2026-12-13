@@ -64,7 +64,7 @@ use crate::windows::{
 use crate::{
     AddProject, ArchiveActiveChat, AttachImage, Dismiss, FocusChatSearch, FocusComposer,
     FocusModelPicker, FocusProjectPicker, FocusReasoningPicker, NewChat, NextChat, PrevChat,
-    StopGeneration, ToggleGitCommit, ToggleShortcutsHelp,
+    StopGeneration, ToggleDictation, ToggleGitCommit, ToggleShortcutsHelp,
 };
 
 
@@ -181,12 +181,29 @@ pub struct ChatWindow {
     desk_notes_flush_seq: Arc<std::sync::atomic::AtomicU64>,
     desk_editing_title: bool,
     desk_meeting_title_input: Entity<InputState>,
+    _desk_meeting_title_sub: Subscription,
     desk_meeting_notes_input: Entity<TextareaState>,
     _desk_meeting_notes_sub: Subscription,
     desk_detail_title_input: Entity<InputState>,
     _desk_detail_title_sub: Subscription,
     desk_detail_notes_input: Entity<TextareaState>,
     _desk_detail_notes_sub: Subscription,
+    desk_filter_input: Entity<InputState>,
+    _desk_filter_sub: Subscription,
+    desk_show_all_meetings: bool,
+    desk_show_all_docs: bool,
+    desk_show_all_audio: bool,
+    desk_show_all_slides: bool,
+    desk_summary_template: superviser_backend::MeetingSummaryTemplate,
+    desk_transcript_search_input: Entity<InputState>,
+    _desk_transcript_search_sub: Subscription,
+    desk_renaming_speaker: Option<String>,
+    desk_speaker_rename_input: Entity<InputState>,
+    _desk_speaker_rename_sub: Subscription,
+    desk_editing_segment: Option<usize>,
+    desk_segment_edit_input: Entity<InputState>,
+    _desk_segment_edit_sub: Subscription,
+    desk_copied_transcript: bool,
     post_edit_check_override: Option<String>,
     cached_post_edit_configured: Option<String>,
     cached_post_edit_detected: Option<String>,
@@ -444,6 +461,32 @@ impl ChatWindow {
 
         let desk_meeting_title_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("Meeting title (optional)"));
+        let desk_meeting_title_sub = cx.subscribe_in(
+            &desk_meeting_title_input,
+            window,
+            |this, entity, event: &InputEvent, _, cx| {
+                if matches!(event, InputEvent::Change) && this.backend.app.speech.is_recording() {
+                    let title = entity.read(cx).value().to_string();
+                    this.backend.app.speech.set_live_meeting_title(&title);
+                    let seq = this
+                        .desk_notes_flush_seq
+                        .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                        .wrapping_add(1);
+                    let seq_ref = this.desk_notes_flush_seq.clone();
+                    let app = this.backend.app.clone();
+                    this.backend.tokio.spawn(async move {
+                        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+                        if seq_ref.load(std::sync::atomic::Ordering::SeqCst) != seq {
+                            return;
+                        }
+                        let _ = tokio::task::spawn_blocking(move || {
+                            app.speech.flush_live_notes_disk();
+                        })
+                        .await;
+                    });
+                }
+            },
+        );
         let desk_meeting_notes_input = cx.new(|cx| {
             TextareaState::new(window, cx).placeholder(
                 "Jot down attendee names, acronyms, technical terms, or highlights — guides speech spelling and summaries…",
@@ -503,6 +546,58 @@ impl ChatWindow {
                 if matches!(event, InputEvent::Change) {
                     cx.notify();
                 }
+            },
+        );
+        let desk_filter_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Filter meetings, docs, slides…"));
+        let desk_filter_sub = cx.subscribe_in(
+            &desk_filter_input,
+            window,
+            |_this, _, event: &InputEvent, _, cx| {
+                if matches!(event, InputEvent::Change) {
+                    cx.notify();
+                }
+            },
+        );
+        let desk_transcript_search_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Search transcript…"));
+        let desk_transcript_search_sub = cx.subscribe_in(
+            &desk_transcript_search_input,
+            window,
+            |_this, _, event: &InputEvent, _, cx| {
+                if matches!(event, InputEvent::Change) {
+                    cx.notify();
+                }
+            },
+        );
+        let desk_speaker_rename_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("New speaker name…"));
+        let desk_speaker_rename_sub = cx.subscribe_in(
+            &desk_speaker_rename_input,
+            window,
+            |this, _, event: &InputEvent, window, cx| match event {
+                InputEvent::PressEnter { .. } => {
+                    this.commit_desk_speaker_rename(window, cx);
+                }
+                InputEvent::Change => {
+                    cx.notify();
+                }
+                _ => {}
+            },
+        );
+        let desk_segment_edit_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Edit transcript line…"));
+        let desk_segment_edit_sub = cx.subscribe_in(
+            &desk_segment_edit_input,
+            window,
+            |this, _, event: &InputEvent, window, cx| match event {
+                InputEvent::PressEnter { .. } => {
+                    this.commit_desk_segment_edit(window, cx);
+                }
+                InputEvent::Change => {
+                    cx.notify();
+                }
+                _ => {}
             },
         );
         let initial_desk_mode = selected_project
@@ -862,12 +957,29 @@ impl ChatWindow {
             desk_notes_flush_seq: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             desk_editing_title: false,
             desk_meeting_title_input,
+            _desk_meeting_title_sub: desk_meeting_title_sub,
             desk_meeting_notes_input,
             _desk_meeting_notes_sub: desk_meeting_notes_sub,
             desk_detail_title_input,
             _desk_detail_title_sub: desk_detail_title_sub,
             desk_detail_notes_input,
             _desk_detail_notes_sub: desk_detail_notes_sub,
+            desk_filter_input,
+            _desk_filter_sub: desk_filter_sub,
+            desk_show_all_meetings: false,
+            desk_show_all_docs: false,
+            desk_show_all_audio: false,
+            desk_show_all_slides: false,
+            desk_summary_template: superviser_backend::MeetingSummaryTemplate::Standard,
+            desk_transcript_search_input,
+            _desk_transcript_search_sub: desk_transcript_search_sub,
+            desk_renaming_speaker: None,
+            desk_speaker_rename_input,
+            _desk_speaker_rename_sub: desk_speaker_rename_sub,
+            desk_editing_segment: None,
+            desk_segment_edit_input,
+            _desk_segment_edit_sub: desk_segment_edit_sub,
+            desk_copied_transcript: false,
             post_edit_check_override: None,
             cached_post_edit_configured: None,
             cached_post_edit_detected: None,
@@ -3916,6 +4028,30 @@ impl ChatWindow {
                                 .when(is_dictating, |row| {
                                     row.child(
                                         h_flex()
+                                            .id("composer-dictation-bar-cancel")
+                                            .cursor_pointer()
+                                            .px_2()
+                                            .py(px(2.0))
+                                            .items_center()
+                                            .rounded(px(6.0))
+                                            .bg(p.surface_subtle)
+                                            .border_1()
+                                            .border_color(p.line)
+                                            .hover(move |d| d.bg(p.hover))
+                                            .text_size(px(11.0))
+                                            .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                            .text_color(p.muted)
+                                            .tooltip(|w, cx| {
+                                                Tooltip::new("Discard recording (Esc)")
+                                                    .build(w, cx)
+                                            })
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.cancel_composer_dictation(window, cx);
+                                            }))
+                                            .child("Cancel"),
+                                    )
+                                    .child(
+                                        h_flex()
                                             .id("composer-dictation-bar-stop")
                                             .cursor_pointer()
                                             .px_2()
@@ -3930,6 +4066,10 @@ impl ChatWindow {
                                             .text_size(px(11.0))
                                             .font_weight(gpui_kit::FontWeight::MEDIUM)
                                             .text_color(p.bad)
+                                            .tooltip(|w, cx| {
+                                                Tooltip::new("Stop & transcribe (⌘⇧D)")
+                                                    .build(w, cx)
+                                            })
                                             .on_click(cx.listener(|this, _, window, cx| {
                                                 this.toggle_composer_dictation(window, cx);
                                             }))
@@ -5495,9 +5635,9 @@ impl Render for ChatWindow {
             viewport_w
         } else {
             let sub_w = if inspected_rec.is_some() { 420.0 } else { 0.0 };
-            let drawer_w = if self.chat_mode.is_desk() && self.show_desk_drawer {
-                self.diff_drawer_width.clamp(320.0, 440.0)
-            } else if !self.chat_mode.is_desk() && self.show_diff_drawer {
+            let drawer_w = if (self.chat_mode.is_desk() && self.show_desk_drawer)
+                || (!self.chat_mode.is_desk() && self.show_diff_drawer)
+            {
                 let (min_w, max_w) = Self::diff_drawer_width_bounds(viewport_w);
                 self.diff_drawer_width.clamp(min_w, max_w)
             } else {
@@ -5606,6 +5746,12 @@ impl Render for ChatWindow {
                     return;
                 }
                 this.choose_images(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ToggleDictation, window, cx| {
+                if this.active_presentation.is_some() {
+                    return;
+                }
+                this.toggle_composer_dictation(window, cx);
             }))
             .on_action(cx.listener(|this, _: &FocusChatSearch, window, cx| {
                 if this.active_presentation.is_some() {

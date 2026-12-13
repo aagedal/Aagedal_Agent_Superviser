@@ -479,6 +479,26 @@ impl ChatWindow {
                 .read(cx)
                 .focus_handle(cx)
                 .is_focused(window)
+            || self
+                .desk_filter_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+            || self
+                .desk_transcript_search_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+            || self
+                .desk_speaker_rename_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+            || self
+                .desk_segment_edit_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
         {
             return true;
         }
@@ -964,6 +984,16 @@ impl ChatWindow {
         if self.inspected_image.is_some() {
             self.inspected_image = None;
             self.focus_composer(window, cx);
+            cx.notify();
+            return;
+        }
+        if self.backend.app.speech.is_dictating() {
+            self.cancel_composer_dictation(window, cx);
+            return;
+        }
+        if self.desk_renaming_speaker.take().is_some()
+            || self.desk_editing_segment.take().is_some()
+        {
             cx.notify();
             return;
         }

@@ -867,10 +867,21 @@ impl SettingsWindow {
                     .child(
                         Checkbox::new("speech-keep-wav")
                             .checked(settings.keep_raw_audio)
-                            .label("Also save raw 16 kHz .wav audio alongside Markdown transcripts in meetings/")
+                            .label("Also save raw 16 kHz .wav audio alongside Markdown transcripts in meetings/ (stereo L/R for Mic + System)")
                             .on_click(cx.listener(|this, checked, _, cx| {
                                 let _ = this.backend.app.speech.update_settings(|s| {
                                     s.keep_raw_audio = *checked;
+                                });
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Checkbox::new("speech-enable-aec")
+                            .checked(settings.enable_aec)
+                            .label("Cancel speaker echo (AEC) during Mic + System recordings")
+                            .on_click(cx.listener(|this, checked, _, cx| {
+                                let _ = this.backend.app.speech.update_settings(|s| {
+                                    s.enable_aec = *checked;
                                 });
                                 cx.notify();
                             })),
