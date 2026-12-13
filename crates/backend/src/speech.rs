@@ -269,7 +269,10 @@ struct LiveMeetingShared {
     write_lock: Arc<Mutex<()>>,
 }
 
+static TRANSCRIBE_JOB_SEQ: AtomicU64 = AtomicU64::new(1);
+
 struct TranscribingJob {
+    id: u64,
     label: String,
     progress: f32,
     cancel: Arc<AtomicBool>,
@@ -373,17 +376,20 @@ impl SpeechManager {
     /// `project_id` / `project_root` (e.g., when a project is deleted).
     pub fn stop_for_project(&self, project_id: &str, project_root: Option<&Path>) {
         let mut changed = false;
-        {
+        let stopped_capture = {
             let mut guard = self.live_meeting.lock().unwrap_or_else(|e| e.into_inner());
             if guard.as_ref().is_some_and(|rt| rt.project_id == project_id)
                 && let Some(mut rt) = guard.take()
             {
                 rt.discard_on_stop.store(true, Ordering::Relaxed);
-                if let Some(cap) = rt.capture.take() {
-                    cap.stop();
-                }
                 changed = true;
+                rt.capture.take()
+            } else {
+                None
             }
+        };
+        if let Some(cap) = stopped_capture {
+            cap.stop();
         }
         {
             let mut last = self.last_completed.lock().unwrap_or_else(|e| e.into_inner());
@@ -688,7 +694,7 @@ impl SpeechManager {
 
     /// Deletes a managed speech model from disk and unloads it if currently cached.
     pub async fn delete_model(&self, model_id: &str) -> anyhow::Result<()> {
-        if self.is_recording() {
+        if self.meeting_starting.load(Ordering::Acquire) || self.is_recording() {
             bail!("Stop the active meeting recording before deleting a speech model.");
         }
         let spec = find_model(model_id)
@@ -711,7 +717,7 @@ impl SpeechManager {
 
     /// Releases any cached Whisper/Parakeet model from memory.
     pub async fn unload_model(&self) {
-        if self.is_recording() {
+        if self.meeting_starting.load(Ordering::Acquire) || self.is_recording() {
             return;
         }
         let mut guard = self.loaded_model.lock().await;
@@ -732,6 +738,7 @@ impl SpeechManager {
             save_in_project_root,
             None,
             false,
+            None,
         )
         .await
     }
@@ -743,6 +750,7 @@ impl SpeechManager {
         save_in_project_root: Option<&Path>,
         context_hint: Option<String>,
         prefer_stereo_speakers: bool,
+        external_cancel: Option<Arc<AtomicBool>>,
     ) -> anyhow::Result<(FileTranscription, Option<PathBuf>)> {
         let settings = self.settings();
         let lang = language_override
@@ -761,26 +769,39 @@ impl SpeechManager {
             .and_then(|n| n.to_str())
             .unwrap_or("audio")
             .to_string();
-        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let job_id = TRANSCRIBE_JOB_SEQ.fetch_add(1, Ordering::Relaxed);
+        let cancel_flag = external_cancel.unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
         struct TranscribingGuard<'a> {
             slot: &'a Arc<Mutex<Option<TranscribingJob>>>,
             bus: &'a EventBus,
+            job_id: u64,
         }
         impl Drop for TranscribingGuard<'_> {
             fn drop(&mut self) {
-                *self.slot.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                let mut guard = self.slot.lock().unwrap_or_else(|e| e.into_inner());
+                if guard.as_ref().is_some_and(|j| j.id == self.job_id) {
+                    *guard = None;
+                }
+                drop(guard);
                 self.bus.emit(AppEvent::Speech);
             }
         }
-        *self.transcribing.lock().unwrap_or_else(|e| e.into_inner()) = Some(TranscribingJob {
-            label: label.clone(),
-            progress: 0.0,
-            cancel: cancel_flag.clone(),
-        });
+        {
+            let mut guard = self.transcribing.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.is_none() {
+                *guard = Some(TranscribingJob {
+                    id: job_id,
+                    label: label.clone(),
+                    progress: 0.0,
+                    cancel: cancel_flag.clone(),
+                });
+            }
+        }
         self.bus.emit(AppEvent::Speech);
         let _transcribing_guard = TranscribingGuard {
             slot: &self.transcribing,
             bus: &self.bus,
+            job_id,
         };
 
         let models_dir = self.models_dir();
@@ -806,6 +827,7 @@ impl SpeechManager {
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
                         .as_mut()
+                        .filter(|j| j.id == job_id)
                     {
                         job.progress = clamped;
                     }
@@ -943,6 +965,7 @@ impl SpeechManager {
                 None,
                 context_hint,
                 prefer_stereo,
+                None,
             )
             .await?;
 
@@ -1105,6 +1128,7 @@ impl SpeechManager {
             bail!("Stop active voice dictation before starting a meeting recording.");
         }
         let capture = LiveCapture::start(source, settings.mic_device.as_deref(), tx)?;
+        let effective_source = capture.effective_source();
         let meters = capture.meters();
         let warning = capture.warning.clone();
 
@@ -1130,7 +1154,7 @@ impl SpeechManager {
                 &title_str,
                 &lang,
                 &model_name_display,
-                source,
+                effective_source,
                 audio_filename.as_deref(),
                 "",
                 &[],
@@ -1153,8 +1177,8 @@ impl SpeechManager {
         let worker_audio_filename = audio_filename.clone();
         let worker_lang = lang.clone();
         let worker_model_name = model_name_display.clone();
-        let enable_aec = settings.enable_aec && source == CaptureSource::MicAndSystem;
-        let stereo_wav = source == CaptureSource::MicAndSystem;
+        let enable_aec = settings.enable_aec && effective_source == CaptureSource::MicAndSystem;
+        let stereo_wav = effective_source == CaptureSource::MicAndSystem;
         let paused = Arc::new(AtomicBool::new(false));
         let worker_paused = paused.clone();
         let discard_on_stop = Arc::new(AtomicBool::new(false));
@@ -1183,9 +1207,28 @@ impl SpeechManager {
                 }
             });
             let mut aec = enable_aec.then(AcousticEchoCanceller::new);
+            let mut was_paused = false;
 
             while let Some(chunk) = rx.blocking_recv() {
-                if chunk.samples_16k.is_empty() || worker_paused.load(Ordering::Relaxed) {
+                if worker_discard.load(Ordering::Relaxed) {
+                    break;
+                }
+                if worker_paused.load(Ordering::Relaxed) {
+                    if !was_paused {
+                        was_paused = true;
+                        if let Some(ref mut canceller) = aec {
+                            canceller.reset_stream_state();
+                        }
+                    }
+                    continue;
+                }
+                if was_paused {
+                    was_paused = false;
+                    if let Some(ref mut canceller) = aec {
+                        canceller.reset_stream_state();
+                    }
+                }
+                if chunk.samples_16k.is_empty() {
                     continue;
                 }
 
@@ -1233,6 +1276,9 @@ impl SpeechManager {
                 };
                 match model.feed_live(stream, &processed_samples) {
                     Ok(new_segs) if !new_segs.is_empty() => {
+                        if worker_discard.load(Ordering::Relaxed) {
+                            break;
+                        }
                         let _wl = worker_write_lock.lock().unwrap_or_else(|e| e.into_inner());
                         let (title, notes, all_segs) = {
                             let mut st = worker_shared.lock().unwrap_or_else(|e| e.into_inner());
@@ -1246,7 +1292,7 @@ impl SpeechManager {
                             &title,
                             &worker_lang,
                             &worker_model_name,
-                            source,
+                            effective_source,
                             worker_audio_filename.as_deref(),
                             &notes,
                             &all_segs,
@@ -1296,7 +1342,7 @@ impl SpeechManager {
                 &title,
                 &worker_lang,
                 &worker_model_name,
-                source,
+                effective_source,
                 worker_audio_filename.as_deref(),
                 &notes,
                 &all_segs,
@@ -1318,7 +1364,7 @@ impl SpeechManager {
             accumulated_paused_secs: 0,
             language: lang,
             model_name: model_name_display,
-            source,
+            source: effective_source,
             transcript_path,
             audio_path,
             warning,
@@ -1456,7 +1502,7 @@ impl SpeechManager {
     /// Stops the active meeting recording, flushes any remaining speech, and returns the final
     /// snapshot.
     pub async fn stop_meeting(&self) -> anyhow::Result<Option<ActiveMeetingSnapshot>> {
-        let (meeting_id, worker) = {
+        let (meeting_id, stopped_capture, worker) = {
             let mut guard = self.live_meeting.lock().unwrap_or_else(|e| e.into_inner());
             let Some(rt) = guard.as_mut() else {
                 return Ok(None);
@@ -1469,11 +1515,11 @@ impl SpeechManager {
             // Keep `LiveMeetingRuntime` in `self.live_meeting` with `finalizing = true` until
             // the worker completes so concurrent delete/start/unload calls cannot race with the
             // final markdown/WAV flush.
-            if let Some(cap) = rt.capture.take() {
-                cap.stop();
-            }
-            (rt.id.clone(), rt.worker.take())
+            (rt.id.clone(), rt.capture.take(), rt.worker.take())
         };
+        if let Some(cap) = stopped_capture {
+            cap.stop();
+        }
         self.bus.emit(AppEvent::Speech);
 
         struct ClearFinalizingGuard<'a> {
@@ -1813,16 +1859,16 @@ impl SpeechManager {
     /// Stops composer voice dictation, runs Silero VAD + active Whisper/Parakeet model, and
     /// returns the transcribed text.
     pub async fn stop_dictation_and_transcribe(&self) -> anyhow::Result<String> {
-        let taken = {
-            let mut guard = self.dictation.lock().unwrap();
-            let Some(mut rt) = guard.take() else {
+        let mut taken = {
+            let mut guard = self.dictation.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(rt) = guard.take() else {
                 return Ok(String::new());
             };
-            if let Some(cap) = rt.capture.take() {
-                cap.stop();
-            }
             rt
         };
+        if let Some(cap) = taken.capture.take() {
+            cap.stop();
+        }
         self.bus.emit(AppEvent::Speech);
 
         if let Some(handle) = taken.collector {
@@ -1870,19 +1916,19 @@ impl SpeechManager {
 
     /// Cancels active composer voice dictation and discards all captured audio without transcribing.
     pub fn cancel_dictation(&self) {
-        let taken = {
+        let mut taken = {
             let mut guard = self.dictation.lock().unwrap_or_else(|e| e.into_inner());
-            let Some(mut rt) = guard.take() else {
+            let Some(rt) = guard.take() else {
                 return;
             };
-            if let Some(cap) = rt.capture.take() {
-                cap.stop();
-            }
-            if let Some(handle) = rt.collector.take() {
-                handle.abort();
-            }
             rt
         };
+        if let Some(cap) = taken.capture.take() {
+            cap.stop();
+        }
+        if let Some(handle) = taken.collector.take() {
+            handle.abort();
+        }
         drop(taken);
         self.bus.emit(AppEvent::Speech);
     }
@@ -2686,7 +2732,7 @@ fn parse_transcript_line(trimmed: &str) -> ParsedTranscriptLine {
         timestamp_label: None,
         start_secs: None,
         speaker: None,
-        text: trimmed.trim_start_matches("- ").to_string(),
+        text: trimmed.strip_prefix("- ").unwrap_or(trimmed).to_string(),
     }
 }
 
@@ -2879,7 +2925,7 @@ impl ToolProvider for SpeechToolProvider {
             };
             let res = match name.as_str() {
                 TOOL_TRANSCRIBE_AUDIO => {
-                    exec_transcribe(&speech, &project, read_only, &args).await
+                    exec_transcribe(&speech, &project, read_only, &args, cancel).await
                 }
                 TOOL_READ_MEETING_TRANSCRIPT => {
                     tokio::task::spawn_blocking(move || exec_read_meeting(&speech, &project, &args))
@@ -2901,6 +2947,7 @@ async fn exec_transcribe(
     project: &Project,
     read_only: bool,
     args: &Value,
+    mut cancel_rx: tokio::sync::watch::Receiver<bool>,
 ) -> anyhow::Result<String> {
     let raw_path = args
         .get("path")
@@ -2935,8 +2982,26 @@ async fn exec_transcribe(
         None
     };
 
+    let cancel_flag = Arc::new(AtomicBool::new(*cancel_rx.borrow()));
+    let cancel_bridge_flag = cancel_flag.clone();
+    let cancel_bridge = tokio::spawn(async move {
+        while cancel_rx.changed().await.is_ok() {
+            if *cancel_rx.borrow() {
+                cancel_bridge_flag.store(true, Ordering::Relaxed);
+                break;
+            }
+        }
+    });
+    struct AbortOnDrop(tokio::task::JoinHandle<()>);
+    impl Drop for AbortOnDrop {
+        fn drop(&mut self) {
+            self.0.abort();
+        }
+    }
+    let _bridge_guard = AbortOnDrop(cancel_bridge);
+
     let (result, saved_path) = speech
-        .transcribe_audio_file(&resolved, language, save_root)
+        .transcribe_audio_file_with_context(&resolved, language, save_root, None, false, Some(cancel_flag))
         .await?;
 
     let mut out = String::new();

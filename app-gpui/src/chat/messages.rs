@@ -3428,17 +3428,10 @@ impl ChatWindow {
         }
         self.citation_full_gen = self.citation_full_gen.wrapping_add(1);
         let req_gen = self.citation_full_gen;
+        let origin_chat_gen = self.chat_gen;
         let selector = section
             .as_deref()
-            .and_then(presenter::parse_cited_page_number)
-            .map(|p| p.to_string())
-            .or_else(|| {
-                section
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string)
-            });
+            .and_then(presenter::parse_cited_unit_selector);
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.backend.tokio.spawn_blocking(move || {
             let res = superviser_docs::read_document(&local_path, selector.as_deref(), 20_000)
@@ -3463,7 +3456,7 @@ impl ChatWindow {
                 return;
             };
             let _ = this.update(cx, |this, cx| {
-                if this.citation_full_gen != req_gen {
+                if this.citation_full_gen != req_gen || this.chat_gen != origin_chat_gen {
                     return;
                 }
                 match res {

@@ -91,9 +91,22 @@ impl ChatWindow {
         }
 
         match event {
-            AppEvent::Status(_) | AppEvent::Discovery | AppEvent::Judge => {
+            AppEvent::Status(_) | AppEvent::Judge => {
                 self.sync_selected_model();
                 cx.notify();
+            }
+            AppEvent::Discovery => {
+                if self.engine == ChatEngine::EntropySidecar
+                    && superviser_core::entropy_runtime::resolve_entropy_sidecar(Some(
+                        &self.backend.app.paths,
+                    ))
+                    .is_none()
+                {
+                    self.switch_engine(ChatEngine::Builtin, window, cx);
+                } else {
+                    self.sync_selected_model();
+                    cx.notify();
+                }
             }
             AppEvent::LoadProgress { .. } | AppEvent::Reasoning | AppEvent::Knowledge => {
                 cx.notify();
@@ -102,7 +115,9 @@ impl ChatWindow {
                 if self.backend.app.speech.is_recording() {
                     self.start_recording_ticker(cx);
                 }
-                self.refresh_desk_files(cx);
+                if self.backend.app.speech.transcribing_progress().is_none() {
+                    self.refresh_desk_files(cx);
+                }
                 cx.notify();
             }
             AppEvent::Docs => {

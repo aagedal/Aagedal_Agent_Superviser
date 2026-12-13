@@ -2304,14 +2304,31 @@ impl Engine {
         };
         additional_dirs.retain(|d| d != &cwd);
         let params = json!({ "cwd": cwd, "mcpServers": mcp_servers, "additionalDirectories": additional_dirs });
-        let result = self.request("session/new", params, Some(REQUEST_TIMEOUT)).await?;
+        let result = match self.request("session/new", params, Some(REQUEST_TIMEOUT)).await {
+            Ok(res) => res,
+            Err(err) => {
+                if let Some(app) = self.app.as_ref().and_then(Weak::upgrade) {
+                    app.mcp_caps.revoke_tokens(&issued_tokens);
+                }
+                return Err(err);
+            }
+        };
         let app_opt = self.app.as_ref().and_then(Weak::upgrade);
         let bus = app_opt.as_ref().map(|a| a.bus.clone());
         self.record_models(bus.as_ref(), &result);
-        let session = result["sessionId"]
+        let session = match result["sessionId"]
             .as_str()
             .map(str::to_string)
-            .with_context(|| format!("{} didn't name the session", self.backend.label()))?;
+            .with_context(|| format!("{} didn't name the session", self.backend.label()))
+        {
+            Ok(s) => s,
+            Err(err) => {
+                if let Some(app) = &app_opt {
+                    app.mcp_caps.revoke_tokens(&issued_tokens);
+                }
+                return Err(err);
+            }
+        };
         if let Some(app) = &app_opt {
             for tok in &issued_tokens {
                 app.mcp_caps.bind_session(tok, &session);
@@ -2326,10 +2343,18 @@ impl Engine {
 
     /// Opens a saved session; the server replays it as updates.
     pub async fn load_session(&self, session: &str) -> anyhow::Result<()> {
-        let (mcp_servers, _) = self.builtin_mcp_servers(Some(session));
+        let (mcp_servers, issued_tokens) = self.builtin_mcp_servers(Some(session));
         let cwd = self.effective_cwd_for_session(Some(session));
         let params = json!({ "sessionId": session, "cwd": cwd, "mcpServers": mcp_servers });
-        let result = self.request("session/load", params, Some(REQUEST_TIMEOUT)).await?;
+        let result = match self.request("session/load", params, Some(REQUEST_TIMEOUT)).await {
+            Ok(res) => res,
+            Err(err) => {
+                if let Some(app) = self.app.as_ref().and_then(Weak::upgrade) {
+                    app.mcp_caps.revoke_tokens(&issued_tokens);
+                }
+                return Err(err);
+            }
+        };
         let bus = self.app.as_ref().and_then(Weak::upgrade).map(|a| a.bus.clone());
         self.record_models(bus.as_ref(), &result);
         self.open.lock().unwrap().insert(session.to_string());

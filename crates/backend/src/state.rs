@@ -1133,6 +1133,17 @@ impl McpCapabilities {
         }
     }
 
+    /// Revokes specific capability tokens (e.g. when `session/new` or `session/load` fails).
+    pub fn revoke_tokens(&self, tokens: &[String]) {
+        if tokens.is_empty() {
+            return;
+        }
+        let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        for tok in tokens {
+            state.tokens.remove(tok);
+        }
+    }
+
     /// Revokes all capability tokens belonging to a stopped/restarted ACP engine.
     pub fn revoke_engine(&self, engine_id: u64) {
         let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -1198,7 +1209,7 @@ impl McpCapabilities {
             g.project_id == project_id
                 && g.tool_name == tool_name
                 && (!require_explicit_user || g.explicit_user)
-                && (g.session_id.is_empty() || session_id.is_empty() || g.session_id == session_id)
+                && (g.session_id.is_empty() || g.session_id == session_id)
                 && match (&g.target_project_id, target_project_id) {
                     (Some(gt), Some(rt)) => gt == rt,
                     (Some(_), None) => false,
@@ -6486,9 +6497,12 @@ impl App {
         Ok(launched)
     }
 
-    /// Async shutdown: saves conversations, stops model servers, judge, engines, chats, and guard.
+    /// Async shutdown: saves conversations, stops speech capture/playback, model servers, judge, engines, chats, and guard.
     pub async fn shutdown_async(&self) {
         self.pr_watcher.stop();
+        self.speech.cancel_dictation();
+        self.speech.stop_audio();
+        let _ = tokio::time::timeout(Duration::from_secs(5), self.speech.stop_meeting()).await;
         self.chats.stop_all();
         self.engines.stop_all();
         // Clear `models` before killing mid-load servers so in-flight `load_model` loops

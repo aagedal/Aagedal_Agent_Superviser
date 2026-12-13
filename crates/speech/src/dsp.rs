@@ -45,21 +45,33 @@ impl AcousticEchoCanceller {
         }
     }
 
+    /// Clears buffered far-end reference audio and energy estimators (e.g. across a pause/resume
+    /// boundary) so stale pre-pause audio is not correlated with post-resume microphone frames.
+    pub fn reset_stream_state(&mut self) {
+        self.far_queue.clear();
+        self.far_window.fill(0.0);
+        self.far_pos = 0;
+        self.far_energy_ema = 0.0;
+        self.near_energy_ema = 0.0;
+    }
+
     /// Feeds far-end reference samples (system audio playback at 16 kHz mono).
     pub fn feed_far_end(&mut self, sys_16k: &[f32]) {
         if sys_16k.is_empty() {
             return;
         }
+        let slice = &sys_16k[sys_16k.len().saturating_sub(MAX_FAR_END_QUEUE)..];
         let excess = self
             .far_queue
             .len()
-            .saturating_add(sys_16k.len())
+            .saturating_add(slice.len())
             .saturating_sub(MAX_FAR_END_QUEUE);
         if excess > 0 {
             let drain_n = excess.min(self.far_queue.len());
             self.far_queue.drain(..drain_n);
         }
-        self.far_queue.extend(sys_16k.iter().copied());
+        self.far_queue
+            .extend(slice.iter().map(|&s| if s.is_finite() { s } else { 0.0 }));
     }
 
     /// Cancels correlated far-end speaker echo from `mic_16k` (near-end microphone at 16 kHz mono),
@@ -70,8 +82,10 @@ impl AcousticEchoCanceller {
         }
         let mut out = Vec::with_capacity(mic_16k.len());
 
-        for &near in mic_16k {
-            let far = self.far_queue.pop_front().unwrap_or(0.0);
+        for &raw_near in mic_16k {
+            let near = if raw_near.is_finite() { raw_near } else { 0.0 };
+            let raw_far = self.far_queue.pop_front().unwrap_or(0.0);
+            let far = if raw_far.is_finite() { raw_far } else { 0.0 };
 
             // Insert `far` into circular reference window.
             self.far_window[self.far_pos] = far;
@@ -87,7 +101,7 @@ impl AcousticEchoCanceller {
                 idx = if idx == 0 { NLMS_TAPS - 1 } else { idx - 1 };
             }
 
-            let err = near - pred;
+            let err = if pred.is_finite() { near - pred } else { near };
 
             // Track smoothed far-end and near-end energies for double-talk detection.
             self.far_energy_ema = 0.985 * self.far_energy_ema + 0.015 * (far * far);
@@ -99,15 +113,20 @@ impl AcousticEchoCanceller {
             let double_talk = self.near_energy_ema > self.far_energy_ema * 2.5 + 2e-3;
             if far_active && !double_talk {
                 let step = (NLMS_MU * err) / (ref_power + NLMS_EPS);
-                let mut w_idx = self.far_pos;
-                for w in &mut self.weights {
-                    *w = (*w + step * self.far_window[w_idx]).clamp(-2.0, 2.0);
-                    w_idx = if w_idx == 0 { NLMS_TAPS - 1 } else { w_idx - 1 };
+                if step.is_finite() {
+                    let mut w_idx = self.far_pos;
+                    for w in &mut self.weights {
+                        let updated = *w + step * self.far_window[w_idx];
+                        if updated.is_finite() {
+                            *w = updated.clamp(-2.0, 2.0);
+                        }
+                        w_idx = if w_idx == 0 { NLMS_TAPS - 1 } else { w_idx - 1 };
+                    }
                 }
             }
 
             self.far_pos = (self.far_pos + 1) % NLMS_TAPS;
-            out.push(err.clamp(-1.0, 1.0));
+            out.push(if err.is_finite() { err.clamp(-1.0, 1.0) } else { 0.0 });
         }
 
         out
@@ -120,18 +139,29 @@ pub fn normalize_speech_chunk(samples: &[f32], target_rms: f32, max_gain: f32) -
     if samples.is_empty() {
         return Vec::new();
     }
-    let mean_sq = samples.iter().map(|&s| s * s).sum::<f32>() / samples.len() as f32;
+    let sanitize = |s: f32| if s.is_finite() { s } else { 0.0 };
+    let mean_sq = samples
+        .iter()
+        .map(|&s| {
+            let v = sanitize(s);
+            v * v
+        })
+        .sum::<f32>()
+        / samples.len() as f32;
     let rms = mean_sq.sqrt();
-    if rms < 0.004 || rms >= target_rms {
-        return samples.to_vec();
+    if !rms.is_finite() || rms < 0.004 || rms >= target_rms {
+        return samples.iter().map(|&s| sanitize(s)).collect();
     }
-    let peak = samples.iter().fold(0.0f32, |m, &s| m.max(s.abs()));
+    let peak = samples.iter().fold(0.0f32, |m, &s| m.max(sanitize(s).abs()));
     let peak_cap = if peak > 1e-5 { 0.95 / peak } else { max_gain };
     let gain = (target_rms / rms).min(max_gain).min(peak_cap).max(1.0);
-    if (gain - 1.0).abs() < 0.05 {
-        return samples.to_vec();
+    if !gain.is_finite() || (gain - 1.0).abs() < 0.05 {
+        return samples.iter().map(|&s| sanitize(s)).collect();
     }
-    samples.iter().map(|&s| (s * gain).clamp(-1.0, 1.0)).collect()
+    samples
+        .iter()
+        .map(|&s| (sanitize(s) * gain).clamp(-1.0, 1.0))
+        .collect()
 }
 
 #[cfg(test)]
@@ -181,5 +211,20 @@ mod tests {
         let boosted = normalize_speech_chunk(&quiet, 0.12, 4.0);
         let peak = boosted.iter().fold(0.0f32, |m, &s| m.max(s.abs()));
         assert!(peak > 0.10 && peak <= 0.96, "unexpected boosted peak {peak}");
+    }
+
+    #[test]
+    fn aec_and_normalizer_resist_non_finite_samples_and_enforce_queue_cap() {
+        let mut aec = AcousticEchoCanceller::new();
+        let big_burst = vec![0.1f32; MAX_FAR_END_QUEUE * 2 + 123];
+        aec.feed_far_end(&big_burst);
+        assert!(aec.far_queue.len() <= MAX_FAR_END_QUEUE);
+
+        aec.feed_far_end(&[f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.2]);
+        let out = aec.process_near_end(&[f32::NAN, 0.1, f32::INFINITY, 0.2]);
+        assert!(out.iter().all(|s| s.is_finite()));
+
+        let norm = normalize_speech_chunk(&[f32::NAN, 0.05, f32::INFINITY, -0.05], 0.12, 4.0);
+        assert!(norm.iter().all(|s| s.is_finite()));
     }
 }

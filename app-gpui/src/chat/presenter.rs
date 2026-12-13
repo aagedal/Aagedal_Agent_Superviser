@@ -97,10 +97,7 @@ pub(super) fn open_path_in_os_at_page(
     #[cfg(target_os = "windows")]
     {
         let _ = page;
-        let res = std::process::Command::new("cmd")
-            .args(["/C", "start", ""])
-            .arg(path)
-            .spawn();
+        let res = std::process::Command::new("explorer.exe").arg(path).spawn();
         reap_spawned_open(res)
     }
 }
@@ -136,8 +133,52 @@ pub(super) fn parse_cited_page_number(raw: &str) -> Option<usize> {
     None
 }
 
+/// Converts a citation section label (such as `"Page 4"`, `"Slide 3 · Q4 Highlights"`,
+/// `"Sheet 1: Revenue · Revenue"`) into a selector accepted by `superviser_docs::read_document`.
+pub(super) fn parse_cited_unit_selector(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let primary = trimmed.split('·').next().map(str::trim).unwrap_or(trimmed);
+    if let Some(page) = parse_cited_page_number(primary) {
+        return Some(page.to_string());
+    }
+    let lower = primary.to_ascii_lowercase();
+    for needle in ["slide ", "sheet ", "section "] {
+        if let Some(idx) = lower.find(needle) {
+            let rest = primary[idx + needle.len()..].trim_start();
+            let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+            if let Ok(n) = digits.parse::<usize>()
+                && n >= 1
+            {
+                return Some(n.to_string());
+            }
+        }
+    }
+    if !primary.is_empty() {
+        Some(primary.to_string())
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+fn is_safe_citation_file(path: &std::path::Path) -> bool {
+    if superviser_docs::is_supported_document_file(path) {
+        return true;
+    }
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| {
+            matches!(
+                ext.to_ascii_lowercase().as_str(),
+                "md" | "markdown" | "txt" | "rst" | "log"
+            )
+        })
+}
+
 /// Resolves a slide citation label (e.g. `"Q4_Report.pdf (p. 4)"` or `"docs/plan.docx, p. 2"`)
-/// to a concrete file inside `project_root` plus an optional 1-based page number.
+/// to a safe document file strictly inside `project_root` plus an optional 1-based page number.
 fn resolve_slide_citation_target(
     project_root: &std::path::Path,
     citation: &str,
@@ -152,14 +193,35 @@ fn resolve_slide_citation_target(
     if candidate_raw.is_empty() {
         return None;
     }
-    let direct = project_root.join(candidate_raw);
-    if direct.is_file() {
-        return Some((direct, page));
+    let rel = std::path::Path::new(candidate_raw);
+    if rel.components().any(|c| {
+        matches!(
+            c,
+            std::path::Component::RootDir
+                | std::path::Component::Prefix(_)
+                | std::path::Component::ParentDir
+        )
+    }) {
+        return None;
+    }
+    let canon_root = std::fs::canonicalize(project_root).ok()?;
+    let check_candidate = |p: PathBuf| -> Option<PathBuf> {
+        let meta = std::fs::symlink_metadata(&p).ok()?;
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return None;
+        }
+        let canon = std::fs::canonicalize(&p).ok()?;
+        if !canon.starts_with(&canon_root) || !is_safe_citation_file(&canon) {
+            return None;
+        }
+        Some(canon)
+    };
+    if let Some(found) = check_candidate(project_root.join(rel)) {
+        return Some((found, page));
     }
     for sub in ["documents", "docs", "meetings"] {
-        let nested = project_root.join(sub).join(candidate_raw);
-        if nested.is_file() {
-            return Some((nested, page));
+        if let Some(found) = check_candidate(project_root.join(sub).join(rel)) {
+            return Some((found, page));
         }
     }
     None
@@ -263,6 +325,7 @@ impl ChatWindow {
         let next = (pres.slide_idx as isize + delta).clamp(0, (total - 1) as isize) as usize;
         if next != pres.slide_idx {
             pres.slide_idx = next;
+            pres.editing = false;
             pres.status_msg = None;
             cx.notify();
         }
@@ -318,7 +381,11 @@ impl ChatWindow {
             slide
         };
         let title = slide_snapshot.title;
-        let bullets = if !slide_snapshot.bullets.is_empty() {
+        let bullets = if slide_snapshot.layout == SlideLayout::TwoColumn
+            && !slide_snapshot.left_bullets.is_empty()
+        {
+            slide_snapshot.left_bullets.join("\n")
+        } else if !slide_snapshot.bullets.is_empty() {
             slide_snapshot.bullets.join("\n")
         } else {
             slide_snapshot.left_bullets.join("\n")
@@ -1678,5 +1745,61 @@ fn slide_palette(theme: DeckTheme) -> (Palette, bool) {
             p.accent = rgb(0x4ade80).into();
             (p, true)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_cited_unit_selector_handles_pages_slides_and_sheets() {
+        assert_eq!(parse_cited_unit_selector("Page 4"), Some("4".to_string()));
+        assert_eq!(
+            parse_cited_unit_selector("Slide 3 · Q4 Highlights"),
+            Some("3".to_string())
+        );
+        assert_eq!(
+            parse_cited_unit_selector("Sheet 1: Revenue · Revenue"),
+            Some("1".to_string())
+        );
+        assert_eq!(
+            parse_cited_unit_selector("Section 2 · Overview"),
+            Some("2".to_string())
+        );
+        assert_eq!(
+            parse_cited_unit_selector("Summary · Extra"),
+            Some("Summary".to_string())
+        );
+        assert_eq!(parse_cited_unit_selector("   "), None);
+    }
+
+    #[test]
+    fn resolve_slide_citation_target_blocks_traversal_and_unsafe_extensions() {
+        let base = std::env::temp_dir().join(format!(
+            "superviser-presenter-cite-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let proj = base.join("proj");
+        std::fs::create_dir_all(proj.join("docs")).unwrap();
+        let safe_doc = proj.join("docs").join("report.pdf");
+        std::fs::write(&safe_doc, b"%PDF-1.4").unwrap();
+        let unsafe_script = proj.join("payload.sh");
+        std::fs::write(&unsafe_script, b"#!/bin/sh\necho hi").unwrap();
+        let outside_doc = base.join("secret.pdf");
+        std::fs::write(&outside_doc, b"%PDF-1.4").unwrap();
+
+        let ok = resolve_slide_citation_target(&proj, "report.pdf (p. 4)");
+        assert!(ok.is_some());
+        assert_eq!(ok.unwrap().1, Some(4));
+
+        assert!(resolve_slide_citation_target(&proj, "../secret.pdf (p. 1)").is_none());
+        assert!(
+            resolve_slide_citation_target(&proj, &outside_doc.display().to_string()).is_none()
+        );
+        assert!(resolve_slide_citation_target(&proj, "payload.sh").is_none());
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

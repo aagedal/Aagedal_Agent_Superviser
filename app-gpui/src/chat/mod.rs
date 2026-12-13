@@ -158,6 +158,7 @@ pub struct ChatWindow {
     desk_tab: DeskDrawerTab,
     desk_git_warning_dismissed: bool,
     desk_busy: Option<String>,
+    desk_inspecting_doc: Option<String>,
     desk_error: Option<String>,
     desk_notice: Option<String>,
     desk_ticker_active: bool,
@@ -174,6 +175,7 @@ pub struct ChatWindow {
     desk_selected_meeting: Option<superviser_backend::MeetingDetail>,
     desk_inspected_doc: Option<desk_drawer::DeskInspectedDocument>,
     desk_doc_inspect_gen: u64,
+    desk_doc_search_gen: u64,
     desk_doc_search_input: Entity<InputState>,
     _desk_doc_search_sub: Subscription,
     desk_confirm_delete_meeting: Option<PathBuf>,
@@ -961,6 +963,7 @@ impl ChatWindow {
             desk_tab: DeskDrawerTab::Meetings,
             desk_git_warning_dismissed: false,
             desk_busy: None,
+            desk_inspecting_doc: None,
             desk_error: None,
             desk_notice: None,
             desk_ticker_active: false,
@@ -977,6 +980,7 @@ impl ChatWindow {
             desk_selected_meeting: None,
             desk_inspected_doc: None,
             desk_doc_inspect_gen: 0,
+            desk_doc_search_gen: 0,
             desk_doc_search_input,
             _desk_doc_search_sub: desk_doc_search_sub,
             desk_confirm_delete_meeting: None,
@@ -4103,7 +4107,7 @@ impl ChatWindow {
                                             .font_weight(gpui_kit::FontWeight::MEDIUM)
                                             .text_color(p.bad)
                                             .tooltip(|w, cx| {
-                                                Tooltip::new("Stop & transcribe (⌘⇧D)")
+                                                Tooltip::new("Stop & transcribe (⌘⇧V)")
                                                     .build(w, cx)
                                             })
                                             .on_click(cx.listener(|this, _, window, cx| {

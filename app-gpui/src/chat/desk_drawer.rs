@@ -506,7 +506,7 @@ impl ChatWindow {
         let origin_project = Some(proj.id.clone());
         self.desk_doc_inspect_gen = self.desk_doc_inspect_gen.wrapping_add(1);
         let req_gen = self.desk_doc_inspect_gen;
-        self.desk_busy = Some(format!("Inspecting {rel_path}…"));
+        self.desk_inspecting_doc = Some(format!("Inspecting {rel_path}…"));
         self.desk_error = None;
         cx.notify();
 
@@ -524,7 +524,7 @@ impl ChatWindow {
                 if this.desk_doc_inspect_gen != req_gen || this.selected_project != origin_project {
                     return;
                 }
-                this.desk_busy = None;
+                this.desk_inspecting_doc = None;
                 match result {
                     Ok(summary) => {
                         this.desk_doc_search_input
@@ -561,8 +561,8 @@ impl ChatWindow {
         }
         let path = doc.path.clone();
         doc.searching = true;
-        self.desk_doc_inspect_gen = self.desk_doc_inspect_gen.wrapping_add(1);
-        let req_gen = self.desk_doc_inspect_gen;
+        self.desk_doc_search_gen = self.desk_doc_search_gen.wrapping_add(1);
+        let req_gen = self.desk_doc_search_gen;
         cx.notify();
 
         let (tx, rx) = tokio::sync::oneshot::channel();
@@ -577,7 +577,7 @@ impl ChatWindow {
                 return;
             };
             let _ = this.update(cx, |this, cx| {
-                if this.desk_doc_inspect_gen != req_gen {
+                if this.desk_doc_search_gen != req_gen {
                     return;
                 }
                 if let Some(doc) = this.desk_inspected_doc.as_mut() {
@@ -1139,6 +1139,10 @@ impl ChatWindow {
             cx.notify();
             return;
         };
+        let was_open = self
+            .desk_selected_meeting
+            .as_ref()
+            .is_some_and(|m| m.path == path);
         let origin_project = Some(proj.id.clone());
         let root = proj.main().to_path_buf();
         self.desk_detail_gen = self.desk_detail_gen.wrapping_add(1);
@@ -1156,12 +1160,26 @@ impl ChatWindow {
             let Ok(result) = rx.await else {
                 return;
             };
-            let _ = this.update_in(cx, |this, _, cx| {
+            let _ = this.update_in(cx, |this, window, cx| {
                 if this.desk_detail_gen != req_gen || this.selected_project != origin_project {
                     return;
                 }
                 match result {
                     Ok(updated) => {
+                        if !was_open {
+                            let title_val = updated.title.clone();
+                            let notes_val = updated.notes.clone();
+                            this.desk_detail_title_input
+                                .update(cx, |s, cx| s.set_value(title_val, window, cx));
+                            this.desk_detail_notes_input
+                                .update(cx, |s, cx| s.set_value(notes_val, window, cx));
+                            this.desk_transcript_search_input
+                                .update(cx, |s, cx| s.set_value("", window, cx));
+                            this.desk_editing_title = false;
+                            this.desk_renaming_speaker = None;
+                            this.desk_editing_segment = None;
+                            this.desk_confirm_delete_meeting = None;
+                        }
                         this.desk_selected_meeting = Some(updated);
                         this.desk_error = None;
                         this.desk_notice =
@@ -1435,15 +1453,16 @@ impl ChatWindow {
         let Some(proj) = self.active_project() else {
             return;
         };
-        if let Some(detail) = self.desk_selected_meeting.as_ref()
+        let pending_meta = if let Some(detail) = self.desk_selected_meeting.as_ref()
             && detail.path == transcript_path
         {
             let title_draft = self.desk_detail_title_input.read(cx).value().trim().to_string();
             let notes_draft = self.desk_detail_notes_input.read(cx).value().trim().to_string();
-            if title_draft != detail.title.trim() || notes_draft != detail.notes.trim() {
-                self.save_desk_meeting_metadata(window, cx);
-            }
-        }
+            (title_draft != detail.title.trim() || notes_draft != detail.notes.trim())
+                .then_some((title_draft, notes_draft))
+        } else {
+            None
+        };
         if !self.backend.app.speech.has_installed_model() {
             self.desk_error = Some(
                 "No local speech model installed yet. Open Settings → Speech to pick or download a model."
@@ -1468,6 +1487,7 @@ impl ChatWindow {
             transcript_path.clone(),
             audio_path,
             Some(lang),
+            pending_meta,
         );
         cx.spawn(async move |this, cx| {
             let res = rx
@@ -2294,11 +2314,15 @@ impl ChatWindow {
         let is_recording = active_meeting.as_ref().is_some_and(|m| m.recording);
         let is_paused = active_meeting.as_ref().is_some_and(|m| m.paused);
         let transcribing_progress = speech.transcribing_progress();
-        let busy_msg = self.desk_busy.clone().or_else(|| {
-            transcribing_progress
-                .as_ref()
-                .map(|(f, _)| format!("Transcribing {f}…"))
-        });
+        let busy_msg = self
+            .desk_busy
+            .clone()
+            .or_else(|| self.desk_inspecting_doc.clone())
+            .or_else(|| {
+                transcribing_progress
+                    .as_ref()
+                    .map(|(f, _)| format!("Transcribing {f}…"))
+            });
 
         let (min_w, max_w) =
             Self::diff_drawer_width_bounds(window.viewport_size().width.as_f32());

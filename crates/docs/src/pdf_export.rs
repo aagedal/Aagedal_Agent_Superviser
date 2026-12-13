@@ -593,9 +593,14 @@ fn draw_chart_box(c: &mut Canvas, x: f32, mut y: f32, w: f32, mut h: f32, chart:
             }
         }
         DeckChartKind::Pie | DeckChartKind::Donut => {
-            let total: f64 = visible_items
+            let scale = visible_items
                 .iter()
                 .map(|d| d.value.max(0.0))
+                .fold(0.0_f64, f64::max)
+                .max(1e-6);
+            let total_norm: f64 = visible_items
+                .iter()
+                .map(|d| d.value.max(0.0) / scale)
                 .sum::<f64>()
                 .max(1e-6);
             let radius = (h * 0.42).min(w * 0.22).max(28.0);
@@ -603,7 +608,7 @@ fn draw_chart_box(c: &mut Canvas, x: f32, mut y: f32, w: f32, mut h: f32, chart:
             let cy = y + h * 0.5;
             let mut angle = -std::f32::consts::FRAC_PI_2;
             for (i, item) in visible_items.iter().enumerate() {
-                let sweep = ((item.value.max(0.0) / total) as f32) * std::f32::consts::TAU;
+                let sweep = (((item.value.max(0.0) / scale) / total_norm) as f32) * std::f32::consts::TAU;
                 let steps = ((sweep / 0.14).ceil() as usize).clamp(3, 48);
                 let mut pts = Vec::with_capacity(steps + 2);
                 pts.push((cx, cy));
@@ -631,7 +636,7 @@ fn draw_chart_box(c: &mut Canvas, x: f32, mut y: f32, w: f32, mut h: f32, chart:
                 if ly + 14.0 > y + h {
                     break;
                 }
-                let pct = (item.value.max(0.0) / total) * 100.0;
+                let pct = ((item.value.max(0.0) / scale) / total_norm) * 100.0;
                 c.fill_rect(lx, ly + 2.0, 9.0, 9.0, p.series[i % p.series.len()]);
                 let entry = format!("{} ({:.0}%)", item.label, pct);
                 let clipped = wrap_text(&entry, legend_max_w, 10.5, false, 1)
@@ -790,7 +795,10 @@ fn estimate_text_width(text: &str, size: f32, bold: bool) -> f32 {
 }
 
 fn truncate_word_to_width(word: &str, max_w: f32, size: f32, bold: bool) -> String {
-    if max_w <= 0.0 || estimate_text_width(word, size, bold) <= max_w {
+    if max_w <= 0.0 {
+        return String::new();
+    }
+    if estimate_text_width(word, size, bold) <= max_w {
         return word.to_string();
     }
     let ellipsis = "...";
@@ -811,7 +819,7 @@ fn truncate_word_to_width(word: &str, max_w: f32, size: f32, bold: bool) -> Stri
 }
 
 fn wrap_text(text: &str, max_w: f32, size: f32, bold: bool, max_lines: usize) -> Vec<String> {
-    if max_lines == 0 {
+    if max_lines == 0 || max_w <= 0.0 {
         return Vec::new();
     }
     let mut lines = Vec::new();
@@ -831,7 +839,16 @@ fn wrap_text(text: &str, max_w: f32, size: f32, bold: bool, max_lines: usize) ->
                     && !last.ends_with('…')
                     && !last.ends_with("...")
                 {
-                    last.push_str("...");
+                    let ellipsis = "...";
+                    let ellipsis_w = estimate_text_width(ellipsis, size, bold);
+                    while !last.is_empty()
+                        && estimate_text_width(last, size, bold) + ellipsis_w > max_w
+                    {
+                        last.pop();
+                    }
+                    if estimate_text_width(last, size, bold) + ellipsis_w <= max_w {
+                        last.push_str(ellipsis);
+                    }
                 }
                 return lines;
             }
@@ -988,4 +1005,25 @@ fn assemble_pdf(title: &str, compressed_pages: &[Vec<u8>]) -> Vec<u8> {
         .as_bytes(),
     );
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn truncate_word_and_wrap_respect_non_positive_and_tight_widths() {
+        assert_eq!(truncate_word_to_width("Revenue", 0.0, 10.0, false), "");
+        assert_eq!(truncate_word_to_width("Revenue", -5.0, 10.0, false), "");
+        assert!(wrap_text("Hello world", 0.0, 10.0, false, 2).is_empty());
+
+        let max_w = 50.0;
+        let wrapped = wrap_text("Quarterly revenue forecast summary", max_w, 10.0, false, 1);
+        assert_eq!(wrapped.len(), 1);
+        assert!(
+            estimate_text_width(&wrapped[0], 10.0, false) <= max_w + 0.01,
+            "wrapped line {:?} exceeded max_w={max_w}",
+            wrapped[0]
+        );
+    }
 }

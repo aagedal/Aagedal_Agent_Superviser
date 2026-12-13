@@ -225,6 +225,21 @@ impl LiveCapture {
         self.meters.clone()
     }
 
+    /// Returns the actual active capture source after any fallback (e.g. `MicOnly` if
+    /// `MicAndSystem` degraded because system audio was unavailable).
+    pub fn effective_source(&self) -> CaptureSource {
+        let has_mic = self.mic_handle.is_some();
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        let has_sys = self.sys_handle.is_some();
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        let has_sys = false;
+        match (has_mic, has_sys) {
+            (true, true) => CaptureSource::MicAndSystem,
+            (false, true) => CaptureSource::SystemOnly,
+            _ => CaptureSource::MicOnly,
+        }
+    }
+
     /// Stops all active audio streams immediately.
     pub fn stop(mut self) {
         self.stop_flag.store(true, Ordering::SeqCst);

@@ -78,12 +78,12 @@ impl AudioPlayer {
 
     /// Current playback speed multiplier (`0.5..=2.5`, default `1.0`).
     pub fn playback_rate(&self) -> f32 {
-        f32::from_bits(self.rate_bits.load(Ordering::Relaxed)).clamp(0.5, 2.5)
+        sanitize_playback_rate(f32::from_bits(self.rate_bits.load(Ordering::Relaxed)))
     }
 
     /// Updates playback speed multiplier (`0.5..=2.5`) live without restarting the audio stream.
     pub fn set_playback_rate(&self, rate: f32) -> f32 {
-        let clamped = rate.clamp(0.5, 2.5);
+        let clamped = sanitize_playback_rate(rate);
         self.rate_bits.store(clamped.to_bits(), Ordering::Relaxed);
         clamped
     }
@@ -429,7 +429,7 @@ fn open_output_stream(
         let s1 = samples_16k.get(i0 + 1).copied().unwrap_or(s0);
         let sample = s0 + (s1 - s0) * frac;
 
-        let rate = f32::from_bits(rate_bits.load(Ordering::Relaxed)).clamp(0.5, 2.5) as f64;
+        let rate = sanitize_playback_rate(f32::from_bits(rate_bits.load(Ordering::Relaxed))) as f64;
         frac_idx += step_per_out_frame * rate;
         let new_ms = ((frac_idx / TARGET_SAMPLE_RATE as f64) * 1000.0) as u64;
         if new_ms != last_written_ms
@@ -490,6 +490,14 @@ fn open_output_stream(
     Ok(stream)
 }
 
+fn sanitize_playback_rate(rate: f32) -> f32 {
+    if rate.is_finite() {
+        rate.clamp(0.5, 2.5)
+    } else {
+        1.0
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -503,5 +511,15 @@ mod tests {
         assert!(player.seek_relative(10.0).is_none());
         player.pause();
         player.stop();
+    }
+
+    #[test]
+    fn sanitize_playback_rate_guards_non_finite_and_out_of_bounds_values() {
+        assert_eq!(sanitize_playback_rate(f32::NAN), 1.0);
+        assert_eq!(sanitize_playback_rate(f32::INFINITY), 1.0);
+        assert_eq!(sanitize_playback_rate(f32::NEG_INFINITY), 1.0);
+        assert_eq!(sanitize_playback_rate(0.1), 0.5);
+        assert_eq!(sanitize_playback_rate(5.0), 2.5);
+        assert_eq!(sanitize_playback_rate(1.5), 1.5);
     }
 }

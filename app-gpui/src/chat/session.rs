@@ -89,10 +89,15 @@ impl ChatWindow {
         self.desk_error = None;
         self.desk_notice = None;
         self.desk_busy = None;
+        self.desk_inspecting_doc = None;
         self.desk_op_gen = self.desk_op_gen.wrapping_add(1);
+        self.desk_doc_inspect_gen = self.desk_doc_inspect_gen.wrapping_add(1);
+        self.desk_doc_search_gen = self.desk_doc_search_gen.wrapping_add(1);
         self.desk_confirm_delete_meeting = None;
         self.desk_confirm_delete_deck = None;
         self.desk_editing_title = false;
+        self.desk_renaming_speaker = None;
+        self.desk_editing_segment = None;
         self.desk_selected_meeting = None;
         self.active_presentation = None;
         self.desk_inspected_doc = None;

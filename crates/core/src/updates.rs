@@ -686,7 +686,7 @@ pub async fn check_and_update_runtimes_with(
 
     let now = now_unix_secs();
     let mut state = RuntimeUpdateState::load(paths);
-    let check_llama = force || state.llama_due(now);
+    let check_llama = target_llama_asset_suffix().is_some() && (force || state.llama_due(now));
     let check_mlx = mlx::is_supported_platform() && (force || state.mlx_due(now));
     let check_splash = splash::is_supported_platform()
         && splash::managed_splash(paths).is_some()
